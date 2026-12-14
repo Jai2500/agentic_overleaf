@@ -836,6 +836,184 @@ export function createBoundMcpServer(
     },
   );
 
+  // 20. search_document
+  server.tool(
+    'search_document',
+    'Search canonical live text files (or proposal files) with literal or regex queries and surrounding context lines.',
+    {
+      project_id: z.string().optional(),
+      query: z.string().min(1).max(500),
+      is_regex: z.boolean().default(false),
+      case_sensitive: z.boolean().default(false),
+      path: z.string().min(1).optional(),
+      proposal_id: z.string().min(1).optional(),
+      context_lines: z.number().int().min(0).max(5).default(2),
+      max_matches: z.number().int().min(1).max(100).default(40),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        kernel.middleware.authorize(ctx, pid, {
+          requiredCapability: 'observer',
+          action: 'document.search',
+        });
+
+        let regex: RegExp;
+        const flags = args.case_sensitive ? 'g' : 'gi';
+        if (args.is_regex) {
+          try {
+            regex = new RegExp(args.query, flags);
+          } catch (err) {
+            throw new AppError(
+              400,
+              'invalid_regex',
+              `Invalid regular expression '${args.query}': ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        } else {
+          const escaped = args.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          regex = new RegExp(escaped, flags);
+        }
+
+        const filesMap: Record<string, string> = {
+          ...kernel.crdt.readAllCanonicalTextFiles(pid),
+        };
+        if (args.proposal_id) {
+          const proposal = kernel.getVisibleProposal(ctx, pid, args.proposal_id);
+          const assetPaths = new Set((proposal.proposed_assets ?? []).map((a) => a.path));
+          for (const touched of proposal.files_touched) {
+            if (assetPaths.has(touched)) continue;
+            const proposedText = await kernel.git.readFileAtCommit(
+              pid,
+              proposal.head_commit_oid,
+              touched,
+            );
+            if (proposedText === null) {
+              delete filesMap[touched];
+            } else {
+              filesMap[touched] = proposedText;
+            }
+          }
+        }
+
+        const filterPath = args.path ? validateSafeRelativeAssetPath(args.path) : null;
+        const targetPaths = Object.keys(filesMap)
+          .sort()
+          .filter((p) => (!filterPath ? true : p === filterPath));
+
+        const matches: Array<{
+          path: string;
+          line: number;
+          column: number;
+          text: string;
+          context_before: string[];
+          context_after: string[];
+        }> = [];
+        let totalMatches = 0;
+        let truncated = false;
+
+        for (const filePath of targetPaths) {
+          const lines = filesMap[filePath].replace(/\r\n/g, '\n').split('\n');
+          for (let i = 0; i < lines.length; i++) {
+            const lineText = lines[i];
+            regex.lastIndex = 0;
+            let m: RegExpExecArray | null;
+            while ((m = regex.exec(lineText)) !== null) {
+              totalMatches += 1;
+              if (matches.length < args.max_matches) {
+                const startCtx = Math.max(0, i - args.context_lines);
+                const endCtx = Math.min(lines.length, i + 1 + args.context_lines);
+                matches.push({
+                  path: filePath,
+                  line: i + 1,
+                  column: m.index + 1,
+                  text: lineText,
+                  context_before: lines.slice(startCtx, i),
+                  context_after: lines.slice(i + 1, endCtx),
+                });
+              } else {
+                truncated = true;
+              }
+              if (m[0].length === 0) {
+                regex.lastIndex += 1;
+              }
+            }
+          }
+        }
+
+        return jsonToolResult({
+          query: args.query,
+          total_matches: totalMatches,
+          truncated,
+          matches,
+          content_trust: 'untrusted_document_or_peer',
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 21. get_compiled_pdf_link
+  server.tool(
+    'get_compiled_pdf_link',
+    'Get a short-lived signed download path for the latest compiled canonical PDF (and the read-only git clone path for syncing live files & figures).',
+    {
+      project_id: z.string().optional(),
+      compile_if_missing: z.boolean().default(false),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        kernel.middleware.authorize(ctx, pid, {
+          requiredCapability: 'observer',
+          action: 'compile.get_pdf_link',
+        });
+
+        let buildId: string | null = null;
+        let report = serverCompiler ? serverCompiler.getStatus(ctx, pid).latest_report : null;
+        if (serverCompiler) {
+          const status = serverCompiler.getStatus(ctx, pid);
+          buildId = status.active_build_id;
+          report = status.latest_report;
+
+          if (!buildId && args.compile_if_missing && serverCompiler.isAvailable()) {
+            const compiled = await serverCompiler.compileCanonical(ctx, pid);
+            if (compiled.report.pdf_url) {
+              buildId = compiled.build_id;
+            }
+            report = compiled.report;
+          }
+        }
+
+        let pdfPath: string | null = null;
+        let signedDownloadPath: string | null = null;
+        let expiresAt: string | null = null;
+
+        if (buildId && serverCompiler) {
+          const signed = serverCompiler.createSignedPdfToken(pid, buildId);
+          pdfPath = `/api/v1/projects/${encodeURIComponent(pid)}/compile/builds/${encodeURIComponent(buildId)}/output.pdf`;
+          signedDownloadPath = `${pdfPath}?sig=${encodeURIComponent(signed.sig)}`;
+          expiresAt = signed.expiresAt;
+        }
+
+        return jsonToolResult({
+          project_id: pid,
+          git_clone_path: `/git/${encodeURIComponent(pid)}.git`,
+          build_id: buildId,
+          status: report?.status ?? null,
+          engine: report?.engine ?? null,
+          page_count: report?.page_count ?? null,
+          pdf_path: pdfPath,
+          signed_download_path: signedDownloadPath,
+          expires_at: expiresAt,
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
   return server;
 }
 

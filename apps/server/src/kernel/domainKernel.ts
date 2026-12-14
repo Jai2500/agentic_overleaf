@@ -638,6 +638,21 @@ export class DomainKernel {
     return owner ?? members[0]?.principal ?? ctx.principal;
   }
 
+  async ensureLatestGitSnapshot(ctx: AuthContext, projectId: string): Promise<ProjectRowExtra> {
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'git.ensure_snapshot',
+    });
+
+    await this.crdt.snapshotToGit(projectId, {
+      kind: 'auto',
+      summary: 'Auto-snapshot live CRDT state for git sync',
+      authorPrincipal: this.resolveAutoSnapshotAuthor(ctx, projectId),
+    });
+
+    return this.sqlite.getProjectById(projectId) ?? project;
+  }
+
   async getProjectManifest(
     ctx: AuthContext,
     projectId: string,

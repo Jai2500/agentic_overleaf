@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -67,6 +67,7 @@ export interface ServerCompilerConfig {
   maxConcurrentCompiles?: number;
   compileTimeoutMs?: number;
   compileRunner?: ServerCompileRunner;
+  pdfSigningSecret?: string;
 }
 
 export interface ServerCompileStatus {
@@ -977,6 +978,7 @@ export class ServerCompiler {
   private readonly compileTimeoutMs: number;
   private readonly compileRunner: ServerCompileRunner;
   private readonly hasCustomRunner: boolean;
+  private readonly pdfSigningSecret: Buffer;
   readonly queue: KeyedBuildQueue;
 
   private discoveredEngine: DiscoveredTexEngine | null = null;
@@ -993,6 +995,9 @@ export class ServerCompiler {
     this.compileTimeoutMs = config.compileTimeoutMs ?? DEFAULT_COMPILE_TIMEOUT_MS;
     this.hasCustomRunner = Boolean(config.compileRunner);
     this.compileRunner = config.compileRunner ?? defaultServerCompileRunner;
+    this.pdfSigningSecret = config.pdfSigningSecret
+      ? Buffer.from(config.pdfSigningSecret, 'utf8')
+      : randomBytes(32);
     this.queue = new KeyedBuildQueue(config.maxConcurrentCompiles ?? DEFAULT_MAX_CONCURRENT_COMPILES);
   }
 
@@ -1728,17 +1733,48 @@ export class ServerCompiler {
     });
   }
 
-  async getBuildPdfFile(
-    ctx: AuthContext,
+  createSignedPdfToken(
+    projectId: string,
+    buildId: string,
+    ttlSeconds = 900,
+  ): { sig: string; expiresAt: string } {
+    const safeBuildId = validateBuildId(buildId);
+    const exp = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(ttlSeconds));
+    const mac = createHmac('sha256', this.pdfSigningSecret)
+      .update(`${projectId}\0${safeBuildId}\0${exp}`)
+      .digest('base64url');
+    return {
+      sig: `${exp}.${mac}`,
+      expiresAt: new Date(exp * 1000).toISOString(),
+    };
+  }
+
+  verifySignedPdfToken(projectId: string, buildId: string, sig: string): boolean {
+    if (!sig || typeof sig !== 'string' || !BUILD_ID_RE.test(buildId)) return false;
+    const parts = sig.split('.');
+    if (parts.length !== 2) return false;
+    const [expStr, providedMac] = parts;
+    if (!/^\d+$/.test(expStr) || !providedMac) return false;
+
+    const exp = Number.parseInt(expStr, 10);
+    if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) {
+      return false;
+    }
+
+    const expectedMac = createHmac('sha256', this.pdfSigningSecret)
+      .update(`${projectId}\0${buildId}\0${exp}`)
+      .digest('base64url');
+
+    const a = Buffer.from(providedMac, 'utf8');
+    const b = Buffer.from(expectedMac, 'utf8');
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  }
+
+  private async statBuildPdfFile(
     projectId: string,
     buildId: string,
   ): Promise<{ filePath: string; size: number }> {
-    this.kernel.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'observer',
-      action: 'compile.read_pdf',
-      targetType: 'compile_build',
-      targetId: buildId,
-    });
     const filePath = this.getBuildPdfFilePath(projectId, buildId);
     try {
       const st = await fs.stat(filePath);
@@ -1750,6 +1786,36 @@ export class ServerCompiler {
       if (err instanceof AppError) throw err;
       throw new AppError(404, 'build_pdf_not_found', `PDF for build '${buildId}' not found`);
     }
+  }
+
+  async getBuildPdfFileSigned(
+    projectId: string,
+    buildId: string,
+    sig: string,
+  ): Promise<{ filePath: string; size: number }> {
+    validateBuildId(buildId);
+    if (!this.verifySignedPdfToken(projectId, buildId, sig)) {
+      throw new AppError(
+        401,
+        'invalid_pdf_signature',
+        'Signed PDF download link is invalid or has expired',
+      );
+    }
+    return this.statBuildPdfFile(projectId, buildId);
+  }
+
+  async getBuildPdfFile(
+    ctx: AuthContext,
+    projectId: string,
+    buildId: string,
+  ): Promise<{ filePath: string; size: number }> {
+    this.kernel.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'compile.read_pdf',
+      targetType: 'compile_build',
+      targetId: buildId,
+    });
+    return this.statBuildPdfFile(projectId, buildId);
   }
 
   private async loadBuildSyncTeX(

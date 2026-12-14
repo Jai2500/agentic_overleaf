@@ -10,6 +10,7 @@ import { LocalBlobStore } from './adapters/blobs.js';
 import { RealtimeEventBus } from './adapters/eventBus.js';
 import { BareGitStore } from './adapters/git.js';
 import { SqliteStore } from './adapters/sqlite.js';
+import { registerGitHttpRoutes } from './api/gitHttp.js';
 import { registerApiRoutes } from './api/routes.js';
 import {
   ServerCompiler,
@@ -36,6 +37,7 @@ export interface ServerConfig {
   maxConcurrentCompiles?: number;
   compileTimeoutMs?: number;
   compileRunner?: ServerCompileRunner;
+  pdfSigningSecret?: string;
   logger?: boolean;
 }
 
@@ -112,6 +114,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     maxConcurrentCompiles: config.maxConcurrentCompiles,
     compileTimeoutMs: config.compileTimeoutMs,
     compileRunner: config.compileRunner,
+    pdfSigningSecret: config.pdfSigningSecret,
   });
   await serverCompiler.init();
 
@@ -129,12 +132,14 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   await app.register(fastifyCookie);
   await app.register(fastifyWebsocket);
 
-  // Raw binary body parser for figure/PDF/ZIP uploads
+  // Raw binary body parser for figure/PDF/ZIP/Git Smart HTTP uploads
   const binaryMimeTypes = [
     'application/octet-stream',
     'application/pdf',
     'application/zip',
     'application/x-zip-compressed',
+    'application/x-git-upload-pack-request',
+    'application/x-git-receive-pack-request',
     'image/png',
     'image/jpeg',
     'image/gif',
@@ -177,6 +182,9 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   // Register REST + SSE + WS routes under `/api/v1` and `/health`
   registerApiRoutes(app, kernel, serverCompiler);
 
+  // Register Read-Only Git Smart HTTP routes under `/git/:projectId(.git)/*`
+  registerGitHttpRoutes(app, kernel);
+
   // Register Streamable HTTP MCP Gateway at `/mcp`
   registerMcpGateway(app, kernel, serverCompiler);
 
@@ -204,7 +212,8 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
       if (
         req.url.startsWith('/api/') ||
         req.url.startsWith('/mcp') ||
-        req.url.startsWith('/ws/')
+        req.url.startsWith('/ws/') ||
+        req.url.startsWith('/git/')
       ) {
         return reply.code(404).send({
           error: { code: 'not_found', message: `Route ${req.method} ${req.url} not found` },

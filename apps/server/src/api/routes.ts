@@ -898,16 +898,22 @@ export function registerApiRoutes(
 
   app.get<{
     Params: { projectId: string; buildId: string };
-    Querystring: { token?: string };
+    Querystring: { token?: string; sig?: string };
   }>(
     `${API_BASE_PATH}/projects/:projectId/compile/builds/:buildId/output.pdf`,
     async (req, reply) => {
-      const ctx = authenticate(req, req.query.token);
-      const { filePath, size } = await requireServerCompiler().getBuildPdfFile(
-        ctx,
-        req.params.projectId,
-        req.params.buildId,
-      );
+      const compiler = requireServerCompiler();
+      const { filePath, size } = req.query.sig
+        ? await compiler.getBuildPdfFileSigned(
+            req.params.projectId,
+            req.params.buildId,
+            req.query.sig,
+          )
+        : await compiler.getBuildPdfFile(
+            authenticate(req, req.query.token),
+            req.params.projectId,
+            req.params.buildId,
+          );
 
       reply.header('Content-Type', 'application/pdf');
       reply.header('Accept-Ranges', 'bytes');

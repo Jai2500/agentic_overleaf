@@ -9,6 +9,7 @@ import {
   Globe,
   Shield,
   KeyRound,
+  GitBranch,
 } from 'lucide-react';
 import type { AgentCapability, Principal, RegisterAgentResponse } from '@colatex/shared';
 import { useRegisterAgent } from '../api/queries';
@@ -28,6 +29,31 @@ interface ConnectAgentModalProps {
 }
 
 type HarnessTab = 'mcp' | 'cli' | 'rest';
+
+/**
+ * Builds a 1-line read-only `git clone` command using HTTP Basic Auth
+ * (`colatex:<token>@<host>`) for live canonical manuscript & figure sync.
+ */
+export function buildGitCloneCommand(
+  origin: string,
+  projectId: string,
+  token: string,
+): string {
+  const trimmedOrigin = origin.trim() || 'http://127.0.0.1:8443';
+  const safeProjectId = encodeURIComponent(projectId.trim());
+  const cleanToken = token.trim();
+  try {
+    const parsed = new URL(trimmedOrigin);
+    return `git clone ${parsed.protocol}//colatex:${cleanToken}@${parsed.host}/git/${safeProjectId}.git`;
+  } catch {
+    const normalized = trimmedOrigin.replace(/\/+$/, '');
+    const match = /^(https?:)\/\/(.+)$/i.exec(normalized);
+    if (match) {
+      return `git clone ${match[1]}//colatex:${cleanToken}@${match[2]}/git/${safeProjectId}.git`;
+    }
+    return `git clone http://colatex:${cleanToken}@${normalized}/git/${safeProjectId}.git`;
+  }
+}
 
 export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   projectId,
@@ -105,6 +131,8 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   const claudeCodeCliCmd = `claude mcp add --transport http colatex "${origin}/mcp?project=${projectId}" --header "Authorization: Bearer ${tokenDisplay}"`;
 
   const mcpStdioCmd = `npm run colatex -- mcp-stdio --hub ${origin} --project ${projectId} --token ${tokenDisplay}`;
+
+  const gitCloneCmd = buildGitCloneCommand(origin, projectId, tokenDisplay);
 
   const cliWorktreeCmd = `npm run colatex -- workspace open --hub ${origin} --project ${projectId} --token ${tokenDisplay} --dir ./colatex-work\ncd ./colatex-work\n# Launch any agent (claude, codex, opencode, aider) — AGENTS.md, CLAUDE.md, and .mcp.json are ready!`;
 
@@ -538,6 +566,43 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                   <pre className="overflow-x-auto leading-relaxed">{mcpJson}</pre>
                 </div>
 
+                <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-gray-800">
+                      <GitBranch className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                      <span>
+                        Want a local read-only copy of all <code className="font-mono">.tex</code> files &amp; figures?
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono text-gray-500 shrink-0">
+                      git clone (Read-Only Live Sync)
+                    </span>
+                  </div>
+                  <div className="relative rounded-lg bg-slate-900 text-slate-100 p-2.5 font-mono text-[11px]">
+                    <div className="flex items-center justify-between mb-1 text-[10px] text-slate-400 font-sans">
+                      <span>Read-Only Git Smart HTTP</span>
+                      <button
+                        type="button"
+                        onClick={() => void copyText('git-clone-mcp', gitCloneCmd)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
+                      >
+                        {copiedKey === 'git-clone-mcp' ? (
+                          <Check className="w-3 h-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        {copiedKey === 'git-clone-mcp' ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                    <div className="break-all leading-relaxed">{gitCloneCmd}</div>
+                  </div>
+                  <p className="text-[11px] text-gray-600 leading-snug">
+                    Run <code className="font-mono font-semibold">git pull</code> anytime to fetch the
+                    latest live canonical edits &amp; figures. Direct <code className="font-mono">git push</code>{' '}
+                    is disabled — edits go back safely as isolated Proposals via MCP.
+                  </p>
+                </div>
+
                 <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3 font-mono text-[11px]">
                   <div className="flex items-center justify-between mb-1 text-[10px] text-slate-400 font-sans">
                     <span>Legacy stdio MCP Bridge</span>
@@ -582,6 +647,34 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                   <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed">
                     {cliWorktreeCmd}
                   </pre>
+                </div>
+
+                <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3.5 font-mono text-[11px] space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] text-slate-400 font-sans">
+                    <span className="inline-flex items-center gap-1.5">
+                      <GitBranch className="w-3 h-3 text-indigo-400" />
+                      Zero-CLI Option: git clone (Read-Only Live Sync)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText('git-clone-cli', gitCloneCmd)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
+                    >
+                      {copiedKey === 'git-clone-cli' ? (
+                        <Check className="w-3 h-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      {copiedKey === 'git-clone-cli' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <div className="break-all leading-relaxed">{gitCloneCmd}</div>
+                  <p className="text-[10.5px] text-slate-400 font-sans leading-snug pt-0.5">
+                    <code className="font-mono text-slate-200">git pull</code> always syncs the latest live
+                    canonical edits &amp; binary figures; submit edits back safely as Proposals via MCP (
+                    <code className="font-mono text-slate-200">create_proposal</code>) or{' '}
+                    <code className="font-mono text-slate-200">colatex propose</code>.
+                  </p>
                 </div>
               </div>
             )}

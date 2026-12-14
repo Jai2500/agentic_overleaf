@@ -33,6 +33,7 @@ export { AuthService, SESSION_COOKIE_NAME, type AuthContext } from './middleware
 export { MiddlewarePipeline, matchGlob, isPathAllowedByScope } from './middleware/guardrails.js';
 export { MergeEngine, computeVerificationBadges } from './vcs/merge.js';
 export { DomainKernel } from './kernel/domainKernel.js';
+export { registerGitHttpRoutes } from './api/gitHttp.js';
 export { createBoundMcpServer, registerMcpGateway } from './mcp/gateway.js';
 export {
   KeyedBuildQueue,
