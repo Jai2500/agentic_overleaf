@@ -14,6 +14,7 @@ export async function startTestServer(opts?: {
   diagnosticStormDelayMs?: number;
   autoSnapshotIdleMs?: number;
   dataDir?: string;
+  staticWebDir?: string;
   keepDataDirOnCleanup?: boolean;
 }): Promise<TestHarness> {
   const dataDir = opts?.dataDir ?? mkdtempSync(path.join(os.tmpdir(), 'colatex-server-test-'));
@@ -21,6 +22,7 @@ export async function startTestServer(opts?: {
     port: 0,
     host: '127.0.0.1',
     dataDir,
+    staticWebDir: opts?.staticWebDir,
     diagnosticStormDelayMs: opts?.diagnosticStormDelayMs ?? 120,
     autoSnapshotIdleMs: opts?.autoSnapshotIdleMs,
     logger: false,

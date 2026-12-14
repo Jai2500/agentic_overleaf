@@ -72,6 +72,9 @@ export function useProposals(projectId: string | null) {
     queryKey: projectId ? queryKeys.proposals(projectId) : ['project', 'none', 'proposals'],
     queryFn: () => apiClient.listProposals(projectId!),
     enabled: Boolean(projectId),
+    refetchOnWindowFocus: true,
+    refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
   });
 }
 
@@ -100,6 +103,9 @@ export function useComments(projectId: string | null) {
     queryKey: projectId ? queryKeys.comments(projectId) : ['project', 'none', 'comments'],
     queryFn: () => apiClient.listComments(projectId!),
     enabled: Boolean(projectId),
+    refetchOnWindowFocus: true,
+    refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
   });
 }
 
@@ -108,6 +114,9 @@ export function useDiscussions(projectId: string | null) {
     queryKey: projectId ? queryKeys.discussions(projectId) : ['project', 'none', 'discussions'],
     queryFn: () => apiClient.listDiscussions(projectId!),
     enabled: Boolean(projectId),
+    refetchOnWindowFocus: true,
+    refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
   });
 }
 

@@ -379,7 +379,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       provenanceModalOpen: false,
 
       editingMode: 'editing',
-      reviewAlignmentMode: 'aligned',
+      reviewAlignmentMode: 'list_all',
       activeTrackedChangeId: null,
       activeFileTrackedChanges: [],
       editorLineOffsets: {},
@@ -643,7 +643,18 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
     }),
     {
       name: 'colatex-workspace-v1',
+      version: 2,
       storage: createJSONStorage(() => dynamicBrowserStorage),
+      migrate: (persisted, version) => {
+        const state = (persisted ?? {}) as Partial<WorkspaceStoreState>;
+        if (version < 2) {
+          return {
+            ...state,
+            reviewAlignmentMode: 'list_all' as ReviewAlignmentMode,
+          };
+        }
+        return state;
+      },
       partialize: (state) => ({
         viewMode: state.viewMode,
         leftPaneOpen: state.leftPaneOpen,

@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { apiJson, startTestServer, type TestHarness } from './helpers.js';
 
@@ -782,5 +785,41 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     );
     expect(eveJoin.status).toBe(200);
     expect(eveJoin.data.project.id).toBe(pid);
+  });
+
+  it('serves static SPA index.html with no-cache headers and hashed /assets/* with immutable caching', async () => {
+    const staticDir = mkdtempSync(path.join(os.tmpdir(), 'colatex-static-test-'));
+    mkdirSync(path.join(staticDir, 'assets'), { recursive: true });
+    writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><html><body>CoLaTeX SPA</body></html>');
+    writeFileSync(path.join(staticDir, 'assets', 'index-abc123.js'), 'console.log("ok");');
+
+    const staticHarness = await startTestServer({ staticWebDir: staticDir });
+    try {
+      const rootRes = await fetch(`${staticHarness.baseUrl}/`);
+      expect(rootRes.status).toBe(200);
+      expect(rootRes.headers.get('cache-control')).toBe('no-cache, no-store, must-revalidate');
+      expect(await rootRes.text()).toContain('CoLaTeX SPA');
+
+      const indexRes = await fetch(`${staticHarness.baseUrl}/index.html`);
+      expect(indexRes.status).toBe(200);
+      expect(indexRes.headers.get('cache-control')).toBe('no-cache, no-store, must-revalidate');
+
+      const spaFallbackRes = await fetch(`${staticHarness.baseUrl}/projects/prj_demo`);
+      expect(spaFallbackRes.status).toBe(200);
+      expect(spaFallbackRes.headers.get('cache-control')).toBe(
+        'no-cache, no-store, must-revalidate',
+      );
+      expect(await spaFallbackRes.text()).toContain('CoLaTeX SPA');
+
+      const assetRes = await fetch(`${staticHarness.baseUrl}/assets/index-abc123.js`);
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+
+      const apiNotFound = await fetch(`${staticHarness.baseUrl}/api/v1/does-not-exist`);
+      expect(apiNotFound.status).toBe(404);
+    } finally {
+      await staticHarness.cleanup();
+      rmSync(staticDir, { recursive: true, force: true });
+    }
   });
 });

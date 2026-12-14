@@ -38,6 +38,10 @@ interface ActivityRailProps {
   files: DocumentFile[];
   yjsManager: ProjectYjsManager | null;
   proposals: Proposal[];
+  proposalsLoading?: boolean;
+  proposalsFetching?: boolean;
+  proposalsError?: string | null;
+  onRefreshProposals?: () => void;
   comments: CommentThread[];
   discussions: DiscussionThread[];
   revisions: Revision[];
@@ -52,6 +56,10 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
   files,
   yjsManager,
   proposals,
+  proposalsLoading = false,
+  proposalsFetching = false,
+  proposalsError = null,
+  onRefreshProposals,
   comments,
   discussions,
   revisions,
@@ -137,6 +145,10 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                 files={files}
                 yjsManager={yjsManager}
                 proposals={proposals}
+                loading={proposalsLoading}
+                fetching={proposalsFetching}
+                loadError={proposalsError}
+                onRefresh={onRefreshProposals}
               />
             )}
             {activeDrawerTab === 'comments' && (

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { computeAlignedCardPositions } from '../src/features/alignedLayout';
+import { useWorkspaceStore } from '../src/stores/workspaceStore';
 
 describe('Editor-Aligned Review Margin Layout Solver', () => {
   it('aligns well-spaced cards to their exact editor line pixel offsets', () => {
@@ -84,5 +85,56 @@ describe('Editor-Aligned Review Margin Layout Solver', () => {
     expect(result.byId.bot_card.visibility).toBe('below');
     expect(result.aboveCount).toBe(1);
     expect(result.belowCount).toBe(1);
+  });
+
+  it('defaults reviewAlignmentMode to list_all and migrates v0 persisted aligned state to list_all', async () => {
+    expect(useWorkspaceStore.getState().reviewAlignmentMode).toBe('list_all');
+
+    const map = new Map<string, string>();
+    (globalThis as { localStorage?: Storage }).localStorage = {
+      get length() {
+        return map.size;
+      },
+      clear() {
+        map.clear();
+      },
+      getItem: (k: string) => map.get(k) ?? null,
+      key: (i: number) => Array.from(map.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        map.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        map.set(k, v);
+      },
+    };
+
+    try {
+      // Simulate an older browser that persisted version 0 with 'aligned'
+      map.set(
+        'colatex-workspace-v1',
+        JSON.stringify({
+          state: { reviewAlignmentMode: 'aligned' },
+          version: 0,
+        }),
+      );
+      await useWorkspaceStore.persist.rehydrate();
+      expect(useWorkspaceStore.getState().reviewAlignmentMode).toBe('list_all');
+
+      // Once at version 2, explicitly choosing 'aligned' persists normally
+      map.set(
+        'colatex-workspace-v1',
+        JSON.stringify({
+          state: { reviewAlignmentMode: 'aligned' },
+          version: 2,
+        }),
+      );
+      await useWorkspaceStore.persist.rehydrate();
+      expect(useWorkspaceStore.getState().reviewAlignmentMode).toBe('aligned');
+
+      // Reset cleanly
+      useWorkspaceStore.getState().setReviewAlignmentMode('list_all');
+    } finally {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
   });
 });

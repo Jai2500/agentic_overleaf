@@ -160,10 +160,23 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
 
   // Optional static Web SPA hosting
   if (config.staticWebDir && existsSync(config.staticWebDir)) {
+    const resolvedStaticDir = path.resolve(config.staticWebDir);
+    const NO_CACHE_HEADER = 'no-cache, no-store, must-revalidate';
     await app.register(fastifyStatic, {
-      root: path.resolve(config.staticWebDir),
+      root: resolvedStaticDir,
       prefix: '/',
       wildcard: false,
+      cacheControl: false,
+      setHeaders: (res, filePath) => {
+        const relPath = path.relative(resolvedStaticDir, filePath).split(path.sep).join('/');
+        if (relPath === 'index.html' || relPath.endsWith('.html')) {
+          res.setHeader('Cache-Control', NO_CACHE_HEADER);
+        } else if (relPath.startsWith('assets/')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
     });
     app.setNotFoundHandler((req, reply) => {
       if (
@@ -175,6 +188,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
           error: { code: 'not_found', message: `Route ${req.method} ${req.url} not found` },
         });
       }
+      reply.header('Cache-Control', NO_CACHE_HEADER);
       return reply.sendFile('index.html');
     });
   }

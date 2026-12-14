@@ -112,6 +112,7 @@ export function useProjectEventsSse(
     let source: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let retryDelayMs = 1000;
+    let hasConnectedOnce = false;
 
     const connect = () => {
       if (cancelled) return;
@@ -132,6 +133,19 @@ export function useProjectEventsSse(
         }
       };
 
+      source.onopen = () => {
+        retryDelayMs = 1000;
+        if (hasConnectedOnce) {
+          // Resync collaboration queries immediately after a dropped SSE stream reconnects
+          void queryClient.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+        }
+        hasConnectedOnce = true;
+      };
+
       source.onmessage = (ev) => {
         retryDelayMs = 1000;
         onData(ev.data);
@@ -143,6 +157,7 @@ export function useProjectEventsSse(
       });
 
       source.onerror = () => {
+        hasConnectedOnce = true;
         source?.close();
         source = null;
         if (!cancelled) {

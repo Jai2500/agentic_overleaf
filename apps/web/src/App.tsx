@@ -401,6 +401,16 @@ const ProjectWorkspace: React.FC<{
             files={files}
             yjsManager={yjsManager}
             proposals={proposals}
+            proposalsLoading={proposalsQuery.isLoading}
+            proposalsFetching={proposalsQuery.isFetching}
+            proposalsError={
+              proposalsQuery.isError
+                ? proposalsQuery.error instanceof Error
+                  ? proposalsQuery.error.message
+                  : 'Failed to load proposals'
+                : null
+            }
+            onRefreshProposals={() => void proposalsQuery.refetch()}
             comments={comments}
             discussions={discussions}
             revisions={revisions}
