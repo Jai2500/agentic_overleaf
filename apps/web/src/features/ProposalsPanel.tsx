@@ -1,0 +1,520 @@
+import React, { useMemo, useState } from 'react';
+import {
+  GitPullRequest,
+  CheckCircle2,
+  AlertTriangle,
+  XCircle,
+  Lock,
+  Share2,
+  Eye,
+  EyeOff,
+  Zap,
+  Check,
+  X,
+  RotateCcw,
+  FileText,
+  Layers,
+  ChevronDown,
+  ChevronUp,
+} from 'lucide-react';
+import type { Principal, Proposal, VerificationBadges } from '@colatex/shared';
+import { useWorkspaceStore } from '../stores/workspaceStore';
+import {
+  useMergeProposal,
+  useRejectProposal,
+  useUpdateProposalVisibility,
+} from '../api/queries';
+import { buildProposalPreview } from '../api/daemon';
+import { PrincipalBadge } from '../components/PrincipalBadge';
+
+interface ProposalsPanelProps {
+  projectId: string;
+  currentPrincipal: Principal;
+  principalsById: Map<string, Principal>;
+  proposals: Proposal[];
+}
+
+const VerificationPillRow: React.FC<{ badges: VerificationBadges }> = ({ badges }) => {
+  const compileColor =
+    badges.compile_status === 'pass'
+      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+      : badges.compile_status === 'warn'
+        ? 'bg-amber-50 text-amber-800 border-amber-200'
+        : badges.compile_status === 'fail'
+          ? 'bg-red-50 text-red-700 border-red-200'
+          : 'bg-gray-50 text-gray-500 border-gray-200';
+
+  const refColor =
+    badges.ref_integrity === 'ok'
+      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+      : badges.ref_integrity === 'unchecked'
+        ? 'bg-gray-50 text-gray-500 border-gray-200'
+        : 'bg-red-50 text-red-700 border-red-200';
+
+  const claimCount = badges.novel_claim_flags?.length ?? 0;
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium">
+      <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${compileColor}`}>
+        {badges.compile_status === 'pass' ? (
+          <CheckCircle2 className="w-3 h-3" />
+        ) : badges.compile_status === 'fail' ? (
+          <XCircle className="w-3 h-3" />
+        ) : (
+          <AlertTriangle className="w-3 h-3" />
+        )}
+        Compile: {badges.compile_status}
+      </span>
+
+      <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${refColor}`}>
+        {badges.ref_integrity === 'ok' ? (
+          <CheckCircle2 className="w-3 h-3" />
+        ) : badges.ref_integrity === 'unchecked' ? (
+          <AlertTriangle className="w-3 h-3" />
+        ) : (
+          <XCircle className="w-3 h-3" />
+        )}
+        Refs: {badges.ref_integrity.replace('_', ' ')}
+      </span>
+
+      {claimCount > 0 && (
+        <span
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border bg-amber-50 text-amber-800 border-amber-200"
+          title={badges.novel_claim_flags.join('\n')}
+        >
+          <AlertTriangle className="w-3 h-3" />
+          {claimCount} Novel Claim{claimCount === 1 ? '' : 's'}
+        </span>
+      )}
+
+      {typeof badges.page_delta === 'number' && (
+        <span className="inline-flex items-center px-1.5 py-0.5 rounded border bg-slate-50 text-slate-700 border-slate-200 font-mono">
+          {badges.page_delta >= 0 ? '+' : ''}
+          {badges.page_delta.toFixed(2)}p
+        </span>
+      )}
+    </div>
+  );
+};
+
+export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
+  projectId,
+  currentPrincipal,
+  principalsById,
+  proposals,
+}) => {
+  const inspectedProposalId = useWorkspaceStore((s) => s.inspectedProposalId);
+  const setInspectedProposalId = useWorkspaceStore((s) => s.setInspectedProposalId);
+  const setClashResolverProposalId = useWorkspaceStore((s) => s.setClashResolverProposalId);
+  const setProposalPreview = useWorkspaceStore((s) => s.setProposalPreview);
+  const daemon = useWorkspaceStore((s) => s.daemon);
+
+  const updateVisibility = useUpdateProposalVisibility(projectId);
+  const mergeProposal = useMergeProposal(projectId);
+  const rejectProposal = useRejectProposal(projectId);
+
+  const [filter, setFilter] = useState<'open' | 'staged' | 'history'>('open');
+  const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
+  const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
+
+  const filtered = useMemo(() => {
+    return proposals.filter((p) => {
+      if (filter === 'staged') {
+        return (
+          (p.status === 'open' || p.status === 'draft') &&
+          p.visibility === 'owner_staged' &&
+          p.owner_user_id === currentPrincipal.id
+        );
+      }
+      if (filter === 'history') {
+        return p.status === 'merged' || p.status === 'rejected' || p.status === 'superseded' || p.status === 'withdrawn';
+      }
+      return p.status === 'open' || p.status === 'draft';
+    });
+  }, [proposals, filter, currentPrincipal.id]);
+
+  const stagedCount = proposals.filter(
+    (p) =>
+      (p.status === 'open' || p.status === 'draft') &&
+      p.visibility === 'owner_staged' &&
+      p.owner_user_id === currentPrincipal.id,
+  ).length;
+
+  const handleAccept = async (proposal: Proposal) => {
+    setActionError(null);
+    if (proposal.mergeability === 'conflicted') {
+      setClashResolverProposalId(proposal.id);
+      return;
+    }
+    try {
+      await mergeProposal.mutateAsync({
+        proposalId: proposal.id,
+        input: { hunk_resolutions: {} },
+      });
+      if (inspectedProposalId === proposal.id) {
+        setInspectedProposalId(null);
+      }
+    } catch (err) {
+      // If server reports 409 conflict, open 3-Way Clash Resolver immediately
+      const msg = err instanceof Error ? err.message : 'Merge failed';
+      if (/conflict|clash|409/i.test(msg)) {
+        setClashResolverProposalId(proposal.id);
+      } else {
+        setActionError(msg);
+      }
+    }
+  };
+
+  const handleReject = async (proposalId: string, requestRevision: boolean) => {
+    setActionError(null);
+    try {
+      await rejectProposal.mutateAsync({
+        proposalId,
+        input: {
+          request_revision: requestRevision,
+          reason: requestRevision ? 'Please revise and re-submit.' : 'Rejected during review.',
+        },
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Action failed');
+    }
+  };
+
+  const handleShareStaged = async (proposalId: string) => {
+    setActionError(null);
+    try {
+      await updateVisibility.mutateAsync({
+        proposalId,
+        input: { visibility: 'team_visible' },
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to share proposal');
+    }
+  };
+
+  const handlePdfPreview = async (proposalId: string) => {
+    setActionError(null);
+    if (daemon.previewingProposalId === proposalId && daemon.pdfViewMode === 'proposal_preview') {
+      setProposalPreview(null);
+      return;
+    }
+    if (daemon.status === 'disconnected') {
+      setActionError('Start local colatex daemon to build isolated Proposal PDF previews.');
+      return;
+    }
+    setPreviewLoadingId(proposalId);
+    try {
+      const report = await buildProposalPreview(daemon.daemonUrl, proposalId, daemon.pairingToken);
+      setProposalPreview(proposalId, report.page_count_delta ?? null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'PDF preview build failed');
+    } finally {
+      setPreviewLoadingId(null);
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* Filter Header */}
+      <div className="px-3 py-2 border-b border-gray-200 flex items-center justify-between gap-2 shrink-0">
+        <div className="inline-flex rounded-lg bg-gray-100 p-0.5 text-[11px]">
+          <button
+            type="button"
+            onClick={() => setFilter('open')}
+            className={`px-2 py-1 rounded-md font-medium ${
+              filter === 'open' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            Open
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilter('staged')}
+            className={`px-2 py-1 rounded-md font-medium inline-flex items-center gap-1 ${
+              filter === 'staged' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            <Lock className="w-3 h-3" />
+            Staged {stagedCount > 0 ? `(${stagedCount})` : ''}
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilter('history')}
+            className={`px-2 py-1 rounded-md font-medium ${
+              filter === 'history' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            Closed
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setDiffLayout((l) => (l === 'inline' ? 'side-by-side' : 'inline'))}
+          className="text-[11px] text-gray-500 hover:text-gray-800 px-1.5 py-0.5 rounded hover:bg-gray-100"
+          title="Toggle diff layout"
+        >
+          {diffLayout === 'inline' ? 'Inline' : 'Split'}
+        </button>
+      </div>
+
+      {actionError && (
+        <div className="mx-3 mt-2 px-2.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-[11px] text-red-700 flex items-center justify-between gap-2">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError(null)}>
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {/* Proposal Cards */}
+      <div className="flex-1 overflow-y-auto p-3 space-y-3">
+        {filtered.length === 0 ? (
+          <div className="text-center py-10 text-xs text-gray-500 space-y-1.5">
+            <GitPullRequest className="w-7 h-7 text-gray-300 mx-auto" />
+            <p className="font-medium text-gray-700">No proposals in this view</p>
+            <p className="text-[11px] text-gray-400">
+              Select text in the editor to suggest an edit, or let a connected agent submit isolated proposals.
+            </p>
+          </div>
+        ) : (
+          filtered.map((proposal) => {
+            const author = principalsById.get(proposal.author_principal_id);
+            const isStaged = proposal.visibility === 'owner_staged';
+            const isConflicted = proposal.mergeability === 'conflicted';
+            const isInspecting = inspectedProposalId === proposal.id;
+            const isDiffExpanded = expandedDiffId === proposal.id;
+            const isOpen = proposal.status === 'open' || proposal.status === 'draft';
+
+            return (
+              <article
+                key={proposal.id}
+                className={`rounded-xl border p-3 space-y-2.5 transition-colors bg-white ${
+                  isConflicted
+                    ? 'border-red-300 ring-1 ring-red-100'
+                    : isStaged
+                      ? 'border-dashed border-slate-300 bg-slate-50/40'
+                      : isInspecting
+                        ? 'border-indigo-400 ring-1 ring-indigo-100'
+                        : 'border-gray-200'
+                }`}
+              >
+                {/* Top metadata row */}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                        v{proposal.revision_number}
+                      </span>
+                      {isStaged && (
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300">
+                          <Lock className="w-2.5 h-2.5" />
+                          Owner-Staged
+                        </span>
+                      )}
+                      {isConflicted && isOpen && (
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200">
+                          <Zap className="w-2.5 h-2.5" />
+                          Clash
+                        </span>
+                      )}
+                      {!isOpen && (
+                        <span className="text-[10px] uppercase tracking-wide font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                          {proposal.status}
+                        </span>
+                      )}
+                    </div>
+                    <h3 className="text-xs font-semibold text-gray-900 leading-snug">
+                      {proposal.title}
+                    </h3>
+                  </div>
+                </div>
+
+                {/* Author */}
+                <div className="flex items-center justify-between gap-2">
+                  <PrincipalBadge
+                    principal={author}
+                    principalsById={principalsById}
+                    fallbackId={proposal.author_principal_id}
+                    size="xs"
+                  />
+                  <span className="text-[10px] text-gray-400">
+                    {new Date(proposal.updated_at).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+
+                {/* Mandatory Rationale */}
+                <div className="text-xs text-gray-700 bg-gray-50 border border-gray-100 rounded-lg px-2.5 py-2 leading-relaxed">
+                  <span className="text-[10px] uppercase tracking-wider font-semibold text-gray-400 block mb-0.5">
+                    Rationale
+                  </span>
+                  {proposal.rationale}
+                </div>
+
+                {/* InkSync Verification Badges */}
+                <VerificationPillRow badges={proposal.verification_badges} />
+
+                {/* Files touched */}
+                {proposal.files_touched.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1 text-[10px] text-gray-500 font-mono">
+                    <FileText className="w-3 h-3 text-gray-400" />
+                    {proposal.files_touched.map((fp) => (
+                      <span key={fp} className="px-1.5 py-0.5 rounded bg-gray-100">
+                        {fp}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {/* Expandable Diff Preview */}
+                {proposal.hunks && proposal.hunks.length > 0 && (
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => setExpandedDiffId(isDiffExpanded ? null : proposal.id)}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:underline"
+                    >
+                      {isDiffExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                      {isDiffExpanded ? 'Hide Diff' : `View ${proposal.hunks.length} Hunk${proposal.hunks.length === 1 ? '' : 's'}`}
+                    </button>
+
+                    {isDiffExpanded && (
+                      <div className="mt-2 space-y-2">
+                        {proposal.hunks.map((hunk) => (
+                          <div
+                            key={hunk.id}
+                            className="rounded-lg border border-gray-200 overflow-hidden text-[11px] font-mono"
+                          >
+                            <div className="px-2 py-1 bg-gray-50 border-b border-gray-200 text-[10px] text-gray-600 flex justify-between">
+                              <span>
+                                {hunk.file_path}
+                                {hunk.start_line ? `:${hunk.start_line}` : ''}
+                              </span>
+                              <span>{hunk.status}</span>
+                            </div>
+                            {diffLayout === 'side-by-side' ? (
+                              <div className="grid grid-cols-2 divide-x divide-gray-200">
+                                <pre className="p-2 bg-red-50/60 text-red-900 whitespace-pre-wrap break-words">
+                                  {hunk.base_text || '(empty)'}
+                                </pre>
+                                <pre className="p-2 bg-emerald-50/60 text-emerald-900 whitespace-pre-wrap break-words">
+                                  {hunk.proposed_text || '(deleted)'}
+                                </pre>
+                              </div>
+                            ) : (
+                              <div className="p-2 space-y-1 bg-white">
+                                {hunk.base_text && (
+                                  <pre className="bg-red-50 text-red-900 px-1.5 py-0.5 rounded whitespace-pre-wrap break-words">
+                                    - {hunk.base_text}
+                                  </pre>
+                                )}
+                                {hunk.proposed_text && (
+                                  <pre className="bg-emerald-50 text-emerald-900 px-1.5 py-0.5 rounded whitespace-pre-wrap break-words">
+                                    + {hunk.proposed_text}
+                                  </pre>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Action Row */}
+                {isOpen && (
+                  <div className="pt-1 border-t border-gray-100 flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setInspectedProposalId(isInspecting ? null : proposal.id)}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
+                        isInspecting
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                      }`}
+                    >
+                      {isInspecting ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      {isInspecting ? 'Hide Overlay' : 'Overlay'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={previewLoadingId === proposal.id}
+                      onClick={() => void handlePdfPreview(proposal.id)}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
+                        daemon.previewingProposalId === proposal.id && daemon.pdfViewMode === 'proposal_preview'
+                          ? 'bg-indigo-100 border-indigo-300 text-indigo-800'
+                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                      }`}
+                    >
+                      <Layers className="w-3 h-3" />
+                      {previewLoadingId === proposal.id ? 'Building...' : 'PDF Preview'}
+                    </button>
+
+                    {isStaged && proposal.owner_user_id === currentPrincipal.id && (
+                      <button
+                        type="button"
+                        onClick={() => void handleShareStaged(proposal.id)}
+                        disabled={updateVisibility.isPending}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-50 border border-indigo-200 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100"
+                      >
+                        <Share2 className="w-3 h-3" />
+                        Share with Co-Authors
+                      </button>
+                    )}
+
+                    {isConflicted ? (
+                      <button
+                        type="button"
+                        onClick={() => setClashResolverProposalId(proposal.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-600 text-white text-[11px] font-medium hover:bg-red-700"
+                      >
+                        <Zap className="w-3 h-3" />
+                        Resolve Clash
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleAccept(proposal)}
+                        disabled={mergeProposal.isPending}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        <Check className="w-3 h-3" />
+                        Accept
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => void handleReject(proposal.id, true)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 text-[11px] text-gray-600 hover:bg-gray-50"
+                      title="Request revision from author"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Revise
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleReject(proposal.id, false)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 text-[11px] text-red-600 hover:bg-red-50"
+                      title="Reject proposal"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+              </article>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+};

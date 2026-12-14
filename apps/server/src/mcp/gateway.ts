@@ -1,0 +1,647 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
+import { MCP_ENDPOINT_PATH } from '@colatex/shared';
+import { AppError, isAppError } from '../errors.js';
+import type { DomainKernel } from '../kernel/domainKernel.js';
+import type { AuthContext } from '../middleware/auth.js';
+
+function jsonToolResult(payload: unknown) {
+  return {
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify(payload, null, 2),
+      },
+    ],
+  };
+}
+
+function errorToolResult(err: unknown) {
+  const payload = isAppError(err)
+    ? {
+        error: {
+          status: err.statusCode,
+          code: err.code,
+          message: err.message,
+          ...(err.details ? { details: err.details } : {}),
+        },
+      }
+    : {
+        error: {
+          code: 'internal_error',
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+  return {
+    isError: true,
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify(payload, null, 2),
+      },
+    ],
+  };
+}
+
+function resolveProjectId(defaultProjectId: string | undefined, argProjectId?: string): string {
+  const pid = argProjectId?.trim() || defaultProjectId?.trim();
+  if (!pid) {
+    throw new AppError(
+      400,
+      'missing_project_id',
+      'Provide project_id in tool arguments or ?project=<projectId> on /mcp URL',
+    );
+  }
+  return pid;
+}
+
+/**
+ * Construct a per-request `McpServer` bound to the authenticated `AuthContext` and optional
+ * default `projectId` from `/mcp?project=:projectId`.
+ * Every single tool routes through the exact same Unified Middleware & Domain Kernel.
+ */
+export function createBoundMcpServer(
+  kernel: DomainKernel,
+  ctx: AuthContext,
+  defaultProjectId?: string,
+): McpServer {
+  const server = new McpServer(
+    {
+      name: 'colatex-hub',
+      version: '0.1.0',
+    },
+    {
+      capabilities: {
+        tools: {},
+      },
+    },
+  );
+
+  // 1. read_document
+  server.tool(
+    'read_document',
+    'Read a canonical, historical, or proposal LaTeX/BibTeX document with line numbers and rev_id anchor.',
+    {
+      project_id: z.string().optional(),
+      path: z.string().min(1),
+      rev_id: z.string().optional(),
+      proposal_id: z.string().optional(),
+      start_line: z.number().int().min(1).optional(),
+      end_line: z.number().int().min(1).optional(),
+      include_line_numbers: z.boolean().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const res = await kernel.readFileContent(ctx, pid, args.path, {
+          rev: args.rev_id,
+          proposalId: args.proposal_id,
+          startLine: args.start_line,
+          endLine: args.end_line,
+          includeLineNumbers: args.include_line_numbers,
+        });
+        return jsonToolResult(res);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 2. list_files
+  server.tool(
+    'list_files',
+    'List all active text and binary files in the project.',
+    {
+      project_id: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const files = kernel.listFiles(ctx, pid);
+        return jsonToolResult({ project_id: pid, files });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 3. list_sections
+  server.tool(
+    'list_sections',
+    'Return the parsed LaTeX section outline with labels, line ranges, word counts, and open proposal/comment counts.',
+    {
+      project_id: z.string().optional(),
+      path: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const res = kernel.listSections(ctx, pid, args.path);
+        return jsonToolResult(res);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 4. list_proposals
+  server.tool(
+    'list_proposals',
+    'List proposals visible to this principal with status, mergeability, rationale, and verification badges.',
+    {
+      project_id: z.string().optional(),
+      status: z.enum(['draft', 'open', 'merged', 'rejected', 'superseded', 'withdrawn']).optional(),
+      visibility: z.enum(['team_visible', 'owner_staged']).optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const proposals = kernel.listProposals(ctx, pid, {
+          status: args.status,
+          visibility: args.visibility,
+        });
+        return jsonToolResult({ proposals });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 5. create_proposal
+  server.tool(
+    'create_proposal',
+    'Create an isolated Git-backed Proposal on refs/proposals/<id> without mutating live canonical main. Requires non-empty rationale.',
+    {
+      project_id: z.string().optional(),
+      title: z.string().min(1).max(200),
+      rationale: z.string().max(4000),
+      description_md: z.string().optional(),
+      base_rev_id: z.string().optional(),
+      visibility: z.enum(['team_visible', 'owner_staged']).optional(),
+      linked_discussion_id: z.string().optional(),
+      linked_comment_id: z.string().optional(),
+      supersedes_proposal_ids: z.array(z.string()).optional(),
+      edits: z
+        .array(
+          z.object({
+            path: z.string().min(1),
+            new_content: z.string().optional(),
+            hunks: z
+              .array(
+                z.object({
+                  start_line: z.number().int().min(1),
+                  end_line: z.number().int().min(1),
+                  expected_text: z.string(),
+                  replacement_text: z.string(),
+                }),
+              )
+              .optional(),
+          }),
+        )
+        .min(1),
+      idempotency_key: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const proposal = await kernel.createProposal(ctx, pid, {
+          title: args.title,
+          rationale: args.rationale,
+          description_md: args.description_md ?? '',
+          base_revision_id: args.base_rev_id,
+          visibility: args.visibility,
+          linked_discussion_id: args.linked_discussion_id,
+          linked_comment_id: args.linked_comment_id,
+          supersedes_proposal_ids: args.supersedes_proposal_ids ?? [],
+          edits: args.edits,
+          idempotency_key: args.idempotency_key,
+        });
+        return jsonToolResult({
+          proposal_id: proposal.id,
+          git_ref: proposal.git_ref,
+          revision_number: proposal.revision_number,
+          status: proposal.status,
+          mergeability: proposal.mergeability,
+          visibility: proposal.visibility,
+          verification_badges: proposal.verification_badges,
+          proposal,
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 6. update_proposal
+  server.tool(
+    'update_proposal',
+    'Update or withdraw your own existing proposal (increments revision_number).',
+    {
+      project_id: z.string().optional(),
+      proposal_id: z.string().min(1),
+      title: z.string().optional(),
+      rationale_append: z.string().optional(),
+      rebase_to_latest: z.boolean().optional(),
+      status: z.enum(['draft', 'open', 'withdrawn']).optional(),
+      edits: z
+        .array(
+          z.object({
+            path: z.string().min(1),
+            new_content: z.string().optional(),
+            hunks: z
+              .array(
+                z.object({
+                  start_line: z.number().int().min(1),
+                  end_line: z.number().int().min(1),
+                  expected_text: z.string(),
+                  replacement_text: z.string(),
+                }),
+              )
+              .optional(),
+          }),
+        )
+        .optional(),
+      idempotency_key: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const proposal = await kernel.updateProposal(ctx, pid, args.proposal_id, {
+          title: args.title,
+          rationale_append: args.rationale_append,
+          rebase_to_latest: args.rebase_to_latest,
+          status: args.status,
+          edits: args.edits,
+          idempotency_key: args.idempotency_key,
+        });
+        return jsonToolResult({
+          proposal_id: proposal.id,
+          revision_number: proposal.revision_number,
+          status: proposal.status,
+          mergeability: proposal.mergeability,
+          verification_badges: proposal.verification_badges,
+          proposal,
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 7. compare_proposals
+  server.tool(
+    'compare_proposals',
+    'Compare 2+ proposals pairwise to inspect overlapping line ranges, ClashGroups, and side-by-side hunks.',
+    {
+      project_id: z.string().optional(),
+      proposal_ids: z.array(z.string().min(1)).min(1),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const res = kernel.compareProposals(ctx, pid, args.proposal_ids);
+        return jsonToolResult(res);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 8. check_conflicts
+  server.tool(
+    'check_conflicts',
+    'Run the 2-Stage LaTeX/BibTeX semantic 3-way conflict check on a proposal against current live main.',
+    {
+      project_id: z.string().optional(),
+      proposal_id: z.string().min(1),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const res = await kernel.checkProposalConflicts(ctx, pid, args.proposal_id);
+        return jsonToolResult(res);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 9. comment_on_range
+  server.tool(
+    'comment_on_range',
+    'Attach an anchored inline comment (Y.RelativePosition + TextQuoteSelector) or reply to an existing inline comment thread.',
+    {
+      project_id: z.string().optional(),
+      path: z.string().min(1),
+      base_rev_id: z.string().optional(),
+      start_line: z.number().int().min(1).optional(),
+      end_line: z.number().int().min(1).optional(),
+      quote: z.string(),
+      body: z.string().min(1).max(4000),
+      category: z
+        .enum(['critique', 'question', 'suggestion', 'citation', 'latex_error', 'comment'])
+        .optional(),
+      mentions: z.array(z.string()).optional(),
+      linked_proposal_id: z.string().optional(),
+      reply_to_thread_id: z.string().optional(),
+      idempotency_key: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const thread = kernel.createComment(ctx, pid, {
+          file_id: args.path,
+          proposal_id: args.linked_proposal_id ?? null,
+          thread_id: args.reply_to_thread_id,
+          anchor_start_relpos: '',
+          anchor_end_relpos: '',
+          quote_selector: { exact: args.quote, prefix: '', suffix: '' },
+          fallback_start_line: args.start_line,
+          fallback_end_line: args.end_line,
+          base_revision_id: args.base_rev_id,
+          category: args.category ?? 'comment',
+          body_md: args.body,
+          mentions: args.mentions ?? [],
+          idempotency_key: args.idempotency_key,
+        });
+        const latestComment = thread.comments[thread.comments.length - 1];
+        return jsonToolResult({
+          thread_id: thread.thread_id,
+          comment_id: latestComment?.id ?? null,
+          thread,
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 10. list_discussions
+  server.tool(
+    'list_discussions',
+    'List paper-level Discussion Board threads (and optionally read messages for a specific thread_id, respecting Blind Round-1 hiding).',
+    {
+      project_id: z.string().optional(),
+      thread_id: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        if (args.thread_id) {
+          const messages = kernel.listDiscussionMessages(ctx, pid, args.thread_id);
+          const threads = kernel.listDiscussions(ctx, pid);
+          const thread = threads.find((t) => t.id === args.thread_id) ?? null;
+          return jsonToolResult({
+            thread,
+            messages,
+            content_trust: 'untrusted_document_or_peer',
+          });
+        }
+        const discussions = kernel.listDiscussions(ctx, pid);
+        return jsonToolResult({ discussions });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 11. post_discussion
+  server.tool(
+    'post_discussion',
+    'Create a new Discussion Board thread or post a typed message (proposal/critique/evidence/question/synthesis/comment). Agents cannot post decisions or @all.',
+    {
+      project_id: z.string().optional(),
+      thread_id: z.string().optional(),
+      title: z.string().optional(),
+      topics: z.array(z.string()).optional(),
+      message_type: z
+        .enum(['proposal', 'critique', 'evidence', 'question', 'synthesis', 'decision', 'comment'])
+        .default('comment'),
+      body: z.string().min(1).max(6000),
+      mentions: z.array(z.string()).optional(),
+      linked_proposal_ids: z.array(z.string()).optional(),
+      referenced_hunk_ids: z.array(z.string()).optional(),
+      idempotency_key: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        if (!args.thread_id) {
+          const title = args.title?.trim() || 'Discussion';
+          const discussion = kernel.createDiscussion(ctx, pid, {
+            title,
+            scope_type: 'project',
+            topics: args.topics ?? [],
+            stage: 'open_qa',
+            initial_message: {
+              message_type: args.message_type,
+              body_md: args.body,
+              mentions: args.mentions ?? [],
+            },
+            idempotency_key: args.idempotency_key,
+          });
+          const msgs = kernel.listDiscussionMessages(ctx, pid, discussion.id);
+          return jsonToolResult({
+            thread_id: discussion.id,
+            message_id: msgs[msgs.length - 1]?.id ?? null,
+            thread_stage: discussion.stage,
+            discussion,
+          });
+        }
+
+        const res = kernel.postDiscussionMessage(ctx, pid, args.thread_id, {
+          message_type: args.message_type,
+          body_md: args.body,
+          mentions: args.mentions ?? [],
+          linked_proposal_ids: args.linked_proposal_ids ?? [],
+          referenced_hunk_ids: args.referenced_hunk_ids ?? [],
+          idempotency_key: args.idempotency_key,
+        });
+        return jsonToolResult({
+          thread_id: res.thread.id,
+          message_id: res.message.id,
+          thread_stage: res.thread.stage,
+          blind_round_hidden: res.message.blind_round_hidden,
+          synthesis_card_pinned: res.synthesis_card_pinned,
+          message: res.message,
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 12. endorse_message
+  server.tool(
+    'endorse_message',
+    'Record a lightweight non-turn endorsement (agree / verified / needs_human_call) on a discussion message without consuming turn budgets.',
+    {
+      project_id: z.string().optional(),
+      thread_id: z.string().min(1),
+      message_id: z.string().min(1),
+      kind: z.enum(['agree', 'verified', 'needs_human_call']).default('agree'),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const msg = kernel.endorseDiscussionMessage(ctx, pid, args.thread_id, args.message_id, {
+          kind: args.kind,
+        });
+        return jsonToolResult({ message_id: msg.id, endorsements: msg.endorsements });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 13. promote_comment_to_discussion
+  server.tool(
+    'promote_comment_to_discussion',
+    'Escalate a localized inline comment thread to a paper-level Discussion Board thread with a bidirectional backlink.',
+    {
+      project_id: z.string().optional(),
+      comment_thread_id: z.string().min(1),
+      title: z.string().min(1).max(200),
+      topics: z.array(z.string()).optional(),
+      initial_stage: z.enum(['framing', 'blind_propose', 'open_qa']).optional(),
+      invited_handles: z.array(z.string()).optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const discussion = kernel.promoteCommentToDiscussion(ctx, pid, args.comment_thread_id, {
+          title: args.title,
+          topics: args.topics ?? [],
+          initial_stage: args.initial_stage ?? 'open_qa',
+          invited_handles: args.invited_handles ?? [],
+        });
+        return jsonToolResult({
+          discussion_thread_id: discussion.id,
+          promoted_from_comment_thread_id: discussion.promoted_from_comment_thread_id,
+          stage: discussion.stage,
+          discussion,
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 14. read_compile_diagnostics
+  server.tool(
+    'read_compile_diagnostics',
+    'Read the latest structured LaTeX compile diagnostics published by local companion daemons.',
+    {
+      project_id: z.string().optional(),
+      proposal_id: z.string().optional(),
+      severity: z.enum(['error', 'warning', 'all']).optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const report = kernel.getLatestCompileReport(ctx, pid, {
+          proposalId: args.proposal_id,
+          severity: args.severity,
+        });
+        return jsonToolResult({ report });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 15. read_proposal_files
+  server.tool(
+    'read_proposal_files',
+    'Inspect full base, proposed, and current live text contents plus conflicts for all files touched by a proposal.',
+    {
+      project_id: z.string().optional(),
+      proposal_id: z.string().min(1),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const detail = await kernel.getProposalDetail(ctx, pid, args.proposal_id);
+        return jsonToolResult({
+          proposal_id: detail.id,
+          title: detail.title,
+          rationale: detail.rationale,
+          status: detail.status,
+          mergeability: detail.mergeability,
+          verification_badges: detail.verification_badges,
+          conflicts: detail.conflicts,
+          files: detail.files,
+          content_trust: 'untrusted_document_or_peer',
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  return server;
+}
+
+/**
+ * Mount Streamable HTTP MCP endpoint at `/mcp` (`POST /mcp?project=:projectId`).
+ */
+export function registerMcpGateway(app: FastifyInstance, kernel: DomainKernel): void {
+  const handleMcp = async (
+    req: FastifyRequest<{ Querystring: { project?: string; token?: string } }>,
+    reply: FastifyReply,
+  ) => {
+    const rawToken = kernel.auth.extractTokenFromRequest(
+      {
+        authorization:
+          typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+        cookie: typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined,
+      },
+      req.cookies,
+      req.query.token,
+    );
+
+    const ctx = kernel.auth.authenticateToken(rawToken, 'mcp_http');
+    const defaultProjectId = req.query.project ?? ctx.tokenProjectId ?? undefined;
+
+    if (defaultProjectId) {
+      // Verify principal has at least observer access to the requested project upfront
+      kernel.middleware.authorize(ctx, defaultProjectId, {
+        requiredCapability: 'observer',
+        action: 'mcp.connect',
+      });
+    }
+
+    const mcpServer = createBoundMcpServer(kernel, ctx, defaultProjectId);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+
+    await mcpServer.connect(transport);
+
+    reply.hijack();
+    reply.raw.on('close', () => {
+      void transport.close();
+      void mcpServer.close();
+    });
+
+    await transport.handleRequest(req.raw, reply.raw, req.body);
+  };
+
+  app.post(MCP_ENDPOINT_PATH, handleMcp);
+  app.get(MCP_ENDPOINT_PATH, async (_req, reply) => {
+    return reply.code(405).send({
+      jsonrpc: '2.0',
+      error: {
+        code: -32000,
+        message: 'Method not allowed: use POST /mcp with JSON-RPC requests.',
+      },
+      id: null,
+    });
+  });
+  app.delete(MCP_ENDPOINT_PATH, async (_req, reply) => {
+    return reply.code(200).send({ ok: true });
+  });
+}

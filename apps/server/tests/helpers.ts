@@ -1,0 +1,74 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createServer, type ColatexServerInstance } from '../src/server.js';
+
+export interface TestHarness {
+  server: ColatexServerInstance;
+  baseUrl: string;
+  dataDir: string;
+  cleanup: () => Promise<void>;
+}
+
+export async function startTestServer(opts?: {
+  diagnosticStormDelayMs?: number;
+}): Promise<TestHarness> {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), 'colatex-server-test-'));
+  const server = await createServer({
+    port: 0,
+    host: '127.0.0.1',
+    dataDir,
+    diagnosticStormDelayMs: opts?.diagnosticStormDelayMs ?? 120,
+    logger: false,
+  });
+  const info = await server.start();
+  const baseUrl = `http://127.0.0.1:${info.port}`;
+
+  return {
+    server,
+    baseUrl,
+    dataDir,
+    cleanup: async () => {
+      await server.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+export async function apiJson<T = unknown>(
+  baseUrl: string,
+  urlPath: string,
+  opts: {
+    method?: string;
+    token?: string;
+    cookie?: string;
+    body?: unknown;
+    headers?: Record<string, string>;
+  } = {},
+): Promise<{ status: number; data: T; headers: Headers }> {
+  const headers: Record<string, string> = { ...opts.headers };
+  if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+  if (opts.cookie) headers.Cookie = opts.cookie;
+  let body: BodyInit | undefined;
+  if (opts.body !== undefined) {
+    if (Buffer.isBuffer(opts.body) || opts.body instanceof Uint8Array) {
+      body = opts.body as BodyInit;
+    } else {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(opts.body);
+    }
+  }
+  const res = await fetch(`${baseUrl}${urlPath}`, {
+    method: opts.method ?? 'GET',
+    headers,
+    body,
+  });
+  const text = await res.text();
+  let data: unknown = text;
+  try {
+    data = text ? JSON.parse(text) : undefined;
+  } catch {
+    // Keep raw text
+  }
+  return { status: res.status, data: data as T, headers: res.headers };
+}

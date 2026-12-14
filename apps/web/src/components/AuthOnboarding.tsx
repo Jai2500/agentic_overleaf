@@ -1,0 +1,387 @@
+import React, { useState } from 'react';
+import {
+  BookOpen,
+  Plus,
+  Link2,
+  Check,
+  ArrowRight,
+  FolderOpen,
+  LogOut,
+  Users,
+} from 'lucide-react';
+import type { Principal } from '@colatex/shared';
+import { apiClient, type ProjectSummary } from '../api/client';
+import { useCreateProject, useProjects } from '../api/queries';
+import { PrincipalAvatar } from './PrincipalBadge';
+
+interface AuthOnboardingProps {
+  principal: Principal | null;
+  onAuthenticated: (principal: Principal) => void;
+  onSelectProject: (projectId: string) => void;
+  onSignOut: () => void;
+}
+
+function slugifyHandle(name: string): string {
+  const cleaned = name
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
+  return cleaned || `author-${Math.floor(Math.random() * 900 + 100)}`;
+}
+
+const AVATAR_PALETTE = [
+  '#4F46E5',
+  '#0F766E',
+  '#B45309',
+  '#BE185D',
+  '#1D4ED8',
+  '#047857',
+  '#7C3AED',
+];
+
+export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
+  principal,
+  onAuthenticated,
+  onSelectProject,
+  onSignOut,
+}) => {
+  const initialInvite =
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('invite') ?? ''
+      : '';
+
+  const [displayName, setDisplayName] = useState('');
+  const [inviteCode, setInviteCode] = useState(initialInvite);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+
+  const [newProjectName, setNewProjectName] = useState('');
+  const [template, setTemplate] = useState<'article' | 'neurips' | 'blank'>('article');
+  const [joinCode, setJoinCode] = useState(initialInvite);
+  const [projectError, setProjectError] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const projectsQuery = useProjects(Boolean(principal));
+  const createProject = useCreateProject();
+
+  const handleSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!displayName.trim()) return;
+    setSigningIn(true);
+    setAuthError(null);
+    try {
+      const color = AVATAR_PALETTE[displayName.trim().length % AVATAR_PALETTE.length];
+      const res = await apiClient.createSession({
+        handle: slugifyHandle(displayName.trim()),
+        display_name: displayName.trim(),
+        ...(inviteCode.trim() ? { invite_code: inviteCode.trim() } : {}),
+        avatar_color: color,
+      });
+      onAuthenticated(res.principal);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to sign in');
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleCreateProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newProjectName.trim()) return;
+    setProjectError(null);
+    try {
+      const project = await createProject.mutateAsync({
+        name: newProjectName.trim(),
+        default_engine: 'pdflatex',
+        default_proposal_visibility: 'team_visible',
+        template,
+      });
+      setNewProjectName('');
+      onSelectProject(project.id);
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : 'Failed to create project');
+    }
+  };
+
+  const handleJoinProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!joinCode.trim()) return;
+    setProjectError(null);
+    try {
+      const project = await apiClient.joinProject(joinCode.trim());
+      setJoinCode('');
+      await projectsQuery.refetch();
+      onSelectProject(project.id);
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : 'Invalid invite code');
+    }
+  };
+
+  const copyInviteLink = async (project: ProjectSummary) => {
+    const code = project.invite_code ?? project.id;
+    const url = `${window.location.origin}/?project=${encodeURIComponent(project.id)}&invite=${encodeURIComponent(code)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedId(project.id);
+      setTimeout(() => setCopiedId(null), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  // Step 1: LAN Sign-in screen
+  if (!principal) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F8F9FA] p-6">
+        <div className="w-full max-w-md bg-white rounded-2xl border border-gray-200 shadow-xs p-8 space-y-6">
+          <div className="space-y-2">
+            <div className="inline-flex items-center gap-2 text-indigo-700 font-semibold text-xs uppercase tracking-wider">
+              <BookOpen className="w-4 h-4" />
+              CoLaTeX Studio
+            </div>
+            <h1
+              className="text-2xl font-semibold text-gray-900 tracking-tight"
+              style={{ fontFamily: 'var(--font-serif)' }}
+            >
+              Collaborative Academic LaTeX
+            </h1>
+            <p className="text-sm text-gray-600 leading-relaxed">
+              Real-time co-authoring with local TeX compilation and clean proposal reviews. Enter
+              your display name to join this LAN workspace.
+            </p>
+          </div>
+
+          <form onSubmit={(e) => void handleSignIn(e)} className="space-y-4">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-gray-700">Display Name</label>
+              <input
+                type="text"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder="e.g., Alice Chen"
+                required
+                autoFocus
+                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-gray-700">
+                Invite Code <span className="text-gray-400 font-normal">(optional)</span>
+              </label>
+              <input
+                type="text"
+                value={inviteCode}
+                onChange={(e) => setInviteCode(e.target.value)}
+                placeholder="Paste project invite code if joining a co-author"
+                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+              />
+            </div>
+
+            {authError && (
+              <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={!displayName.trim() || signingIn}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-gray-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-gray-800 disabled:opacity-50 transition-colors"
+            >
+              {signingIn ? 'Entering Workspace...' : 'Continue to Projects'}
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // Step 2: Project Switcher
+  const projects = projectsQuery.data ?? [];
+
+  return (
+    <div className="min-h-screen bg-[#F8F9FA] flex flex-col">
+      <header className="bg-white border-b border-gray-200 px-6 h-14 flex items-center justify-between">
+        <div className="flex items-center gap-2.5">
+          <BookOpen className="w-5 h-5 text-indigo-600" />
+          <span
+            className="text-lg font-semibold text-gray-900"
+            style={{ fontFamily: 'var(--font-serif)' }}
+          >
+            CoLaTeX
+          </span>
+          <span className="text-xs text-gray-400">/</span>
+          <span className="text-xs font-medium text-gray-600">Manuscripts</span>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 text-xs text-gray-700">
+            <PrincipalAvatar
+              kind="human"
+              displayName={principal.display_name}
+              color={principal.avatar_color}
+              size="sm"
+            />
+            <span className="font-medium">{principal.display_name}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-gray-200 text-xs text-gray-600 hover:bg-gray-50"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign out
+          </button>
+        </div>
+      </header>
+
+      <main className="max-w-5xl w-full mx-auto px-6 py-8 grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Project List */}
+        <section className="lg:col-span-2 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-gray-900">Your Manuscripts</h2>
+            <span className="text-xs text-gray-500">
+              {projects.length} project{projects.length === 1 ? '' : 's'}
+            </span>
+          </div>
+
+          {projectsQuery.isLoading ? (
+            <div className="bg-white rounded-xl border border-gray-200 p-8 text-center text-xs text-gray-500">
+              Loading projects...
+            </div>
+          ) : projects.length === 0 ? (
+            <div className="bg-white rounded-xl border border-dashed border-gray-300 p-10 text-center space-y-2">
+              <FolderOpen className="w-8 h-8 text-gray-300 mx-auto" />
+              <p className="text-sm font-medium text-gray-800">No manuscripts yet</p>
+              <p className="text-xs text-gray-500">
+                Create a new LaTeX project on the right or join a co-author with an invite link.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {projects.map((project) => (
+                <div
+                  key={project.id}
+                  className="bg-white rounded-xl border border-gray-200 hover:border-indigo-300 transition-colors p-4 flex items-center justify-between gap-4"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectProject(project.id)}
+                    className="text-left min-w-0 flex-1"
+                  >
+                    <h3 className="text-sm font-semibold text-gray-900 truncate hover:text-indigo-700">
+                      {project.name}
+                    </h3>
+                    <p className="text-xs text-gray-500 mt-0.5 font-mono">
+                      {project.id} · {project.default_engine} · updated{' '}
+                      {new Date(project.updated_at).toLocaleDateString()}
+                    </p>
+                  </button>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void copyInviteLink(project)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-200 text-xs text-gray-700 hover:bg-gray-50"
+                      title="Copy LAN/WAN invite link"
+                    >
+                      {copiedId === project.id ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Link2 className="w-3.5 h-3.5" />
+                      )}
+                      {copiedId === project.id ? 'Copied' : 'Invite Link'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSelectProject(project.id)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700"
+                    >
+                      Open
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Create / Join Sidebar */}
+        <aside className="space-y-4">
+          <form
+            onSubmit={(e) => void handleCreateProject(e)}
+            className="bg-white rounded-xl border border-gray-200 p-5 space-y-3.5"
+          >
+            <div className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+              <Plus className="w-4 h-4 text-indigo-600" />
+              New Manuscript
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-gray-700">Project Title</label>
+              <input
+                type="text"
+                value={newProjectName}
+                onChange={(e) => setNewProjectName(e.target.value)}
+                placeholder="e.g., neural_scaling_2026"
+                required
+                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-gray-700">Template</label>
+              <select
+                value={template}
+                onChange={(e) => setTemplate(e.target.value as 'article' | 'neurips' | 'blank')}
+                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              >
+                <option value="article">Standard Academic Article (main.tex + refs.bib)</option>
+                <option value="neurips">Conference Paper (NeurIPS/ICML layout)</option>
+                <option value="blank">Minimal Blank LaTeX</option>
+              </select>
+            </div>
+            <button
+              type="submit"
+              disabled={!newProjectName.trim() || createProject.isPending}
+              className="w-full rounded-lg bg-gray-900 text-white py-2 text-xs font-medium hover:bg-gray-800 disabled:opacity-50"
+            >
+              {createProject.isPending ? 'Creating...' : 'Create Manuscript'}
+            </button>
+          </form>
+
+          <form
+            onSubmit={(e) => void handleJoinProject(e)}
+            className="bg-white rounded-xl border border-gray-200 p-5 space-y-3"
+          >
+            <div className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+              <Users className="w-4 h-4 text-emerald-600" />
+              Join via Invite Code
+            </div>
+            <input
+              type="text"
+              value={joinCode}
+              onChange={(e) => setJoinCode(e.target.value)}
+              placeholder="Paste invite code or project ID"
+              className="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            />
+            <button
+              type="submit"
+              disabled={!joinCode.trim()}
+              className="w-full rounded-lg border border-gray-300 text-gray-800 py-2 text-xs font-medium hover:bg-gray-50 disabled:opacity-50"
+            >
+              Join Project
+            </button>
+          </form>
+
+          {projectError && (
+            <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+              {projectError}
+            </div>
+          )}
+        </aside>
+      </main>
+    </div>
+  );
+};

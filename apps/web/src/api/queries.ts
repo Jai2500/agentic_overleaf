@@ -1,0 +1,374 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type {
+  CreateCommentRequest,
+  CreateDiscussionRequest,
+  CreateFileRequest,
+  CreateProjectRequest,
+  CreateProposalRequest,
+  CreateRevisionRequest,
+  EndorseMessageRequest,
+  MergeProposalRequest,
+  PostDiscussionMessageRequest,
+  PromoteCommentRequest,
+  RegisterAgentRequest,
+  RejectProposalRequest,
+  RenameFileRequest,
+  UpdateAgentRequest,
+  UpdateCommentStatusRequest,
+  UpdateDiscussionStageRequest,
+  UpdateProjectPolicyRequest,
+  UpdateProposalVisibilityRequest,
+} from '@colatex/shared';
+import { apiClient } from './client';
+
+export const queryKeys = {
+  me: ['auth', 'me'] as const,
+  projects: ['projects'] as const,
+  manifest: (projectId: string) => ['project', projectId, 'manifest'] as const,
+  proposals: (projectId: string) => ['project', projectId, 'proposals'] as const,
+  proposal: (projectId: string, proposalId: string) =>
+    ['project', projectId, 'proposal', proposalId] as const,
+  proposalConflicts: (projectId: string, proposalId: string) =>
+    ['project', projectId, 'proposal-conflicts', proposalId] as const,
+  clashGroups: (projectId: string) => ['project', projectId, 'clash-groups'] as const,
+  comments: (projectId: string) => ['project', projectId, 'comments'] as const,
+  discussions: (projectId: string) => ['project', projectId, 'discussions'] as const,
+  discussionMessages: (projectId: string, threadId: string) =>
+    ['project', projectId, 'discussion', threadId, 'messages'] as const,
+  revisions: (projectId: string) => ['project', projectId, 'revisions'] as const,
+  revisionDiff: (projectId: string, fromId: string, toId: string) =>
+    ['project', projectId, 'revision-diff', fromId, toId] as const,
+  provenance: (projectId: string) => ['project', projectId, 'provenance'] as const,
+  diagnostics: (projectId: string) => ['project', projectId, 'diagnostics'] as const,
+};
+
+export function useCurrentPrincipal() {
+  return useQuery({
+    queryKey: queryKeys.me,
+    queryFn: () => apiClient.getMe(),
+    retry: false,
+    staleTime: 60_000,
+  });
+}
+
+export function useProjects(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.projects,
+    queryFn: () => apiClient.listProjects(),
+    enabled,
+  });
+}
+
+export function useProjectManifest(projectId: string | null) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.manifest(projectId) : ['project', 'none', 'manifest'],
+    queryFn: () => apiClient.getProjectManifest(projectId!),
+    enabled: Boolean(projectId),
+  });
+}
+
+export function useProposals(projectId: string | null) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.proposals(projectId) : ['project', 'none', 'proposals'],
+    queryFn: () => apiClient.listProposals(projectId!),
+    enabled: Boolean(projectId),
+  });
+}
+
+export function useProposalDetail(projectId: string | null, proposalId: string | null) {
+  return useQuery({
+    queryKey:
+      projectId && proposalId
+        ? queryKeys.proposal(projectId, proposalId)
+        : ['project', 'none', 'proposal'],
+    queryFn: () => apiClient.getProposal(projectId!, proposalId!),
+    enabled: Boolean(projectId && proposalId),
+  });
+}
+
+export function useClashGroups(projectId: string | null) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.clashGroups(projectId) : ['project', 'none', 'clash-groups'],
+    queryFn: () => apiClient.listClashGroups(projectId!),
+    enabled: Boolean(projectId),
+    retry: false,
+  });
+}
+
+export function useComments(projectId: string | null) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.comments(projectId) : ['project', 'none', 'comments'],
+    queryFn: () => apiClient.listComments(projectId!),
+    enabled: Boolean(projectId),
+  });
+}
+
+export function useDiscussions(projectId: string | null) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.discussions(projectId) : ['project', 'none', 'discussions'],
+    queryFn: () => apiClient.listDiscussions(projectId!),
+    enabled: Boolean(projectId),
+  });
+}
+
+export function useDiscussionMessages(projectId: string | null, threadId: string | null) {
+  return useQuery({
+    queryKey:
+      projectId && threadId
+        ? queryKeys.discussionMessages(projectId, threadId)
+        : ['project', 'none', 'discussion', 'messages'],
+    queryFn: () => apiClient.listDiscussionMessages(projectId!, threadId!),
+    enabled: Boolean(projectId && threadId),
+  });
+}
+
+export function useRevisions(projectId: string | null) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.revisions(projectId) : ['project', 'none', 'revisions'],
+    queryFn: () => apiClient.listRevisions(projectId!),
+    enabled: Boolean(projectId),
+  });
+}
+
+export function useProvenanceReport(projectId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.provenance(projectId) : ['project', 'none', 'provenance'],
+    queryFn: () => apiClient.getProvenanceReport(projectId!),
+    enabled: Boolean(projectId && enabled),
+  });
+}
+
+export function useLatestDiagnostics(projectId: string | null) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.diagnostics(projectId) : ['project', 'none', 'diagnostics'],
+    queryFn: () => apiClient.getLatestDiagnostics(projectId!),
+    enabled: Boolean(projectId),
+    retry: false,
+  });
+}
+
+// ---- Mutations ----
+
+export function useCreateProject() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateProjectRequest) => apiClient.createProject(input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.projects });
+    },
+  });
+}
+
+export function useCreateFile(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateFileRequest) => apiClient.createFile(projectId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+    },
+  });
+}
+
+export function useRenameFile(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ fileId, input }: { fileId: string; input: RenameFileRequest }) =>
+      apiClient.renameFile(projectId, fileId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+    },
+  });
+}
+
+export function useDeleteFile(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (fileId: string) => apiClient.deleteFile(projectId, fileId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+    },
+  });
+}
+
+export function useCreateProposal(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateProposalRequest) => apiClient.createProposal(projectId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
+    },
+  });
+}
+
+export function useUpdateProposalVisibility(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      proposalId,
+      input,
+    }: {
+      proposalId: string;
+      input: UpdateProposalVisibilityRequest;
+    }) => apiClient.updateProposalVisibility(projectId, proposalId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+    },
+  });
+}
+
+export function useMergeProposal(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ proposalId, input }: { proposalId: string; input: MergeProposalRequest }) =>
+      apiClient.mergeProposal(projectId, proposalId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
+    },
+  });
+}
+
+export function useRejectProposal(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ proposalId, input }: { proposalId: string; input: RejectProposalRequest }) =>
+      apiClient.rejectProposal(projectId, proposalId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
+    },
+  });
+}
+
+export function useCreateComment(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateCommentRequest) => apiClient.createComment(projectId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
+    },
+  });
+}
+
+export function useUpdateCommentStatus(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ threadId, input }: { threadId: string; input: UpdateCommentStatusRequest }) =>
+      apiClient.updateCommentStatus(projectId, threadId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
+    },
+  });
+}
+
+export function usePromoteComment(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ threadId, input }: { threadId: string; input: PromoteCommentRequest }) =>
+      apiClient.promoteComment(projectId, threadId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+    },
+  });
+}
+
+export function useCreateDiscussion(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateDiscussionRequest) => apiClient.createDiscussion(projectId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+    },
+  });
+}
+
+export function usePostDiscussionMessage(projectId: string, threadId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: PostDiscussionMessageRequest) =>
+      apiClient.postDiscussionMessage(projectId, threadId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.discussionMessages(projectId, threadId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+    },
+  });
+}
+
+export function useEndorseMessage(projectId: string, threadId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ messageId, input }: { messageId: string; input: EndorseMessageRequest }) =>
+      apiClient.endorseMessage(projectId, threadId, messageId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.discussionMessages(projectId, threadId) });
+    },
+  });
+}
+
+export function useUpdateDiscussionStage(projectId: string, threadId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: UpdateDiscussionStageRequest) =>
+      apiClient.updateDiscussionStage(projectId, threadId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+    },
+  });
+}
+
+export function useCreateRevision(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateRevisionRequest) => apiClient.createRevision(projectId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
+    },
+  });
+}
+
+export function useRestoreRevision(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ revisionId, mode }: { revisionId: string; mode: 'direct' | 'proposal' }) =>
+      apiClient.restoreRevision(projectId, revisionId, mode),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+    },
+  });
+}
+
+export function useRegisterAgent(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: RegisterAgentRequest) => apiClient.registerAgent(projectId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+    },
+  });
+}
+
+export function useUpdateAgent(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ agentId, input }: { agentId: string; input: UpdateAgentRequest }) =>
+      apiClient.updateAgent(projectId, agentId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+    },
+  });
+}
+
+export function useUpdateProjectPolicy(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: UpdateProjectPolicyRequest) =>
+      apiClient.updateProjectPolicy(projectId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+    },
+  });
+}

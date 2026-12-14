@@ -1,0 +1,187 @@
+import React from 'react';
+import {
+  GitPullRequest,
+  MessageSquare,
+  MessagesSquare,
+  History,
+  Bot,
+  X,
+} from 'lucide-react';
+import type {
+  CommentThread,
+  DiscussionThread,
+  DocumentFile,
+  Principal,
+  Project,
+  Proposal,
+  Revision,
+} from '@colatex/shared';
+import { useWorkspaceStore, type ActivityTab } from '../stores/workspaceStore';
+import { getCalmnessCapabilities } from '../stores/calmness';
+import { ProposalsPanel } from '../features/ProposalsPanel';
+import { CommentsPanel } from '../features/CommentsPanel';
+import { DiscussionsPanel } from '../features/DiscussionsPanel';
+import { HistoryPanel } from '../features/HistoryPanel';
+import { AgentsPanel } from '../features/AgentsPanel';
+
+interface ActivityRailProps {
+  project: Project;
+  currentPrincipal: Principal;
+  principals: Principal[];
+  principalsById: Map<string, Principal>;
+  files: DocumentFile[];
+  proposals: Proposal[];
+  comments: CommentThread[];
+  discussions: DiscussionThread[];
+  revisions: Revision[];
+  activeCollaboratorCount: number;
+}
+
+export const ActivityRail: React.FC<ActivityRailProps> = ({
+  project,
+  currentPrincipal,
+  principals,
+  principalsById,
+  files,
+  proposals,
+  comments,
+  discussions,
+  revisions,
+  activeCollaboratorCount,
+}) => {
+  const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
+  const drawerOpen = useWorkspaceStore((s) => s.drawerOpen);
+  const activeDrawerTab = useWorkspaceStore((s) => s.activeDrawerTab);
+  const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
+  const closeDrawer = useWorkspaceStore((s) => s.closeDrawer);
+
+  const caps = getCalmnessCapabilities(calmnessMode);
+  if (!caps.showActivityRail) {
+    return null;
+  }
+
+  const agents = principals.filter((p) => p.kind === 'agent' && p.status !== 'revoked');
+  const openProposalCount = proposals.filter((p) => p.status === 'open' || p.status === 'draft').length;
+  const openCommentCount = comments.filter((c) => c.status !== 'resolved').length;
+  const openDiscussionCount = discussions.filter((d) => d.status === 'open').length;
+
+  const railItems: Array<{
+    id: ActivityTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+    hidden?: boolean;
+  }> = [
+    { id: 'proposals', label: 'Proposals', icon: GitPullRequest, badge: openProposalCount },
+    { id: 'comments', label: 'Comments', icon: MessageSquare, badge: openCommentCount },
+    { id: 'discussions', label: 'Discussions', icon: MessagesSquare, badge: openDiscussionCount },
+    { id: 'history', label: 'History', icon: History },
+    // Zero-Agent Parity: hide Agents icon on the rail when 0 agents are connected (unless explicitly opened)
+    {
+      id: 'agents',
+      label: 'Agents',
+      icon: Bot,
+      badge: agents.length,
+      hidden: agents.length === 0 && activeDrawerTab !== 'agents',
+    },
+  ];
+
+  const activeTitle =
+    railItems.find((i) => i.id === activeDrawerTab)?.label ?? 'Collaboration';
+
+  return (
+    <div className="flex h-full shrink-0">
+      {/* Collapsible Collaboration Drawer */}
+      {drawerOpen && (
+        <aside className="w-[360px] max-w-[90vw] bg-[#FBFBFC] border-l border-gray-200 flex flex-col h-full">
+          <div className="h-9 px-3 bg-white border-b border-gray-200 flex items-center justify-between shrink-0">
+            <span className="text-xs font-semibold text-gray-800">{activeTitle}</span>
+            <button
+              type="button"
+              onClick={closeDrawer}
+              className="p-1 rounded hover:bg-gray-100 text-gray-500"
+              aria-label="Close collaboration drawer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="flex-1 min-h-0">
+            {activeDrawerTab === 'proposals' && (
+              <ProposalsPanel
+                projectId={project.id}
+                currentPrincipal={currentPrincipal}
+                principalsById={principalsById}
+                proposals={proposals}
+              />
+            )}
+            {activeDrawerTab === 'comments' && (
+              <CommentsPanel
+                projectId={project.id}
+                files={files}
+                principalsById={principalsById}
+                comments={comments}
+              />
+            )}
+            {activeDrawerTab === 'discussions' && (
+              <DiscussionsPanel
+                project={project}
+                files={files}
+                principalsById={principalsById}
+                discussions={discussions}
+              />
+            )}
+            {activeDrawerTab === 'history' && (
+              <HistoryPanel
+                projectId={project.id}
+                principalsById={principalsById}
+                revisions={revisions}
+                activeCollaboratorCount={activeCollaboratorCount}
+              />
+            )}
+            {activeDrawerTab === 'agents' && (
+              <AgentsPanel
+                project={project}
+                principals={principals}
+                principalsById={principalsById}
+              />
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* 36px Vertical Activity Rail */}
+      <nav
+        aria-label="Collaboration Activity Rail"
+        className="w-11 bg-white border-l border-gray-200 flex flex-col items-center py-2 gap-2 shrink-0 select-none"
+      >
+        {railItems
+          .filter((item) => !item.hidden)
+          .map((item) => {
+            const Icon = item.icon;
+            const active = drawerOpen && activeDrawerTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => openDrawerTab(item.id)}
+                title={item.label}
+                className={`relative w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
+                  active
+                    ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200'
+                    : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                {item.badge !== undefined && item.badge > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-indigo-600 text-white text-[9px] font-semibold flex items-center justify-center">
+                    {item.badge > 99 ? '99+' : item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+      </nav>
+    </div>
+  );
+};

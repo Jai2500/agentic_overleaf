@@ -1,0 +1,670 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { EditorState } from '@codemirror/state';
+import { EditorView, keymap } from '@codemirror/view';
+import { basicSetup } from 'codemirror';
+import { autocompletion } from '@codemirror/autocomplete';
+import { yCollab } from 'y-codemirror.next';
+import {
+  FileText,
+  MessageSquarePlus,
+  GitPullRequest,
+  X,
+  Eye,
+  Crosshair,
+  ShieldCheck,
+} from 'lucide-react';
+import type {
+  CommentThread,
+  CompileDiagnostic,
+  DocumentFile,
+  Proposal,
+} from '@colatex/shared';
+import {
+  captureSelectionAnchor,
+  type ManagedFileDoc,
+  type ProjectYjsManager,
+} from '../stores/yjsManager';
+import { useWorkspaceStore } from '../stores/workspaceStore';
+import { getCalmnessCapabilities, isTypingShieldActive } from '../stores/calmness';
+import { useCreateComment, useCreateProposal } from '../api/queries';
+import { synctexForward } from '../api/daemon';
+import { createLatexCompletionSource, latexLanguageSupport } from './latexLanguage';
+import {
+  buildCalmnessExtensions,
+  calmnessCompartment,
+  computeCommentHighlightRanges,
+  computeProposalLineMarkers,
+  createActiveTypingShieldExtension,
+  createCompileDiagnosticsLinter,
+  flashSyncTeXLineEffect,
+  proposalMarkersField,
+  setCommentHighlightsEffect,
+  setProposalMarkersEffect,
+  setProposalOverlayEffect,
+  synctexFlashField,
+  type ProposalOverlayHunk,
+} from './extensions';
+
+interface LatexEditorProps {
+  projectId: string;
+  files: DocumentFile[];
+  yjsManager: ProjectYjsManager | null;
+  proposals: Proposal[];
+  comments: CommentThread[];
+  diagnostics: CompileDiagnostic[];
+  onActiveTextChange: (text: string) => void;
+}
+
+interface SelectionDraft {
+  from: number;
+  to: number;
+  startLine: number;
+  endLine: number;
+  exact: string;
+}
+
+export const LatexEditor: React.FC<LatexEditorProps> = ({
+  projectId,
+  files,
+  yjsManager,
+  proposals,
+  comments,
+  diagnostics,
+  onActiveTextChange,
+}) => {
+  const activeFileId = useWorkspaceStore((s) => s.activeFileId);
+  const openFileIds = useWorkspaceStore((s) => s.openFileIds);
+  const openFile = useWorkspaceStore((s) => s.openFile);
+  const closeFileTab = useWorkspaceStore((s) => s.closeFileTab);
+  const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
+  const lastKeystrokeAt = useWorkspaceStore((s) => s.lastKeystrokeAt);
+  const recordKeystroke = useWorkspaceStore((s) => s.recordKeystroke);
+  const inspectedProposalId = useWorkspaceStore((s) => s.inspectedProposalId);
+  const setInspectedProposalId = useWorkspaceStore((s) => s.setInspectedProposalId);
+  const setClashResolverProposalId = useWorkspaceStore((s) => s.setClashResolverProposalId);
+  const activeCommentThreadId = useWorkspaceStore((s) => s.activeCommentThreadId);
+  const setActiveCommentThreadId = useWorkspaceStore((s) => s.setActiveCommentThreadId);
+  const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
+  const setCursorPosition = useWorkspaceStore((s) => s.setCursorPosition);
+  const pendingEditorJump = useWorkspaceStore((s) => s.pendingEditorJump);
+  const clearEditorJump = useWorkspaceStore((s) => s.clearEditorJump);
+  const setSyncTeXPdfHighlight = useWorkspaceStore((s) => s.setSyncTeXPdfHighlight);
+  const daemon = useWorkspaceStore((s) => s.daemon);
+
+  const createComment = useCreateComment(projectId);
+  const createProposal = useCreateProposal(projectId);
+
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const managedDocRef = useRef<ManagedFileDoc | null>(null);
+
+  const [selectionDraft, setSelectionDraft] = useState<SelectionDraft | null>(null);
+  const [commentComposerOpen, setCommentComposerOpen] = useState(false);
+  const [commentBody, setCommentBody] = useState('');
+  const [suggestModalOpen, setSuggestModalOpen] = useState(false);
+  const [suggestTitle, setSuggestTitle] = useState('');
+  const [suggestRationale, setSuggestRationale] = useState('');
+  const [suggestReplacement, setSuggestReplacement] = useState('');
+
+  const fileMap = useMemo(() => new Map(files.map((f) => [f.id, f])), [files]);
+  const activeFile = activeFileId ? fileMap.get(activeFileId) ?? null : null;
+  const caps = getCalmnessCapabilities(calmnessMode);
+
+  const inspectedProposal = useMemo(
+    () => (inspectedProposalId ? proposals.find((p) => p.id === inspectedProposalId) ?? null : null),
+    [inspectedProposalId, proposals],
+  );
+
+  // Keep latest diagnostics in ref for CM6 linter
+  const activeFileDiagnosticsRef = useRef<CompileDiagnostic[]>([]);
+  useEffect(() => {
+    if (!activeFile) {
+      activeFileDiagnosticsRef.current = [];
+      return;
+    }
+    activeFileDiagnosticsRef.current = diagnostics.filter(
+      (d) =>
+        d.file_id === activeFile.id ||
+        d.path === activeFile.path ||
+        d.path.endsWith(`/${activeFile.path}`),
+    );
+  }, [diagnostics, activeFile]);
+
+  // Mount/re-mount CodeMirror 6 when switching active file
+  useEffect(() => {
+    const container = hostRef.current;
+    if (!container || !yjsManager || !activeFile || activeFile.kind !== 'text') {
+      viewRef.current?.destroy();
+      viewRef.current = null;
+      managedDocRef.current = null;
+      return;
+    }
+
+    const managed = yjsManager.getOrOpenFileDoc(activeFile.id);
+    managedDocRef.current = managed;
+    yjsManager.updateLocalAwareness({ activeFileId: activeFile.id });
+
+    const completionSource = createLatexCompletionSource({
+      getBibTexts: () =>
+        files
+          .filter((f) => f.path.endsWith('.bib'))
+          .map((f) => yjsManager.getFileText(f.id) ?? '')
+          .filter(Boolean),
+      getTexTexts: () =>
+        files
+          .filter((f) => f.path.endsWith('.tex'))
+          .map((f) => yjsManager.getFileText(f.id) ?? '')
+          .filter(Boolean),
+    });
+
+    const handleGutterClick = (data: { hasClash: boolean; proposalIds: string[] }) => {
+      if (data.hasClash && data.proposalIds[0]) {
+        setClashResolverProposalId(data.proposalIds[0]);
+      } else {
+        if (data.proposalIds[0]) {
+          setInspectedProposalId(data.proposalIds[0]);
+        }
+        openDrawerTab('proposals');
+      }
+    };
+
+    const forwardSyncKeymap = keymap.of([
+      {
+        key: 'Mod-Shift-j',
+        run: (view) => {
+          const stateDaemon = useWorkspaceStore.getState().daemon;
+          if (stateDaemon.activeBuildId && activeFile) {
+            const head = view.state.selection.main.head;
+            const line = view.state.doc.lineAt(head);
+            void synctexForward(
+              stateDaemon.daemonUrl,
+              stateDaemon.activeBuildId,
+              activeFile.path,
+              line.number,
+              head - line.from + 1,
+              stateDaemon.pairingToken,
+            ).then((res) => {
+              if (res) setSyncTeXPdfHighlight(res);
+            });
+          }
+          return true;
+        },
+      },
+    ]);
+
+    const state = EditorState.create({
+      doc: managed.ytext.toString(),
+      extensions: [
+        basicSetup,
+        latexLanguageSupport,
+        autocompletion({ override: [completionSource] }),
+        yCollab(managed.ytext, managed.provider.awareness, {
+          undoManager: managed.undoManager,
+        }),
+        proposalMarkersField,
+        synctexFlashField,
+        calmnessCompartment.of(buildCalmnessExtensions(useWorkspaceStore.getState().calmnessMode, handleGutterClick)),
+        createCompileDiagnosticsLinter(() => activeFileDiagnosticsRef.current),
+        createActiveTypingShieldExtension(() => recordKeystroke()),
+        forwardSyncKeymap,
+        EditorView.lineWrapping,
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) {
+            onActiveTextChange(update.state.doc.toString());
+          }
+          if (update.selectionSet || update.docChanged) {
+            const main = update.state.selection.main;
+            const line = update.state.doc.lineAt(main.head);
+            setCursorPosition(line.number, main.head - line.from + 1);
+
+            if (!main.empty && main.to - main.from >= 2) {
+              const startLine = update.state.doc.lineAt(main.from).number;
+              const endLine = update.state.doc.lineAt(main.to).number;
+              setSelectionDraft({
+                from: main.from,
+                to: main.to,
+                startLine,
+                endLine,
+                exact: update.state.sliceDoc(main.from, main.to),
+              });
+            } else {
+              setSelectionDraft(null);
+            }
+          }
+        }),
+        EditorView.domEventHandlers({
+          click: (event) => {
+            const target = event.target as HTMLElement | null;
+            const threadId = target?.closest('[data-comment-thread]')?.getAttribute('data-comment-thread');
+            if (threadId) {
+              setActiveCommentThreadId(threadId);
+              openDrawerTab('comments');
+            }
+            return false;
+          },
+        }),
+      ],
+    });
+
+    const view = new EditorView({ state, parent: container });
+    viewRef.current = view;
+    onActiveTextChange(managed.ytext.toString());
+
+    return () => {
+      view.destroy();
+      viewRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeFile?.id, yjsManager]);
+
+  // Reconfigure calmness compartment without remounting CM6
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: calmnessCompartment.reconfigure(
+        buildCalmnessExtensions(calmnessMode, (data) => {
+          if (data.hasClash && data.proposalIds[0]) {
+            setClashResolverProposalId(data.proposalIds[0]);
+          } else {
+            if (data.proposalIds[0]) setInspectedProposalId(data.proposalIds[0]);
+            openDrawerTab('proposals');
+          }
+        }),
+      ),
+    });
+  }, [calmnessMode, openDrawerTab, setClashResolverProposalId, setInspectedProposalId]);
+
+  // Sync proposal gutter markers
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeFile) return;
+    const markers = computeProposalLineMarkers(proposals, activeFile.id, activeFile.path);
+    view.dispatch({ effects: setProposalMarkersEffect.of(markers) });
+  }, [proposals, activeFile, calmnessMode]);
+
+  // Sync non-destructive proposal inline diff overlay
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeFile || !caps.showProposalGutter) return;
+    const hunks: ProposalOverlayHunk[] = [];
+    if (inspectedProposal?.hunks) {
+      for (const h of inspectedProposal.hunks) {
+        if (h.file_id === activeFile.id || h.file_path === activeFile.path) {
+          hunks.push({
+            startLine: h.start_line ?? 1,
+            endLine: h.end_line ?? h.start_line ?? 1,
+            baseText: h.base_text,
+            proposedText: h.proposed_text,
+          });
+        }
+      }
+    }
+    view.dispatch({ effects: setProposalOverlayEffect.of(hunks) });
+  }, [inspectedProposal, activeFile, caps.showProposalGutter]);
+
+  // Sync anchored inline comment highlights
+  useEffect(() => {
+    const view = viewRef.current;
+    const managed = managedDocRef.current;
+    if (!view || !activeFile || !caps.showCommentMarks) return;
+    const ranges = computeCommentHighlightRanges(
+      comments,
+      activeFile.id,
+      activeFile.path,
+      managed?.ydoc ?? null,
+      view.state.doc.toString(),
+      activeCommentThreadId,
+    );
+    view.dispatch({ effects: setCommentHighlightsEffect.of(ranges) });
+  }, [comments, activeFile, activeCommentThreadId, caps.showCommentMarks]);
+
+  // Handle SyncTeX / Outline / Diagnostic jump requests
+  useEffect(() => {
+    if (!pendingEditorJump) return;
+
+    const targetFile = files.find(
+      (f) =>
+        f.path === pendingEditorJump.filePath ||
+        f.path.endsWith(`/${pendingEditorJump.filePath}`) ||
+        pendingEditorJump.filePath.endsWith(`/${f.path}`),
+    );
+    if (targetFile && targetFile.id !== activeFileId) {
+      openFile(targetFile.id);
+      return;
+    }
+
+    const view = viewRef.current;
+    if (!view) return;
+    const lineNum = Math.max(1, Math.min(pendingEditorJump.line, view.state.doc.lines));
+    const line = view.state.doc.line(lineNum);
+    const pos = Math.min(line.to, line.from + Math.max(0, pendingEditorJump.column - 1));
+
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: [
+        EditorView.scrollIntoView(pos, { y: 'center' }),
+        flashSyncTeXLineEffect.of(lineNum),
+      ],
+    });
+    view.focus();
+    clearEditorJump();
+
+    const timer = setTimeout(() => {
+      viewRef.current?.dispatch({ effects: flashSyncTeXLineEffect.of(null) });
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [pendingEditorJump, activeFileId, files, openFile, clearEditorJump]);
+
+  const handleSubmitSelectionComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectionDraft || !activeFile || !managedDocRef.current || !commentBody.trim()) return;
+    const anchor = captureSelectionAnchor(
+      managedDocRef.current.ytext,
+      selectionDraft.from,
+      selectionDraft.to,
+    );
+    await createComment.mutateAsync({
+      file_id: activeFile.id,
+      anchor_start_relpos: anchor.anchor_start_relpos,
+      anchor_end_relpos: anchor.anchor_end_relpos,
+      quote_selector: anchor.quote_selector,
+      fallback_start_line: selectionDraft.startLine,
+      fallback_end_line: selectionDraft.endLine,
+      category: 'comment',
+      body_md: commentBody.trim(),
+      mentions: [],
+    });
+    setCommentBody('');
+    setCommentComposerOpen(false);
+    openDrawerTab('comments');
+  };
+
+  const handleSubmitSuggestProposal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectionDraft || !activeFile || !suggestTitle.trim() || !suggestRationale.trim()) return;
+    await createProposal.mutateAsync({
+      title: suggestTitle.trim(),
+      rationale: suggestRationale.trim(),
+      description_md: '',
+      supersedes_proposal_ids: [],
+      edits: [
+        {
+          path: activeFile.path,
+          hunks: [
+            {
+              start_line: selectionDraft.startLine,
+              end_line: selectionDraft.endLine,
+              expected_text: selectionDraft.exact,
+              replacement_text: suggestReplacement,
+            },
+          ],
+        },
+      ],
+    });
+    setSuggestTitle('');
+    setSuggestRationale('');
+    setSuggestReplacement('');
+    setSuggestModalOpen(false);
+    openDrawerTab('proposals');
+  };
+
+  const handleForwardSync = async () => {
+    if (!daemon.activeBuildId || !activeFile || !viewRef.current) return;
+    const head = viewRef.current.state.selection.main.head;
+    const line = viewRef.current.state.doc.lineAt(head);
+    const res = await synctexForward(
+      daemon.daemonUrl,
+      daemon.activeBuildId,
+      activeFile.path,
+      line.number,
+      head - line.from + 1,
+      daemon.pairingToken,
+    );
+    if (res) {
+      setSyncTeXPdfHighlight(res);
+    }
+  };
+
+  const shieldActive = isTypingShieldActive(lastKeystrokeAt);
+
+  return (
+    <div className="flex flex-col h-full min-w-0 bg-white">
+      {/* File Tab Bar */}
+      <div className="flex items-center justify-between border-b border-gray-200 bg-[#FBFBFC] px-2 h-9 shrink-0">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+          {openFileIds.map((fid) => {
+            const f = fileMap.get(fid);
+            if (!f) return null;
+            const isActive = fid === activeFileId;
+            return (
+              <div
+                key={fid}
+                onClick={() => openFile(fid)}
+                className={`group flex items-center gap-1.5 px-2.5 py-1 rounded-t-md text-xs cursor-pointer transition-colors border-b-2 ${
+                  isActive
+                    ? 'bg-white text-gray-900 font-medium border-indigo-600'
+                    : 'text-gray-500 hover:text-gray-800 border-transparent hover:bg-gray-100/70'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                <span className="truncate max-w-[160px]">{f.path}</span>
+                {openFileIds.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeFileTab(fid);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-gray-200 text-gray-500"
+                    aria-label={`Close ${f.path}`}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-2 pl-2 shrink-0">
+          {shieldActive && (
+            <span
+              className="hidden sm:inline-flex items-center gap-1 text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full"
+              title="15-second Active Typing Shield suppresses toasts and layout shifts while you type"
+            >
+              <ShieldCheck className="w-3 h-3" />
+              Typing Shield
+            </span>
+          )}
+          {daemon.activeBuildId && activeFile && (
+            <button
+              type="button"
+              onClick={() => void handleForwardSync()}
+              className="inline-flex items-center gap-1 text-[11px] text-gray-600 hover:text-indigo-700 hover:bg-indigo-50 px-2 py-1 rounded transition-colors"
+              title="Jump to PDF location (Cmd/Ctrl+Shift+J)"
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+              SyncTeX
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Non-destructive Proposal Inline Preview Banner */}
+      {inspectedProposal && caps.showProposalGutter && (
+        <div className="flex items-center justify-between px-3 py-1.5 bg-indigo-50 border-b border-indigo-200 text-xs text-indigo-900 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <Eye className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span className="font-medium truncate">
+              Previewing Proposal: {inspectedProposal.title}
+            </span>
+            <span className="text-indigo-600/80 hidden md:inline">
+              (non-destructive overlay — live manuscript untouched)
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setInspectedProposalId(null)}
+            className="text-indigo-700 hover:text-indigo-900 font-medium px-2 py-0.5 rounded hover:bg-indigo-100"
+          >
+            Exit Preview
+          </button>
+        </div>
+      )}
+
+      {/* Selection Floating Action Bar */}
+      {selectionDraft && !commentComposerOpen && !suggestModalOpen && (
+        <div className="flex items-center justify-between px-3 py-1.5 bg-amber-50/80 border-b border-amber-200/80 text-xs shrink-0">
+          <span className="text-amber-900 truncate max-w-[55%]">
+            Selected Ln {selectionDraft.startLine}
+            {selectionDraft.endLine !== selectionDraft.startLine ? `–${selectionDraft.endLine}` : ''}
+            : <code className="bg-amber-100/80 px-1 rounded">{selectionDraft.exact.slice(0, 48)}</code>
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setCommentComposerOpen(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 font-medium transition-colors"
+            >
+              <MessageSquarePlus className="w-3.5 h-3.5" />
+              Comment on selection
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSuggestReplacement(selectionDraft.exact);
+                setSuggestModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-indigo-200 text-indigo-800 hover:bg-indigo-50 font-medium transition-colors"
+            >
+              <GitPullRequest className="w-3.5 h-3.5" />
+              Suggest Edit
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Comment Composer Drawer */}
+      {commentComposerOpen && selectionDraft && (
+        <form
+          onSubmit={(e) => void handleSubmitSelectionComment(e)}
+          className="p-3 bg-amber-50/60 border-b border-amber-200 space-y-2 shrink-0"
+        >
+          <div className="flex items-center justify-between text-xs text-amber-900">
+            <span className="font-medium">
+              New anchored comment on Ln {selectionDraft.startLine}–{selectionDraft.endLine}
+            </span>
+            <button
+              type="button"
+              onClick={() => setCommentComposerOpen(false)}
+              className="text-amber-700 hover:text-amber-900"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <textarea
+            value={commentBody}
+            onChange={(e) => setCommentBody(e.target.value)}
+            placeholder="Write a comment (use @handle to mention a co-author or agent)..."
+            rows={2}
+            className="w-full rounded-md border border-amber-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-400"
+            autoFocus
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setCommentComposerOpen(false)}
+              className="px-2.5 py-1 text-xs text-gray-600 hover:text-gray-900"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!commentBody.trim() || createComment.isPending}
+              className="px-3 py-1 text-xs font-medium rounded-md bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50"
+            >
+              {createComment.isPending ? 'Posting...' : 'Anchor Comment'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Quick Suggest Edit (Human Proposal) Composer */}
+      {suggestModalOpen && selectionDraft && (
+        <form
+          onSubmit={(e) => void handleSubmitSuggestProposal(e)}
+          className="p-3 bg-indigo-50/60 border-b border-indigo-200 space-y-2 shrink-0"
+        >
+          <div className="flex items-center justify-between text-xs text-indigo-900">
+            <span className="font-medium">
+              Suggest isolated edit on Ln {selectionDraft.startLine}–{selectionDraft.endLine}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSuggestModalOpen(false)}
+              className="text-indigo-700 hover:text-indigo-900"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              value={suggestTitle}
+              onChange={(e) => setSuggestTitle(e.target.value)}
+              placeholder="Proposal title"
+              className="rounded-md border border-indigo-200 bg-white px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-400"
+              required
+            />
+            <input
+              value={suggestRationale}
+              onChange={(e) => setSuggestRationale(e.target.value)}
+              placeholder="Mandatory rationale (why this improves the paper)"
+              className="rounded-md border border-indigo-200 bg-white px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-400"
+              required
+            />
+          </div>
+          <textarea
+            value={suggestReplacement}
+            onChange={(e) => setSuggestReplacement(e.target.value)}
+            rows={3}
+            className="w-full font-mono rounded-md border border-indigo-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-400"
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setSuggestModalOpen(false)}
+              className="px-2.5 py-1 text-xs text-gray-600 hover:text-gray-900"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!suggestTitle.trim() || !suggestRationale.trim() || createProposal.isPending}
+              className="px-3 py-1 text-xs font-medium rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {createProposal.isPending ? 'Creating...' : 'Create Proposal'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* CodeMirror 6 Mount Area */}
+      {activeFile && activeFile.kind === 'binary' ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-gray-500">
+          <FileText className="w-10 h-10 text-gray-300 mb-3" />
+          <p className="text-sm font-medium text-gray-800">{activeFile.path}</p>
+          <p className="text-xs text-gray-500 mt-1">
+            Binary asset ({activeFile.mime_type}, {Math.round(activeFile.size_bytes / 1024)} KB)
+          </p>
+        </div>
+      ) : activeFile ? (
+        <div ref={hostRef} className="flex-1 min-h-0 overflow-hidden" />
+      ) : (
+        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-gray-500">
+          <p className="text-sm font-medium text-gray-700">Select a `.tex` or `.bib` file to begin writing</p>
+        </div>
+      )}
+    </div>
+  );
+};

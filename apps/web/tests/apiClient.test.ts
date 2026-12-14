@@ -1,0 +1,255 @@
+import { describe, expect, it } from 'vitest';
+import * as Y from 'yjs';
+import {
+  ApiClientError,
+  apiRequest,
+  buildBlobUrl,
+  buildProjectUrl,
+  buildSseUrl,
+  setAuthToken,
+  unwrapList,
+  unwrapObject,
+} from '../src/api/client';
+import {
+  buildDaemonLaunchCommand,
+  daemonPdfUrl,
+  daemonProposalPdfUrl,
+  healthResponseToDaemonPatch,
+  normalizeDaemonUrl,
+  probeDaemonHealth,
+  triggerDaemonBuild,
+} from '../src/api/daemon';
+import { extractBibKeys, extractLabels } from '../src/editor/latexLanguage';
+import { captureSelectionAnchor, resolveAnchorOffsets } from '../src/stores/yjsManager';
+
+describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
+  it('builds strictly relative hub URLs for LAN & WAN compatibility', () => {
+    setAuthToken(null);
+    expect(buildProjectUrl('prj_123', '/proposals')).toBe('/api/v1/projects/prj_123/proposals');
+    expect(buildProjectUrl('prj_123', 'comments')).toBe('/api/v1/projects/prj_123/comments');
+    expect(buildBlobUrl('prj_123', 'abc123')).toBe('/api/v1/projects/prj_123/blobs/abc123');
+    expect(buildSseUrl('prj_123', 42)).toBe('/api/v1/projects/prj_123/events/sse?after_seq=42');
+  });
+
+  it('sends Bearer auth, Idempotency-Key, and parses structured ApiClientError', async () => {
+    setAuthToken('colatex_ses_testtoken');
+    let capturedUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+
+    const okFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      capturedUrl = String(url);
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const data = await apiRequest<{ ok: boolean }>('/api/v1/projects/prj_1/proposals', {
+      method: 'POST',
+      body: { title: 'T' },
+      idempotencyKey: 'idem-001',
+      fetchImpl: okFetch,
+    });
+
+    expect(data.ok).toBe(true);
+    expect(capturedUrl).toBe('/api/v1/projects/prj_1/proposals');
+    expect(capturedHeaders.Authorization).toBe('Bearer colatex_ses_testtoken');
+    expect(capturedHeaders['Idempotency-Key']).toBe('idem-001');
+
+    const errFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: { code: 'RATIONALE_REQUIRED', message: 'Proposal rationale is required' },
+        }),
+        { status: 422, headers: { 'content-type': 'application/json' } },
+      )) as typeof fetch;
+
+    await expect(
+      apiRequest('/api/v1/projects/prj_1/proposals', { method: 'POST', fetchImpl: errFetch }),
+    ).rejects.toMatchObject({
+      name: 'ApiClientError',
+      status: 422,
+      code: 'RATIONALE_REQUIRED',
+      message: 'Proposal rationale is required',
+    } satisfies Partial<ApiClientError>);
+
+    setAuthToken(null);
+  });
+
+  it('normalizes bare and wrapped API response envelopes defensively', () => {
+    expect(unwrapList<number>([1, 2], 'proposals')).toEqual([1, 2]);
+    expect(unwrapList<number>({ proposals: [3, 4] }, 'proposals')).toEqual([3, 4]);
+    expect(unwrapList<number>({ items: [5] }, 'proposals')).toEqual([5]);
+    expect(unwrapObject<{ id: string }>({ proposal: { id: 'p1' } }, 'proposal')).toEqual({
+      id: 'p1',
+    });
+    expect(unwrapObject<{ id: string }>({ id: 'p2' }, 'proposal')).toEqual({ id: 'p2' });
+  });
+
+  it('builds local daemon PDF, proposal preview, and launch commands', async () => {
+    expect(normalizeDaemonUrl('http://127.0.0.1:47821/')).toBe('http://127.0.0.1:47821');
+    expect(daemonPdfUrl('http://127.0.0.1:47821', 'bld_01')).toBe(
+      'http://127.0.0.1:47821/builds/bld_01/output.pdf',
+    );
+    expect(daemonProposalPdfUrl('http://127.0.0.1:47821', 'prp_09')).toBe(
+      'http://127.0.0.1:47821/builds/proposal/prp_09/output.pdf',
+    );
+    expect(buildDaemonLaunchCommand('prj_abc', 'http://192.168.1.10:8443', '')).toContain(
+      'colatex daemon --hub http://192.168.1.10:8443 --project prj_abc --token <YOUR_TOKEN> --no-pairing',
+    );
+    expect(buildDaemonLaunchCommand('prj_abc', 'http://192.168.1.10:8443', 'secret123')).toContain(
+      '--pairing-token secret123',
+    );
+
+    const healthyFetch = (async () =>
+      new Response(JSON.stringify({ ok: true, engine: 'latexmk', active_build_id: 'bld_7' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+
+    const probe = await probeDaemonHealth('http://127.0.0.1:47821', undefined, healthyFetch);
+    expect(probe.reachable).toBe(true);
+    expect(probe.health?.engine).toBe('latexmk');
+    expect(probe.health?.active_build_id).toBe('bld_7');
+
+    // Hydrates latest_report fields consistently on health / reconnect
+    const patch = healthResponseToDaemonPatch(
+      {
+        status: 'ok',
+        engine: 'pdflatex',
+        latest_build_id: 'bld_99',
+        latest_report: {
+          build_id: 'bld_99',
+          project_id: 'prj_abc',
+          target: { kind: 'canonical' },
+          engine: 'pdflatex',
+          status: 'warnings',
+          duration_ms: 420,
+          page_count: 8,
+          diagnostics: [
+            {
+              id: 'd1',
+              severity: 'warning',
+              source: 'tex',
+              file_id: null,
+              path: 'main.tex',
+              line: 12,
+              column: 1,
+              anchor_relpos: null,
+              message: 'Overfull hbox',
+              raw_excerpt: '',
+            },
+          ],
+          compiled_by_principal_id: 'usr_1',
+          created_at: new Date().toISOString(),
+        },
+      },
+      {
+        activeBuildId: null,
+        lastCompileStatus: 'idle',
+        lastCompileMs: null,
+        pageCount: null,
+        diagnostics: [],
+      },
+    );
+    expect(patch.activeBuildId).toBe('bld_99');
+    expect(patch.lastCompileStatus).toBe('warnings');
+    expect(patch.lastCompileMs).toBe(420);
+    expect(patch.pageCount).toBe(8);
+    expect(patch.diagnostics).toHaveLength(1);
+
+    // Normalizes bare CompileReport from POST /builds/trigger (preserving failed status & diagnostics)
+    const bareTriggerFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          build_id: 'bld_fail',
+          project_id: 'prj_abc',
+          target: { kind: 'canonical' },
+          engine: 'pdflatex',
+          status: 'failed',
+          duration_ms: 150,
+          page_count: null,
+          diagnostics: [
+            {
+              id: 'err_1',
+              severity: 'error',
+              source: 'tex',
+              file_id: null,
+              path: 'main.tex',
+              line: 5,
+              column: 1,
+              anchor_relpos: null,
+              message: 'Undefined control sequence',
+              raw_excerpt: '',
+            },
+          ],
+          compiled_by_principal_id: 'usr_1',
+          created_at: new Date().toISOString(),
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as typeof fetch;
+
+    const triggered = await triggerDaemonBuild('http://127.0.0.1:47821', undefined, bareTriggerFetch);
+    expect(triggered.build_id).toBe('bld_fail');
+    expect(triggered.report?.status).toBe('failed');
+    expect(triggered.report?.duration_ms).toBe(150);
+    expect(triggered.report?.diagnostics).toHaveLength(1);
+  });
+
+  it('extracts BibTeX citation keys and LaTeX labels for autocompletion', () => {
+    const bib = `
+      @article{kaplan2020scaling,
+        title={Scaling Laws for Neural Language Models},
+        author={Kaplan, Jared}
+      }
+      @inproceedings{hoffmann2022chinchilla,
+        title="Training Compute-Optimal Large Language Models"
+      }
+    `;
+    const entries = extractBibKeys([bib]);
+    expect(entries.map((e) => e.key)).toEqual(['kaplan2020scaling', 'hoffmann2022chinchilla']);
+    expect(entries[0].title).toBe('Scaling Laws for Neural Language Models');
+
+    const labels = extractLabels([
+      '\\section{Method}\\label{sec:method}\n\\begin{equation}\\label{eq:loss}\\end{equation}',
+    ]);
+    expect(labels).toEqual(['sec:method', 'eq:loss']);
+  });
+
+  it('preserves dual-layer comment anchors via Y.RelativePosition and TextQuoteSelector fallback', () => {
+    const ydoc = new Y.Doc();
+    const ytext = ydoc.getText('content');
+    ytext.insert(0, 'We evaluate scaling laws using surrogate model Eq. 1.');
+
+    const target = 'surrogate model';
+    const from = ytext.toString().indexOf(target);
+    const to = from + target.length;
+
+    const captured = captureSelectionAnchor(ytext, from, to);
+    expect(captured.quote_selector.exact).toBe('surrogate model');
+
+    // Insert text BEFORE the anchor — Y.RelativePosition tracks the shift automatically!
+    ytext.insert(0, 'In Section 3, ');
+    const shifted = resolveAnchorOffsets(
+      ydoc,
+      ytext.toString(),
+      captured.anchor_start_relpos,
+      captured.anchor_end_relpos,
+      captured.quote_selector,
+    );
+    expect(shifted).not.toBeNull();
+    expect(ytext.toString().slice(shifted!.from, shifted!.to)).toBe('surrogate model');
+
+    // Without Y.Doc (or after rollback), TextQuoteSelector fallback still finds exact span
+    const fallback = resolveAnchorOffsets(
+      null,
+      ytext.toString(),
+      '',
+      '',
+      captured.quote_selector,
+    );
+    expect(fallback).not.toBeNull();
+    expect(ytext.toString().slice(fallback!.from, fallback!.to)).toBe('surrogate model');
+  });
+});

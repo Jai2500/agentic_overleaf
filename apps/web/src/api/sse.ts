@@ -1,0 +1,157 @@
+import { useEffect, useRef } from 'react';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
+import type { ProjectEvent } from '@colatex/shared';
+import { buildSseUrl } from './client';
+import { queryKeys } from './queries';
+import { eventTypeToDigestKind, shouldDeferEventToDigest } from '../stores/calmness';
+import { useWorkspaceStore } from '../stores/workspaceStore';
+
+/**
+ * Invalidates relevant TanStack Query slices for an incoming ProjectEvent and
+ * optionally enqueues a calm Breakpoint Digest item respecting Calmness Mode
+ * and the 15-second Active Typing Shield.
+ */
+export function handleProjectEvent(
+  projectId: string,
+  event: ProjectEvent,
+  queryClient: QueryClient,
+  currentPrincipalId: string | null,
+): void {
+  const type = event.type;
+
+  if (type.startsWith('proposal.') || type === 'synthesis.requested') {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
+    if (type === 'proposal.merged') {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
+    }
+  } else if (type.startsWith('comment.')) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
+    if (type === 'comment.promoted') {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+    }
+  } else if (type.startsWith('discussion.')) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+    const threadId = typeof event.payload.thread_id === 'string' ? event.payload.thread_id : null;
+    if (threadId) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.discussionMessages(projectId, threadId),
+      });
+    }
+  } else if (type.startsWith('file.') || type.startsWith('agent.')) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+  } else if (type === 'revision.created') {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
+  } else if (type.startsWith('compile.')) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.diagnostics(projectId) });
+  }
+
+  // Skip self-originated digest noise
+  if (currentPrincipalId && event.actor_principal_id === currentPrincipalId) {
+    return;
+  }
+
+  const digestMeta = eventTypeToDigestKind(type);
+  if (!digestMeta) return;
+
+  const store = useWorkspaceStore.getState();
+  const defer = shouldDeferEventToDigest(store.calmnessMode, store.lastKeystrokeAt);
+  if (defer) {
+    const titleStr =
+      typeof event.payload.title === 'string'
+        ? event.payload.title
+        : typeof event.payload.message === 'string'
+          ? event.payload.message
+          : digestMeta.label;
+    const detailStr =
+      typeof event.payload.rationale === 'string'
+        ? event.payload.rationale
+        : typeof event.payload.summary === 'string'
+          ? event.payload.summary
+          : type.replace('.', ' ');
+
+    store.enqueueDigestItem({
+      id: event.id || `evt-${event.seq}`,
+      eventSeq: event.seq,
+      kind: digestMeta.kind,
+      title: titleStr,
+      detail: detailStr,
+      targetTab: digestMeta.targetTab,
+      targetId:
+        typeof event.payload.proposal_id === 'string'
+          ? event.payload.proposal_id
+          : typeof event.payload.thread_id === 'string'
+            ? event.payload.thread_id
+            : undefined,
+      createdAt: event.created_at,
+    });
+  }
+}
+
+/**
+ * React hook subscribing to `/api/v1/projects/:projectId/events/sse` with
+ * exponential backoff reconnection and `after_seq` resumption.
+ */
+export function useProjectEventsSse(
+  projectId: string | null,
+  currentPrincipalId: string | null,
+): void {
+  const queryClient = useQueryClient();
+  const lastSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!projectId || typeof EventSource === 'undefined') return;
+
+    let cancelled = false;
+    let source: EventSource | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryDelayMs = 1000;
+
+    const connect = () => {
+      if (cancelled) return;
+      const url = buildSseUrl(projectId, lastSeqRef.current);
+      source = new EventSource(url, { withCredentials: true });
+
+      const onData = (raw: string) => {
+        try {
+          const parsed = JSON.parse(raw) as ProjectEvent;
+          if (parsed && typeof parsed.type === 'string') {
+            if (typeof parsed.seq === 'number' && parsed.seq > lastSeqRef.current) {
+              lastSeqRef.current = parsed.seq;
+            }
+            handleProjectEvent(projectId, parsed, queryClient, currentPrincipalId);
+          }
+        } catch {
+          // Ignore keepalive / heartbeat comments
+        }
+      };
+
+      source.onmessage = (ev) => {
+        retryDelayMs = 1000;
+        onData(ev.data);
+      };
+
+      source.addEventListener('project_event', (ev) => {
+        retryDelayMs = 1000;
+        onData((ev as MessageEvent<string>).data);
+      });
+
+      source.onerror = () => {
+        source?.close();
+        source = null;
+        if (!cancelled) {
+          retryTimer = setTimeout(connect, retryDelayMs);
+          retryDelayMs = Math.min(retryDelayMs * 2, 15_000);
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      source?.close();
+    };
+  }, [projectId, currentPrincipalId, queryClient]);
+}

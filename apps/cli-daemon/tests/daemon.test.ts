@@ -1,0 +1,500 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import pako from 'pako';
+import { afterEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
+import {
+  CompilerRunner,
+  type CompilerDriver,
+  type CompilerRunInput,
+  type CompilerRunOutput,
+} from '../src/compiler/runner.js';
+import { DaemonServer } from '../src/daemon/server.js';
+import { HubClient, ProjectMirror } from '../src/daemon/sync.js';
+
+function createPdf(pageCount: number): Buffer {
+  const kids = Array.from({ length: pageCount }, (_, i) => `${i + 3} 0 R`).join(' ');
+  const pages = Array.from(
+    { length: pageCount },
+    (_, i) => `${i + 3} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj`,
+  ).join('\n');
+  return Buffer.from(
+    `%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [${kids}] /Count ${pageCount} >> endobj\n${pages}\n%%EOF`,
+    'latin1',
+  );
+}
+
+describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & ProjectMirror', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn();
+    }
+  });
+
+  it('refuses binding to non-loopback hosts like 0.0.0.0', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-bind-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const compiler = new CompilerRunner({
+      projectId: 'prj_bind',
+      workDir: tmp,
+      canonicalOutDir: path.join(tmp, 'out'),
+    });
+
+    expect(
+      () =>
+        new DaemonServer({
+          host: '0.0.0.0',
+          port: 0,
+          projectId: 'prj_bind',
+          compiler,
+        }),
+    ).toThrow(/loopback/i);
+  });
+
+  it('handles Day-1 PNA CORS preflight, pairing auth, PDF serving, SyncTeX, proposal previews & WS /ws/events', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-daemon-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const figureBytes = Buffer.from('FAKE_PNG_BINARY_FIGURE_PAYLOAD');
+    const figureSha = crypto.createHash('sha256').update(figureBytes).digest('hex');
+    const postedDiagnostics: Array<Record<string, unknown>> = [];
+
+    // Mock Hub server
+    const hubServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_demo/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_demo',
+              name: 'Demo Paper',
+              root_tex_file_id: 'fil_main',
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_demo.git',
+              head_revision_id: 'rev_1',
+              policy: {},
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            },
+            files: [
+              {
+                id: 'fil_main',
+                project_id: 'prj_demo',
+                path: 'main.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_demo:file:fil_main',
+                blob_sha256: null,
+                size_bytes: 50,
+                deleted_at: null,
+                updated_at: new Date().toISOString(),
+              },
+              {
+                id: 'fil_fig',
+                project_id: 'prj_demo',
+                path: 'figures/arch.png',
+                kind: 'binary',
+                mime_type: 'image/png',
+                yjs_doc_key: null,
+                blob_sha256: figureSha,
+                size_bytes: figureBytes.length,
+                deleted_at: null,
+                updated_at: new Date().toISOString(),
+              },
+            ],
+            principals: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_demo/files/main.tex') {
+        const isProp = url.searchParams.get('proposal_id') === 'prp_99';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            path: 'main.tex',
+            content: isProp ? '\\documentclass{article}\n% Proposal edit\n' : '\\documentclass{article}\n% Canonical\n',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === `/api/v1/projects/prj_demo/blobs/${figureSha}`) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(figureBytes);
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_demo/proposals/prp_99') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_99',
+            project_id: 'prj_demo',
+            title: 'Expand abstract',
+            rationale: 'Adds details',
+            git_ref: 'refs/proposals/prp_99',
+            files_touched: ['main.tex'],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_demo/diagnostics') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        postedDiagnostics.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => hubServer.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => hubServer.close(() => resolve())));
+    const hubPort = (hubServer.address() as AddressInfo).port;
+
+    const hubClient = new HubClient({
+      hubUrl: `http://127.0.0.1:${hubPort}`,
+      projectId: 'prj_demo',
+      token: 'colatex_pat_test',
+    });
+
+    const mirror = new ProjectMirror({
+      hub: hubClient,
+      cacheRoot: path.join(tmp, 'cache'),
+      connectYjs: false,
+      localOnly: false,
+    });
+    await mirror.start();
+
+    // Verify binary blob hardlink into work/figures/arch.png
+    const blobStat = await fs.stat(path.join(mirror.paths.blobsDir, figureSha));
+    const workFigStat = await fs.stat(path.join(mirror.paths.workDir, 'figures/arch.png'));
+    expect(workFigStat.ino).toBe(blobStat.ino);
+
+    const mockDriver: CompilerDriver = {
+      async run(input: CompilerRunInput): Promise<CompilerRunOutput> {
+        await fs.mkdir(input.outDir, { recursive: true });
+        const tex = await fs.readFile(path.join(input.workDir, 'main.tex'), 'utf8');
+        const pages = tex.includes('Proposal edit') ? 4 : 3;
+        const pdfPath = path.join(input.outDir, 'main.pdf');
+        const synctexPath = path.join(input.outDir, 'main.synctex.gz');
+        await fs.writeFile(pdfPath, createPdf(pages));
+        await fs.writeFile(
+          synctexPath,
+          pako.gzip(
+            [
+              'SyncTeX Version:1',
+              'Input:1:main.tex',
+              'Magnification:1000',
+              'Unit:1',
+              'X Offset:0',
+              'Y Offset:0',
+              'Content:',
+              '{1',
+              'h1,5:4736286,7893811:19734528,657818,131564',
+              '}1',
+              'Postamble:',
+            ].join('\n'),
+          ),
+        );
+        return {
+          exitCode: 0,
+          cancelled: false,
+          resolvedEngine: 'pdflatex',
+          command: 'mock-latexmk',
+          args: [],
+          stdout: '',
+          stderr: '',
+          pdfPath,
+          logPath: null,
+          blgPath: null,
+          synctexPath,
+          flsPath: null,
+        };
+      },
+    };
+
+    const compiler = new CompilerRunner({
+      projectId: 'prj_demo',
+      workDir: mirror.paths.workDir,
+      canonicalOutDir: mirror.paths.canonicalBuildDir,
+      driver: mockDriver,
+      fileIdByPath: () => mirror.getFileIdByPath(),
+      onReport: async (report) => {
+        await mirror.publishDiagnosticsIfEnabled(report);
+      },
+    });
+
+    const pairingToken = 'clp_secret_pair_123';
+    const daemon = new DaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      projectId: 'prj_demo',
+      compiler,
+      pairingToken,
+      materializeProposal: (proposalId, inlineFiles) =>
+        mirror.materializeProposal(proposalId, inlineFiles),
+    });
+
+    const started = await daemon.start();
+    cleanups.push(async () => {
+      compiler.dispose();
+      mirror.stop();
+      await daemon.stop();
+    });
+
+    // 1. PNA CORS preflight from WAN HTTPS origin
+    const preflight = await fetch(`${started.url}/builds/trigger`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://papers.lab.org',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Private-Network': 'true',
+      },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('https://papers.lab.org');
+    expect(preflight.headers.get('access-control-allow-private-network')).toBe('true');
+    expect(preflight.headers.get('access-control-allow-headers')).toContain('X-Colatex-Pairing');
+
+    // 2. /health reports pairing status; protected routes enforce pairing token
+    const healthUnpaired = await fetch(`${started.url}/health`);
+    expect(healthUnpaired.status).toBe(200);
+    const healthJson = (await healthUnpaired.json()) as Record<string, unknown>;
+    expect(healthJson.pairing_required).toBe(true);
+    expect(healthJson.paired).toBe(false);
+
+    const unauthorized = await fetch(`${started.url}/builds/trigger`, { method: 'POST' });
+    expect(unauthorized.status).toBe(401);
+
+    // 3. Connect WS /ws/events with pairing token
+    const wsEvents: Array<Record<string, unknown>> = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${started.port}/ws/events?pairing=${pairingToken}`);
+    ws.on('message', (data) => {
+      wsEvents.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    cleanups.push(async () => {
+      ws.close();
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(wsEvents.some((e) => e.type === 'connected')).toBe(true);
+
+    // 4. Trigger canonical build
+    const buildRes = await fetch(`${started.url}/builds/trigger`, {
+      method: 'POST',
+      headers: { 'X-Colatex-Pairing': pairingToken },
+    });
+    expect(buildRes.status).toBe(200);
+    const report = (await buildRes.json()) as { build_id: string; page_count: number; status: string };
+    expect(report.status).toBe('success');
+    expect(report.page_count).toBe(3);
+
+    // Verify WS streamed building + succeeded + compile.report
+    await new Promise((r) => setTimeout(r, 40));
+    expect(wsEvents.some((e) => e.type === 'build.status' && e.status === 'building')).toBe(true);
+    expect(wsEvents.some((e) => e.type === 'build.status' && e.status === 'succeeded')).toBe(true);
+    expect(wsEvents.some((e) => e.type === 'compile.report')).toBe(true);
+
+    // Verify metadata-only report posted to Hub (without localhost pdf_url)
+    expect(postedDiagnostics).toHaveLength(1);
+    expect(postedDiagnostics[0].pdf_url).toBeUndefined();
+    expect(postedDiagnostics[0].build_id).toBe(report.build_id);
+
+    // 5. Fetch compiled PDF directly from daemon
+    const pdfRes = await fetch(`${started.url}/builds/${report.build_id}/output.pdf`, {
+      headers: { 'X-Colatex-Pairing': pairingToken },
+    });
+    expect(pdfRes.status).toBe(200);
+    expect(pdfRes.headers.get('content-type')).toBe('application/pdf');
+    const pdfBytes = Buffer.from(await pdfRes.arrayBuffer());
+    expect(pdfBytes.toString('latin1').startsWith('%PDF-1.4')).toBe(true);
+
+    // 6. Forward & inverse SyncTeX endpoints
+    const fwdRes = await fetch(
+      `${started.url}/builds/${report.build_id}/synctex/forward?file=main.tex&line=5`,
+      { headers: { 'X-Colatex-Pairing': pairingToken } },
+    );
+    expect(fwdRes.status).toBe(200);
+    const fwdJson = (await fwdRes.json()) as { page: number; rects: Array<{ x: number; y: number }> };
+    expect(fwdJson.page).toBe(1);
+    expect(fwdJson.rects.length).toBeGreaterThan(0);
+
+    const invRes = await fetch(
+      `${started.url}/builds/${report.build_id}/synctex/inverse?page=1&x=${fwdJson.rects[0].x + 5}&y=${fwdJson.rects[0].y + 2}`,
+      { headers: { 'X-Colatex-Pairing': pairingToken } },
+    );
+    expect(invRes.status).toBe(200);
+    const invJson = (await invRes.json()) as { file_id: string | null; path: string; line: number };
+    expect(invJson.path).toBe('main.tex');
+    expect(invJson.file_id).toBe('fil_main');
+    expect(invJson.line).toBe(5);
+
+    // 7. Proposal preview build + PDF serving + page_count_delta
+    const propBuildRes = await fetch(`${started.url}/builds/proposal/prp_99`, {
+      method: 'POST',
+      headers: { 'X-Colatex-Pairing': pairingToken },
+    });
+    expect(propBuildRes.status).toBe(200);
+    const propReport = (await propBuildRes.json()) as {
+      base_build_id: string;
+      page_count: number;
+      page_count_delta: number;
+      pdf_url: string;
+    };
+    expect(propReport.base_build_id).toBe(report.build_id);
+    expect(propReport.page_count).toBe(4);
+    expect(propReport.page_count_delta).toBe(1);
+    expect(propReport.pdf_url).toBe('/builds/proposal/prp_99/output.pdf');
+
+    const propPdfRes = await fetch(`${started.url}/builds/proposal/prp_99/output.pdf`, {
+      headers: { 'X-Colatex-Pairing': pairingToken },
+    });
+    expect(propPdfRes.status).toBe(200);
+    expect(propPdfRes.headers.get('content-type')).toBe('application/pdf');
+  });
+
+  it('respects --local-only flag by skipping Hub diagnostics publication', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-localonly-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    let postCount = 0;
+    const hubClient = new HubClient({
+      hubUrl: 'http://127.0.0.1:1',
+      projectId: 'prj_local',
+      fetchImpl: (async () => {
+        postCount += 1;
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const mirror = new ProjectMirror({
+      hub: hubClient,
+      cacheRoot: tmp,
+      localOnly: true,
+      connectYjs: false,
+    });
+
+    const published = await mirror.publishDiagnosticsIfEnabled({
+      build_id: 'bld_1',
+      project_id: 'prj_local',
+      target: { kind: 'canonical' },
+      engine: 'pdflatex',
+      status: 'success',
+      duration_ms: 100,
+      page_count: 1,
+      diagnostics: [],
+      compiled_by_principal_id: 'local',
+      created_at: new Date().toISOString(),
+    });
+
+    expect(published).toBe(false);
+    expect(postCount).toBe(0);
+  });
+
+  it('materializes proposals when Hub returns files as { base, proposed, current } objects', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-prop-shape-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const hubClient = new HubClient({
+      hubUrl: 'http://127.0.0.1:1',
+      projectId: 'prj_shape',
+      fetchImpl: (async (input: string | URL | Request) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (urlStr.endsWith('/manifest')) {
+          return new Response(
+            JSON.stringify({
+              project: {
+                id: 'prj_shape',
+                name: 'Shape Test',
+                root_tex_file_id: 'fil_1',
+                default_engine: 'pdflatex',
+                git_repo_path: 'repos/prj_shape.git',
+                head_revision_id: 'rev_1',
+                policy: {},
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+              files: [
+                {
+                  id: 'fil_1',
+                  project_id: 'prj_shape',
+                  path: 'main.tex',
+                  kind: 'text',
+                  mime_type: 'text/x-tex',
+                  yjs_doc_key: 'prj_shape:file:fil_1',
+                  blob_sha256: null,
+                  size_bytes: 20,
+                  deleted_at: null,
+                  updated_at: new Date().toISOString(),
+                },
+              ],
+              principals: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (urlStr.includes('/files/main.tex')) {
+          return new Response(JSON.stringify({ path: 'main.tex', content: '% base canonical\n' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (urlStr.endsWith('/proposals/prp_obj')) {
+          return new Response(
+            JSON.stringify({
+              id: 'prp_obj',
+              project_id: 'prj_shape',
+              title: 'Structured files response',
+              rationale: 'Matches apps/server GET /proposals/:id shape',
+              git_ref: 'refs/proposals/prp_obj',
+              files_touched: ['main.tex', 'sections/new.tex'],
+              files: {
+                'main.tex': {
+                  base: '% base canonical\n',
+                  proposed: '% proposed main content\n',
+                  current: '% base canonical\n',
+                },
+                'sections/new.tex': '% direct string entry\n',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const mirror = new ProjectMirror({
+      hub: hubClient,
+      cacheRoot: tmp,
+      connectYjs: false,
+    });
+    await mirror.start();
+
+    const { previewWorkDir } = await mirror.materializeProposal('prp_obj');
+    const mainText = await fs.readFile(path.join(previewWorkDir, 'main.tex'), 'utf8');
+    const newSecText = await fs.readFile(path.join(previewWorkDir, 'sections/new.tex'), 'utf8');
+
+    expect(mainText).toBe('% proposed main content\n');
+    expect(newSecText).toBe('% direct string entry\n');
+  });
+});

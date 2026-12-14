@@ -1,0 +1,395 @@
+import crypto from 'node:crypto';
+import {
+  DEFAULT_DAEMON_HOST,
+  DEFAULT_DAEMON_PORT,
+} from '@colatex/shared';
+import { Command } from 'commander';
+import {
+  checkEnvironment,
+  formatEnvironmentReport,
+} from './compiler/env.js';
+import {
+  CompilerRunner,
+  type LocalEngineChoice,
+  NativeTexDriver,
+} from './compiler/runner.js';
+import { DaemonServer, type DaemonHealthResponse } from './daemon/server.js';
+import { HubClient, ProjectMirror } from './daemon/sync.js';
+import { McpStdioBridge } from './mcp-bridge/stdio.js';
+import { openWorkspace, proposeWorkspace } from './worktree/bridge.js';
+
+const VALID_ENGINES = new Set<LocalEngineChoice>([
+  'auto',
+  'latexmk',
+  'pdflatex',
+  'xelatex',
+  'lualatex',
+  'tectonic',
+]);
+
+function resolveToken(explicitToken?: string, tokenEnv?: string): string | undefined {
+  if (explicitToken && explicitToken.trim()) return explicitToken.trim();
+  if (tokenEnv && process.env[tokenEnv]) return process.env[tokenEnv];
+  return process.env.COLATEX_AGENT_TOKEN ?? process.env.COLATEX_TOKEN;
+}
+
+export interface CreateCliOptions {
+  stdout?: NodeJS.WritableStream;
+  stderr?: NodeJS.WritableStream;
+}
+
+export function createCliProgram(opts: CreateCliOptions = {}): Command {
+  const out = opts.stdout ?? process.stdout;
+  const errOut = opts.stderr ?? process.stderr;
+
+  const program = new Command();
+  program
+    .name('colatex')
+    .description(
+      'CoLaTeX Local Companion Daemon, MCP stdio Bridge, and Isolated Agent Workspace CLI',
+    )
+    .version('0.1.0');
+
+  // 1. `colatex daemon`
+  program
+    .command('daemon')
+    .description(
+      'Start the loopback-only CoLaTeX local companion daemon (127.0.0.1:47821) for native TeX compilation, SyncTeX, and proposal previews',
+    )
+    .requiredOption('--hub <url>', 'CoLaTeX Hub Server base URL (e.g. http://127.0.0.1:8443)')
+    .requiredOption('--project <id>', 'CoLaTeX project ID (e.g. prj_...)')
+    .option('--token <tok>', 'Scoped Bearer token (or set COLATEX_TOKEN / COLATEX_AGENT_TOKEN)')
+    .option(
+      '--port <port>',
+      `Loopback port on ${DEFAULT_DAEMON_HOST}`,
+      String(DEFAULT_DAEMON_PORT),
+    )
+    .option(
+      '--engine <engine>',
+      'TeX engine (auto|latexmk|pdflatex|xelatex|lualatex|tectonic)',
+      'auto',
+    )
+    .option('--root-tex <file>', 'Root LaTeX entrypoint file', 'main.tex')
+    .option(
+      '--shell-escape',
+      'Opt-in to enable -shell-escape for trusted projects (disabled by default)',
+      false,
+    )
+    .option(
+      '--local-only',
+      'Do not publish metadata-only CompileReport diagnostics back to Hub Server',
+      false,
+    )
+    .option('--pairing-token <tok>', 'Optional X-Colatex-Pairing token (auto-generated if omitted)')
+    .option('--no-pairing', 'Disable pairing token requirement on loopback requests')
+    .option('--cache-dir <dir>', 'Override local project cache directory (default ~/.cache/colatex)')
+    .option('--no-yjs', 'Disable live Yjs WebSocket mirroring (REST sync only)')
+    .action(async (cmdOpts) => {
+      const port = Number.parseInt(String(cmdOpts.port), 10);
+      if (!Number.isFinite(port) || port < 0 || port > 65535) {
+        throw new Error(`Invalid port: ${String(cmdOpts.port)}`);
+      }
+      const engineChoice = String(cmdOpts.engine) as LocalEngineChoice;
+      if (!VALID_ENGINES.has(engineChoice)) {
+        throw new Error(
+          `Invalid --engine "${engineChoice}". Expected one of: ${Array.from(VALID_ENGINES).join(', ')}`,
+        );
+      }
+
+      const token = resolveToken(cmdOpts.token);
+      const envStatus = await checkEnvironment();
+      const pairingToken =
+        cmdOpts.pairing === false
+          ? undefined
+          : (cmdOpts.pairingToken as string | undefined) ??
+            `clp_${crypto.randomBytes(16).toString('hex')}`;
+
+      const hub = new HubClient({
+        hubUrl: String(cmdOpts.hub),
+        projectId: String(cmdOpts.project),
+        token,
+      });
+
+      let compiler: CompilerRunner;
+
+      const mirror = new ProjectMirror({
+        hub,
+        cacheRoot: cmdOpts.cacheDir ? String(cmdOpts.cacheDir) : undefined,
+        localOnly: Boolean(cmdOpts.localOnly),
+        connectYjs: cmdOpts.yjs !== false,
+        onFileChanged: (relPath) => {
+          compiler.scheduleBuild(relPath);
+        },
+        onSyncError: (err) => {
+          errOut.write(`[colatex daemon] sync warning: ${err.message}\n`);
+        },
+      });
+
+      compiler = new CompilerRunner({
+        projectId: hub.projectId,
+        workDir: mirror.paths.workDir,
+        canonicalOutDir: mirror.paths.canonicalBuildDir,
+        rootTex: String(cmdOpts.rootTex),
+        engine: engineChoice,
+        shellEscape: Boolean(cmdOpts.shellEscape),
+        driver: new NativeTexDriver(async () => envStatus),
+        fileIdByPath: () => mirror.getFileIdByPath(),
+        onReport: async (report) => {
+          if (!mirror.localOnly) {
+            await mirror.publishDiagnosticsIfEnabled(report);
+          }
+        },
+      });
+
+      try {
+        await mirror.start();
+        if (cmdOpts.rootTex === 'main.tex' && mirror.getRootTexPath()) {
+          compiler.rootTex = mirror.getRootTexPath();
+        }
+      } catch (err) {
+        errOut.write(
+          `[colatex daemon] initial Hub sync failed (continuing in local mode): ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
+
+      const daemon = new DaemonServer({
+        host: DEFAULT_DAEMON_HOST,
+        port,
+        projectId: hub.projectId,
+        compiler,
+        pairingToken,
+        localOnly: Boolean(cmdOpts.localOnly),
+        environment: envStatus,
+        materializeProposal: (proposalId, inlineFiles) =>
+          mirror.materializeProposal(proposalId, inlineFiles),
+      });
+
+      const started = await daemon.start();
+      out.write(`CoLaTeX Companion Daemon listening on ${started.url}\n`);
+      out.write(`  Project:        ${hub.projectId}\n`);
+      out.write(`  Root TeX:       ${compiler.rootTex}\n`);
+      out.write(`  Engine:         ${engineChoice} (recommended: ${envStatus.recommendedEngine})\n`);
+      out.write(`  Shell escape:   ${compiler.shellEscape ? 'ENABLED (opt-in)' : 'disabled (-no-shell-escape)'}\n`);
+      out.write(`  Local-only:     ${mirror.localOnly ? 'yes' : 'no'}\n`);
+      out.write(`  Workspace dir:  ${mirror.paths.workDir}\n`);
+      if (pairingToken) {
+        out.write(`  Pairing token:  ${pairingToken}\n`);
+      }
+
+      // Kick off initial compile asynchronously
+      void compiler.triggerCanonicalBuild();
+
+      const shutdown = async () => {
+        out.write('\nShutting down CoLaTeX Companion Daemon...\n');
+        compiler.dispose();
+        mirror.stop();
+        await daemon.stop();
+        process.exit(0);
+      };
+
+      process.once('SIGINT', () => void shutdown());
+      process.once('SIGTERM', () => void shutdown());
+    });
+
+  // 2. `colatex mcp-stdio`
+  program
+    .command('mcp-stdio')
+    .description(
+      'Run a JSON-RPC stdio <-> Streamable HTTP /mcp proxy for legacy or stdio-only MCP harnesses',
+    )
+    .option('--hub <url>', 'CoLaTeX Hub Server base URL')
+    .option('--server <url>', 'Alias for --hub')
+    .requiredOption('--project <id>', 'CoLaTeX project ID')
+    .option('--token <tok>', 'Scoped agent Bearer token')
+    .option('--token-env <var>', 'Environment variable holding Bearer token', 'COLATEX_AGENT_TOKEN')
+    .action(async (cmdOpts) => {
+      const hubUrl = (cmdOpts.hub ?? cmdOpts.server) as string | undefined;
+      if (!hubUrl) {
+        throw new Error('Either --hub <url> or --server <url> is required.');
+      }
+      const token = resolveToken(cmdOpts.token, cmdOpts.tokenEnv);
+      const bridge = new McpStdioBridge({
+        hubUrl,
+        projectId: String(cmdOpts.project),
+        token,
+        errorOutput: errOut,
+      });
+      await bridge.start();
+    });
+
+  // 3. `colatex workspace open`
+  const workspaceCmd = program
+    .command('workspace')
+    .description('Adapter B: Isolated local filesystem workspace bridge for CLI/file-editing agents');
+
+  workspaceCmd
+    .command('open')
+    .description(
+      'Sync canonical project files into an isolated local workspace with read-only .colatex/ sidecars',
+    )
+    .requiredOption('--hub <url>', 'CoLaTeX Hub Server base URL')
+    .requiredOption('--project <id>', 'CoLaTeX project ID')
+    .option('--token <tok>', 'Scoped Bearer token')
+    .option('--dir <path>', 'Target local directory path (defaults to ~/.colatex/workspaces/<project>/<id>)')
+    .option('--watch', 'Watch local edits and auto-publish/update an isolated Proposal', false)
+    .option('--title <title>', 'Default proposal title when using --watch')
+    .option('--rationale <rationale>', 'Default proposal rationale when using --watch')
+    .option('--proposal-id <id>', 'Bind workspace to an existing proposal ID')
+    .option('--json', 'Output structured JSON', false)
+    .action(async (cmdOpts) => {
+      const token = resolveToken(cmdOpts.token);
+      const result = await openWorkspace({
+        hubUrl: String(cmdOpts.hub),
+        projectId: String(cmdOpts.project),
+        token,
+        dir: cmdOpts.dir ? String(cmdOpts.dir) : undefined,
+        watch: Boolean(cmdOpts.watch),
+        defaultTitle: cmdOpts.title ? String(cmdOpts.title) : undefined,
+        defaultRationale: cmdOpts.rationale ? String(cmdOpts.rationale) : undefined,
+        proposalId: cmdOpts.proposalId ? String(cmdOpts.proposalId) : undefined,
+        onAutoProposed: (proposal) => {
+          out.write(
+            `[colatex workspace] auto-published proposal ${proposal.id} (rev ${proposal.revision_number}, status=${proposal.status})\n`,
+          );
+        },
+        onWatchError: (err) => {
+          errOut.write(`[colatex workspace] watch error: ${err.message}\n`);
+        },
+      });
+
+      if (cmdOpts.json) {
+        out.write(
+          `${JSON.stringify({ dir: result.dir, metadata: result.metadata, syncedFiles: result.syncedFiles, sidecarFiles: result.sidecarFiles }, null, 2)}\n`,
+        );
+      } else {
+        out.write(`Opened isolated CoLaTeX workspace at: ${result.dir}\n`);
+        out.write(`  Project:       ${result.metadata.project_id}\n`);
+        out.write(`  Base revision: ${result.metadata.base_revision_id ?? 'none'}\n`);
+        out.write(`  Synced files:  ${result.syncedFiles.length}\n`);
+        out.write(`  Sidecars:      ${result.sidecarFiles.join(', ')}\n`);
+        if (result.watcher) {
+          out.write('Watching for edits (Ctrl+C to stop)...\n');
+          await new Promise<void>((resolve) => {
+            const stop = async () => {
+              await result.watcher?.stop();
+              resolve();
+            };
+            process.once('SIGINT', () => void stop());
+            process.once('SIGTERM', () => void stop());
+          });
+        } else {
+          out.write(
+            `Next: edit files in "${result.dir}" and run:\n  colatex propose --dir "${result.dir}" --title "..." --rationale "..."\n`,
+          );
+        }
+      }
+    });
+
+  // 4. `colatex propose`
+  program
+    .command('propose')
+    .description(
+      'Diff local workspace edits against the base snapshot and publish/update an isolated Proposal on the Hub',
+    )
+    .requiredOption('--dir <path>', 'Path to local workspace created by `colatex workspace open`')
+    .option('--title <title>', 'Proposal title (required when creating a new proposal)')
+    .option('--rationale <rationale>', 'Mandatory rationale explaining why these edits are needed')
+    .option('--proposal-id <id>', 'Existing proposal ID to update instead of creating a new one')
+    .option('--hub <url>', 'Override Hub Server URL from .colatex/workspace.json')
+    .option('--project <id>', 'Override project ID from .colatex/workspace.json')
+    .option('--token <tok>', 'Scoped Bearer token')
+    .option('--json', 'Output structured JSON', false)
+    .action(async (cmdOpts) => {
+      const token = resolveToken(cmdOpts.token);
+      const result = await proposeWorkspace({
+        dir: String(cmdOpts.dir),
+        title: cmdOpts.title ? String(cmdOpts.title) : undefined,
+        rationale: cmdOpts.rationale ? String(cmdOpts.rationale) : undefined,
+        proposalId: cmdOpts.proposalId ? String(cmdOpts.proposalId) : undefined,
+        hubUrl: cmdOpts.hub ? String(cmdOpts.hub) : undefined,
+        projectId: cmdOpts.project ? String(cmdOpts.project) : undefined,
+        token,
+      });
+
+      if (cmdOpts.json) {
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return;
+      }
+
+      if (result.skipped) {
+        out.write('No local file changes detected relative to base snapshot. Nothing proposed.\n');
+        return;
+      }
+
+      out.write(
+        `Proposal ${result.action}: ${result.proposal?.id} (${result.proposal?.git_ref})\n`,
+      );
+      out.write(`  Status:        ${result.proposal?.status} / mergeability=${result.proposal?.mergeability}\n`);
+      out.write(`  Changed files: ${result.changedFiles.join(', ')}\n`);
+    });
+
+  // 5. `colatex check-env`
+  program
+    .command('check-env')
+    .description(
+      'Detect installed local TeX engines (latexmk, pdflatex, xelatex, lualatex, biber, bibtex, tectonic) and git',
+    )
+    .option('--json', 'Output structured JSON', false)
+    .action(async (cmdOpts) => {
+      const env = await checkEnvironment();
+      if (cmdOpts.json) {
+        out.write(`${JSON.stringify(env, null, 2)}\n`);
+      } else {
+        out.write(`${formatEnvironmentReport(env)}\n`);
+      }
+    });
+
+  // 6. `colatex status`
+  program
+    .command('status')
+    .description('Check local CoLaTeX Companion Daemon status and TeX toolchain readiness')
+    .option('--port <port>', 'Daemon loopback port', String(DEFAULT_DAEMON_PORT))
+    .option('--pairing-token <tok>', 'Optional X-Colatex-Pairing token')
+    .option('--json', 'Output structured JSON', false)
+    .action(async (cmdOpts) => {
+      const port = Number.parseInt(String(cmdOpts.port), 10);
+      const env = await checkEnvironment();
+      const daemonUrl = `http://${DEFAULT_DAEMON_HOST}:${port}/health`;
+      let daemonHealth: DaemonHealthResponse | null = null;
+      let daemonError: string | null = null;
+
+      try {
+        const headers: Record<string, string> = {};
+        if (cmdOpts.pairingToken) {
+          headers['X-Colatex-Pairing'] = String(cmdOpts.pairingToken);
+        }
+        const res = await fetch(daemonUrl, { headers });
+        if (res.ok) {
+          daemonHealth = (await res.json()) as DaemonHealthResponse;
+        } else {
+          daemonError = `HTTP ${res.status}`;
+        }
+      } catch (err) {
+        daemonError = err instanceof Error ? err.message : String(err);
+      }
+
+      if (cmdOpts.json) {
+        out.write(
+          `${JSON.stringify({ daemon: daemonHealth, daemon_running: Boolean(daemonHealth), daemon_error: daemonError, environment: env }, null, 2)}\n`,
+        );
+        return;
+      }
+
+      if (daemonHealth) {
+        out.write(`Daemon:      RUNNING at http://${daemonHealth.host}:${daemonHealth.port}\n`);
+        out.write(`Project:     ${daemonHealth.project_id} (root: ${daemonHealth.root_tex})\n`);
+        out.write(`Last build:  ${daemonHealth.latest_build_id ?? 'none'}\n`);
+      } else {
+        out.write(`Daemon:      OFFLINE on ${DEFAULT_DAEMON_HOST}:${port} (${daemonError ?? 'unreachable'})\n`);
+      }
+      out.write('\n');
+      out.write(`${formatEnvironmentReport(env)}\n`);
+    });
+
+  return program;
+}

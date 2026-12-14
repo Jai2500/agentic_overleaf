@@ -1,0 +1,182 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #f8f9fa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f3f4f6;
+  --border-subtle: #e5e7eb;
+  --border-strong: #d1d5db;
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+  --proposal-accent: #4f46e5;
+  --clash-accent: #dc2626;
+  --comment-accent: #d97706;
+  --success-accent: #059669;
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-serif: 'Newsreader', Georgia, 'Times New Roman', serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #d1d5db;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #9ca3af;
+}
+
+/* CodeMirror 6 academic IDE styling */
+.cm-editor {
+  height: 100%;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  line-height: 1.65;
+  background-color: #ffffff;
+  color: #1f2937;
+}
+
+.cm-editor.cm-focused {
+  outline: none;
+}
+
+.cm-scroller {
+  overflow: auto;
+  font-family: var(--font-mono);
+}
+
+.cm-gutters {
+  background-color: #fbfcfd !important;
+  border-right: 1px solid #eceef2 !important;
+  color: #9ca3af !important;
+  font-size: 12px;
+}
+
+.cm-activeLine {
+  background-color: rgba(79, 70, 229, 0.035) !important;
+}
+
+.cm-activeLineGutter {
+  background-color: rgba(79, 70, 229, 0.06) !important;
+  color: #4f46e5 !important;
+  font-weight: 500;
+}
+
+/* Proposal gutter pill markers */
+.cm-proposal-gutter {
+  width: 44px;
+  padding-right: 4px;
+}
+
+.cm-proposal-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 9999px;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+
+.cm-proposal-pill-calm {
+  background: #eef2ff;
+  color: #4338ca;
+  border: 1px solid #c7d2fe;
+}
+
+.cm-proposal-pill-calm:hover {
+  background: #e0e7ff;
+  transform: scale(1.04);
+}
+
+.cm-proposal-pill-clash {
+  background: #fef2f2;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
+}
+
+.cm-proposal-pill-clash:hover {
+  background: #fee2e2;
+  transform: scale(1.04);
+}
+
+/* Non-destructive inline proposal diff decorations */
+.cm-proposal-del {
+  background-color: rgba(239, 68, 68, 0.14);
+  color: #991b1b;
+  text-decoration: line-through;
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+.cm-proposal-ins {
+  display: inline;
+  background-color: rgba(16, 185, 129, 0.15);
+  color: #065f46;
+  border-bottom: 1.5px solid #10b981;
+  border-radius: 2px;
+  padding: 0 3px;
+  margin-left: 3px;
+  font-family: var(--font-mono);
+}
+
+/* Anchored inline comment highlights */
+.cm-comment-mark {
+  background-color: rgba(245, 158, 11, 0.14);
+  border-bottom: 1.5px dotted #d97706;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.cm-comment-mark-active {
+  background-color: rgba(245, 158, 11, 0.28);
+  border-bottom: 2px solid #b45309;
+}
+
+/* SyncTeX inverse-jump line pulse */
+@keyframes synctexPulse {
+  0% {
+    background-color: rgba(79, 70, 229, 0.28);
+  }
+  100% {
+    background-color: rgba(79, 70, 229, 0);
+  }
+}
+
+.cm-synctex-flash {
+  animation: synctexPulse 1.4s ease-out;
+}
+
+/* Yjs remote selection caret styling */
+.cm-ySelectionInfo {
+  font-family: var(--font-sans) !important;
+  font-size: 10px !important;
+  font-weight: 600 !important;
+  padding: 1px 5px !important;
+  border-radius: 4px 4px 4px 0 !important;
+  opacity: 0.95 !important;
+}

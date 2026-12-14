@@ -1,0 +1,363 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { apiJson, startTestServer, type TestHarness } from './helpers.js';
+
+describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
+  let harness: TestHarness;
+
+  beforeEach(async () => {
+    harness = await startTestServer();
+  });
+
+  afterEach(async () => {
+    await harness.cleanup();
+  });
+
+  it('authenticates humans via HttpOnly cookie + bearer token, seeds projects in Yjs & Git, and joins via invite code', async () => {
+    // 1. Alice signs in
+    const aliceRes = await apiJson<{ principal: { id: string; handle: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: { handle: 'alice', display_name: 'Alice Chen' },
+      },
+    );
+    expect(aliceRes.status).toBe(200);
+    expect(aliceRes.data.token).toMatch(/^colatex_ses_/);
+    const setCookie = aliceRes.headers.get('set-cookie') ?? '';
+    expect(setCookie).toContain('colatex_session=');
+    expect(setCookie.toLowerCase()).toContain('httponly');
+
+    // Verify GET /auth/me via cookie
+    const cookieHeader = setCookie.split(';')[0];
+    const meRes = await apiJson<{ principal: { id: string; handle: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/me',
+      { cookie: cookieHeader },
+    );
+    expect(meRes.status).toBe(200);
+    expect(meRes.data.principal.handle).toBe('alice');
+
+    // 2. Create project -> auto-seeds main.tex & refs.bib in both Yjs & Bare Git
+    const projRes = await apiJson<{ project: { id: string; invite_code: string; head_revision_id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      {
+        method: 'POST',
+        token: aliceRes.data.token,
+        body: { name: 'NeurIPS Paper', template: 'neurips' },
+      },
+    );
+    expect(projRes.status).toBe(201);
+    const projectId = projRes.data.project.id;
+    expect(projRes.data.project.invite_code).toMatch(/^inv_/);
+    expect(projRes.data.project.head_revision_id).toMatch(/^rev_/);
+
+    // Check manifest & files in Yjs and Git
+    const manifestRes = await apiJson<{
+      files: Array<{ id: string; path: string }>;
+      head_commit_oid: string;
+    }>(harness.baseUrl, `/api/v1/projects/${projectId}/manifest`, {
+      token: aliceRes.data.token,
+    });
+    expect(manifestRes.status).toBe(200);
+    const filePaths = manifestRes.data.files.map((f) => f.path).sort();
+    expect(filePaths).toEqual(['main.tex', 'refs.bib']);
+    expect(manifestRes.data.head_commit_oid).toMatch(/^[0-9a-f]{40}$/);
+
+    // Verify live Yjs content matches seeded LaTeX
+    const mainFile = manifestRes.data.files.find((f) => f.path === 'main.tex')!;
+    const yjsText = harness.server.crdt.getFileText(projectId, mainFile.id);
+    expect(yjsText).toContain('\\section{Introduction}');
+    expect(yjsText).toContain('\\cite{vaswani2017attention}');
+
+    // 3. Bob signs in and joins via invite code
+    const bobRes = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: {
+          handle: 'bob',
+          display_name: 'Bob Smith',
+          invite_code: projRes.data.project.invite_code,
+        },
+      },
+    );
+    expect(bobRes.status).toBe(200);
+
+    const bobProjects = await apiJson<{ projects: Array<{ id: string }> }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { token: bobRes.data.token },
+    );
+    expect(bobProjects.data.projects.map((p) => p.id)).toContain(projectId);
+
+    // 4. Create, rename, and delete a file
+    const createdFile = await apiJson<{ file: { id: string; path: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${projectId}/files`,
+      {
+        method: 'POST',
+        token: bobRes.data.token,
+        body: {
+          path: 'sections/related.tex',
+          initial_content: '\\section{Related Work}\nPrior systems exist.\n',
+        },
+      },
+    );
+    expect(createdFile.status).toBe(201);
+    const relId = createdFile.data.file.id;
+
+    const renamed = await apiJson<{ file: { path: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${projectId}/files/${relId}`,
+      {
+        method: 'PATCH',
+        token: bobRes.data.token,
+        body: { new_path: 'sections/02-related.tex' },
+      },
+    );
+    expect(renamed.status).toBe(200);
+    expect(renamed.data.file.path).toBe('sections/02-related.tex');
+
+    // 5. Upload & download content-addressed binary blob with immutable Cache-Control
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const uploadRes = await apiJson<{ sha256: string; size_bytes: number; url: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${projectId}/blobs`,
+      {
+        method: 'POST',
+        token: aliceRes.data.token,
+        body: pngBytes,
+        headers: { 'Content-Type': 'image/png' },
+      },
+    );
+    expect(uploadRes.status).toBe(201);
+    expect(uploadRes.data.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(uploadRes.data.size_bytes).toBe(pngBytes.length);
+
+    const blobResp = await fetch(`${harness.baseUrl}${uploadRes.data.url}`, {
+      headers: { Authorization: `Bearer ${aliceRes.data.token}` },
+    });
+    expect(blobResp.status).toBe(200);
+    expect(blobResp.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    const downloaded = Buffer.from(await blobResp.arrayBuffer());
+    expect(downloaded.equals(pngBytes)).toBe(true);
+
+    // 6. Create manual checkpoint, diff revisions, and restore
+    const rev1 = projRes.data.project.head_revision_id;
+    const rev2Res = await apiJson<{ revision: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${projectId}/revisions`,
+      {
+        method: 'POST',
+        token: aliceRes.data.token,
+        body: { label: 'Added related work' },
+      },
+    );
+    expect(rev2Res.status).toBe(201);
+    const rev2 = rev2Res.data.revision.id;
+
+    const diffRes = await apiJson<{ files: Array<{ path: string; additions: number }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${projectId}/revisions/${rev1}...${rev2}`,
+      { token: aliceRes.data.token },
+    );
+    expect(diffRes.status).toBe(200);
+    expect(diffRes.data.files.some((f) => f.path === 'sections/02-related.tex')).toBe(true);
+
+    const delRes = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${projectId}/files/${relId}`,
+      { method: 'DELETE', token: aliceRes.data.token },
+    );
+    expect(delRes.status).toBe(204);
+  });
+
+  it('enforces RBAC intersection, path deny_paths, human-only gates, pause kill-switch (423), and audit logging', async () => {
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice', display_name: 'Alice' } },
+    );
+    const proj = await apiJson<{ project: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'RBAC Paper' } },
+    );
+    const pid = proj.data.project.id;
+
+    // Register observer agent and proposer agent with deny_paths=['refs.bib']
+    const obsAgent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'obs-bot', display_name: 'Observer Bot', capability: 'observer' },
+      },
+    );
+    expect(obsAgent.status).toBe(201);
+    expect(obsAgent.data.agent_token).toMatch(/^colatex_agt_/);
+
+    const propAgent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          handle: 'writer-bot',
+          display_name: 'Writer Bot',
+          capability: 'proposer',
+          harness_hint: 'claude-code',
+          scope: { allow_paths: ['**'], deny_paths: ['refs.bib'] },
+        },
+      },
+    );
+    expect(propAgent.status).toBe(201);
+
+    // Observer cannot create proposal (403)
+    const obsAttempt = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: obsAgent.data.agent_token,
+        body: {
+          title: 'Unauthorized edit',
+          rationale: 'Testing observer RBAC gate',
+          edits: [{ path: 'main.tex', new_content: 'hi' }],
+        },
+      },
+    );
+    expect(obsAttempt.status).toBe(403);
+    expect(obsAttempt.data.error.code).toBe('insufficient_capability');
+
+    // Proposer cannot edit denied path refs.bib (403 path_scope_denied)
+    const denyPathAttempt = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: propAgent.data.agent_token,
+        body: {
+          title: 'Touch denied bib',
+          rationale: 'Trying to edit refs.bib',
+          edits: [{ path: 'refs.bib', new_content: '@article{x, title={X}}' }],
+        },
+      },
+    );
+    expect(denyPathAttempt.status).toBe(403);
+    expect(denyPathAttempt.data.error.code).toBe('path_scope_denied');
+
+    // Proposer creates valid proposal on main.tex
+    const validProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: propAgent.data.agent_token,
+        body: {
+          title: 'Clarify method',
+          rationale: 'Improves method clarity for readers',
+          edits: [{ path: 'main.tex', new_content: '\\section{Method}\nClearer formulation.\n' }],
+        },
+      },
+    );
+    expect(validProp.status).toBe(201);
+
+    // Agent CANNOT merge its own proposal (403 human_only_action)
+    const agentMergeAttempt = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${validProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: propAgent.data.agent_token,
+        body: {},
+      },
+    );
+    expect(agentMergeAttempt.status).toBe(403);
+    expect(agentMergeAttempt.data.error.code).toBe('human_only_action');
+
+    // Per-agent pause -> 423 Locked on write
+    const pauseAgent = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents/${propAgent.data.principal.id}`,
+      {
+        method: 'PATCH',
+        token: alice.data.token,
+        body: { status: 'paused' },
+      },
+    );
+    expect(pauseAgent.status).toBe(200);
+
+    const pausedWrite = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: propAgent.data.agent_token,
+        body: {
+          title: 'Should be locked',
+          rationale: 'Agent is paused',
+          edits: [{ path: 'main.tex', new_content: 'locked' }],
+        },
+      },
+    );
+    expect(pausedWrite.status).toBe(423);
+    expect(pausedWrite.data.error.code).toBe('agent_paused');
+
+    // Resume agent, then test global project agents_paused kill-switch -> 423 Locked
+    await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents/${propAgent.data.principal.id}`,
+      { method: 'PATCH', token: alice.data.token, body: { status: 'active' } },
+    );
+    await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/policy`, {
+      method: 'PATCH',
+      token: alice.data.token,
+      body: { agents_paused: true },
+    });
+
+    const globalPausedWrite = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: propAgent.data.agent_token,
+        body: {
+          title: 'Globally paused',
+          rationale: 'Project paused',
+          edits: [{ path: 'main.tex', new_content: 'paused' }],
+        },
+      },
+    );
+    expect(globalPausedWrite.status).toBe(423);
+    expect(globalPausedWrite.data.error.code).toBe('agents_paused');
+
+    // Verify immutable audit_events recorded allowed and denied events
+    const auditRes = await apiJson<{ events: Array<{ action: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/audit`,
+      { token: alice.data.token },
+    );
+    expect(auditRes.status).toBe(200);
+    const actions = auditRes.data.events.map((e) => e.action);
+    expect(actions).toContain('proposal.create');
+    expect(actions).toContain('denied.human_only.proposal.merge');
+    expect(actions).toContain('denied.paused.proposal.create');
+
+    // Verify provenance report
+    const provRes = await apiJson<{
+      summary: { total_revisions: number; agents_involved: Array<{ handle: string }> };
+      disclosure_latex: string;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/provenance`, {
+      token: alice.data.token,
+    });
+    expect(provRes.status).toBe(200);
+    expect(provRes.data.summary.total_revisions).toBeGreaterThanOrEqual(1);
+    expect(provRes.data.disclosure_latex).toContain('\\paragraph{AI Assistance Disclosure.}');
+  });
+});

@@ -1,0 +1,131 @@
+import { describe, expect, it } from 'vitest';
+import type { ConflictHunk } from '@colatex/shared';
+import {
+  buildMergeResolutionPayload,
+  evaluateHunkPreview,
+  evaluateResolutionReadiness,
+  formatRawConflictPreview,
+  resolveHunkPreviewText,
+  type HunkChoiceMap,
+} from '../src/stores/clashPayload';
+
+const sampleHunk: ConflictHunk = {
+  id: 'hunk_1',
+  file_id: 'fil_01',
+  file_path: 'sections/method.tex',
+  section_path: '§3 Methodology',
+  unit_kind: 'sentence',
+  start_line: 42,
+  end_line: 44,
+  base_text: 'We define the loss using a surrogate model \\cite{kaplan20}.',
+  ours_text: 'We define the loss using a coupled surrogate model (Eq.~\\ref{eq:1}) \\cite{kaplan20}.',
+  theirs_text: 'We define the loss using a surrogate model \\cite{kaplan20, hoffmann22}.',
+  syntax_risk: 'none',
+};
+
+describe('3-Way Clash Resolver Payload Builders & Syntax Guard', () => {
+  it('computes combined preview text for all resolution actions', () => {
+    expect(resolveHunkPreviewText(sampleHunk, { kind: 'accept_canonical' })).toBe(
+      sampleHunk.ours_text,
+    );
+    expect(resolveHunkPreviewText(sampleHunk, { kind: 'accept_incoming' })).toBe(
+      sampleHunk.theirs_text,
+    );
+    expect(
+      resolveHunkPreviewText(sampleHunk, {
+        kind: 'accept_both',
+        order: 'canonical_first',
+        separator: '\n',
+      }),
+    ).toBe(`${sampleHunk.ours_text}\n${sampleHunk.theirs_text}`);
+    expect(
+      resolveHunkPreviewText(sampleHunk, {
+        kind: 'accept_both',
+        order: 'incoming_first',
+        separator: ' ',
+      }),
+    ).toBe(`${sampleHunk.theirs_text} ${sampleHunk.ours_text}`);
+    expect(
+      resolveHunkPreviewText(sampleHunk, {
+        kind: 'manual_edit',
+        resolved_text: 'Custom merged sentence \\cite{kaplan20, hoffmann22}.',
+      }),
+    ).toBe('Custom merged sentence \\cite{kaplan20, hoffmann22}.');
+  });
+
+  it('validates LaTeX syntax live on editable manual resolution', () => {
+    const validPreview = evaluateHunkPreview(sampleHunk, {
+      kind: 'manual_edit',
+      resolved_text: 'Combined \\cite{kaplan20, hoffmann22} with $E = mc^2$.',
+    });
+    expect(validPreview.syntaxCheck.valid).toBe(true);
+    expect(validPreview.syntaxCheck.syntax_risk).toBe('none');
+
+    const brokenPreview = evaluateHunkPreview(sampleHunk, {
+      kind: 'manual_edit',
+      resolved_text: 'Broken citation \\cite{kaplan20 with unclosed brace',
+    });
+    expect(brokenPreview.syntaxCheck.valid).toBe(false);
+    expect(brokenPreview.syntaxCheck.syntax_risk).toBe('unbalanced_braces');
+  });
+
+  it('tracks readiness and builds canonical MergeProposalRequest payload', () => {
+    const emptyReadiness = evaluateResolutionReadiness([sampleHunk], {});
+    expect(emptyReadiness.allResolved).toBe(false);
+    expect(emptyReadiness.resolvedCount).toBe(0);
+
+    expect(() =>
+      buildMergeResolutionPayload({ hunks: [sampleHunk], choices: {} }),
+    ).toThrow(/Missing resolution for conflict hunk hunk_1/);
+
+    const choices: HunkChoiceMap = {
+      hunk_1: {
+        kind: 'manual_edit',
+        resolved_text: 'We define the loss using a coupled surrogate model (Eq.~\\ref{eq:1}) \\cite{kaplan20, hoffmann22}.',
+      },
+    };
+    const ready = evaluateResolutionReadiness([sampleHunk], choices);
+    expect(ready.allResolved).toBe(true);
+    expect(ready.hasSyntaxIssues).toBe(false);
+    expect(ready.hasSynthesisDelegation).toBe(false);
+
+    const payload = buildMergeResolutionPayload({
+      hunks: [sampleHunk],
+      choices,
+      expectedLiveHeadVector: { fil_01: 'vec_base64' },
+      commitMessage: 'Resolve clash on method.tex',
+      idempotencyKey: 'merge-idem-42',
+    });
+
+    expect(payload).toEqual({
+      hunk_resolutions: choices,
+      expected_live_head_vector: { fil_01: 'vec_base64' },
+      commit_message: 'Resolve clash on method.tex',
+      idempotency_key: 'merge-idem-42',
+    });
+  });
+
+  it('supports Ask Agent to Synthesize delegation payload', () => {
+    const choices: HunkChoiceMap = {
+      hunk_1: {
+        kind: 'delegate_agent_synthesis',
+        target_agent_id: 'agt_clarity',
+        instruction: 'Keep Eq. 1 reference and both citations',
+      },
+    };
+    const ready = evaluateResolutionReadiness([sampleHunk], choices);
+    expect(ready.allResolved).toBe(true);
+    expect(ready.hasSynthesisDelegation).toBe(true);
+
+    const payload = buildMergeResolutionPayload({ hunks: [sampleHunk], choices });
+    expect(payload.hunk_resolutions.hunk_1).toEqual(choices.hunk_1);
+  });
+
+  it('formats Raw LaTeX 3-way conflict preview strictly as a display string', () => {
+    const raw = formatRawConflictPreview(sampleHunk, 'CURRENT LIVE', 'P-17');
+    expect(raw).toContain('<<<<<<< CURRENT LIVE (sections/method.tex:42-44)');
+    expect(raw).toContain('||||||| BASE');
+    expect(raw).toContain('=======');
+    expect(raw).toContain('>>>>>>> P-17');
+  });
+});

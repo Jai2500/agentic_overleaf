@@ -1,0 +1,400 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  X,
+  Zap,
+  CheckCircle2,
+  AlertTriangle,
+  Sparkles,
+  Code2,
+  Check,
+} from 'lucide-react';
+import type { ConflictHunk, HunkResolutionAction, Principal, Proposal } from '@colatex/shared';
+import { apiClient, type ProposalConflictReport } from '../api/client';
+import { useMergeProposal } from '../api/queries';
+import {
+  buildMergeResolutionPayload,
+  evaluateHunkPreview,
+  evaluateResolutionReadiness,
+  formatRawConflictPreview,
+  type HunkChoiceMap,
+} from '../stores/clashPayload';
+
+interface ClashResolverModalProps {
+  projectId: string;
+  proposal: Proposal | null;
+  agents: Principal[];
+  onClose: () => void;
+}
+
+export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
+  projectId,
+  proposal,
+  agents,
+  onClose,
+}) => {
+  const mergeProposal = useMergeProposal(projectId);
+
+  const [loading, setLoading] = useState(false);
+  const [report, setReport] = useState<ProposalConflictReport | null>(null);
+  const [choices, setChoices] = useState<HunkChoiceMap>({});
+  const [rawView, setRawView] = useState(false);
+  const [synthesisAgentId, setSynthesisAgentId] = useState<string>('');
+  const [synthesisNote, setSynthesisNote] = useState('');
+  const [error, setError] = useState<string | null>(null);
+
+  const activeAgents = useMemo(
+    () => agents.filter((a) => a.status === 'active'),
+    [agents],
+  );
+
+  useEffect(() => {
+    if (!proposal) return;
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setChoices({});
+
+    apiClient
+      .checkProposalConflicts(projectId, proposal.id)
+      .then((res) => {
+        if (cancelled) return;
+        setReport(res);
+        if (activeAgents[0]) {
+          setSynthesisAgentId(activeAgents[0].id);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Unable to evaluate conflicts');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, proposal, activeAgents]);
+
+  if (!proposal) return null;
+
+  const hunks: ConflictHunk[] = report?.conflicts ?? [];
+  const readiness = evaluateResolutionReadiness(hunks, choices);
+
+  const setHunkChoice = (hunkId: string, action: HunkResolutionAction) => {
+    setChoices((prev) => ({ ...prev, [hunkId]: action }));
+  };
+
+  const handleApply = async () => {
+    setError(null);
+    try {
+      const payload = buildMergeResolutionPayload({
+        hunks,
+        choices,
+        expectedLiveHeadVector: report?.live_head_vector,
+        commitMessage: `Resolve clash and merge proposal: ${proposal.title}`,
+      });
+      await mergeProposal.mutateAsync({ proposalId: proposal.id, input: payload });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to apply merged resolution');
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-gray-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl border border-gray-200 shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+        {/* Header */}
+        <div className="px-5 py-3.5 border-b border-gray-200 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-red-50 border border-red-200 flex items-center justify-center shrink-0">
+              <Zap className="w-4 h-4 text-red-600" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-gray-900 truncate">
+                3-Way Semantic Clash Resolver · {proposal.title}
+              </h2>
+              <p className="text-[11px] text-gray-500">
+                Live `.tex` files are never polluted with conflict markers. Resolve each hunk cleanly below.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label className="inline-flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer px-2.5 py-1 rounded-md border border-gray-200 hover:bg-gray-50">
+              <input
+                type="checkbox"
+                checked={rawView}
+                onChange={(e) => setRawView(e.target.checked)}
+                className="rounded border-gray-300 text-indigo-600"
+              />
+              <Code2 className="w-3.5 h-3.5" />
+              Raw LaTeX View
+            </label>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1 rounded-md text-gray-400 hover:text-gray-700 hover:bg-gray-100"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-5 bg-[#F8F9FA]">
+          {loading ? (
+            <div className="py-12 text-center text-xs text-gray-500">
+              Running Stage-2 LaTeX semantic 3-way merge check...
+            </div>
+          ) : hunks.length === 0 ? (
+            <div className="bg-white rounded-xl border border-emerald-200 p-6 text-center space-y-2">
+              <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
+              <p className="text-sm font-semibold text-gray-900">No remaining semantic clashes</p>
+              <p className="text-xs text-gray-600">
+                This proposal merges cleanly into the current canonical manuscript.
+              </p>
+            </div>
+          ) : (
+            hunks.map((hunk, idx) => {
+              const choice = choices[hunk.id];
+              const preview = evaluateHunkPreview(hunk, choice);
+
+              return (
+                <section
+                  key={hunk.id}
+                  className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-2xs"
+                >
+                  {/* Hunk header */}
+                  <div className="px-4 py-2.5 bg-gray-50 border-b border-gray-200 flex items-center justify-between text-xs">
+                    <div className="flex items-center gap-2 font-medium text-gray-800">
+                      <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700 text-[10px] font-semibold">
+                        Clash {idx + 1} of {hunks.length}
+                      </span>
+                      <span className="font-mono text-gray-700">
+                        {hunk.file_path}:{hunk.start_line}–{hunk.end_line}
+                      </span>
+                      {hunk.section_path && (
+                        <span className="text-gray-500">({hunk.section_path})</span>
+                      )}
+                    </div>
+                    <span className="text-[11px] uppercase tracking-wide text-gray-400">
+                      {hunk.unit_kind}
+                    </span>
+                  </div>
+
+                  {/* Side-by-side or Raw LaTeX comparison */}
+                  {rawView ? (
+                    <pre className="p-4 bg-slate-900 text-slate-100 font-mono text-xs overflow-x-auto leading-relaxed">
+                      {formatRawConflictPreview(hunk, 'CURRENT LIVE', proposal.title)}
+                    </pre>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-gray-200">
+                      <div className="p-3.5 space-y-1.5">
+                        <div className="text-[11px] font-semibold text-gray-700 uppercase tracking-wide">
+                          Current Live Canonical
+                        </div>
+                        <pre className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 font-mono text-xs text-gray-900 whitespace-pre-wrap break-words leading-relaxed">
+                          {hunk.ours_text || '(empty)'}
+                        </pre>
+                      </div>
+                      <div className="p-3.5 space-y-1.5">
+                        <div className="text-[11px] font-semibold text-indigo-700 uppercase tracking-wide">
+                          Incoming Proposal
+                        </div>
+                        <pre className="p-2.5 rounded-lg bg-indigo-50/50 border border-indigo-200 font-mono text-xs text-indigo-950 whitespace-pre-wrap break-words leading-relaxed">
+                          {hunk.theirs_text || '(empty)'}
+                        </pre>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Quick Resolution Actions */}
+                  <div className="px-4 py-2.5 bg-gray-50/80 border-y border-gray-200 flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-semibold text-gray-500 uppercase tracking-wide mr-1">
+                      Resolve:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setHunkChoice(hunk.id, { kind: 'accept_canonical' })}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+                        choice?.kind === 'accept_canonical'
+                          ? 'bg-gray-900 text-white border-gray-900'
+                          : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
+                      }`}
+                    >
+                      1. Keep Current
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHunkChoice(hunk.id, { kind: 'accept_incoming' })}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+                        choice?.kind === 'accept_incoming'
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-indigo-700 border-indigo-300 hover:bg-indigo-50'
+                      }`}
+                    >
+                      2. Accept Incoming
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setHunkChoice(hunk.id, {
+                          kind: 'accept_both',
+                          order: 'canonical_first',
+                          separator: '\n',
+                        })
+                      }
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+                        choice?.kind === 'accept_both'
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-white text-emerald-800 border-emerald-300 hover:bg-emerald-50'
+                      }`}
+                    >
+                      3. Keep Both
+                    </button>
+                    {activeAgents.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setHunkChoice(hunk.id, {
+                            kind: 'delegate_agent_synthesis',
+                            target_agent_id: synthesisAgentId || activeAgents[0].id,
+                            instruction: synthesisNote.trim() || undefined,
+                          })
+                        }
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+                          choice?.kind === 'delegate_agent_synthesis'
+                            ? 'bg-violet-600 text-white border-violet-600'
+                            : 'bg-white text-violet-700 border-violet-300 hover:bg-violet-50'
+                        }`}
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        Ask Agent to Synthesize
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Synthesis delegation options */}
+                  {choice?.kind === 'delegate_agent_synthesis' && activeAgents.length > 0 && (
+                    <div className="px-4 py-3 bg-violet-50/60 border-b border-violet-200 flex flex-wrap items-center gap-2 text-xs">
+                      <select
+                        value={choice.target_agent_id}
+                        onChange={(e) => {
+                          setSynthesisAgentId(e.target.value);
+                          setHunkChoice(hunk.id, {
+                            kind: 'delegate_agent_synthesis',
+                            target_agent_id: e.target.value,
+                            instruction: choice.instruction,
+                          });
+                        }}
+                        className="rounded-md border border-violet-300 bg-white px-2 py-1 text-xs"
+                      >
+                        {activeAgents.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.display_name} (@{a.handle})
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        value={choice.instruction ?? ''}
+                        onChange={(e) => {
+                          setSynthesisNote(e.target.value);
+                          setHunkChoice(hunk.id, {
+                            kind: 'delegate_agent_synthesis',
+                            target_agent_id: choice.target_agent_id,
+                            instruction: e.target.value,
+                          });
+                        }}
+                        placeholder="Optional guidance (e.g., keep Eq. 1 wording and new citations)"
+                        className="flex-1 min-w-[200px] rounded-md border border-violet-300 bg-white px-2.5 py-1 text-xs"
+                      />
+                    </div>
+                  )}
+
+                  {/* Editable Combined Result + Live LaTeX Syntax Guard */}
+                  <div className="p-4 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-gray-700">
+                        Combined Result (Editable)
+                      </span>
+                      {preview.syntaxCheck.valid ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 font-medium">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          TeX Delimiters Valid
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-red-700 font-medium">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          {preview.syntaxCheck.issues[0]?.message ?? 'Unbalanced LaTeX syntax'}
+                        </span>
+                      )}
+                    </div>
+                    <textarea
+                      value={preview.combinedText}
+                      onChange={(e) =>
+                        setHunkChoice(hunk.id, {
+                          kind: 'manual_edit',
+                          resolved_text: e.target.value,
+                        })
+                      }
+                      rows={4}
+                      className={`w-full font-mono text-xs rounded-lg border p-2.5 focus:outline-none focus:ring-2 ${
+                        preview.syntaxCheck.valid
+                          ? 'border-gray-300 focus:ring-indigo-500'
+                          : 'border-red-300 bg-red-50/30 focus:ring-red-400'
+                      }`}
+                    />
+                  </div>
+                </section>
+              );
+            })
+          )}
+
+          {error && (
+            <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+              {error}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-5 py-3 border-t border-gray-200 bg-white flex items-center justify-between">
+          <div className="text-xs text-gray-600">
+            {hunks.length > 0
+              ? `${readiness.resolvedCount} of ${readiness.totalCount} hunks resolved`
+              : 'Ready to merge cleanly'}
+            {readiness.hasSyntaxIssues && (
+              <span className="ml-2 text-red-600 font-medium">
+                (Syntax warning detected — review before applying)
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-1.5 rounded-lg border border-gray-200 text-xs font-medium text-gray-700 hover:bg-gray-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!readiness.allResolved || mergeProposal.isPending}
+              onClick={() => void handleApply()}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-40"
+            >
+              <Check className="w-3.5 h-3.5" />
+              {mergeProposal.isPending
+                ? 'Applying...'
+                : readiness.hasSynthesisDelegation
+                  ? 'Request Agent Synthesis'
+                  : 'Apply Merged Resolution'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

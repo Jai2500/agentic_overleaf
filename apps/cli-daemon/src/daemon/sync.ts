@@ -1,0 +1,664 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  API_BASE_PATH,
+  type CommentThread,
+  type CompileReport,
+  type CreateProposalRequest,
+  type DiscussionThread,
+  type DocumentFile,
+  type ProjectManifestResponse,
+  type Proposal,
+  type UpdateProposalRequest,
+  YJS_WS_PATH,
+  fileDocKey,
+  manifestDocKey,
+} from '@colatex/shared';
+import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/provider';
+import WebSocket from 'ws';
+import * as Y from 'yjs';
+
+export type FetchLike = typeof fetch;
+
+export interface HubClientOptions {
+  hubUrl: string;
+  projectId: string;
+  token?: string;
+  fetchImpl?: FetchLike;
+}
+
+export interface HubFileResponse {
+  path: string;
+  content: string;
+  revId?: string;
+  etag?: string;
+}
+
+export type HubProposalFileEntry =
+  | string
+  | {
+      base?: string;
+      proposed: string;
+      current?: string;
+    };
+
+export interface HubProposalDetail extends Proposal {
+  files?: Record<string, HubProposalFileEntry>;
+  file_contents?: Record<string, HubProposalFileEntry>;
+}
+
+function extractProposedFileContent(entry: HubProposalFileEntry | unknown): string | null {
+  if (typeof entry === 'string') return entry;
+  if (entry && typeof entry === 'object' && 'proposed' in entry) {
+    const proposed = (entry as { proposed?: unknown }).proposed;
+    if (typeof proposed === 'string') return proposed;
+  }
+  return null;
+}
+
+/**
+ * Safely resolve a relative POSIX file path inside `baseDir`, preventing path traversal.
+ */
+export function resolveSafeProjectPath(baseDir: string, relativePath: string): string {
+  const cleaned = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!cleaned || cleaned.includes('\0')) {
+    throw new Error(`Invalid project file path: "${relativePath}"`);
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, cleaned);
+  if (
+    resolvedTarget !== resolvedBase &&
+    !resolvedTarget.startsWith(`${resolvedBase}${path.sep}`)
+  ) {
+    throw new Error(`Path traversal rejected: "${relativePath}"`);
+  }
+  return resolvedTarget;
+}
+
+/**
+ * Atomically write text or binary bytes to disk via temp file + rename.
+ */
+export async function atomicWriteFile(
+  filePath: string,
+  content: string | Uint8Array,
+): Promise<void> {
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpName = `.colatex-tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const tmpPath = path.join(dir, tmpName);
+  await fs.writeFile(tmpPath, content);
+  await fs.rename(tmpPath, filePath);
+}
+
+/**
+ * Canonical REST client for the CoLaTeX Hub Server (`/api/v1/projects/:projectId/...`).
+ */
+export class HubClient {
+  readonly hubUrl: string;
+  readonly projectId: string;
+  readonly token?: string;
+  private readonly fetchImpl: FetchLike;
+
+  constructor(options: HubClientOptions) {
+    this.hubUrl = options.hubUrl.replace(/\/+$/, '');
+    this.projectId = options.projectId;
+    this.token = options.token;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  }
+
+  get projectApiBase(): string {
+    return `${this.hubUrl}${API_BASE_PATH}/projects/${encodeURIComponent(this.projectId)}`;
+  }
+
+  get yjsWsUrl(): string {
+    const parsed = new URL(this.hubUrl);
+    parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+    parsed.pathname = YJS_WS_PATH;
+    parsed.search = '';
+    return parsed.toString();
+  }
+
+  private buildHeaders(extra?: Record<string, string>): Record<string, string> {
+    const headers: Record<string, string> = { ...extra };
+    if (this.token) {
+      headers.Authorization = `Bearer ${this.token}`;
+    }
+    return headers;
+  }
+
+  private async requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+    const res = await this.fetchImpl(url, {
+      ...init,
+      headers: this.buildHeaders(init?.headers as Record<string, string> | undefined),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Hub API ${init?.method ?? 'GET'} ${url} failed (${res.status}): ${text}`);
+    }
+    if (res.status === 204) {
+      return undefined as T;
+    }
+    return (await res.json()) as T;
+  }
+
+  async getManifest(): Promise<ProjectManifestResponse> {
+    return this.requestJson<ProjectManifestResponse>(`${this.projectApiBase}/manifest`);
+  }
+
+  async getFile(
+    relativePath: string,
+    opts?: { rev?: string; proposalId?: string },
+  ): Promise<HubFileResponse> {
+    const encodedPath = relativePath
+      .replace(/^\/+/, '')
+      .split('/')
+      .map(encodeURIComponent)
+      .join('/');
+    const url = new URL(`${this.projectApiBase}/files/${encodedPath}`);
+    if (opts?.rev) url.searchParams.set('rev', opts.rev);
+    if (opts?.proposalId) url.searchParams.set('proposal_id', opts.proposalId);
+
+    const res = await this.fetchImpl(url.toString(), {
+      method: 'GET',
+      headers: this.buildHeaders(),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Hub API GET file "${relativePath}" failed (${res.status}): ${text}`);
+    }
+
+    const contentType = res.headers.get('content-type') ?? '';
+    const revId = res.headers.get('x-rev-id') ?? undefined;
+    const etag = res.headers.get('etag') ?? undefined;
+
+    if (contentType.includes('application/json')) {
+      const data = (await res.json()) as Record<string, unknown>;
+      const content =
+        typeof data.content === 'string'
+          ? data.content
+          : typeof data.text === 'string'
+            ? data.text
+            : '';
+      return {
+        path: typeof data.path === 'string' ? data.path : relativePath,
+        content,
+        revId: typeof data.rev_id === 'string' ? data.rev_id : revId,
+        etag: typeof data.etag === 'string' ? data.etag : etag,
+      };
+    }
+
+    const text = await res.text();
+    return { path: relativePath, content: text, revId, etag };
+  }
+
+  async getBlob(sha256: string): Promise<Buffer> {
+    const url = `${this.projectApiBase}/blobs/${encodeURIComponent(sha256)}`;
+    const res = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: this.buildHeaders(),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Hub API GET blob "${sha256}" failed (${res.status}): ${text}`);
+    }
+    const arr = await res.arrayBuffer();
+    return Buffer.from(arr);
+  }
+
+  async getProposal(proposalId: string): Promise<HubProposalDetail> {
+    const raw = await this.requestJson<HubProposalDetail | { proposal: HubProposalDetail }>(
+      `${this.projectApiBase}/proposals/${encodeURIComponent(proposalId)}`,
+    );
+    if (raw && typeof raw === 'object' && 'proposal' in raw && raw.proposal) {
+      return raw.proposal;
+    }
+    return raw as HubProposalDetail;
+  }
+
+  async listProposals(): Promise<Proposal[]> {
+    const raw = await this.requestJson<Proposal[] | { proposals: Proposal[] }>(
+      `${this.projectApiBase}/proposals`,
+    );
+    return Array.isArray(raw) ? raw : (raw.proposals ?? []);
+  }
+
+  async createProposal(payload: CreateProposalRequest): Promise<Proposal> {
+    const raw = await this.requestJson<Proposal | { proposal: Proposal }>(
+      `${this.projectApiBase}/proposals`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+    return raw && typeof raw === 'object' && 'proposal' in raw && raw.proposal
+      ? raw.proposal
+      : (raw as Proposal);
+  }
+
+  async updateProposal(proposalId: string, payload: UpdateProposalRequest): Promise<Proposal> {
+    const raw = await this.requestJson<Proposal | { proposal: Proposal }>(
+      `${this.projectApiBase}/proposals/${encodeURIComponent(proposalId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+    return raw && typeof raw === 'object' && 'proposal' in raw && raw.proposal
+      ? raw.proposal
+      : (raw as Proposal);
+  }
+
+  async getComments(): Promise<CommentThread[]> {
+    const raw = await this.requestJson<CommentThread[] | { threads?: CommentThread[]; comments?: CommentThread[] }>(
+      `${this.projectApiBase}/comments`,
+    );
+    if (Array.isArray(raw)) return raw;
+    return raw.threads ?? raw.comments ?? [];
+  }
+
+  async getDiscussions(): Promise<DiscussionThread[]> {
+    const raw = await this.requestJson<DiscussionThread[] | { threads?: DiscussionThread[]; discussions?: DiscussionThread[] }>(
+      `${this.projectApiBase}/discussions`,
+    );
+    if (Array.isArray(raw)) return raw;
+    return raw.threads ?? raw.discussions ?? [];
+  }
+
+  async getLatestDiagnostics(): Promise<CompileReport | null> {
+    const url = `${this.projectApiBase}/diagnostics/latest`;
+    const res = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: this.buildHeaders(),
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Hub API GET diagnostics/latest failed (${res.status}): ${text}`);
+    }
+    const raw = (await res.json()) as CompileReport | { report?: CompileReport | null };
+    if (raw && typeof raw === 'object' && 'report' in raw) {
+      return raw.report ?? null;
+    }
+    return raw as CompileReport;
+  }
+
+  /**
+   * Publish metadata-only `CompileReport` JSON to Hub (never uploads PDFs).
+   */
+  async publishDiagnostics(report: CompileReport): Promise<void> {
+    // Strip localhost-only pdf_url so Hub stores clean metadata
+    const metadataOnly: CompileReport = {
+      ...report,
+      pdf_url: undefined,
+    };
+    await this.requestJson<unknown>(`${this.projectApiBase}/diagnostics`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(metadataOnly),
+    });
+  }
+}
+
+export interface ProjectMirrorOptions {
+  hub: HubClient;
+  cacheRoot?: string;
+  localOnly?: boolean;
+  connectYjs?: boolean;
+  onFileChanged?: (relativePath: string) => void;
+  onSyncError?: (error: Error) => void;
+}
+
+export interface ProjectCachePaths {
+  cacheRoot: string;
+  blobsDir: string;
+  projectDir: string;
+  workDir: string;
+  canonicalBuildDir: string;
+  previewsDir: string;
+  previewBuildsDir: string;
+}
+
+export function resolveProjectCachePaths(
+  projectId: string,
+  cacheRoot = path.join(os.homedir(), '.cache', 'colatex'),
+): ProjectCachePaths {
+  const safeId = projectId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const resolvedRoot = path.resolve(cacheRoot);
+  const projectDir = path.join(resolvedRoot, 'projects', safeId);
+  return {
+    cacheRoot: resolvedRoot,
+    blobsDir: path.join(resolvedRoot, 'blobs'),
+    projectDir,
+    workDir: path.join(projectDir, 'work'),
+    canonicalBuildDir: path.join(projectDir, 'build', 'canonical'),
+    previewsDir: path.join(projectDir, 'previews'),
+    previewBuildsDir: path.join(projectDir, 'build', 'previews'),
+  };
+}
+
+/**
+ * Mirrors a CoLaTeX project's canonical text files (REST + live Yjs CRDT via Hocuspocus)
+ * and content-addressed SHA-256 binary blobs (hardlinked) into `~/.cache/colatex/projects/<id>/work/`.
+ */
+export class ProjectMirror {
+  readonly hub: HubClient;
+  readonly paths: ProjectCachePaths;
+  readonly localOnly: boolean;
+  private readonly connectYjs: boolean;
+  private readonly onFileChanged?: (relativePath: string) => void;
+  private readonly onSyncError?: (error: Error) => void;
+
+  private filesById = new Map<string, DocumentFile>();
+  private fileIdByPathMap: Record<string, string> = {};
+  private rootTexPath = 'main.tex';
+
+  private wsClient: HocuspocusProviderWebsocket | null = null;
+  private manifestProvider: HocuspocusProvider | null = null;
+  private readonly fileProviders = new Map<string, HocuspocusProvider>();
+  private readonly fileDocs = new Map<string, Y.Doc>();
+
+  constructor(options: ProjectMirrorOptions) {
+    this.hub = options.hub;
+    this.paths = resolveProjectCachePaths(options.hub.projectId, options.cacheRoot);
+    this.localOnly = options.localOnly ?? false;
+    this.connectYjs = options.connectYjs ?? true;
+    this.onFileChanged = options.onFileChanged;
+    this.onSyncError = options.onSyncError;
+  }
+
+  getRootTexPath(): string {
+    return this.rootTexPath;
+  }
+
+  getFileIdByPath(): Record<string, string> {
+    return { ...this.fileIdByPathMap };
+  }
+
+  getTrackedFiles(): DocumentFile[] {
+    return Array.from(this.filesById.values());
+  }
+
+  /**
+   * Initialize directories, fetch manifest + all text/binary files from Hub,
+   * and optionally attach live Hocuspocus Yjs subscriptions.
+   */
+  async start(): Promise<ProjectManifestResponse> {
+    await Promise.all([
+      fs.mkdir(this.paths.blobsDir, { recursive: true }),
+      fs.mkdir(this.paths.workDir, { recursive: true }),
+      fs.mkdir(this.paths.canonicalBuildDir, { recursive: true }),
+      fs.mkdir(this.paths.previewsDir, { recursive: true }),
+      fs.mkdir(this.paths.previewBuildsDir, { recursive: true }),
+    ]);
+
+    const manifest = await this.syncFromHub();
+
+    if (this.connectYjs) {
+      this.startYjsMirror(manifest);
+    }
+
+    return manifest;
+  }
+
+  /**
+   * Perform a full REST snapshot sync of canonical text files and hardlinked SHA-256 blobs.
+   */
+  async syncFromHub(): Promise<ProjectManifestResponse> {
+    const manifest = await this.hub.getManifest();
+    this.filesById.clear();
+    this.fileIdByPathMap = {};
+
+    const activeFiles = manifest.files.filter((f) => !f.deleted_at);
+    for (const file of activeFiles) {
+      this.filesById.set(file.id, file);
+      this.fileIdByPathMap[file.path] = file.id;
+      if (manifest.project.root_tex_file_id && file.id === manifest.project.root_tex_file_id) {
+        this.rootTexPath = file.path;
+      }
+    }
+
+    await Promise.all(
+      activeFiles.map(async (file) => {
+        if (file.kind === 'binary' && file.blob_sha256) {
+          await this.ensureHardlinkedBlob(file.blob_sha256, this.paths.workDir, file.path);
+        } else if (file.kind === 'text') {
+          const fetched = await this.hub.getFile(file.path);
+          const targetPath = resolveSafeProjectPath(this.paths.workDir, file.path);
+          await atomicWriteFile(targetPath, fetched.content);
+        }
+      }),
+    );
+
+    return manifest;
+  }
+
+  /**
+   * Ensure a SHA-256 binary blob is cached under `<cacheRoot>/blobs/<sha256>`
+   * and hardlinked into `<targetDir>/<relativePath>`.
+   */
+  async ensureHardlinkedBlob(
+    sha256: string,
+    targetDir: string,
+    relativePath: string,
+  ): Promise<string> {
+    const cleanHash = sha256.toLowerCase();
+    const blobPath = path.join(this.paths.blobsDir, cleanHash);
+    try {
+      await fs.access(blobPath);
+    } catch {
+      const data = await this.hub.getBlob(cleanHash);
+      await atomicWriteFile(blobPath, data);
+    }
+
+    const destPath = resolveSafeProjectPath(targetDir, relativePath);
+    await fs.mkdir(path.dirname(destPath), { recursive: true });
+    await fs.rm(destPath, { force: true });
+    try {
+      await fs.link(blobPath, destPath);
+    } catch {
+      // Fallback for filesystems/mounts where hardlinks fail (e.g. EXDEV)
+      await fs.copyFile(blobPath, destPath);
+    }
+    return destPath;
+  }
+
+  /**
+   * Materialize an unmerged proposal into `previews/<proposalId>/` reusing canonical files
+   * and hardlinked binary blobs, overlaying the proposal's changed files.
+   */
+  async materializeProposal(
+    proposalId: string,
+    inlineFiles?: Record<string, string>,
+  ): Promise<{ previewWorkDir: string; previewOutDir: string }> {
+    const safePropId = proposalId.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const previewWorkDir = path.join(this.paths.previewsDir, safePropId);
+    const previewOutDir = path.join(this.paths.previewBuildsDir, safePropId);
+
+    await fs.rm(previewWorkDir, { recursive: true, force: true });
+    await fs.mkdir(previewWorkDir, { recursive: true });
+    await fs.mkdir(previewOutDir, { recursive: true });
+
+    // 1. Copy canonical text files & hardlink binary blobs into previewWorkDir
+    await this.copyCanonicalTreeToPreview(previewWorkDir);
+
+    // 2. Overlay inline files (when provided directly) OR fetch proposal tree from Hub
+    if (inlineFiles && Object.keys(inlineFiles).length > 0) {
+      for (const [relPath, content] of Object.entries(inlineFiles)) {
+        const dst = resolveSafeProjectPath(previewWorkDir, relPath);
+        await atomicWriteFile(dst, content);
+      }
+      return { previewWorkDir, previewOutDir };
+    }
+
+    const proposal = await this.hub.getProposal(proposalId);
+    const directFiles = proposal.files ?? proposal.file_contents;
+    if (directFiles && Object.keys(directFiles).length > 0) {
+      let wroteAny = false;
+      for (const [relPath, entry] of Object.entries(directFiles)) {
+        const content = extractProposedFileContent(entry);
+        if (content === null) continue;
+        const dst = resolveSafeProjectPath(previewWorkDir, relPath);
+        await atomicWriteFile(dst, content);
+        wroteAny = true;
+      }
+      if (wroteAny) {
+        return { previewWorkDir, previewOutDir };
+      }
+    }
+
+    const touchedPaths = new Set<string>(proposal.files_touched ?? []);
+    if (proposal.hunks) {
+      for (const hunk of proposal.hunks) {
+        if (hunk.file_path) touchedPaths.add(hunk.file_path);
+      }
+    }
+
+    for (const relPath of touchedPaths) {
+      const fetched = await this.hub.getFile(relPath, { proposalId });
+      const dst = resolveSafeProjectPath(previewWorkDir, relPath);
+      await atomicWriteFile(dst, fetched.content);
+    }
+
+    return { previewWorkDir, previewOutDir };
+  }
+
+  private async copyCanonicalTreeToPreview(previewWorkDir: string): Promise<void> {
+    // Hardlink known binary blobs first
+    const binaryPaths = new Set<string>();
+    for (const file of this.filesById.values()) {
+      if (file.kind === 'binary' && file.blob_sha256) {
+        binaryPaths.add(file.path);
+        await this.ensureHardlinkedBlob(file.blob_sha256, previewWorkDir, file.path);
+      }
+    }
+
+    // Copy remaining canonical files from workDir
+    const walk = async (currentDir: string, prefix: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await fs.readdir(currentDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (binaryPaths.has(rel)) continue;
+        const src = path.join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(src, rel);
+        } else if (entry.isFile()) {
+          const dst = resolveSafeProjectPath(previewWorkDir, rel);
+          await fs.mkdir(path.dirname(dst), { recursive: true });
+          await fs.copyFile(src, dst);
+        }
+      }
+    };
+    await walk(this.paths.workDir, '');
+  }
+
+  /**
+   * Publish metadata-only CompileReport to Hub unless `--local-only` is enabled.
+   */
+  async publishDiagnosticsIfEnabled(report: CompileReport): Promise<boolean> {
+    if (this.localOnly) return false;
+    await this.hub.publishDiagnostics(report);
+    return true;
+  }
+
+  private startYjsMirror(manifest: ProjectManifestResponse): void {
+    try {
+      const wsClient = new HocuspocusProviderWebsocket({
+        url: this.hub.yjsWsUrl,
+        WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
+      });
+      this.wsClient = wsClient;
+
+      // Subscribe to manifest Y.Doc
+      const manifestDoc = new Y.Doc();
+      this.manifestProvider = new HocuspocusProvider({
+        websocketProvider: wsClient,
+        name: manifestDocKey(this.hub.projectId),
+        document: manifestDoc,
+        token: this.hub.token ?? null,
+      });
+
+      // Subscribe to each active text file's multiplexed Y.Doc
+      for (const file of manifest.files) {
+        if (!file.deleted_at && file.kind === 'text') {
+          this.attachFileYjsDoc(file);
+        }
+      }
+    } catch (err) {
+      this.onSyncError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  private attachFileYjsDoc(file: DocumentFile): void {
+    if (!this.wsClient || this.fileProviders.has(file.id)) return;
+    const doc = new Y.Doc();
+    const docName = file.yjs_doc_key || fileDocKey(this.hub.projectId, file.id);
+
+    const ytext = doc.getText('content');
+    const writeLatest = async () => {
+      try {
+        const text = ytext.toString();
+        if (text.length === 0) return;
+        const currentFile = this.filesById.get(file.id) ?? file;
+        const dest = resolveSafeProjectPath(this.paths.workDir, currentFile.path);
+        await atomicWriteFile(dest, text);
+        this.onFileChanged?.(currentFile.path);
+      } catch (err) {
+        this.onSyncError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    };
+
+    ytext.observe(() => {
+      void writeLatest();
+    });
+
+    const provider = new HocuspocusProvider({
+      websocketProvider: this.wsClient,
+      name: docName,
+      document: doc,
+      token: this.hub.token ?? null,
+    });
+
+    this.fileDocs.set(file.id, doc);
+    this.fileProviders.set(file.id, provider);
+  }
+
+  stop(): void {
+    for (const provider of this.fileProviders.values()) {
+      try {
+        provider.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    this.fileProviders.clear();
+    for (const doc of this.fileDocs.values()) {
+      try {
+        doc.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    this.fileDocs.clear();
+    try {
+      this.manifestProvider?.destroy();
+    } catch {
+      // ignore
+    }
+    this.manifestProvider = null;
+    try {
+      this.wsClient?.destroy();
+    } catch {
+      // ignore
+    }
+    this.wsClient = null;
+  }
+}

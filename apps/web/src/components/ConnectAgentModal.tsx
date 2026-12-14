@@ -1,0 +1,424 @@
+import React, { useState } from 'react';
+import {
+  X,
+  Bot,
+  Copy,
+  Check,
+  Terminal,
+  Cpu,
+  Globe,
+  Shield,
+  KeyRound,
+} from 'lucide-react';
+import type { AgentCapability, RegisterAgentResponse } from '@colatex/shared';
+import { useRegisterAgent } from '../api/queries';
+
+interface ConnectAgentModalProps {
+  projectId: string;
+  projectName: string;
+  open: boolean;
+  onClose: () => void;
+}
+
+type HarnessTab = 'mcp' | 'cli' | 'rest';
+
+export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
+  projectId,
+  projectName,
+  open,
+  onClose,
+}) => {
+  const registerAgent = useRegisterAgent(projectId);
+
+  const [displayName, setDisplayName] = useState('Methods Reviewer');
+  const [handle, setHandle] = useState('methods-reviewer');
+  const [roleTag, setRoleTag] = useState('reviewer');
+  const [capability, setCapability] = useState<AgentCapability>('proposer');
+  const [harnessHint, setHarnessHint] = useState('claude-code');
+  const [allowPaths, setAllowPaths] = useState('**');
+  const [denyPaths, setDenyPaths] = useState('figures/**');
+  const [activeTab, setActiveTab] = useState<HarnessTab>('mcp');
+  const [minted, setMinted] = useState<RegisterAgentResponse | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  const origin =
+    typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8443';
+  const tokenDisplay = minted?.agent_token ?? 'colatex_agt_<MINT_TOKEN_ABOVE>';
+
+  const mcpJson = JSON.stringify(
+    minted?.mcp_config ?? {
+      mcpServers: {
+        colatex: {
+          url: `${origin}/mcp?project=${projectId}`,
+          headers: {
+            Authorization: `Bearer ${tokenDisplay}`,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  const mcpStdioCmd = `colatex mcp-stdio --hub ${origin} --project ${projectId} --token ${tokenDisplay}`;
+
+  const cliWorktreeCmd =
+    minted?.cli_command ||
+    `colatex workspace open --hub ${origin} --project ${projectId} --token ${tokenDisplay}\n# Edit files freely inside the isolated worktree, then publish:\ncolatex propose --dir ./colatex-workspace --title "Polish §3" --rationale "Tighten equations and citations"`;
+
+  const restSnippet = `# Subscribe to live events (SSE)\ncurl -N -H "Authorization: Bearer ${tokenDisplay}" \\\n  "${origin}/api/v1/projects/${projectId}/events/sse"\n\n# Submit an isolated Proposal (REST)\ncurl -X POST -H "Authorization: Bearer ${tokenDisplay}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"title":"Clarify Eq. 1","rationale":"Define variable N explicitly","edits":[{"path":"main.tex","hunks":[{"start_line":10,"end_line":10,"expected_text":"...","replacement_text":"..."}]}]}' \\\n  "${origin}/api/v1/projects/${projectId}/proposals"`;
+
+  const handleMint = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      const res = await registerAgent.mutateAsync({
+        handle: handle.trim(),
+        display_name: displayName.trim(),
+        role_tag: roleTag.trim() || 'reviewer',
+        capability,
+        harness_hint: harnessHint || null,
+        scope: {
+          allow_paths: allowPaths
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          deny_paths: denyPaths
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
+      });
+      setMinted(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to register agent');
+    }
+  };
+
+  const copyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-gray-900/45 backdrop-blur-[1px] flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl border border-gray-200 shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
+          <div className="flex items-center gap-2">
+            <div className="w-7 h-7 rounded-lg bg-indigo-50 border border-indigo-200 flex items-center justify-center">
+              <Bot className="w-4 h-4 text-indigo-600" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-gray-900">
+                Connect an External Agent to &ldquo;{projectName}&rdquo;
+              </h2>
+              <p className="text-[11px] text-gray-500">
+                Harness-agnostic: works with Claude Code, Antigravity, Codex, OpenCode, Aider, or custom scripts.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded-md text-gray-400 hover:text-gray-700 hover:bg-gray-100"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {/* Step 1: Identity, Capability & Path Scope */}
+          <form onSubmit={(e) => void handleMint(e)} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-gray-700 mb-1">
+                  Display Name
+                </label>
+                <input
+                  value={displayName}
+                  onChange={(e) => {
+                    setDisplayName(e.target.value);
+                    setHandle(
+                      e.target.value
+                        .toLowerCase()
+                        .replace(/[^a-z0-9._-]+/g, '-')
+                        .replace(/^-+|-+$/g, ''),
+                    );
+                  }}
+                  required
+                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-gray-700 mb-1">
+                  @Handle
+                </label>
+                <input
+                  value={handle}
+                  onChange={(e) => setHandle(e.target.value)}
+                  required
+                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-gray-700 mb-1">
+                  Harness Hint <span className="text-gray-400">(audit badge)</span>
+                </label>
+                <select
+                  value={harnessHint}
+                  onChange={(e) => setHarnessHint(e.target.value)}
+                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option value="claude-code">Claude Code</option>
+                  <option value="antigravity">Antigravity (agy)</option>
+                  <option value="codex">Codex CLI</option>
+                  <option value="opencode">OpenCode</option>
+                  <option value="cursor">Cursor</option>
+                  <option value="cli">Local CLI / Aider</option>
+                  <option value="custom">Custom Script / LangGraph</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {(
+                [
+                  {
+                    cap: 'observer' as const,
+                    title: 'Observer',
+                    desc: 'Read-only access to manuscript & diagnostics',
+                  },
+                  {
+                    cap: 'reviewer' as const,
+                    title: 'Reviewer',
+                    desc: 'Read + inline comments + Discussion Board',
+                  },
+                  {
+                    cap: 'proposer' as const,
+                    title: 'Proposer (Recommended)',
+                    desc: 'Isolated Git-backed Proposals; never edits live text',
+                  },
+                ] as const
+              ).map((opt) => (
+                <label
+                  key={opt.cap}
+                  className={`p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                    capability === opt.cap
+                      ? 'border-indigo-500 bg-indigo-50/60'
+                      : 'border-gray-200 hover:border-gray-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="radio"
+                      name="capability"
+                      checked={capability === opt.cap}
+                      onChange={() => setCapability(opt.cap)}
+                      className="text-indigo-600"
+                    />
+                    <span className="text-xs font-semibold text-gray-900">{opt.title}</span>
+                  </div>
+                  <p className="text-[11px] text-gray-600 mt-1 leading-snug">{opt.desc}</p>
+                </label>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-gray-700 mb-1">
+                  Role Tag
+                </label>
+                <input
+                  value={roleTag}
+                  onChange={(e) => setRoleTag(e.target.value)}
+                  placeholder="reviewer / copyeditor"
+                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-gray-700 mb-1">
+                  Allow Paths (glob, comma-sep)
+                </label>
+                <input
+                  value={allowPaths}
+                  onChange={(e) => setAllowPaths(e.target.value)}
+                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-gray-700 mb-1">
+                  Deny Paths
+                </label>
+                <input
+                  value={denyPaths}
+                  onChange={(e) => setDenyPaths(e.target.value)}
+                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-[11px] text-slate-600">
+              <span className="inline-flex items-center gap-1.5">
+                <Shield className="w-3.5 h-3.5 text-indigo-600" />
+                Guardrails active: mandatory rationale, max 5 open proposals, max 6 turns/thread, no direct merge.
+              </span>
+              <button
+                type="submit"
+                disabled={registerAgent.isPending}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-50 shrink-0"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                {registerAgent.isPending ? 'Minting...' : minted ? 'Mint Another Token' : 'Generate Scoped Token'}
+              </button>
+            </div>
+
+            {error && (
+              <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {error}
+              </div>
+            )}
+
+            {minted && (
+              <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-900 flex items-center justify-between gap-2">
+                <div className="truncate">
+                  <span className="font-semibold">Token minted (shown once): </span>
+                  <code className="font-mono">{minted.agent_token}</code>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void copyText('token', minted.agent_token)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-700 text-white text-[11px] shrink-0"
+                >
+                  {copiedKey === 'token' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  {copiedKey === 'token' ? 'Copied' : 'Copy Token'}
+                </button>
+              </div>
+            )}
+          </form>
+
+          {/* Step 2: 3-Tab Harness Connection Config */}
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-1 border-b border-gray-200">
+              {(
+                [
+                  { id: 'mcp' as const, label: 'MCP Streamable HTTP / stdio', icon: Cpu },
+                  { id: 'cli' as const, label: 'Local CLI Git Worktree', icon: Terminal },
+                  { id: 'rest' as const, label: 'REST + SSE API', icon: Globe },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors ${
+                      active
+                        ? 'border-indigo-600 text-indigo-700'
+                        : 'border-transparent text-gray-500 hover:text-gray-800'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeTab === 'mcp' && (
+              <div className="space-y-3">
+                <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3.5 font-mono text-[11px]">
+                  <div className="flex items-center justify-between mb-1.5 text-[10px] text-slate-400 font-sans">
+                    <span>Claude Code / Antigravity / Cursor / Codex / OpenCode MCP Config</span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText('mcp-json', mcpJson)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
+                    >
+                      {copiedKey === 'mcp-json' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      {copiedKey === 'mcp-json' ? 'Copied' : 'Copy JSON'}
+                    </button>
+                  </div>
+                  <pre className="overflow-x-auto leading-relaxed">{mcpJson}</pre>
+                </div>
+
+                <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3 font-mono text-[11px]">
+                  <div className="flex items-center justify-between mb-1 text-[10px] text-slate-400 font-sans">
+                    <span>Legacy stdio MCP Bridge</span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText('mcp-stdio', mcpStdioCmd)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
+                    >
+                      {copiedKey === 'mcp-stdio' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      {copiedKey === 'mcp-stdio' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <div className="break-all">{mcpStdioCmd}</div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'cli' && (
+              <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3.5 font-mono text-[11px]">
+                <div className="flex items-center justify-between mb-1.5 text-[10px] text-slate-400 font-sans">
+                  <span>Adapter B: Isolated Git Worktree + .colatex/ Sidecars (Aider, Shell Agents)</span>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('cli', cliWorktreeCmd)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
+                  >
+                    {copiedKey === 'cli' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    {copiedKey === 'cli' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed">
+                  {cliWorktreeCmd}
+                </pre>
+              </div>
+            )}
+
+            {activeTab === 'rest' && (
+              <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3.5 font-mono text-[11px]">
+                <div className="flex items-center justify-between mb-1.5 text-[10px] text-slate-400 font-sans">
+                  <span>Adapter C: Open HTTP REST + Resumable SSE Event Stream</span>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('rest', restSnippet)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
+                  >
+                    {copiedKey === 'rest' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    {copiedKey === 'rest' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed">
+                  {restSnippet}
+                </pre>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="px-5 py-3 border-t border-gray-200 bg-gray-50 flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 rounded-lg bg-gray-900 text-white text-xs font-medium hover:bg-gray-800"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

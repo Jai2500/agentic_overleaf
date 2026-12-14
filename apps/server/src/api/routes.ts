@@ -1,0 +1,867 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import {
+  API_BASE_PATH,
+  AcquireSoftLeaseRequestSchema,
+  CreateCommentRequestSchema,
+  CreateDiscussionRequestSchema,
+  CreateFileRequestSchema,
+  CreateProjectRequestSchema,
+  CreateProposalRequestSchema,
+  CreateRevisionRequestSchema,
+  EndorseMessageRequestSchema,
+  ListProposalsQuerySchema,
+  PostDiscussionMessageRequestSchema,
+  PromoteCommentRequestSchema,
+  PublishCompileReportRequestSchema,
+  RegisterAgentRequestSchema,
+  RegisterHumanRequestSchema,
+  RejectProposalRequestSchema,
+  RenameFileRequestSchema,
+  UpdateAgentRequestSchema,
+  UpdateCommentStatusRequestSchema,
+  UpdateDiscussionStageRequestSchema,
+  UpdateProjectPolicyRequestSchema,
+  UpdateProposalRequestSchema,
+  UpdateProposalVisibilityRequestSchema,
+  WS_KEEPALIVE_INTERVAL_MS,
+} from '@colatex/shared';
+import { AppError } from '../errors.js';
+import type { DomainKernel } from '../kernel/domainKernel.js';
+import { SESSION_COOKIE_NAME, type AuthContext } from '../middleware/auth.js';
+import type { FlexibleHunkResolutionAction } from '../vcs/merge.js';
+
+const JoinProjectSchema = z.object({
+  invite_code: z.string().trim().min(1),
+});
+
+const CompareProposalsBodySchema = z.object({
+  proposal_ids: z.array(z.string().min(1)).min(1),
+});
+
+const RestoreRevisionBodySchema = z.object({
+  mode: z.enum(['direct', 'proposal']).default('direct'),
+});
+
+const FlexibleResolutionSchema = z.object({
+  kind: z.enum([
+    'accept_canonical',
+    'keep_canonical',
+    'accept_incoming',
+    'accept_both',
+    'manual_edit',
+    'delegate_agent_synthesis',
+    'request_synthesis',
+  ]),
+  order: z.enum(['canonical_first', 'incoming_first']).optional(),
+  separator: z.string().optional(),
+  resolved_text: z.string().optional(),
+  resolvedText: z.string().optional(),
+  target_agent_id: z.string().optional(),
+  targetAgentId: z.string().optional(),
+  instruction: z.string().optional(),
+});
+
+const FlexibleMergeProposalSchema = z.object({
+  expected_live_head_vector: z.record(z.string(), z.string()).optional(),
+  hunk_resolutions: z.record(z.string(), FlexibleResolutionSchema).default({}),
+  commit_message: z.string().max(1000).optional(),
+  idempotency_key: z.string().min(1).max(128).optional(),
+});
+
+const CreateDiscussionExtendedSchema = CreateDiscussionRequestSchema.extend({
+  invited_handles: z.array(z.string()).default([]),
+});
+
+function parseBody<S extends z.ZodTypeAny>(schema: S, raw: unknown): z.output<S> {
+  const res = schema.safeParse(raw);
+  if (!res.success) {
+    const first = res.error.issues[0];
+    const isRationaleMissing = res.error.issues.some(
+      (i) => i.path.includes('rationale'),
+    );
+    if (isRationaleMissing) {
+      throw new AppError(
+        422,
+        'missing_rationale',
+        first?.message ?? 'Proposal rationale is mandatory',
+        { issues: res.error.issues },
+      );
+    }
+    throw new AppError(
+      400,
+      'validation_error',
+      first ? `${first.path.join('.') || 'body'}: ${first.message}` : 'Invalid request payload',
+      { issues: res.error.issues },
+    );
+  }
+  return res.data;
+}
+
+function getRequestOrigin(req: FastifyRequest): string {
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const proto =
+    typeof protoHeader === 'string' && protoHeader.trim()
+      ? protoHeader.split(',')[0].trim()
+      : req.protocol || 'http';
+  const hostHeader = req.headers['x-forwarded-host'] ?? req.headers.host;
+  const host =
+    typeof hostHeader === 'string' && hostHeader.trim() ? hostHeader.trim() : '127.0.0.1:8443';
+  return `${proto}://${host}`;
+}
+
+export function registerApiRoutes(app: FastifyInstance, kernel: DomainKernel): void {
+  const authenticate = (req: FastifyRequest, queryToken?: string): AuthContext => {
+    const rawToken = kernel.auth.extractTokenFromRequest(
+      {
+        authorization:
+          typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+        cookie: typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined,
+      },
+      req.cookies,
+      queryToken,
+    );
+    const hasBearer =
+      typeof req.headers.authorization === 'string' &&
+      req.headers.authorization.toLowerCase().startsWith('bearer ');
+    return kernel.auth.authenticateToken(rawToken, hasBearer ? 'rest_api' : 'web_ui');
+  };
+
+  // ---- Health ----
+  app.get('/health', async () => ({
+    status: 'ok',
+    service: 'colatex-server',
+    timestamp: new Date().toISOString(),
+  }));
+
+  // ---- Auth ----
+  app.post(`${API_BASE_PATH}/auth/session`, async (req, reply) => {
+    const body = parseBody(RegisterHumanRequestSchema, req.body);
+    const { principal, token, joinedProjectId } = kernel.auth.createOrSignInHumanSession(body);
+
+    const isSecure =
+      req.headers['x-forwarded-proto'] === 'https' || req.protocol === 'https';
+
+    reply.setCookie(SESSION_COOKIE_NAME, token, {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      secure: isSecure,
+    });
+
+    return reply.code(200).send({
+      principal,
+      token,
+      ...(joinedProjectId ? { joined_project_id: joinedProjectId } : {}),
+    });
+  });
+
+  app.get(`${API_BASE_PATH}/auth/me`, async (req) => {
+    const ctx = authenticate(req);
+    return { principal: ctx.principal };
+  });
+
+  // ---- Projects ----
+  app.get(`${API_BASE_PATH}/projects`, async (req) => {
+    const ctx = authenticate(req);
+    const projects = kernel.listProjects(ctx);
+    return { projects };
+  });
+
+  app.post(`${API_BASE_PATH}/projects`, async (req, reply) => {
+    const ctx = authenticate(req);
+    const body = parseBody(CreateProjectRequestSchema, req.body);
+    const project = await kernel.createProject(ctx, body);
+    return reply.code(201).send({ project });
+  });
+
+  app.post(`${API_BASE_PATH}/projects/join`, async (req) => {
+    const ctx = authenticate(req);
+    const body = parseBody(JoinProjectSchema, req.body);
+    const project = kernel.joinProjectByInviteCode(ctx, body.invite_code);
+    return { project };
+  });
+
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/manifest`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return kernel.getProjectManifest(ctx, req.params.projectId);
+    },
+  );
+
+  app.patch<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/policy`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(UpdateProjectPolicyRequestSchema, req.body);
+      const project = kernel.updateProjectPolicy(ctx, req.params.projectId, body);
+      return { project };
+    },
+  );
+
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/provenance`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return kernel.getProvenanceReport(ctx, req.params.projectId);
+    },
+  );
+
+  app.get<{ Params: { projectId: string }; Querystring: { path?: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/sections`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return kernel.listSections(ctx, req.params.projectId, req.query.path);
+    },
+  );
+
+  // ---- Files & Blobs ----
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/files`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const files = kernel.listFiles(ctx, req.params.projectId);
+      return { files };
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/files`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const body = parseBody(CreateFileRequestSchema, req.body);
+      const file = await kernel.createFile(ctx, req.params.projectId, body);
+      return reply.code(201).send({ file });
+    },
+  );
+
+  app.patch<{ Params: { projectId: string; fileId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/files/:fileId`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(RenameFileRequestSchema, req.body);
+      const file = kernel.renameFile(ctx, req.params.projectId, req.params.fileId, body);
+      return { file };
+    },
+  );
+
+  app.delete<{ Params: { projectId: string; fileId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/files/:fileId`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      kernel.deleteFile(ctx, req.params.projectId, req.params.fileId);
+      return reply.code(204).send();
+    },
+  );
+
+  app.get<{
+    Params: { projectId: string; '*': string };
+    Querystring: { rev?: string; proposal_id?: string; start_line?: string; end_line?: string };
+  }>(`${API_BASE_PATH}/projects/:projectId/files/*`, async (req, reply) => {
+    const ctx = authenticate(req);
+    const wildcardPath = decodeURIComponent(req.params['*']);
+    const startLine = req.query.start_line ? Number.parseInt(req.query.start_line, 10) : undefined;
+    const endLine = req.query.end_line ? Number.parseInt(req.query.end_line, 10) : undefined;
+    const res = await kernel.readFileContent(ctx, req.params.projectId, wildcardPath, {
+      rev: req.query.rev,
+      proposalId: req.query.proposal_id,
+      startLine: Number.isFinite(startLine) ? startLine : undefined,
+      endLine: Number.isFinite(endLine) ? endLine : undefined,
+    });
+    reply.header('ETag', res.etag);
+    reply.header('X-Rev-Id', res.rev_id);
+    return res;
+  });
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/blobs`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      let buffer: Buffer;
+      if (Buffer.isBuffer(req.body)) {
+        buffer = req.body;
+      } else if (req.body instanceof Uint8Array) {
+        buffer = Buffer.from(req.body);
+      } else if (typeof req.body === 'string') {
+        buffer = Buffer.from(req.body, 'utf8');
+      } else {
+        throw new AppError(400, 'invalid_blob_body', 'Expected binary buffer payload');
+      }
+      const mimeType =
+        (typeof req.headers['content-type'] === 'string'
+          ? req.headers['content-type'].split(';')[0].trim()
+          : '') || 'application/octet-stream';
+      const result = await kernel.uploadBlob(ctx, req.params.projectId, buffer, mimeType);
+      return reply.code(201).send(result);
+    },
+  );
+
+  app.get<{ Params: { projectId: string; sha256: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/blobs/:sha256`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const data = await kernel.downloadBlob(ctx, req.params.projectId, req.params.sha256);
+      reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+      reply.header('ETag', `"${req.params.sha256.toLowerCase()}"`);
+      reply.type('application/octet-stream');
+      return reply.send(data);
+    },
+  );
+
+  // ---- Revisions ----
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/revisions`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const revisions = kernel.listRevisions(ctx, req.params.projectId);
+      return { revisions };
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/revisions`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const body = parseBody(CreateRevisionRequestSchema, req.body ?? {});
+      const revision = await kernel.createRevision(ctx, req.params.projectId, body);
+      return reply.code(201).send({ revision });
+    },
+  );
+
+  app.get<{ Params: { projectId: string; range: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/revisions/:range`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const parts = req.params.range.split('...');
+      if (parts.length !== 2 || !parts[0] || !parts[1]) {
+        throw new AppError(400, 'invalid_revision_range', 'Expected revision range format "<from>...<to>"');
+      }
+      return kernel.diffRevisions(ctx, req.params.projectId, parts[0], parts[1]);
+    },
+  );
+
+  app.post<{ Params: { projectId: string; revisionId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/revisions/:revisionId/restore`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(RestoreRevisionBodySchema, req.body ?? {});
+      return kernel.restoreRevision(ctx, req.params.projectId, req.params.revisionId, body.mode);
+    },
+  );
+
+  // ---- Agents & Leases ----
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/agents`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const agents = kernel.listAgents(ctx, req.params.projectId);
+      return { agents };
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/agents`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const body = parseBody(RegisterAgentRequestSchema, req.body);
+      const result = kernel.registerAgent(ctx, req.params.projectId, body, getRequestOrigin(req));
+      return reply.code(201).send(result);
+    },
+  );
+
+  app.get<{ Params: { projectId: string }; Querystring: { thread_id?: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/agents/me/budget`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return kernel.getAgentBudgetStatus(ctx, req.params.projectId, req.query.thread_id);
+    },
+  );
+
+  app.patch<{ Params: { projectId: string; agentId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/agents/:agentId`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(UpdateAgentRequestSchema, req.body);
+      const principal = kernel.updateAgent(ctx, req.params.projectId, req.params.agentId, body);
+      return { principal };
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/leases`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const body = parseBody(AcquireSoftLeaseRequestSchema, req.body);
+      const result = kernel.acquireSoftLease(ctx, req.params.projectId, body);
+      return reply.code(201).send(result);
+    },
+  );
+
+  app.delete<{ Params: { projectId: string; leaseId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/leases/:leaseId`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      kernel.releaseSoftLease(ctx, req.params.projectId, req.params.leaseId);
+      return reply.code(204).send();
+    },
+  );
+
+  // ---- Proposals & Two-Stage Merge ----
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/conflicts`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const clash_groups = kernel.listClashGroups(ctx, req.params.projectId);
+      return { clash_groups };
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/compare`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(CompareProposalsBodySchema, req.body);
+      return kernel.compareProposals(ctx, req.params.projectId, body.proposal_ids);
+    },
+  );
+
+  app.get<{ Params: { projectId: string }; Querystring: Record<string, string | undefined> }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const query = parseBody(ListProposalsQuerySchema, req.query);
+      const proposals = kernel.listProposals(ctx, req.params.projectId, query);
+      return { proposals };
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const headerIdem =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : undefined;
+      const body = parseBody(CreateProposalRequestSchema, req.body);
+      const proposal = await kernel.createProposal(ctx, req.params.projectId, {
+        ...body,
+        idempotency_key: body.idempotency_key ?? headerIdem,
+      });
+      return reply.code(201).send({ proposal });
+    },
+  );
+
+  app.get<{ Params: { projectId: string; proposalId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const proposal = await kernel.getProposalDetail(
+        ctx,
+        req.params.projectId,
+        req.params.proposalId,
+      );
+      return { proposal };
+    },
+  );
+
+  app.patch<{ Params: { projectId: string; proposalId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const headerIdem =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : undefined;
+      const body = parseBody(UpdateProposalRequestSchema, req.body);
+      const proposal = await kernel.updateProposal(ctx, req.params.projectId, req.params.proposalId, {
+        ...body,
+        idempotency_key: body.idempotency_key ?? headerIdem,
+      });
+      return { proposal };
+    },
+  );
+
+  app.patch<{ Params: { projectId: string; proposalId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId/visibility`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(UpdateProposalVisibilityRequestSchema, req.body);
+      const proposal = kernel.updateProposalVisibility(
+        ctx,
+        req.params.projectId,
+        req.params.proposalId,
+        body,
+      );
+      return { proposal };
+    },
+  );
+
+  app.post<{ Params: { projectId: string; proposalId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId/check-conflicts`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return kernel.checkProposalConflicts(ctx, req.params.projectId, req.params.proposalId);
+    },
+  );
+
+  app.post<{ Params: { projectId: string; proposalId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId/merge`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(FlexibleMergeProposalSchema, req.body ?? {});
+      return kernel.mergeProposal(ctx, req.params.projectId, req.params.proposalId, {
+        expected_live_head_vector: body.expected_live_head_vector,
+        hunk_resolutions: body.hunk_resolutions as Record<string, FlexibleHunkResolutionAction>,
+        commit_message: body.commit_message,
+      });
+    },
+  );
+
+  app.post<{ Params: { projectId: string; proposalId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId/reject`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(RejectProposalRequestSchema, req.body ?? {});
+      const proposal = kernel.rejectProposal(ctx, req.params.projectId, req.params.proposalId, body);
+      return { proposal };
+    },
+  );
+
+  // ---- Anchored Inline Comments ----
+  app.get<{
+    Params: { projectId: string };
+    Querystring: { file_id?: string; status?: string; proposal_id?: string };
+  }>(`${API_BASE_PATH}/projects/:projectId/comments`, async (req) => {
+    const ctx = authenticate(req);
+    const threads = kernel.listCommentThreads(ctx, req.params.projectId, req.query);
+    return { threads };
+  });
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/comments`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const headerIdem =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : undefined;
+      const body = parseBody(CreateCommentRequestSchema, req.body);
+      const thread = kernel.createComment(ctx, req.params.projectId, {
+        ...body,
+        idempotency_key: body.idempotency_key ?? headerIdem,
+      });
+      return reply.code(201).send({ thread });
+    },
+  );
+
+  app.patch<{ Params: { projectId: string; threadId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/comments/:threadId`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(UpdateCommentStatusRequestSchema, req.body);
+      const thread = kernel.updateCommentStatus(ctx, req.params.projectId, req.params.threadId, body);
+      return { thread };
+    },
+  );
+
+  app.post<{ Params: { projectId: string; threadId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/comments/:threadId/promote`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const body = parseBody(PromoteCommentRequestSchema, req.body);
+      const discussion = kernel.promoteCommentToDiscussion(
+        ctx,
+        req.params.projectId,
+        req.params.threadId,
+        body,
+      );
+      return reply.code(201).send({ discussion });
+    },
+  );
+
+  // ---- Structured Discussion Board ----
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/discussions`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const discussions = kernel.listDiscussions(ctx, req.params.projectId);
+      return { discussions };
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/discussions`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const headerIdem =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : undefined;
+      const body = parseBody(CreateDiscussionExtendedSchema, req.body);
+      const discussion = kernel.createDiscussion(ctx, req.params.projectId, {
+        ...body,
+        idempotency_key: body.idempotency_key ?? headerIdem,
+      });
+      return reply.code(201).send({ discussion });
+    },
+  );
+
+  app.get<{ Params: { projectId: string; threadId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/discussions/:threadId/messages`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const messages = kernel.listDiscussionMessages(ctx, req.params.projectId, req.params.threadId);
+      return { messages };
+    },
+  );
+
+  app.post<{ Params: { projectId: string; threadId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/discussions/:threadId/messages`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const headerIdem =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : undefined;
+      const body = parseBody(PostDiscussionMessageRequestSchema, req.body);
+      const result = kernel.postDiscussionMessage(ctx, req.params.projectId, req.params.threadId, {
+        ...body,
+        idempotency_key: body.idempotency_key ?? headerIdem,
+      });
+      return reply.code(201).send(result);
+    },
+  );
+
+  app.post<{ Params: { projectId: string; threadId: string; messageId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/discussions/:threadId/messages/:messageId/endorse`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(EndorseMessageRequestSchema, req.body ?? {});
+      const message = kernel.endorseDiscussionMessage(
+        ctx,
+        req.params.projectId,
+        req.params.threadId,
+        req.params.messageId,
+        body,
+      );
+      return { message };
+    },
+  );
+
+  app.patch<{ Params: { projectId: string; threadId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/discussions/:threadId/stage`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(UpdateDiscussionStageRequestSchema, req.body);
+      const discussion = kernel.updateDiscussionStage(
+        ctx,
+        req.params.projectId,
+        req.params.threadId,
+        body,
+      );
+      return { discussion };
+    },
+  );
+
+  // ---- Compile Diagnostics ----
+  app.post<{ Params: { projectId: string }; Querystring: { auto_notify?: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/diagnostics`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const body = parseBody(PublishCompileReportRequestSchema, req.body);
+      const report = kernel.publishCompileReport(ctx, req.params.projectId, body, {
+        autoNotifyAgents: req.query.auto_notify === 'true',
+      });
+      return reply.code(201).send({ report });
+    },
+  );
+
+  app.get<{
+    Params: { projectId: string };
+    Querystring: { proposal_id?: string; severity?: 'error' | 'warning' | 'all' };
+  }>(`${API_BASE_PATH}/projects/:projectId/diagnostics/latest`, async (req, reply) => {
+    const ctx = authenticate(req);
+    const report = kernel.getLatestCompileReport(ctx, req.params.projectId, {
+      proposalId: req.query.proposal_id,
+      severity: req.query.severity,
+    });
+    if (!report) {
+      return reply.code(404).send({
+        error: { code: 'no_compile_reports', message: 'No compile reports published yet' },
+      });
+    }
+    return { report };
+  });
+
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/diagnostics`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const reports = kernel.listCompileReports(ctx, req.params.projectId);
+      return { reports };
+    },
+  );
+
+  // ---- Audit Log ----
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/audit`,
+    async (req) => {
+      const ctx = authenticate(req);
+      kernel.middleware.authorize(ctx, req.params.projectId, {
+        requiredCapability: 'observer',
+        action: 'audit.list',
+      });
+      const events = kernel.sqlite.listAuditEvents(req.params.projectId);
+      return { events };
+    },
+  );
+
+  // ---- Realtime SSE Event Stream (`/events/sse`) ----
+  app.get<{
+    Params: { projectId: string };
+    Querystring: { after_seq?: string; mentions_only?: string; token?: string };
+  }>(`${API_BASE_PATH}/projects/:projectId/events/sse`, async (req, reply: FastifyReply) => {
+    const ctx = authenticate(req, req.query.token);
+    const projectId = req.params.projectId;
+    kernel.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'events.sse',
+    });
+
+    const lastEventIdHeader = req.headers['last-event-id'];
+    const rawAfterSeq =
+      (typeof lastEventIdHeader === 'string' && lastEventIdHeader.trim()) ||
+      req.query.after_seq ||
+      '0';
+    const afterSeq = Number.parseInt(rawAfterSeq, 10) || 0;
+    const mentionsOnly = req.query.mentions_only === 'true';
+
+    reply.hijack();
+    const res = reply.raw;
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    const shouldSend = (mentions: string[]) => {
+      if (!mentionsOnly) return true;
+      const myHandle = ctx.principal.handle.toLowerCase();
+      return (
+        mentions.includes(myHandle) ||
+        mentions.includes(ctx.principal.id) ||
+        mentions.includes('all')
+      );
+    };
+
+    const writeEvent = (ev: { seq: number; mentions: string[] }) => {
+      if (!shouldSend(ev.mentions)) return;
+      res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
+    };
+
+    // Replay missed events
+    const missed = kernel.eventBus.replay(projectId, afterSeq);
+    for (const ev of missed) {
+      writeEvent(ev);
+    }
+    res.write(`: connected\n\n`);
+
+    const unsubscribe = kernel.eventBus.subscribe(projectId, (ev) => {
+      writeEvent(ev);
+    });
+
+    const heartbeat = setInterval(() => {
+      res.write(`: keepalive ${Date.now()}\n\n`);
+    }, WS_KEEPALIVE_INTERVAL_MS);
+
+    req.raw.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+      res.end();
+    });
+  });
+
+  // ---- Realtime WebSocket Event Stream (`/events/ws`) ----
+  app.get<{
+    Params: { projectId: string };
+    Querystring: { after_seq?: string; token?: string };
+  }>(
+    `${API_BASE_PATH}/projects/:projectId/events/ws`,
+    { websocket: true },
+    (socket, req) => {
+      try {
+        const ctx = authenticate(req, req.query.token);
+        const projectId = req.params.projectId;
+        kernel.middleware.authorize(ctx, projectId, {
+          requiredCapability: 'observer',
+          action: 'events.ws',
+        });
+
+        let afterSeq = Number.parseInt(req.query.after_seq ?? '0', 10) || 0;
+        let mentionsOnly = false;
+
+        const sendIfMatch = (ev: { seq: number; mentions: string[] }) => {
+          if (mentionsOnly) {
+            const myHandle = ctx.principal.handle.toLowerCase();
+            if (
+              !ev.mentions.includes(myHandle) &&
+              !ev.mentions.includes(ctx.principal.id) &&
+              !ev.mentions.includes('all')
+            ) {
+              return;
+            }
+          }
+          if (socket.readyState === 1) {
+            socket.send(JSON.stringify(ev));
+          }
+        };
+
+        if (afterSeq > 0) {
+          for (const ev of kernel.eventBus.replay(projectId, afterSeq)) {
+            sendIfMatch(ev);
+          }
+        }
+
+        const unsubscribe = kernel.eventBus.subscribe(projectId, sendIfMatch);
+        const pingInterval = setInterval(() => {
+          if (socket.readyState === 1) {
+            socket.ping();
+          }
+        }, WS_KEEPALIVE_INTERVAL_MS);
+
+        socket.on('message', (raw: Buffer) => {
+          try {
+            const msg = JSON.parse(raw.toString('utf8')) as {
+              op?: string;
+              after_seq?: number;
+              filter?: { mentions_only?: boolean };
+            };
+            if (msg.op === 'subscribe') {
+              if (typeof msg.filter?.mentions_only === 'boolean') {
+                mentionsOnly = msg.filter.mentions_only;
+              }
+              if (typeof msg.after_seq === 'number') {
+                afterSeq = msg.after_seq;
+                for (const ev of kernel.eventBus.replay(projectId, afterSeq)) {
+                  sendIfMatch(ev);
+                }
+              }
+            }
+          } catch {
+            // Ignore malformed client messages
+          }
+        });
+
+        socket.on('close', () => {
+          clearInterval(pingInterval);
+          unsubscribe();
+        });
+      } catch {
+        socket.close(4001, 'Unauthorized');
+      }
+    },
+  );
+}

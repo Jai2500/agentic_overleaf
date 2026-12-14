@@ -1,0 +1,672 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { apiJson, startTestServer, type TestHarness } from './helpers.js';
+
+describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Conflict Resolution', () => {
+  let harness: TestHarness;
+
+  beforeEach(async () => {
+    harness = await startTestServer();
+  });
+
+  afterEach(async () => {
+    await harness.cleanup();
+  });
+
+  async function setupProjectWithAgents() {
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice', display_name: 'Alice Chen' } },
+    );
+    const proj = await apiJson<{ project: { id: string; invite_code: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { name: 'Merge Test Paper', template: 'article' },
+      },
+    );
+    const pid = proj.data.project.id;
+
+    const bob = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: {
+          handle: 'bob',
+          display_name: 'Bob Lee',
+          invite_code: proj.data.project.invite_code,
+        },
+      },
+    );
+
+    const agentA = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          handle: 'clarity-bot',
+          display_name: 'Clarity Bot',
+          capability: 'proposer',
+          harness_hint: 'antigravity',
+          model_hint: 'gemini-2.5-pro',
+        },
+      },
+    );
+    const agentB = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: bob.data.token,
+        body: {
+          handle: 'bib-bot',
+          display_name: 'Citation Bot',
+          capability: 'proposer',
+          harness_hint: 'claude-code',
+        },
+      },
+    );
+
+    const manifest = await apiJson<{ files: Array<{ id: string; path: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: alice.data.token },
+    );
+    const mainFileId = manifest.data.files.find((f) => f.path === 'main.tex')!.id;
+    const bibFileId = manifest.data.files.find((f) => f.path === 'refs.bib')!.id;
+
+    return {
+      pid,
+      mainFileId,
+      bibFileId,
+      aliceToken: alice.data.token,
+      bobToken: bob.data.token,
+      agentAToken: agentA.data.agent_token,
+      agentAId: agentA.data.principal.id,
+      agentBToken: agentB.data.agent_token,
+      agentBId: agentB.data.principal.id,
+    };
+  }
+
+  it('enforces mandatory rationale (422), max_open_proposals=5 (429), owner_staged visibility, and InkSync verification badges', async () => {
+    const { pid, aliceToken, bobToken, agentAToken } = await setupProjectWithAgents();
+
+    // Missing/empty rationale -> 422
+    const badRationale = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'No rationale',
+          rationale: '   ',
+          edits: [{ path: 'main.tex', new_content: 'updated' }],
+        },
+      },
+    );
+    expect(badRationale.status).toBe(422);
+    expect(badRationale.data.error.code).toBe('missing_rationale');
+
+    // Create owner_staged proposal with missing \cite{nonexistent2025} -> badges catch missing_cite
+    const staged = await apiJson<{
+      proposal: {
+        id: string;
+        visibility: string;
+        verification_badges: { ref_integrity: string; missing_cites?: string[] };
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agentAToken,
+      body: {
+        title: 'Staged draft with broken cite',
+        rationale: 'Drafting introduction citations',
+        visibility: 'owner_staged',
+        edits: [
+          {
+            path: 'main.tex',
+            new_content: '\\documentclass{article}\n\\begin{document}\nSee \\cite{nonexistent2025}.\n\\end{document}\n',
+          },
+        ],
+      },
+    });
+    expect(staged.status).toBe(201);
+    expect(staged.data.proposal.visibility).toBe('owner_staged');
+    expect(staged.data.proposal.verification_badges.ref_integrity).toBe('missing_cite');
+    expect(staged.data.proposal.verification_badges.missing_cites).toContain('nonexistent2025');
+
+    // Bob (not sponsor) cannot see Alice's agent's owner_staged proposal
+    const bobList1 = await apiJson<{ proposals: Array<{ id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      { token: bobToken },
+    );
+    expect(bobList1.data.proposals.map((p) => p.id)).not.toContain(staged.data.proposal.id);
+
+    // Alice promotes owner_staged -> team_visible (Sponsor-to-Share)
+    const shareRes = await apiJson<{ proposal: { visibility: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${staged.data.proposal.id}/visibility`,
+      { method: 'PATCH', token: aliceToken, body: { visibility: 'team_visible' } },
+    );
+    expect(shareRes.status).toBe(200);
+    expect(shareRes.data.proposal.visibility).toBe('team_visible');
+
+    const bobList2 = await apiJson<{ proposals: Array<{ id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      { token: bobToken },
+    );
+    expect(bobList2.data.proposals.map((p) => p.id)).toContain(staged.data.proposal.id);
+
+    // Create 4 more proposals (total 5 open) -> 6th hits max_open_proposals=5 (429)
+    for (let i = 2; i <= 5; i++) {
+      const r = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: `Draft ${i}`,
+          rationale: `Testing open proposal cap #${i}`,
+          edits: [{ path: 'main.tex', new_content: `\\documentclass{article}\n\\begin{document}\nDraft ${i}\n\\end{document}\n` }],
+        },
+      });
+      expect(r.status).toBe(201);
+    }
+
+    const sixth = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Sixth proposal',
+          rationale: 'Should exceed cap',
+          edits: [{ path: 'main.tex', new_content: 'sixth' }],
+        },
+      },
+    );
+    expect(sixth.status).toBe(429);
+    expect(sixth.data.error.code).toBe('max_open_proposals_reached');
+  });
+
+  it('merges proposals via minimal-delta CRDT injection preserving live Y.RelativePosition anchors and writing 2-parent Git commit with dual attribution trailers', async () => {
+    const { pid, mainFileId, aliceToken, agentAToken } = await setupProjectWithAgents();
+
+    const originalText = harness.server.crdt.getFileText(pid, mainFileId);
+    const anchorTarget = 'Our formulation balances accuracy and clarity.';
+    const startIdx = originalText.indexOf(anchorTarget);
+    expect(startIdx).toBeGreaterThan(0);
+
+    // Capture a live Y.RelativePosition anchor on the Method sentence BEFORE proposal merge
+    const relAnchor = harness.server.crdt.computeRelativeAnchor(
+      pid,
+      mainFileId,
+      startIdx,
+      startIdx + anchorTarget.length,
+    );
+
+    // Agent proposes an edit EARLIER in the file (shifting character offsets!)
+    const updatedText = originalText.replace(
+      'Attention mechanisms~\\cite{vaswani2017attention} reshaped sequence modeling.',
+      'Transformer attention mechanisms~\\cite{vaswani2017attention} fundamentally reshaped sequence modeling across scientific tasks.',
+    );
+
+    const propRes = await apiJson<{ proposal: { id: string; head_commit_oid: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Expand introduction opening sentence',
+          rationale: 'Clarifies scientific scope of attention mechanisms',
+          edits: [{ path: 'main.tex', new_content: updatedText }],
+        },
+      },
+    );
+    expect(propRes.status).toBe(201);
+
+    // Human Alice accepts & merges proposal
+    const mergeRes = await apiJson<{
+      proposal: { status: string; merged_revision_id: string };
+      revision: { id: string; git_commit_oid: string; parent_commit_oids: string[] };
+    }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${propRes.data.proposal.id}/merge`,
+      { method: 'POST', token: aliceToken, body: {} },
+    );
+    expect(mergeRes.status).toBe(200);
+    expect(mergeRes.data.proposal.status).toBe('merged');
+    // 2-parent merge commit: [pre_merge_main_oid, proposal_head_oid]
+    expect(mergeRes.data.revision.parent_commit_oids).toHaveLength(2);
+    expect(mergeRes.data.revision.parent_commit_oids[1]).toBe(propRes.data.proposal.head_commit_oid);
+
+    // Check dual attribution trailers in actual bare Git commit!
+    const commitInfo = await harness.server.git.getCommitInfo(
+      pid,
+      mergeRes.data.revision.git_commit_oid,
+    );
+    expect(commitInfo?.trailers['Approved-by']?.[0]).toContain('Alice Chen');
+    expect(commitInfo?.trailers['Proposed-by-Agent']?.[0]).toContain('Clarity Bot');
+    expect(commitInfo?.trailers['Agent-Owner']?.[0]).toContain('Alice Chen');
+    expect(commitInfo?.trailers['Agent-Harness']?.[0]).toBe('antigravity');
+    expect(commitInfo?.trailers['Proposal-Id']?.[0]).toBe(propRes.data.proposal.id);
+
+    // Verify Y.RelativePosition anchor STILL resolves to the exact shifted Method sentence!
+    const postMergeText = harness.server.crdt.getFileText(pid, mainFileId);
+    expect(postMergeText).toBe(updatedText);
+
+    const resolved = harness.server.crdt.resolveRelativeAnchor(
+      pid,
+      mainFileId,
+      relAnchor.startRelPos,
+      relAnchor.endRelPos,
+    );
+    expect(resolved).not.toBeNull();
+    const anchoredSlice = postMergeText.slice(resolved!.startIndex, resolved!.endIndex);
+    expect(anchoredSlice).toBe(anchorTarget);
+    // Offset genuinely shifted forward because the earlier sentence grew longer!
+    expect(resolved!.startIndex).toBeGreaterThan(startIdx);
+
+    // Check Provenance Report reflects agent-assisted merge
+    const prov = await apiJson<{
+      summary: { agent_assisted_merges: number };
+      entries: Array<{ proposal_id: string | null; harness_hint: string | null }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/provenance`, { token: aliceToken });
+    expect(prov.data.summary.agent_assisted_merges).toBe(1);
+    expect(prov.data.entries.some((e) => e.proposal_id === propRes.data.proposal.id)).toBe(true);
+  });
+
+  it('performs Stage-2 LaTeX sentence & BibTeX auto-merge cleanly and resolves true clashes via all resolution actions', async () => {
+    const { pid, mainFileId, bibFileId, aliceToken, agentAToken, agentBToken, agentAId } =
+      await setupProjectWithAgents();
+
+    // Seed single-line multi-sentence paragraph in main.tex
+    const singleLinePara =
+      '\\documentclass{article}\n\\begin{document}\nFirst sentence introduces the task. Second sentence explains the baseline. Third sentence reports accuracy.\n\\end{document}\n';
+    harness.server.crdt.applyMinimalDeltaMerge(pid, mainFileId, singleLinePara, { kind: 'seed' });
+
+    const baseRevRes = await apiJson<{ revision: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/revisions`,
+      { method: 'POST', token: aliceToken, body: { label: 'Single-line paragraph base' } },
+    );
+    const baseRevId = baseRevRes.data.revision.id;
+    const baseBib = harness.server.crdt.getFileText(pid, bibFileId);
+
+    // Agent A edits sentence 1 AND appends @article{alpha2025,...} to refs.bib
+    const propA = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Edit sentence 1 & add alpha2025',
+          rationale: 'Refines opening sentence and adds alpha citation',
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: singleLinePara.replace(
+                'First sentence introduces the task.',
+                'First sentence introduces the collaborative task.',
+              ),
+            },
+            {
+              path: 'refs.bib',
+              new_content: `${baseBib}\n@article{alpha2025,\n  title={Alpha},\n  author={A. Author},\n  year={2025}\n}\n`,
+            },
+          ],
+        },
+      },
+    );
+    expect(propA.status).toBe(201);
+
+    // Agent B concurrently edits sentence 3 on the SAME line AND appends @article{beta2025,...} to refs.bib
+    const propB = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentBToken,
+        body: {
+          title: 'Edit sentence 3 & add beta2025',
+          rationale: 'Refines third sentence and adds beta citation',
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: singleLinePara.replace(
+                'Third sentence reports accuracy.',
+                'Third sentence reports 94.2\\% accuracy.',
+              ),
+            },
+            {
+              path: 'refs.bib',
+              new_content: `${baseBib}\n@article{beta2025,\n  title={Beta},\n  author={B. Author},\n  year={2025}\n}\n`,
+            },
+          ],
+        },
+      },
+    );
+    expect(propB.status).toBe(201);
+
+    // Both touch the same line -> ClashGroup detected proactively before merge!
+    const clashes = await apiJson<{ clash_groups: Array<{ file_path: string; proposal_ids: string[] }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/conflicts`,
+      { token: aliceToken },
+    );
+    expect(clashes.status).toBe(200);
+    expect(clashes.data.clash_groups.some((g) => g.file_path === 'main.tex')).toBe(true);
+
+    // Merge Proposal A first
+    const mergeA = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${propA.data.proposal.id}/merge`,
+      { method: 'POST', token: aliceToken, body: {} },
+    );
+    expect(mergeA.status).toBe(200);
+
+    // Stage 1 git merge-tree would conflict on single-line paragraph + EOF refs.bib,
+    // BUT Stage-2 LaTeX sentence + BibTeX entry merger resolves Proposal B cleanly (`auto_rebased`, 0 conflicts)!
+    const checkB = await apiJson<{ mergeability: string; conflicts: unknown[]; clean_auto_rebase: boolean }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${propB.data.proposal.id}/check-conflicts`,
+      { method: 'POST', token: aliceToken, body: {} },
+    );
+    expect(checkB.status).toBe(200);
+    expect(checkB.data.clean_auto_rebase).toBe(true);
+    expect(checkB.data.mergeability).toBe('auto_rebased');
+    expect(checkB.data.conflicts).toHaveLength(0);
+
+    const mergeB = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${propB.data.proposal.id}/merge`,
+      { method: 'POST', token: aliceToken, body: {} },
+    );
+    expect(mergeB.status).toBe(200);
+
+    const finalMain = harness.server.crdt.getFileText(pid, mainFileId);
+    const finalBib = harness.server.crdt.getFileText(pid, bibFileId);
+    expect(finalMain).toContain('First sentence introduces the collaborative task.');
+    expect(finalMain).toContain('Third sentence reports 94.2\\% accuracy.');
+    expect(finalBib).toContain('alpha2025');
+    expect(finalBib).toContain('beta2025');
+
+    // Now test a TRUE conflict on the exact same sentence -> ConflictHunk[] + request_synthesis + manual_edit
+    const revBeforeClash = await apiJson<{ revision: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/revisions`,
+      { method: 'POST', token: aliceToken, body: { label: 'Before true clash' } },
+    );
+    const clashBaseId = revBeforeClash.data.revision.id;
+    const currentMain = harness.server.crdt.getFileText(pid, mainFileId);
+
+    // Agent A rewrites sentence 2
+    const clashProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Rewrite baseline sentence',
+          rationale: 'Agent A version of baseline description',
+          base_revision_id: clashBaseId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: currentMain.replace(
+                'Second sentence explains the baseline.',
+                'Second sentence details the neural baseline.',
+              ),
+            },
+          ],
+        },
+      },
+    );
+
+    // Meanwhile human edits the EXACT same sentence live on main!
+    harness.server.crdt.applyMinimalDeltaMerge(
+      pid,
+      mainFileId,
+      currentMain.replace(
+        'Second sentence explains the baseline.',
+        'Second sentence summarizes the classical baseline.',
+      ),
+      { kind: 'seed' },
+    );
+
+    const conflictCheck = await apiJson<{
+      mergeability: string;
+      conflicts: Array<{ id: string; ours_text: string; theirs_text: string }>;
+      live_head_vector: Record<string, string>;
+    }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${clashProp.data.proposal.id}/check-conflicts`,
+      { method: 'POST', token: aliceToken, body: {} },
+    );
+    expect(conflictCheck.status).toBe(200);
+    expect(conflictCheck.data.mergeability).toBe('conflicted');
+    expect(conflictCheck.data.conflicts).toHaveLength(1);
+    const hunkId = conflictCheck.data.conflicts[0].id;
+
+    // 1) Test request_synthesis -> emits synthesis.requested without mutating main
+    const synthRes = await apiJson<{ delegated_synthesis: boolean; synthesis_event_id: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${clashProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          hunk_resolutions: {
+            [hunkId]: {
+              kind: 'request_synthesis',
+              target_agent_id: agentAId,
+              instruction: 'Combine neural and classical baseline mentions',
+            },
+          },
+        },
+      },
+    );
+    expect(synthRes.status).toBe(200);
+    expect(synthRes.data.delegated_synthesis).toBe(true);
+    expect(harness.server.crdt.getFileText(pid, mainFileId)).toContain('classical baseline');
+
+    // 2) Test optimistic head vector guard: stale vector returns 409
+    const staleRes = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${clashProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          expected_live_head_vector: { [mainFileId]: 'STALE_VECTOR_BASE64' },
+          hunk_resolutions: {
+            [hunkId]: { kind: 'accept_incoming' },
+          },
+        },
+      },
+    );
+    expect(staleRes.status).toBe(409);
+    expect(staleRes.data.error.code).toBe('live_head_changed');
+
+    // 3) Resolve with manual_edit using fresh live_head_vector -> succeeds cleanly!
+    const manualRes = await apiJson<{ proposal: { status: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${clashProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          expected_live_head_vector: conflictCheck.data.live_head_vector,
+          hunk_resolutions: {
+            [hunkId]: {
+              kind: 'manual_edit',
+              resolved_text: 'Second sentence compares classical and neural baselines. ',
+            },
+          },
+        },
+      },
+    );
+    expect(manualRes.status).toBe(200);
+    expect(manualRes.data.proposal.status).toBe('merged');
+    expect(harness.server.crdt.getFileText(pid, mainFileId)).toContain(
+      'Second sentence compares classical and neural baselines.',
+    );
+
+    // 3b) Also verify keep_canonical and accept_both conflict resolutions
+    const baseRev2 = await apiJson<{ revision: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/revisions`,
+      { method: 'POST', token: aliceToken, body: { label: 'Base for keep_canonical & accept_both' } },
+    );
+    const snapText = harness.server.crdt.getFileText(pid, mainFileId);
+    const propKeep = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Incoming rewrite to test keep_canonical',
+          rationale: 'Alternate wording for first sentence',
+          base_revision_id: baseRev2.data.revision.id,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: snapText.replace(
+                'First sentence introduces the collaborative task.',
+                'First sentence proposes an agentic rewrite.',
+              ),
+            },
+          ],
+        },
+      },
+    );
+    const propBoth = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentBToken,
+        body: {
+          title: 'Incoming rewrite to test accept_both',
+          rationale: 'Additional note for first sentence',
+          base_revision_id: baseRev2.data.revision.id,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: snapText.replace(
+                'First sentence introduces the collaborative task.',
+                'Additional motivation sentence.',
+              ),
+            },
+          ],
+        },
+      },
+    );
+    // Live edit on same sentence creates conflict for both proposals
+    harness.server.crdt.applyMinimalDeltaMerge(
+      pid,
+      mainFileId,
+      snapText.replace(
+        'First sentence introduces the collaborative task.',
+        'Canonical human opening sentence.',
+      ),
+      { kind: 'seed' },
+    );
+
+    const checkKeep = await apiJson<{ conflicts: Array<{ id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${propKeep.data.proposal.id}/check-conflicts`,
+      { method: 'POST', token: aliceToken, body: {} },
+    );
+    expect(checkKeep.data.conflicts).toHaveLength(1);
+    const mergedKeep = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${propKeep.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { hunk_resolutions: { [checkKeep.data.conflicts[0].id]: { kind: 'keep_canonical' } } },
+      },
+    );
+    expect(mergedKeep.status).toBe(200);
+    expect(harness.server.crdt.getFileText(pid, mainFileId)).toContain(
+      'Canonical human opening sentence.',
+    );
+
+    const checkBoth = await apiJson<{ conflicts: Array<{ id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${propBoth.data.proposal.id}/check-conflicts`,
+      { method: 'POST', token: aliceToken, body: {} },
+    );
+    expect(checkBoth.data.conflicts).toHaveLength(1);
+    const mergedBoth = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${propBoth.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          hunk_resolutions: {
+            [checkBoth.data.conflicts[0].id]: {
+              kind: 'accept_both',
+              order: 'canonical_first',
+              separator: ' ',
+            },
+          },
+        },
+      },
+    );
+    expect(mergedBoth.status).toBe(200);
+    const afterBoth = harness.server.crdt.getFileText(pid, mainFileId);
+    expect(afterBoth).toContain('Canonical human opening sentence.');
+    expect(afterBoth).toContain('Additional motivation sentence.');
+
+    // 4) Test diff oscillation detector: reject a proposal, then agent re-submitting identical content -> 409
+    const toReject = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Bad rewrite',
+          rationale: 'Proposing something to reject',
+          edits: [{ path: 'main.tex', new_content: '\\section{Rejected Content}\n' }],
+        },
+      },
+    );
+    await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${toReject.data.proposal.id}/reject`,
+      { method: 'POST', token: aliceToken, body: { reason: 'Do not replace full file' } },
+    );
+
+    const oscillate = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Re-submit rejected rewrite',
+          rationale: 'Trying again',
+          edits: [{ path: 'main.tex', new_content: '\\section{Rejected Content}\n' }],
+        },
+      },
+    );
+    expect(oscillate.status).toBe(409);
+    expect(oscillate.data.error.code).toBe('edit_oscillation_detected');
+  });
+});

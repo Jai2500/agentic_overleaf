@@ -1,0 +1,604 @@
+import fs from 'node:fs/promises';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  DEFAULT_DAEMON_HOST,
+  DEFAULT_DAEMON_PORT,
+  WS_KEEPALIVE_INTERVAL_MS,
+  type CompileReport,
+} from '@colatex/shared';
+import { WebSocket, WebSocketServer } from 'ws';
+import type { EnvironmentStatus } from '../compiler/env.js';
+import type { BuildLifecycleEvent, CompilerRunner } from '../compiler/runner.js';
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+
+export interface ProposalMaterializer {
+  (
+    proposalId: string,
+    inlineFiles?: Record<string, string>,
+  ): Promise<{ previewWorkDir: string; previewOutDir: string }>;
+}
+
+export interface DaemonServerOptions {
+  host?: string;
+  port?: number;
+  projectId: string;
+  compiler: CompilerRunner;
+  pairingToken?: string;
+  allowedOrigins?: string[];
+  localOnly?: boolean;
+  environment?: EnvironmentStatus;
+  version?: string;
+  materializeProposal?: ProposalMaterializer;
+}
+
+export interface DaemonHealthResponse {
+  status: 'ok';
+  version: string;
+  host: string;
+  port: number;
+  project_id: string;
+  root_tex: string;
+  engine: string;
+  available_engines: string[];
+  can_compile: boolean;
+  latest_build_id: string | null;
+  latest_report: CompileReport | null;
+  pairing_required: boolean;
+  paired: boolean;
+  local_only: boolean;
+}
+
+export function isAllowedOrigin(origin: string | undefined, allowlist?: string[]): boolean {
+  if (!origin) return false;
+  if (allowlist && allowlist.length > 0) {
+    return allowlist.includes('*') || allowlist.includes(origin);
+  }
+  try {
+    const parsed = new URL(origin);
+    // Allow HTTPS origins (WAN) and HTTP loopback / private LAN origins
+    if (parsed.protocol === 'https:') return true;
+    if (parsed.protocol === 'http:') {
+      const host = parsed.hostname;
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '::1' ||
+        host.endsWith('.local') ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > 10 * 1024 * 1024) {
+      throw new Error('Request body too large');
+    }
+    chunks.push(buf);
+  }
+  if (chunks.length === 0) return {};
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw) as unknown;
+  return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+}
+
+/**
+ * Local Companion Daemon HTTP + WebSocket Server.
+ * Strictly binds to loopback (`127.0.0.1`), serves Day-1 PNA CORS headers,
+ * serves local PDFs & SyncTeX queries, builds proposal previews, and streams build events.
+ */
+export class DaemonServer {
+  readonly host: string;
+  private boundPort: number;
+  readonly projectId: string;
+  readonly compiler: CompilerRunner;
+  readonly pairingToken?: string;
+  readonly allowedOrigins?: string[];
+  readonly localOnly: boolean;
+  readonly version: string;
+  private environment?: EnvironmentStatus;
+  private readonly materializeProposal?: ProposalMaterializer;
+
+  private readonly server: http.Server;
+  private readonly wss: WebSocketServer;
+  private keepaliveTimer: NodeJS.Timeout | null = null;
+  private readonly lifecycleHandler: (event: BuildLifecycleEvent) => void;
+
+  constructor(options: DaemonServerOptions) {
+    const host = options.host ?? DEFAULT_DAEMON_HOST;
+    if (!LOOPBACK_HOSTS.has(host)) {
+      throw new Error(
+        `DaemonServer refuses to bind to non-loopback host "${host}". Only loopback (127.0.0.1 / ::1 / localhost) is permitted.`,
+      );
+    }
+
+    this.host = host;
+    this.boundPort = options.port ?? DEFAULT_DAEMON_PORT;
+    this.projectId = options.projectId;
+    this.compiler = options.compiler;
+    this.pairingToken = options.pairingToken;
+    this.allowedOrigins = options.allowedOrigins;
+    this.localOnly = options.localOnly ?? false;
+    this.environment = options.environment;
+    this.version = options.version ?? '0.1.0';
+    this.materializeProposal = options.materializeProposal;
+
+    this.server = http.createServer((req, res) => {
+      void this.handleHttp(req, res);
+    });
+
+    this.wss = new WebSocketServer({ noServer: true });
+    this.server.on('upgrade', (req, socket, head) => {
+      this.handleUpgrade(req, socket, head);
+    });
+
+    this.lifecycleHandler = (event) => {
+      this.broadcastLifecycleEvent(event);
+    };
+    this.compiler.on('lifecycle', this.lifecycleHandler);
+  }
+
+  get port(): number {
+    return this.boundPort;
+  }
+
+  get baseUrl(): string {
+    return `http://${this.host}:${this.boundPort}`;
+  }
+
+  setEnvironment(env: EnvironmentStatus): void {
+    this.environment = env;
+  }
+
+  async start(): Promise<{ host: string; port: number; url: string }> {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        this.server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        this.server.off('error', onError);
+        const addr = this.server.address() as AddressInfo | null;
+        if (addr && typeof addr.port === 'number') {
+          this.boundPort = addr.port;
+        }
+        resolve();
+      };
+      this.server.once('error', onError);
+      this.server.once('listening', onListening);
+      this.server.listen(this.boundPort, this.host);
+    });
+
+    this.keepaliveTimer = setInterval(() => {
+      for (const client of this.wss.clients) {
+        if (client.readyState === WebSocket.OPEN) {
+          client.ping();
+        }
+      }
+    }, WS_KEEPALIVE_INTERVAL_MS);
+    this.keepaliveTimer.unref();
+
+    return {
+      host: this.host,
+      port: this.boundPort,
+      url: this.baseUrl,
+    };
+  }
+
+  async stop(): Promise<void> {
+    this.compiler.off('lifecycle', this.lifecycleHandler);
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
+    for (const client of this.wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise<void>((resolve) => {
+      this.wss.close(() => {
+        this.server.close(() => resolve());
+      });
+    });
+  }
+
+  private extractPairingToken(req: IncomingMessage, url: URL): string | null {
+    const headerToken = req.headers['x-colatex-pairing'];
+    if (typeof headerToken === 'string' && headerToken.trim()) {
+      return headerToken.trim();
+    }
+    const auth = req.headers.authorization;
+    if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) {
+      return auth.slice(7).trim();
+    }
+    const queryToken = url.searchParams.get('pairing');
+    if (queryToken && queryToken.trim()) {
+      return queryToken.trim();
+    }
+    return null;
+  }
+
+  private isPaired(req: IncomingMessage, url: URL): boolean {
+    if (!this.pairingToken) return true;
+    const supplied = this.extractPairingToken(req, url);
+    return supplied === this.pairingToken;
+  }
+
+  private applyCorsAndPnaHeaders(req: IncomingMessage, res: ServerResponse): void {
+    const origin = req.headers.origin;
+    if (origin && isAllowedOrigin(origin, this.allowedOrigins)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin, Access-Control-Request-Private-Network');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    } else {
+      res.setHeader('Vary', 'Origin, Access-Control-Request-Private-Network');
+    }
+
+    // Day-1 Private Network Access (PNA) header for Chrome/Firefox WAN HTTPS -> 127.0.0.1
+    if (
+      req.method === 'OPTIONS' ||
+      req.headers['access-control-request-private-network'] === 'true'
+    ) {
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Colatex-Pairing',
+    );
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+
+  private handleUpgrade(
+    req: IncomingMessage,
+    socket: import('node:stream').Duplex,
+    head: Buffer,
+  ): void {
+    const url = new URL(req.url ?? '/', this.baseUrl);
+    if (url.pathname !== '/ws/events') {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const origin = req.headers.origin;
+    if (origin && !isAllowedOrigin(origin, this.allowedOrigins)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    if (!this.isPaired(req, url)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      this.wss.emit('connection', ws, req);
+      const latest = this.compiler.getLatestCanonicalBuild();
+      ws.send(
+        JSON.stringify({
+          type: 'connected',
+          project_id: this.projectId,
+          latest_build_id: latest?.buildId ?? null,
+          latest_report: latest?.report ?? null,
+          timestamp: new Date().toISOString(),
+        }),
+      );
+    });
+  }
+
+  private broadcastLifecycleEvent(event: BuildLifecycleEvent): void {
+    if (this.wss.clients.size === 0) return;
+
+    const statusPayload = JSON.stringify({
+      type: 'build.status',
+      status: event.type,
+      project_id: event.projectId,
+      target: event.target,
+      build_id: event.buildId ?? event.report?.build_id ?? null,
+      report: event.report ?? null,
+      timestamp: event.timestamp,
+    });
+
+    const reportPayload = event.report
+      ? JSON.stringify({
+          type: 'compile.report',
+          report: event.report,
+          timestamp: event.timestamp,
+        })
+      : null;
+
+    for (const client of this.wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(statusPayload);
+        if (reportPayload) {
+          client.send(reportPayload);
+        }
+      }
+    }
+  }
+
+  private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    this.applyCorsAndPnaHeaders(req, res);
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url ?? '/', this.baseUrl);
+    const pathname = url.pathname;
+    const method = req.method ?? 'GET';
+
+    try {
+      // 1. GET /health
+      if (method === 'GET' && pathname === '/health') {
+        const latest = this.compiler.getLatestCanonicalBuild();
+        const health: DaemonHealthResponse = {
+          status: 'ok',
+          version: this.version,
+          host: this.host,
+          port: this.boundPort,
+          project_id: this.projectId,
+          root_tex: this.compiler.rootTex,
+          engine: this.compiler.engine,
+          available_engines: this.environment?.availableEngines ?? [],
+          can_compile: this.environment?.canCompile ?? false,
+          latest_build_id: latest?.buildId ?? null,
+          latest_report: latest?.report ?? null,
+          pairing_required: Boolean(this.pairingToken),
+          paired: this.isPaired(req, url),
+          local_only: this.localOnly,
+        };
+        sendJson(res, 200, health);
+        return;
+      }
+
+      // Enforce pairing token on all other endpoints when configured
+      if (!this.isPaired(req, url)) {
+        sendJson(res, 401, {
+          error: {
+            code: 'invalid_pairing_token',
+            message: 'Missing or invalid X-Colatex-Pairing token.',
+          },
+        });
+        return;
+      }
+
+      // 2. POST /builds/trigger
+      if (method === 'POST' && pathname === '/builds/trigger') {
+        const body = await readJsonBody(req);
+        const rootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
+        const revisionOid = typeof body.revision_oid === 'string' ? body.revision_oid : undefined;
+        if (url.searchParams.get('async') === 'true') {
+          void this.compiler.triggerCanonicalBuild({ rootTex, revisionOid });
+          sendJson(res, 202, { status: 'building', project_id: this.projectId });
+          return;
+        }
+        const report = await this.compiler.triggerCanonicalBuild({ rootTex, revisionOid });
+        sendJson(res, 200, report);
+        return;
+      }
+
+      // 3. POST /builds/proposal/:proposalId
+      const proposalBuildMatch = /^\/builds\/proposal\/([^/]+)$/.exec(pathname);
+      if (method === 'POST' && proposalBuildMatch) {
+        const proposalId = decodeURIComponent(proposalBuildMatch[1]);
+        if (!this.materializeProposal) {
+          sendJson(res, 501, {
+            error: {
+              code: 'proposal_materializer_unavailable',
+              message: 'Proposal preview materialization is not configured on this daemon.',
+            },
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const inlineFiles =
+          body.files && typeof body.files === 'object' && !Array.isArray(body.files)
+            ? (body.files as Record<string, string>)
+            : undefined;
+        const rootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
+
+        const { previewWorkDir, previewOutDir } = await this.materializeProposal(
+          proposalId,
+          inlineFiles,
+        );
+        const report = await this.compiler.compileProposalPreview({
+          proposalId,
+          previewWorkDir,
+          previewOutDir,
+          rootTex,
+        });
+        sendJson(res, 200, report);
+        return;
+      }
+
+      // 4. GET /builds/proposal/:proposalId/output.pdf
+      const proposalPdfMatch = /^\/builds\/proposal\/([^/]+)\/output\.pdf$/.exec(pathname);
+      if (method === 'GET' && proposalPdfMatch) {
+        const proposalId = decodeURIComponent(proposalPdfMatch[1]);
+        const record = this.compiler.getProposalBuild(proposalId);
+        if (!record?.pdfPath) {
+          sendJson(res, 404, {
+            error: {
+              code: 'pdf_not_found',
+              message: `No compiled PDF found for proposal "${proposalId}".`,
+            },
+          });
+          return;
+        }
+        await this.streamPdf(res, record.pdfPath);
+        return;
+      }
+
+      // 5. GET /builds/:buildId/output.pdf
+      const buildPdfMatch = /^\/builds\/([^/]+)\/output\.pdf$/.exec(pathname);
+      if (method === 'GET' && buildPdfMatch) {
+        const buildId = decodeURIComponent(buildPdfMatch[1]);
+        const record = this.compiler.getBuild(buildId);
+        if (!record?.pdfPath) {
+          sendJson(res, 404, {
+            error: {
+              code: 'pdf_not_found',
+              message: `No compiled PDF found for build "${buildId}".`,
+            },
+          });
+          return;
+        }
+        await this.streamPdf(res, record.pdfPath);
+        return;
+      }
+
+      // 6. GET /builds/:buildId/synctex/forward?file=...&line=...&col=...
+      const synctexForwardMatch = /^\/builds\/([^/]+)\/synctex\/forward$/.exec(pathname);
+      if (method === 'GET' && synctexForwardMatch) {
+        const buildId = decodeURIComponent(synctexForwardMatch[1]);
+        const synctex = this.compiler.getSyncTeX(buildId);
+        if (!synctex) {
+          sendJson(res, 404, {
+            error: {
+              code: 'synctex_not_found',
+              message: `No SyncTeX index available for build "${buildId}".`,
+            },
+          });
+          return;
+        }
+        const file = url.searchParams.get('file') ?? '';
+        const line = Number.parseInt(url.searchParams.get('line') ?? '', 10);
+        const colRaw = url.searchParams.get('col');
+        const col = colRaw ? Number.parseInt(colRaw, 10) : undefined;
+
+        if (!file || !Number.isFinite(line) || line < 1) {
+          sendJson(res, 400, {
+            error: {
+              code: 'invalid_synctex_query',
+              message: 'Query parameters "file" and positive integer "line" are required.',
+            },
+          });
+          return;
+        }
+
+        const result = synctex.forward(file, line, col);
+        if (!result) {
+          sendJson(res, 404, {
+            error: {
+              code: 'synctex_no_match',
+              message: `No SyncTeX target found for ${file}:${line}.`,
+            },
+          });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 7. GET /builds/:buildId/synctex/inverse?page=...&x=...&y=...
+      const synctexInverseMatch = /^\/builds\/([^/]+)\/synctex\/inverse$/.exec(pathname);
+      if (method === 'GET' && synctexInverseMatch) {
+        const buildId = decodeURIComponent(synctexInverseMatch[1]);
+        const synctex = this.compiler.getSyncTeX(buildId);
+        if (!synctex) {
+          sendJson(res, 404, {
+            error: {
+              code: 'synctex_not_found',
+              message: `No SyncTeX index available for build "${buildId}".`,
+            },
+          });
+          return;
+        }
+        const page = Number.parseInt(url.searchParams.get('page') ?? '', 10);
+        const x = Number.parseFloat(url.searchParams.get('x') ?? '');
+        const y = Number.parseFloat(url.searchParams.get('y') ?? '');
+
+        if (!Number.isFinite(page) || page < 1 || !Number.isFinite(x) || !Number.isFinite(y)) {
+          sendJson(res, 400, {
+            error: {
+              code: 'invalid_synctex_query',
+              message: 'Query parameters "page" (>=1), "x", and "y" are required.',
+            },
+          });
+          return;
+        }
+
+        const result = synctex.inverse(page, x, y);
+        if (!result) {
+          sendJson(res, 404, {
+            error: {
+              code: 'synctex_no_match',
+              message: `No SyncTeX source location found at page ${page} (${x}, ${y}).`,
+            },
+          });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      sendJson(res, 404, {
+        error: {
+          code: 'not_found',
+          message: `Route ${method} ${pathname} not found.`,
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      sendJson(res, 500, {
+        error: {
+          code: 'daemon_internal_error',
+          message,
+        },
+      });
+    }
+  }
+
+  private async streamPdf(res: ServerResponse, pdfPath: string): Promise<void> {
+    try {
+      const pdfBytes = await fs.readFile(pdfPath);
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Length': pdfBytes.length,
+        'Cache-Control': 'no-store',
+      });
+      res.end(pdfBytes);
+    } catch {
+      sendJson(res, 404, {
+        error: {
+          code: 'pdf_read_error',
+          message: 'Compiled PDF file could not be read from disk.',
+        },
+      });
+    }
+  }
+}

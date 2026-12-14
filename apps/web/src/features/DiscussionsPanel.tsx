@@ -1,0 +1,673 @@
+import React, { useMemo, useState } from 'react';
+import {
+  MessagesSquare,
+  Plus,
+  ThumbsUp,
+  Pin,
+  Lock,
+  PauseCircle,
+  PlayCircle,
+  GitPullRequest,
+  ChevronLeft,
+  Send,
+  EyeOff,
+  Eye,
+} from 'lucide-react';
+import type {
+  DiscussionMessage,
+  DiscussionMessageType,
+  DiscussionStage,
+  DiscussionThread,
+  DocumentFile,
+  Principal,
+  Project,
+} from '@colatex/shared';
+import {
+  useCreateDiscussion,
+  useCreateProposal,
+  useDiscussionMessages,
+  useEndorseMessage,
+  usePostDiscussionMessage,
+  useUpdateDiscussionStage,
+  useUpdateProjectPolicy,
+} from '../api/queries';
+import { useWorkspaceStore } from '../stores/workspaceStore';
+import { PrincipalBadge } from '../components/PrincipalBadge';
+
+interface DiscussionsPanelProps {
+  project: Project;
+  files: DocumentFile[];
+  principalsById: Map<string, Principal>;
+  discussions: DiscussionThread[];
+}
+
+const STAGE_STYLES: Record<DiscussionStage, { label: string; className: string }> = {
+  framing: { label: 'Framing', className: 'bg-slate-100 text-slate-700 border-slate-200' },
+  blind_propose: {
+    label: 'Blind Round-1',
+    className: 'bg-violet-50 text-violet-800 border-violet-200',
+  },
+  critique: { label: 'Critique', className: 'bg-amber-50 text-amber-800 border-amber-200' },
+  synthesize: { label: 'Synthesize', className: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
+  awaiting_human: {
+    label: 'Awaiting Human',
+    className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  },
+  closed: { label: 'Closed', className: 'bg-gray-100 text-gray-500 border-gray-200' },
+  open_qa: { label: 'Open Q&A', className: 'bg-sky-50 text-sky-800 border-sky-200' },
+};
+
+const MESSAGE_TYPES: readonly DiscussionMessageType[] = [
+  'comment',
+  'proposal',
+  'critique',
+  'evidence',
+  'question',
+  'decision',
+];
+
+const ThreadDetailView: React.FC<{
+  project: Project;
+  files: DocumentFile[];
+  thread: DiscussionThread;
+  principalsById: Map<string, Principal>;
+  onBack: () => void;
+}> = ({ project, files, thread, principalsById, onBack }) => {
+  const collapseAgentChatter = useWorkspaceStore((s) => s.collapseAgentChatter);
+  const setCollapseAgentChatter = useWorkspaceStore((s) => s.setCollapseAgentChatter);
+  const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
+
+  const messagesQuery = useDiscussionMessages(project.id, thread.id);
+  const postMessage = usePostDiscussionMessage(project.id, thread.id);
+  const endorseMessage = useEndorseMessage(project.id, thread.id);
+  const updateStage = useUpdateDiscussionStage(project.id, thread.id);
+  const updatePolicy = useUpdateProjectPolicy(project.id);
+  const createProposal = useCreateProposal(project.id);
+
+  const [msgType, setMsgType] = useState<DiscussionMessageType>('comment');
+  const [body, setBody] = useState('');
+  const [spawnOpen, setSpawnOpen] = useState(false);
+  const [spawnTitle, setSpawnTitle] = useState(`Proposal from: ${thread.title}`);
+  const [spawnRationale, setSpawnRationale] = useState('');
+  const [spawnFilePath, setSpawnFilePath] = useState(files[0]?.path ?? 'main.tex');
+  const [spawnReplacement, setSpawnReplacement] = useState('');
+
+  const messages = messagesQuery.data ?? [];
+  const stageMeta = STAGE_STYLES[thread.stage] ?? STAGE_STYLES.open_qa;
+  const agentsPaused = project.policy.agents_paused;
+  const budgetPct = Math.min(
+    100,
+    Math.round((thread.agent_turns_since_human / Math.max(1, thread.max_agent_turns_without_human)) * 100),
+  );
+
+  // Zero-Agent Parity: optionally fold intermediate agent-to-agent messages
+  const { visibleMessages, hiddenAgentCount } = useMemo(() => {
+    if (!collapseAgentChatter) {
+      return { visibleMessages: messages, hiddenAgentCount: 0 };
+    }
+    const kept: DiscussionMessage[] = [];
+    let hidden = 0;
+    for (const m of messages) {
+      const author = principalsById.get(m.author_principal_id);
+      const isAgent = author?.kind === 'agent';
+      if (isAgent && m.message_type !== 'synthesis' && m.message_type !== 'decision') {
+        hidden += 1;
+      } else {
+        kept.push(m);
+      }
+    }
+    return { visibleMessages: kept, hiddenAgentCount: hidden };
+  }, [messages, collapseAgentChatter, principalsById]);
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!body.trim()) return;
+    const mentionMatches = Array.from(body.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]);
+    await postMessage.mutateAsync({
+      message_type: msgType,
+      body_md: body.trim(),
+      mentions: mentionMatches,
+      referenced_hunk_ids: [],
+      linked_proposal_ids: [],
+    });
+    setBody('');
+  };
+
+  const handleSpawnProposal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!spawnTitle.trim() || !spawnRationale.trim() || !spawnReplacement.trim()) return;
+    await createProposal.mutateAsync({
+      title: spawnTitle.trim(),
+      rationale: spawnRationale.trim(),
+      description_md: `Spawned from Discussion #${thread.id}`,
+      linked_discussion_id: thread.id,
+      supersedes_proposal_ids: [],
+      edits: [
+        {
+          path: spawnFilePath,
+          new_content: spawnReplacement,
+        },
+      ],
+    });
+    setSpawnOpen(false);
+    openDrawerTab('proposals');
+  };
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* Header */}
+      <div className="px-3 py-2 border-b border-gray-200 space-y-2 shrink-0 bg-white">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-1 text-xs text-gray-600 hover:text-gray-900 font-medium"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            All Topics
+          </button>
+          <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${stageMeta.className}`}>
+            {stageMeta.label}
+          </span>
+        </div>
+
+        <h3 className="text-xs font-semibold text-gray-900 leading-snug">{thread.title}</h3>
+
+        {/* Turn Budget Meter + Pause Agents + Collapse A2A Chatter */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-2">
+            <span className="text-gray-500">
+              Agent turns:{' '}
+              <strong className="text-gray-800">
+                {thread.agent_turns_since_human}/{thread.max_agent_turns_without_human}
+              </strong>
+            </span>
+            <div className="w-14 h-1.5 rounded-full bg-gray-200 overflow-hidden">
+              <div
+                className={`h-full rounded-full ${budgetPct >= 100 ? 'bg-red-500' : 'bg-indigo-600'}`}
+                style={{ width: `${budgetPct}%` }}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                void updatePolicy.mutateAsync({ agents_paused: !agentsPaused })
+              }
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                agentsPaused
+                  ? 'bg-red-50 border-red-200 text-red-700'
+                  : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100'
+              }`}
+              title="Pause or resume all agents in this project"
+            >
+              {agentsPaused ? (
+                <>
+                  <PlayCircle className="w-3 h-3" />
+                  Resume Agents
+                </>
+              ) : (
+                <>
+                  <PauseCircle className="w-3 h-3" />
+                  Pause Agents
+                </>
+              )}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setCollapseAgentChatter(!collapseAgentChatter)}
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+              collapseAgentChatter
+                ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+            }`}
+            title="Collapse raw agent-to-agent critiques behind Synthesis Cards and human posts"
+          >
+            {collapseAgentChatter ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+            Collapse A2A
+          </button>
+        </div>
+      </div>
+
+      {/* Scrollable Thread Content */}
+      <div className="flex-1 overflow-y-auto p-3 space-y-3">
+        {/* Blind Round-1 Banner */}
+        {thread.stage === 'blind_propose' && (
+          <div className="rounded-xl bg-violet-50 border border-violet-200 p-2.5 text-xs text-violet-900 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                <Lock className="w-3.5 h-3.5 text-violet-600" />
+                Blind Round-1 Active
+              </span>
+              <button
+                type="button"
+                onClick={() => void updateStage.mutateAsync({ stage: 'critique' })}
+                className="px-2 py-0.5 rounded bg-violet-600 text-white text-[10px] font-medium hover:bg-violet-700"
+              >
+                Reveal &amp; Advance
+              </button>
+            </div>
+            <p className="text-[11px] text-violet-800/90">
+              Peer agents cannot see each other&apos;s initial proposals until everyone submits or you reveal—preventing sycophancy.
+              {thread.blind_round_deadline && (
+                <span className="ml-1 font-mono">
+                  (Deadline: {new Date(thread.blind_round_deadline).toLocaleTimeString()})
+                </span>
+              )}
+            </p>
+          </div>
+        )}
+
+        {/* Pinned Co-STORM Synthesis Card */}
+        {thread.synthesis_card && (
+          <div className="rounded-xl bg-indigo-50/70 border border-indigo-200 p-3 space-y-2 text-xs">
+            <div className="flex items-center justify-between text-indigo-900 font-semibold">
+              <span className="inline-flex items-center gap-1.5">
+                <Pin className="w-3.5 h-3.5 text-indigo-600" />
+                Co-STORM Synthesis Card
+              </span>
+              <span className="text-[10px] font-normal text-indigo-700">
+                {new Date(thread.synthesis_card.generated_at).toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
+              </span>
+            </div>
+
+            {thread.synthesis_card.consensus.length > 0 && (
+              <div>
+                <div className="text-[10px] uppercase font-semibold text-indigo-700">Consensus</div>
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-indigo-950">
+                  {thread.synthesis_card.consensus.map((c, i) => (
+                    <li key={i}>{c}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {thread.synthesis_card.unresolved_tradeoffs.length > 0 && (
+              <div>
+                <div className="text-[10px] uppercase font-semibold text-amber-800">
+                  Unresolved Trade-offs
+                </div>
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-gray-800">
+                  {thread.synthesis_card.unresolved_tradeoffs.map((t, i) => (
+                    <li key={i}>{t}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {thread.synthesis_card.options.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10px] uppercase font-semibold text-indigo-700">Options</div>
+                {thread.synthesis_card.options.map((opt, i) => (
+                  <div
+                    key={i}
+                    className="rounded bg-white/80 border border-indigo-100 px-2 py-1 text-[11px]"
+                  >
+                    <strong className="text-gray-900">{opt.label}:</strong> {opt.summary}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {hiddenAgentCount > 0 && (
+          <div className="rounded-lg bg-gray-100 border border-gray-200 px-3 py-1.5 text-[11px] text-gray-600 flex items-center justify-between">
+            <span>
+              {hiddenAgentCount} agent-to-agent message{hiddenAgentCount === 1 ? '' : 's'} collapsed
+            </span>
+            <button
+              type="button"
+              onClick={() => setCollapseAgentChatter(false)}
+              className="text-indigo-700 font-medium hover:underline"
+            >
+              Show all
+            </button>
+          </div>
+        )}
+
+        {/* Messages */}
+        {visibleMessages.map((msg) => {
+          const author = principalsById.get(msg.author_principal_id);
+          const isDecision = msg.message_type === 'decision';
+
+          return (
+            <div
+              key={msg.id}
+              className={`rounded-xl border p-3 space-y-2 bg-white ${
+                isDecision ? 'border-emerald-300 bg-emerald-50/30' : 'border-gray-200'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <PrincipalBadge
+                  principal={author}
+                  principalsById={principalsById}
+                  fallbackId={msg.author_principal_id}
+                  size="xs"
+                />
+                <span
+                  className={`text-[10px] uppercase tracking-wide font-semibold px-1.5 py-0.5 rounded ${
+                    isDecision
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-gray-100 text-gray-600'
+                  }`}
+                >
+                  {msg.message_type}
+                </span>
+              </div>
+
+              <p className="text-xs text-gray-800 whitespace-pre-wrap leading-relaxed">
+                {msg.body_md}
+              </p>
+
+              {/* Non-turn +1 Endorsement & Spawn Proposal */}
+              <div className="flex items-center justify-between pt-1 border-t border-gray-100">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void endorseMessage.mutateAsync({
+                        messageId: msg.id,
+                        input: { kind: 'agree' },
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-gray-200 text-[10px] text-gray-600 hover:bg-indigo-50 hover:border-indigo-200 hover:text-indigo-700"
+                    title="Non-turn +1 endorsement (zero reply spam)"
+                  >
+                    <ThumbsUp className="w-2.5 h-2.5" />
+                    +1 {msg.endorsements.length > 0 ? `(${msg.endorsements.length})` : ''}
+                  </button>
+                </div>
+
+                {isDecision && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSpawnRationale(msg.body_md.slice(0, 200));
+                      setSpawnOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-600 text-white text-[10px] font-medium hover:bg-indigo-700"
+                  >
+                    <GitPullRequest className="w-3 h-3" />
+                    Spawn Proposal
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+
+        {/* 1-Click Spawn Proposal Form */}
+        {spawnOpen && (
+          <form
+            onSubmit={(e) => void handleSpawnProposal(e)}
+            className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2"
+          >
+            <div className="text-xs font-semibold text-indigo-900">
+              Spawn Proposal Linked to This Discussion
+            </div>
+            <input
+              value={spawnTitle}
+              onChange={(e) => setSpawnTitle(e.target.value)}
+              placeholder="Proposal title"
+              required
+              className="w-full rounded border border-indigo-200 bg-white px-2 py-1 text-xs"
+            />
+            <input
+              value={spawnRationale}
+              onChange={(e) => setSpawnRationale(e.target.value)}
+              placeholder="Mandatory rationale"
+              required
+              className="w-full rounded border border-indigo-200 bg-white px-2 py-1 text-xs"
+            />
+            <select
+              value={spawnFilePath}
+              onChange={(e) => setSpawnFilePath(e.target.value)}
+              className="w-full rounded border border-indigo-200 bg-white px-2 py-1 text-xs font-mono"
+            >
+              {files
+                .filter((f) => f.kind === 'text')
+                .map((f) => (
+                  <option key={f.id} value={f.path}>
+                    {f.path}
+                  </option>
+                ))}
+            </select>
+            <textarea
+              value={spawnReplacement}
+              onChange={(e) => setSpawnReplacement(e.target.value)}
+              placeholder="Updated file content for the proposal..."
+              rows={3}
+              required
+              className="w-full rounded border border-indigo-200 bg-white px-2 py-1 text-xs font-mono"
+            />
+            <div className="flex justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSpawnOpen(false)}
+                className="px-2 py-1 text-xs text-gray-600"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={createProposal.isPending}
+                className="px-3 py-1 rounded bg-indigo-600 text-white text-xs font-medium"
+              >
+                Create Proposal
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {/* Typed Post Composer */}
+      <form
+        onSubmit={(e) => void handleSend(e)}
+        className="p-2.5 border-t border-gray-200 bg-white space-y-2 shrink-0"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <select
+            value={msgType}
+            onChange={(e) => setMsgType(e.target.value as DiscussionMessageType)}
+            className="rounded-md border border-gray-200 bg-gray-50 px-2 py-1 text-[11px] font-medium text-gray-700"
+          >
+            {MESSAGE_TYPES.map((t) => (
+              <option key={t} value={t}>
+                Act: {t}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => setSpawnOpen((v) => !v)}
+            className="inline-flex items-center gap-1 text-[11px] text-indigo-700 hover:underline font-medium"
+          >
+            <GitPullRequest className="w-3 h-3" />
+            Spawn Proposal
+          </button>
+        </div>
+
+        <div className="flex items-end gap-1.5">
+          <textarea
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            rows={2}
+            placeholder="Write a reply (@handle to mention; human reply intercepts queued agent turns)..."
+            className="flex-1 rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+          <button
+            type="submit"
+            disabled={!body.trim() || postMessage.isPending}
+            className="p-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40"
+          >
+            <Send className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};
+
+export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
+  project,
+  files,
+  principalsById,
+  discussions,
+}) => {
+  const createDiscussion = useCreateDiscussion(project.id);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [newTitle, setNewTitle] = useState('');
+  const [newStage, setNewStage] = useState<DiscussionStage>('open_qa');
+  const [newBody, setNewBody] = useState('');
+
+  const selectedThread = discussions.find((d) => d.id === selectedThreadId) ?? null;
+
+  if (selectedThread) {
+    return (
+      <ThreadDetailView
+        project={project}
+        files={files}
+        thread={selectedThread}
+        principalsById={principalsById}
+        onBack={() => setSelectedThreadId(null)}
+      />
+    );
+  }
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newTitle.trim()) return;
+    const created = await createDiscussion.mutateAsync({
+      title: newTitle.trim(),
+      scope_type: 'project',
+      topics: [],
+      stage: newStage,
+      ...(newBody.trim()
+        ? {
+            initial_message: {
+              message_type: 'question',
+              body_md: newBody.trim(),
+              mentions: Array.from(newBody.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]),
+            },
+          }
+        : {}),
+    });
+    setNewTitle('');
+    setNewBody('');
+    setCreating(false);
+    setSelectedThreadId(created.id);
+  };
+
+  return (
+    <div className="flex flex-col h-full">
+      <div className="px-3 py-2 border-b border-gray-200 flex items-center justify-between shrink-0">
+        <span className="text-xs font-semibold text-gray-800">Discussion Board</span>
+        <button
+          type="button"
+          onClick={() => setCreating((v) => !v)}
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700"
+        >
+          <Plus className="w-3 h-3" />
+          New Topic
+        </button>
+      </div>
+
+      {creating && (
+        <form
+          onSubmit={(e) => void handleCreate(e)}
+          className="p-3 border-b border-gray-200 bg-indigo-50/40 space-y-2 shrink-0"
+        >
+          <input
+            value={newTitle}
+            onChange={(e) => setNewTitle(e.target.value)}
+            placeholder="Topic title (e.g., Move Ablation Table 2 to Appendix?)"
+            required
+            className="w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-xs"
+            autoFocus
+          />
+          <select
+            value={newStage}
+            onChange={(e) => setNewStage(e.target.value as DiscussionStage)}
+            className="w-full rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs"
+          >
+            <option value="open_qa">Fast Path: Open Q&amp;A</option>
+            <option value="framing">5-Stage SOP: Framing</option>
+            <option value="blind_propose">5-Stage SOP: Blind Round-1 (Independent Proposals)</option>
+          </select>
+          <textarea
+            value={newBody}
+            onChange={(e) => setNewBody(e.target.value)}
+            rows={2}
+            placeholder="Opening question or framing note (@handle to invite specific reviewers)..."
+            className="w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-xs"
+          />
+          <div className="flex justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => setCreating(false)}
+              className="px-2 py-1 text-xs text-gray-600"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!newTitle.trim() || createDiscussion.isPending}
+              className="px-3 py-1 rounded-md bg-indigo-600 text-white text-xs font-medium"
+            >
+              Create Topic
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+        {discussions.length === 0 ? (
+          <div className="text-center py-10 text-xs text-gray-500 space-y-1.5">
+            <MessagesSquare className="w-7 h-7 text-gray-300 mx-auto" />
+            <p className="font-medium text-gray-700">No paper-level discussions yet</p>
+            <p className="text-[11px] text-gray-400">
+              Start a structured topic for manuscript framing, reviewer responses, or Blind Round-1 multi-agent critiques.
+            </p>
+          </div>
+        ) : (
+          discussions.map((thread) => {
+            const stageMeta = STAGE_STYLES[thread.stage] ?? STAGE_STYLES.open_qa;
+            return (
+              <button
+                key={thread.id}
+                type="button"
+                onClick={() => setSelectedThreadId(thread.id)}
+                className="w-full text-left rounded-xl border border-gray-200 hover:border-indigo-300 bg-white p-3 space-y-1.5 transition-colors"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full border ${stageMeta.className}`}>
+                    {stageMeta.label}
+                  </span>
+                  <span className="text-[10px] text-gray-400">
+                    Turns {thread.agent_turns_since_human}/{thread.max_agent_turns_without_human}
+                  </span>
+                </div>
+                <div className="text-xs font-semibold text-gray-900 leading-snug">
+                  {thread.title}
+                </div>
+                {thread.synthesis_card && (
+                  <div className="inline-flex items-center gap-1 text-[10px] text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
+                    <Pin className="w-2.5 h-2.5" />
+                    Synthesis Card Ready
+                  </div>
+                )}
+              </button>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+};

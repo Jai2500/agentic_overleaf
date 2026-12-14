@@ -1,0 +1,3023 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { parseLatexOutline, type LatexSection } from '@colatex/latex-merge';
+import {
+  CANONICAL_MAIN_REF,
+  COMPILE_ERROR_STORM_DELAY_MS,
+  DEFAULT_PROPOSAL_VISIBILITY,
+  ProjectPolicySchema,
+  createPrefixedId,
+  fileDocKey,
+  proposalGitRef,
+  type AcquireSoftLeaseRequest,
+  type AnchoredComment,
+  type ClashGroup,
+  type CommentThread,
+  type CompileReport,
+  type ConflictHunk,
+  type CreateCommentRequest,
+  type CreateDiscussionRequest,
+  type CreateFileRequest,
+  type CreateProjectRequest,
+  type CreateProposalRequest,
+  type CreateRevisionRequest,
+  type DiscussionMessage,
+  type DiscussionStage,
+  type DiscussionThread,
+  type DocumentFile,
+  type EndorseMessageRequest,
+  type PostDiscussionMessageRequest,
+  type Principal,
+  type ProjectManifestResponse,
+  type PromoteCommentRequest,
+  type Proposal,
+  type ProposalFileEditInput,
+  type ProposalHunk,
+  type PublishCompileReportRequest,
+  type RegisterAgentRequest,
+  type RegisterAgentResponse,
+  type RejectProposalRequest,
+  type RenameFileRequest,
+  type Revision,
+  type SoftLease,
+  type UpdateAgentRequest,
+  type UpdateCommentStatusRequest,
+  type UpdateDiscussionStageRequest,
+  type UpdateProjectPolicyRequest,
+  type UpdateProposalRequest,
+  type UpdateProposalVisibilityRequest,
+} from '@colatex/shared';
+import type { BlobStore } from '../adapters/blobs.js';
+import type { RealtimeEventBus } from '../adapters/eventBus.js';
+import type { BareGitStore } from '../adapters/git.js';
+import type {
+  DiscussionMessageInternal,
+  DiscussionThreadInternal,
+  ProjectRowExtra,
+  ProposalInternal,
+  SqliteStore,
+} from '../adapters/sqlite.js';
+import type { CrdtManager } from '../crdt/hocuspocus.js';
+import { AppError } from '../errors.js';
+import type { AuthContext, AuthService } from '../middleware/auth.js';
+import {
+  MiddlewarePipeline,
+  normalizeContentHash,
+} from '../middleware/guardrails.js';
+import {
+  MergeEngine,
+  computeSimpleFileHunks,
+  computeVerificationBadges,
+  type MergeProposalInput,
+  type MergeProposalResult,
+} from '../vcs/merge.js';
+import { getProjectTemplate } from './templates.js';
+
+export interface ProposalDetailResponse extends Proposal {
+  conflicts: ConflictHunk[];
+  files: Record<string, { base: string; proposed: string; current: string }>;
+}
+
+export interface RevisionDiffFileEntry {
+  path: string;
+  old_content: string;
+  new_content: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface RevisionDiffResponse {
+  from_revision_id: string;
+  to_revision_id: string;
+  unified_diff: string;
+  files: RevisionDiffFileEntry[];
+}
+
+export interface ProvenanceReport {
+  project_id: string;
+  project_name: string;
+  generated_at: string;
+  summary: {
+    total_revisions: number;
+    agent_assisted_merges: number;
+    human_approvers: string[];
+    agents_involved: Array<{
+      id: string;
+      handle: string;
+      display_name: string;
+      owner_user_id: string | null;
+      harness_hint?: string | null;
+      model_hint?: string | null;
+      merged_proposals: number;
+    }>;
+  };
+  entries: Array<{
+    revision_id: string;
+    git_commit_oid: string;
+    created_at: string;
+    proposal_id: string | null;
+    proposal_title: string | null;
+    proposed_by: string | null;
+    approved_by: string | null;
+    agent_owner: string | null;
+    harness_hint: string | null;
+    files_touched: string[];
+  }>;
+  disclosure_markdown: string;
+  disclosure_latex: string;
+}
+
+export interface CompareProposalsResult {
+  common_base_rev: string | null;
+  head_rev: string | null;
+  pairwise_overlaps: Array<{
+    a: string;
+    b: string;
+    path: string;
+    overlap_lines: [number, number];
+    clash_type: 'disjoint' | 'adjacent' | 'overlapping';
+  }>;
+  side_by_side_hunks: Array<{
+    file_path: string;
+    proposals: Array<{
+      proposal_id: string;
+      title: string;
+      author_principal_id: string;
+      hunks: ProposalHunk[];
+    }>;
+  }>;
+  clash_groups: ClashGroup[];
+}
+
+function normalizeRelativePath(raw: string): string {
+  const cleaned = raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+  if (
+    !cleaned ||
+    cleaned.includes('..') ||
+    cleaned.split('/').some((seg) => seg === '' || seg === '.')
+  ) {
+    throw new AppError(400, 'invalid_file_path', `Invalid relative file path: ${raw}`);
+  }
+  return cleaned;
+}
+
+function applyFileEditSpec(baseContent: string, edit: ProposalFileEditInput): string {
+  if (edit.new_content !== undefined) {
+    return edit.new_content;
+  }
+  if (!edit.hunks || edit.hunks.length === 0) {
+    throw new AppError(
+      400,
+      'invalid_proposal_edit',
+      `Edit for '${edit.path}' must supply either 'new_content' or non-empty 'hunks'`,
+    );
+  }
+
+  // Apply hunks in reverse line order so line numbers remain stable across multiple hunks
+  const sortedHunks = [...edit.hunks].sort((a, b) => b.start_line - a.start_line);
+  let text = baseContent.replace(/\r\n/g, '\n');
+
+  for (const hunk of sortedHunks) {
+    const lines = text.split('\n');
+    const startIdx = Math.max(0, hunk.start_line - 1);
+    const endIdx = Math.min(lines.length, hunk.end_line);
+    const slice = lines.slice(startIdx, endIdx).join('\n');
+
+    if (hunk.expected_text.length > 0) {
+      if (slice === hunk.expected_text) {
+        const replacementLines = hunk.replacement_text.split('\n');
+        lines.splice(startIdx, endIdx - startIdx, ...replacementLines);
+        text = lines.join('\n');
+        continue;
+      }
+      // Fallback: if expected_text appears uniquely in the file, replace that exact span
+      const firstPos = text.indexOf(hunk.expected_text);
+      if (firstPos !== -1 && text.indexOf(hunk.expected_text, firstPos + 1) === -1) {
+        text =
+          text.slice(0, firstPos) +
+          hunk.replacement_text +
+          text.slice(firstPos + hunk.expected_text.length);
+        continue;
+      }
+      throw new AppError(
+        409,
+        'expected_text_mismatch',
+        `Hunk expected_text did not match lines ${hunk.start_line}-${hunk.end_line} of ${edit.path}`,
+        { path: edit.path, start_line: hunk.start_line, end_line: hunk.end_line },
+      );
+    }
+
+    const replacementLines = hunk.replacement_text.split('\n');
+    lines.splice(startIdx, endIdx - startIdx, ...replacementLines);
+    text = lines.join('\n');
+  }
+
+  return text;
+}
+
+function lineOffsetsFromText(text: string): number[] {
+  const offsets = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) offsets.push(i + 1);
+  }
+  return offsets;
+}
+
+function computeQuoteBoundsInText(
+  text: string,
+  quote: string,
+  startLine?: number,
+  endLine?: number,
+): { startIdx: number; endIdx: number; prefix: string; suffix: string } {
+  let startIdx = -1;
+  let endIdx = -1;
+
+  if (quote.length > 0) {
+    const offsets = lineOffsetsFromText(text);
+    const approxOffset =
+      startLine && startLine >= 1 && startLine <= offsets.length ? offsets[startLine - 1] : 0;
+    const nearPos = text.indexOf(quote, Math.max(0, approxOffset - 64));
+    const foundPos = nearPos !== -1 ? nearPos : text.indexOf(quote);
+    if (foundPos !== -1) {
+      startIdx = foundPos;
+      endIdx = foundPos + quote.length;
+    }
+  }
+
+  if (startIdx === -1) {
+    const offsets = lineOffsetsFromText(text);
+    const sLine = Math.max(1, Math.min(offsets.length, startLine ?? 1));
+    const eLine = Math.max(sLine, Math.min(offsets.length, endLine ?? sLine));
+    startIdx = offsets[sLine - 1] ?? 0;
+    endIdx = eLine < offsets.length ? offsets[eLine] - 1 : text.length;
+  }
+
+  const prefix = text.slice(Math.max(0, startIdx - 32), startIdx);
+  const suffix = text.slice(endIdx, Math.min(text.length, endIdx + 32));
+  return { startIdx, endIdx, prefix, suffix };
+}
+
+function generateInviteCode(): string {
+  return `inv_${randomBytes(6).toString('hex')}`;
+}
+
+export class DomainKernel {
+  readonly sqlite: SqliteStore;
+  readonly blobs: BlobStore;
+  readonly git: BareGitStore;
+  readonly crdt: CrdtManager;
+  readonly eventBus: RealtimeEventBus;
+  readonly auth: AuthService;
+  readonly middleware: MiddlewarePipeline;
+  readonly mergeEngine: MergeEngine;
+  readonly diagnosticStormDelayMs: number;
+
+  constructor(deps: {
+    sqlite: SqliteStore;
+    blobs: BlobStore;
+    git: BareGitStore;
+    crdt: CrdtManager;
+    eventBus: RealtimeEventBus;
+    auth: AuthService;
+    middleware: MiddlewarePipeline;
+    mergeEngine: MergeEngine;
+    diagnosticStormDelayMs?: number;
+  }) {
+    this.sqlite = deps.sqlite;
+    this.blobs = deps.blobs;
+    this.git = deps.git;
+    this.crdt = deps.crdt;
+    this.eventBus = deps.eventBus;
+    this.auth = deps.auth;
+    this.middleware = deps.middleware;
+    this.mergeEngine = deps.mergeEngine;
+    this.diagnosticStormDelayMs = deps.diagnosticStormDelayMs ?? COMPILE_ERROR_STORM_DELAY_MS;
+  }
+
+  // =========================================================================
+  // Projects & Files
+  // =========================================================================
+
+  listProjects(ctx: AuthContext): ProjectRowExtra[] {
+    if (ctx.principal.kind === 'agent') {
+      const scopedId = ctx.tokenProjectId ?? ctx.principal.scope?.project_id;
+      if (!scopedId) return [];
+      const p = this.sqlite.getProjectById(scopedId);
+      return p ? [p] : [];
+    }
+    return this.sqlite.listProjectsForPrincipal(ctx.principal.id);
+  }
+
+  async createProject(ctx: AuthContext, req: CreateProjectRequest): Promise<ProjectRowExtra> {
+    if (ctx.principal.kind !== 'human') {
+      throw new AppError(403, 'human_only_action', 'Only human principals can create projects');
+    }
+
+    const projectId = createPrefixedId('prj');
+    const now = new Date().toISOString();
+    const repoPath = await this.git.initBareRepo(projectId);
+
+    const policy = ProjectPolicySchema.parse({
+      default_proposal_visibility: req.default_proposal_visibility ?? DEFAULT_PROPOSAL_VISIBILITY,
+    });
+
+    const project: ProjectRowExtra = {
+      id: projectId,
+      name: req.name,
+      root_tex_file_id: null,
+      default_engine: req.default_engine,
+      git_repo_path: repoPath,
+      head_revision_id: null,
+      policy,
+      invite_code: generateInviteCode(),
+      created_at: now,
+      updated_at: now,
+    };
+
+    this.sqlite.insertProject(project);
+    this.sqlite.upsertProjectMember(projectId, ctx.principal.id, 'owner');
+
+    // Auto-seed starter main.tex + refs.bib in both Yjs CRDT & Bare Git
+    const seed = getProjectTemplate(req.template ?? 'article', req.name);
+    const mainFileId = createPrefixedId('fil');
+    const bibFileId = createPrefixedId('fil');
+
+    const mainFile: DocumentFile = {
+      id: mainFileId,
+      project_id: projectId,
+      path: 'main.tex',
+      kind: 'text',
+      mime_type: 'text/x-tex',
+      yjs_doc_key: fileDocKey(projectId, mainFileId),
+      blob_sha256: null,
+      size_bytes: Buffer.byteLength(seed.mainTex, 'utf8'),
+      deleted_at: null,
+      updated_at: now,
+    };
+    const bibFile: DocumentFile = {
+      id: bibFileId,
+      project_id: projectId,
+      path: 'refs.bib',
+      kind: 'text',
+      mime_type: 'text/x-bibtex',
+      yjs_doc_key: fileDocKey(projectId, bibFileId),
+      blob_sha256: null,
+      size_bytes: Buffer.byteLength(seed.refsBib, 'utf8'),
+      deleted_at: null,
+      updated_at: now,
+    };
+
+    this.sqlite.insertDocumentFile(mainFile);
+    this.sqlite.insertDocumentFile(bibFile);
+    this.sqlite.updateProject(projectId, { root_tex_file_id: mainFileId });
+
+    this.crdt.setInitialFileText(projectId, mainFileId, seed.mainTex);
+    this.crdt.setInitialFileText(projectId, bibFileId, seed.refsBib);
+    this.crdt.syncManifestDoc(projectId);
+
+    await this.crdt.snapshotToGit(projectId, {
+      kind: 'import',
+      label: 'Initial project seed',
+      summary: `Seed project "${req.name}" (${req.template ?? 'article'} template)`,
+      authorPrincipal: ctx.principal,
+      forceCommit: true,
+    });
+
+    this.middleware.logAudit(ctx, projectId, 'project.create', 'project', projectId, {
+      name: req.name,
+      template: req.template ?? 'article',
+    });
+
+    return this.sqlite.getProjectById(projectId)!;
+  }
+
+  joinProjectByInviteCode(ctx: AuthContext, inviteCode: string): ProjectRowExtra {
+    if (ctx.principal.kind !== 'human') {
+      throw new AppError(403, 'human_only_action', 'Only human principals can join via invite code');
+    }
+    const project = this.sqlite.getProjectByInviteCode(inviteCode.trim());
+    if (!project) {
+      throw new AppError(404, 'invalid_invite_code', 'Invite code not found');
+    }
+    const existing = this.sqlite.getProjectMember(project.id, ctx.principal.id);
+    if (!existing) {
+      this.sqlite.upsertProjectMember(project.id, ctx.principal.id, 'editor');
+    }
+    this.middleware.logAudit(ctx, project.id, 'project.join', 'project', project.id, {
+      role: existing?.role ?? 'editor',
+    });
+    return project;
+  }
+
+  getProjectManifest(ctx: AuthContext, projectId: string): ProjectManifestResponse & {
+    invite_code?: string;
+    head_commit_oid?: string | null;
+  } {
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'project.manifest',
+    });
+    const files = this.sqlite.listDocumentFiles(projectId, false);
+    const principals = this.sqlite.listProjectPrincipals(projectId);
+    const headRev = project.head_revision_id
+      ? this.sqlite.getRevisionById(projectId, project.head_revision_id)
+      : null;
+
+    return {
+      project,
+      files,
+      principals,
+      ...(ctx.principal.kind === 'human' ? { invite_code: project.invite_code } : {}),
+      head_commit_oid: headRev?.git_commit_oid ?? null,
+    };
+  }
+
+  updateProjectPolicy(
+    ctx: AuthContext,
+    projectId: string,
+    patch: UpdateProjectPolicyRequest,
+  ): ProjectRowExtra {
+    const { project, ownerRole } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      isWrite: true,
+      action: 'project.update_policy',
+    });
+    if (ownerRole !== 'owner' && ownerRole !== 'editor') {
+      throw new AppError(403, 'insufficient_permissions', 'Only project owners/editors can update policy');
+    }
+    const nextPolicy = ProjectPolicySchema.parse({ ...project.policy, ...patch });
+    const updated = this.sqlite.updateProject(projectId, { policy: nextPolicy })!;
+
+    this.middleware.logAudit(ctx, projectId, 'project.update_policy', 'project', projectId, {
+      policy: nextPolicy,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'agent.status_changed',
+      actorPrincipalId: ctx.principal.id,
+      payload: { agents_paused: nextPolicy.agents_paused, policy: nextPolicy },
+    });
+    return updated;
+  }
+
+  listFiles(ctx: AuthContext, projectId: string): DocumentFile[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'file.list',
+    });
+    return this.sqlite.listDocumentFiles(projectId, false);
+  }
+
+  async createFile(
+    ctx: AuthContext,
+    projectId: string,
+    req: CreateFileRequest,
+  ): Promise<DocumentFile> {
+    const cleanPath = normalizeRelativePath(req.path);
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      isWrite: true,
+      paths: [cleanPath],
+      action: 'file.create',
+      targetType: 'file',
+      targetId: cleanPath,
+    });
+
+    const existing = this.sqlite.getActiveDocumentFileByPath(projectId, cleanPath);
+    if (existing) {
+      throw new AppError(409, 'file_already_exists', `File '${cleanPath}' already exists`);
+    }
+
+    const fileId = createPrefixedId('fil');
+    const now = new Date().toISOString();
+    const isBinary = req.kind === 'binary';
+    const initialContent = req.initial_content ?? '';
+
+    const docFile: DocumentFile = {
+      id: fileId,
+      project_id: projectId,
+      path: cleanPath,
+      kind: req.kind,
+      mime_type: req.mime_type,
+      yjs_doc_key: isBinary ? null : fileDocKey(projectId, fileId),
+      blob_sha256: isBinary ? (req.blob_sha256 ?? null) : null,
+      size_bytes: isBinary
+        ? (req.size_bytes ?? 0)
+        : Buffer.byteLength(initialContent, 'utf8'),
+      deleted_at: null,
+      updated_at: now,
+    };
+
+    this.sqlite.insertDocumentFile(docFile);
+    if (!isBinary) {
+      this.crdt.setInitialFileText(projectId, fileId, initialContent);
+    }
+    this.crdt.syncManifestDoc(projectId);
+
+    this.middleware.logAudit(ctx, projectId, 'file.create', 'file', fileId, {
+      path: cleanPath,
+      kind: req.kind,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'file.created',
+      actorPrincipalId: ctx.principal.id,
+      payload: { file_id: fileId, path: cleanPath, kind: req.kind },
+    });
+
+    return docFile;
+  }
+
+  renameFile(
+    ctx: AuthContext,
+    projectId: string,
+    fileId: string,
+    req: RenameFileRequest,
+  ): DocumentFile {
+    const newPath = normalizeRelativePath(req.new_path);
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      isWrite: true,
+      paths: [newPath],
+      action: 'file.rename',
+      targetType: 'file',
+      targetId: fileId,
+    });
+
+    const file = this.sqlite.getDocumentFileById(projectId, fileId);
+    if (!file || file.deleted_at) {
+      throw new AppError(404, 'file_not_found', `File ${fileId} not found`);
+    }
+    const conflict = this.sqlite.getActiveDocumentFileByPath(projectId, newPath);
+    if (conflict && conflict.id !== fileId) {
+      throw new AppError(409, 'file_already_exists', `File '${newPath}' already exists`);
+    }
+
+    const oldPath = file.path;
+    const updated = this.sqlite.updateDocumentFile(projectId, fileId, { path: newPath })!;
+    this.crdt.syncManifestDoc(projectId);
+
+    this.middleware.logAudit(ctx, projectId, 'file.rename', 'file', fileId, {
+      old_path: oldPath,
+      new_path: newPath,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'file.renamed',
+      actorPrincipalId: ctx.principal.id,
+      payload: { file_id: fileId, old_path: oldPath, new_path: newPath },
+    });
+
+    return updated;
+  }
+
+  deleteFile(ctx: AuthContext, projectId: string, fileId: string): void {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      isWrite: true,
+      action: 'file.delete',
+      targetType: 'file',
+      targetId: fileId,
+    });
+
+    const file = this.sqlite.getDocumentFileById(projectId, fileId);
+    if (!file || file.deleted_at) {
+      throw new AppError(404, 'file_not_found', `File ${fileId} not found`);
+    }
+
+    const now = new Date().toISOString();
+    this.sqlite.updateDocumentFile(projectId, fileId, { deleted_at: now, updated_at: now });
+    this.crdt.syncManifestDoc(projectId);
+
+    this.middleware.logAudit(ctx, projectId, 'file.delete', 'file', fileId, {
+      path: file.path,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'file.deleted',
+      actorPrincipalId: ctx.principal.id,
+      payload: { file_id: fileId, path: file.path },
+    });
+  }
+
+  async readFileContent(
+    ctx: AuthContext,
+    projectId: string,
+    rawPath: string,
+    opts?: { rev?: string; proposalId?: string; startLine?: number; endLine?: number; includeLineNumbers?: boolean },
+  ): Promise<{
+    path: string;
+    file_id: string | null;
+    rev_id: string;
+    etag: string;
+    total_lines: number;
+    content: string;
+    active_proposals: string[];
+    active_leases: SoftLease[];
+    content_trust: 'untrusted_document_or_peer';
+  }> {
+    const cleanPath = normalizeRelativePath(rawPath);
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'file.read',
+      targetType: 'file',
+      targetId: cleanPath,
+    });
+
+    let content: string | null = null;
+    let revId = project.head_revision_id ?? '';
+    let fileId: string | null = null;
+
+    if (opts?.proposalId) {
+      const prop = this.sqlite.getProposalById(projectId, opts.proposalId);
+      if (!prop) {
+        throw new AppError(404, 'proposal_not_found', `Proposal ${opts.proposalId} not found`);
+      }
+      this.assertProposalVisibleTo(ctx, prop);
+      content = await this.git.readFileAtCommit(projectId, prop.head_commit_oid, cleanPath);
+      revId = prop.head_commit_oid;
+    } else if (opts?.rev) {
+      const revRecord =
+        this.sqlite.getRevisionById(projectId, opts.rev) ??
+        this.sqlite.getRevisionByOid(projectId, opts.rev);
+      const oid = revRecord?.git_commit_oid ?? opts.rev;
+      content = await this.git.readFileAtCommit(projectId, oid, cleanPath);
+      revId = revRecord?.id ?? oid;
+    } else {
+      const docFile = this.sqlite.getActiveDocumentFileByPath(projectId, cleanPath);
+      if (docFile && docFile.kind === 'text') {
+        fileId = docFile.id;
+        content = this.crdt.getFileText(projectId, docFile.id);
+      } else {
+        const headOid = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
+        if (headOid) {
+          content = await this.git.readFileAtCommit(projectId, headOid, cleanPath);
+        }
+      }
+    }
+
+    if (content === null) {
+      throw new AppError(404, 'file_not_found', `File '${cleanPath}' not found`);
+    }
+
+    const allLines = content.replace(/\r\n/g, '\n').split('\n');
+    const totalLines = allLines.length;
+    const sLine = Math.max(1, opts?.startLine ?? 1);
+    const eLine = Math.min(totalLines, opts?.endLine ?? totalLines);
+    const sliced = allLines.slice(sLine - 1, eLine);
+    const finalContent = opts?.includeLineNumbers
+      ? sliced.map((l, idx) => `${sLine + idx}: ${l}`).join('\n')
+      : sliced.join('\n');
+
+    const etag = `"${createHash('sha256').update(content).digest('hex').slice(0, 16)}"`;
+    const openProposals = this.listProposals(ctx, projectId, { status: 'open' })
+      .filter((p) => p.files_touched.includes(cleanPath))
+      .map((p) => p.id);
+    const activeLeases = this.sqlite.listActiveSoftLeases(projectId, cleanPath);
+
+    return {
+      path: cleanPath,
+      file_id: fileId,
+      rev_id: revId,
+      etag,
+      total_lines: totalLines,
+      content: finalContent,
+      active_proposals: openProposals,
+      active_leases: activeLeases,
+      content_trust: 'untrusted_document_or_peer',
+    };
+  }
+
+  async uploadBlob(
+    ctx: AuthContext,
+    projectId: string,
+    data: Buffer,
+    mimeType: string,
+  ): Promise<{ sha256: string; size_bytes: number; mime_type: string; url: string }> {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      isWrite: true,
+      action: 'blob.upload',
+      targetType: 'blob',
+    });
+
+    const stored = await this.blobs.put(data);
+    this.middleware.logAudit(ctx, projectId, 'blob.upload', 'blob', stored.sha256, {
+      size_bytes: stored.sizeBytes,
+      mime_type: mimeType,
+    });
+
+    return {
+      sha256: stored.sha256,
+      size_bytes: stored.sizeBytes,
+      mime_type: mimeType,
+      url: `/api/v1/projects/${encodeURIComponent(projectId)}/blobs/${stored.sha256}`,
+    };
+  }
+
+  async downloadBlob(ctx: AuthContext, projectId: string, sha256: string): Promise<Buffer> {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'blob.download',
+      targetType: 'blob',
+      targetId: sha256,
+    });
+    const data = await this.blobs.get(sha256);
+    if (!data) {
+      throw new AppError(404, 'blob_not_found', `Blob ${sha256} not found`);
+    }
+    return data;
+  }
+
+  listSections(
+    ctx: AuthContext,
+    projectId: string,
+    filePath?: string,
+  ): { rev_id: string; sections: Array<LatexSection & { open_proposals: number; open_comments: number }> } {
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'sections.list',
+    });
+
+    const files = this.sqlite
+      .listDocumentFiles(projectId, false)
+      .filter((f) => f.kind === 'text' && f.path.toLowerCase().endsWith('.tex'))
+      .filter((f) => (!filePath ? true : f.path === normalizeRelativePath(filePath)));
+
+    const openProposals = this.listProposals(ctx, projectId, { status: 'open' });
+    const openComments = this.sqlite.listCommentThreads(projectId, { status: 'open' });
+
+    const sections: Array<LatexSection & { open_proposals: number; open_comments: number }> = [];
+    for (const f of files) {
+      const content = this.crdt.getFileText(projectId, f.id);
+      const parsed = parseLatexOutline(content, f.path);
+      for (const sec of parsed) {
+        const propCount = openProposals.filter((p) =>
+          (p.hunks ?? []).some(
+            (h) =>
+              h.file_path === f.path &&
+              (h.start_line ?? 1) <= sec.end_line &&
+              (h.end_line ?? h.start_line ?? 1) >= sec.start_line,
+          ),
+        ).length;
+        const cmtCount = openComments.filter(
+          (c) =>
+            c.file_id === f.id &&
+            (c.fallback_start_line ?? 1) <= sec.end_line &&
+            (c.fallback_end_line ?? c.fallback_start_line ?? 1) >= sec.start_line,
+        ).length;
+        sections.push({
+          ...sec,
+          open_proposals: propCount,
+          open_comments: cmtCount,
+        });
+      }
+    }
+
+    return {
+      rev_id: project.head_revision_id ?? '',
+      sections,
+    };
+  }
+
+  // =========================================================================
+  // Revisions & Provenance
+  // =========================================================================
+
+  listRevisions(ctx: AuthContext, projectId: string): Revision[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'revision.list',
+    });
+    return this.sqlite.listRevisions(projectId);
+  }
+
+  async createRevision(
+    ctx: AuthContext,
+    projectId: string,
+    req: CreateRevisionRequest,
+  ): Promise<Revision> {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      isWrite: true,
+      action: 'revision.create',
+      targetType: 'revision',
+    });
+
+    const revision = await this.crdt.snapshotToGit(projectId, {
+      kind: req.kind ?? 'manual',
+      label: req.label ?? null,
+      summary: req.summary ?? req.label ?? 'Manual checkpoint',
+      authorPrincipal: ctx.principal,
+      forceCommit: true,
+    });
+
+    this.middleware.logAudit(ctx, projectId, 'revision.create', 'revision', revision.id, {
+      git_commit_oid: revision.git_commit_oid,
+      label: revision.label,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'revision.created',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        revision_id: revision.id,
+        git_commit_oid: revision.git_commit_oid,
+        label: revision.label,
+      },
+    });
+    return revision;
+  }
+
+  async diffRevisions(
+    ctx: AuthContext,
+    projectId: string,
+    fromId: string,
+    toId: string,
+  ): Promise<RevisionDiffResponse> {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'revision.diff',
+    });
+
+    const fromRev =
+      this.sqlite.getRevisionById(projectId, fromId) ??
+      this.sqlite.getRevisionByOid(projectId, fromId);
+    const toRev =
+      this.sqlite.getRevisionById(projectId, toId) ?? this.sqlite.getRevisionByOid(projectId, toId);
+
+    const fromOid = fromRev?.git_commit_oid ?? fromId;
+    const toOid = toRev?.git_commit_oid ?? toId;
+
+    const diff = await this.git.diffCommits(projectId, fromOid, toOid);
+    const files: RevisionDiffFileEntry[] = [];
+    for (const stat of diff.filesChanged) {
+      const oldContent = (await this.git.readFileAtCommit(projectId, fromOid, stat.path)) ?? '';
+      const newContent = (await this.git.readFileAtCommit(projectId, toOid, stat.path)) ?? '';
+      files.push({
+        path: stat.path,
+        old_content: oldContent,
+        new_content: newContent,
+        additions: stat.insertions,
+        deletions: stat.deletions,
+      });
+    }
+
+    return {
+      from_revision_id: fromRev?.id ?? fromOid,
+      to_revision_id: toRev?.id ?? toOid,
+      unified_diff: diff.unifiedDiff,
+      files,
+    };
+  }
+
+  async restoreRevision(
+    ctx: AuthContext,
+    projectId: string,
+    revisionId: string,
+    mode: 'direct' | 'proposal' = 'direct',
+  ): Promise<{ revision?: Revision; proposal?: Proposal }> {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      isWrite: true,
+      action: 'revision.restore',
+      targetType: 'revision',
+      targetId: revisionId,
+    });
+
+    const targetRev =
+      this.sqlite.getRevisionById(projectId, revisionId) ??
+      this.sqlite.getRevisionByOid(projectId, revisionId);
+    if (!targetRev) {
+      throw new AppError(404, 'revision_not_found', `Revision ${revisionId} not found`);
+    }
+
+    const targetFiles = await this.git.readAllTextFilesAtCommit(projectId, targetRev.git_commit_oid);
+    const currentFiles = this.crdt.readAllCanonicalTextFiles(projectId);
+
+    if (mode === 'proposal') {
+      const edits: ProposalFileEditInput[] = [];
+      for (const [p, content] of Object.entries(targetFiles)) {
+        if (currentFiles[p] !== content) {
+          edits.push({ path: p, new_content: content });
+        }
+      }
+      if (edits.length === 0) {
+        throw new AppError(400, 'no_changes', 'Target revision matches current canonical files');
+      }
+      const proposal = await this.createProposal(ctx, projectId, {
+        title: `Restore checkpoint ${targetRev.label ?? targetRev.id.slice(0, 12)}`,
+        rationale: `Restore document contents to revision ${targetRev.id} (${targetRev.git_commit_oid.slice(0, 8)}).`,
+        description_md: '',
+        supersedes_proposal_ids: [],
+        edits,
+      });
+      return { proposal };
+    }
+
+    // Direct restore via minimal-delta CRDT injection (preserving cursors & anchors)
+    for (const [filePath, targetContent] of Object.entries(targetFiles)) {
+      const docFile = this.sqlite.getActiveDocumentFileByPath(projectId, filePath);
+      if (docFile && docFile.kind === 'text') {
+        this.crdt.applyMinimalDeltaMerge(projectId, docFile.id, targetContent, {
+          kind: 'revision_restore',
+          revisionId: targetRev.id,
+          approvedByPrincipalId: ctx.principal.id,
+        });
+      }
+    }
+
+    const restoredRev = await this.crdt.snapshotToGit(projectId, {
+      kind: 'rollback',
+      label: `Restore ${targetRev.label ?? targetRev.id.slice(0, 12)}`,
+      summary: `Restored canonical files from revision ${targetRev.id}`,
+      authorPrincipal: ctx.principal,
+      forceCommit: true,
+    });
+
+    this.middleware.logAudit(ctx, projectId, 'revision.restore', 'revision', restoredRev.id, {
+      restored_from: targetRev.id,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'revision.created',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        revision_id: restoredRev.id,
+        restored_from_revision_id: targetRev.id,
+      },
+    });
+
+    return { revision: restoredRev };
+  }
+
+  async getProvenanceReport(ctx: AuthContext, projectId: string): Promise<ProvenanceReport> {
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'project.provenance',
+    });
+
+    const revisions = this.sqlite.listRevisions(projectId, 500);
+    const proposals = this.sqlite.listProposals(projectId);
+    const principals = this.sqlite.listProjectPrincipals(projectId);
+    const principalById = new Map(principals.map((p) => [p.id, p]));
+    const proposalByMergedRev = new Map(
+      proposals.filter((p) => p.merged_revision_id).map((p) => [p.merged_revision_id!, p]),
+    );
+
+    const approverSet = new Set<string>();
+    const agentMergeCounts = new Map<string, number>();
+    const entries: ProvenanceReport['entries'] = [];
+    let agentAssistedMerges = 0;
+
+    for (const rev of revisions) {
+      const mergedProp = proposalByMergedRev.get(rev.id) ?? null;
+      const author = mergedProp ? principalById.get(mergedProp.author_principal_id) ?? null : null;
+      const approver = principalById.get(mergedProp?.merged_by_principal_id ?? rev.created_by_principal_id) ?? null;
+      const owner = mergedProp ? principalById.get(mergedProp.owner_user_id) ?? null : null;
+
+      if (mergedProp && author?.kind === 'agent') {
+        agentAssistedMerges += 1;
+        agentMergeCounts.set(author.id, (agentMergeCounts.get(author.id) ?? 0) + 1);
+      }
+      if (approver && approver.kind === 'human') {
+        approverSet.add(`${approver.display_name} (@${approver.handle})`);
+      }
+
+      entries.push({
+        revision_id: rev.id,
+        git_commit_oid: rev.git_commit_oid,
+        created_at: rev.created_at,
+        proposal_id: mergedProp?.id ?? null,
+        proposal_title: mergedProp?.title ?? rev.label ?? rev.summary ?? null,
+        proposed_by: author ? `${author.display_name} (@${author.handle})` : null,
+        approved_by: approver ? `${approver.display_name} (@${approver.handle})` : null,
+        agent_owner: author?.kind === 'agent' && owner ? `${owner.display_name} (@${owner.handle})` : null,
+        harness_hint: author?.harness_hint ?? null,
+        files_touched: mergedProp?.files_touched ?? [],
+      });
+    }
+
+    const agentsInvolved = principals
+      .filter((p) => p.kind === 'agent')
+      .map((a) => ({
+        id: a.id,
+        handle: a.handle,
+        display_name: a.display_name,
+        owner_user_id: a.owner_user_id,
+        harness_hint: a.harness_hint ?? null,
+        model_hint: a.model_hint ?? null,
+        merged_proposals: agentMergeCounts.get(a.id) ?? 0,
+      }));
+
+    const agentSummaryLines = agentsInvolved
+      .filter((a) => a.merged_proposals > 0)
+      .map(
+        (a) =>
+          `- **${a.display_name}** (@${a.handle}${a.harness_hint ? `, harness: ${a.harness_hint}` : ''}${a.model_hint ? `, model: ${a.model_hint}` : ''}): ${a.merged_proposals} human-approved merge(s)`,
+      );
+
+    const disclosureMarkdown = [
+      `# AI Assistance & Provenance Disclosure — ${project.name}`,
+      ``,
+      `Generated: ${new Date().toISOString()}`,
+      `Total recorded revisions: ${revisions.length} | Agent-assisted human-approved merges: ${agentAssistedMerges}`,
+      ``,
+      agentSummaryLines.length > 0
+        ? `## Participating AI Agents\n${agentSummaryLines.join('\n')}`
+        : `No agent-authored proposals were merged into canonical main.`,
+      ``,
+      `All agent proposals were reviewed and explicitly approved by human authors before merging into the canonical manuscript.`,
+    ].join('\n');
+
+    const disclosureLatex = [
+      `\\paragraph{AI Assistance Disclosure.}`,
+      agentAssistedMerges > 0
+        ? `During the preparation of this manuscript, ${agentAssistedMerges} isolated AI-proposed revision(s) were reviewed and explicitly approved by the human authors via CoLaTeX dual-attribution provenance tracking.`
+        : `No AI-proposed revisions were merged into the canonical manuscript.`,
+    ].join(' ');
+
+    return {
+      project_id: project.id,
+      project_name: project.name,
+      generated_at: new Date().toISOString(),
+      summary: {
+        total_revisions: revisions.length,
+        agent_assisted_merges: agentAssistedMerges,
+        human_approvers: Array.from(approverSet),
+        agents_involved: agentsInvolved,
+      },
+      entries,
+      disclosure_markdown: disclosureMarkdown,
+      disclosure_latex: disclosureLatex,
+    };
+  }
+
+  // =========================================================================
+  // Agents & Advisory Soft-Leases
+  // =========================================================================
+
+  registerAgent(
+    ctx: AuthContext,
+    projectId: string,
+    req: RegisterAgentRequest,
+    serverOrigin: string,
+  ): RegisterAgentResponse {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      humanOnly: true,
+      isWrite: true,
+      action: 'agent.register',
+      targetType: 'agent',
+    });
+
+    const result = this.auth.registerAgent(projectId, ctx.principal, req, serverOrigin);
+    this.middleware.logAudit(ctx, projectId, 'agent.register', 'agent', result.principal.id, {
+      handle: result.principal.handle,
+      capability: result.principal.capability,
+      role_tag: result.principal.role_tag,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'agent.registered',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        agent_id: result.principal.id,
+        handle: result.principal.handle,
+        display_name: result.principal.display_name,
+        capability: result.principal.capability,
+      },
+    });
+    return result;
+  }
+
+  listAgents(ctx: AuthContext, projectId: string): Principal[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'agent.list',
+    });
+    return this.sqlite.listProjectAgents(projectId);
+  }
+
+  updateAgent(
+    ctx: AuthContext,
+    projectId: string,
+    agentId: string,
+    req: UpdateAgentRequest,
+  ): Principal {
+    const { ownerRole } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      humanOnly: true,
+      isWrite: true,
+      action: 'agent.update',
+      targetType: 'agent',
+      targetId: agentId,
+    });
+
+    const agent = this.sqlite.getPrincipalById(agentId);
+    if (!agent || agent.kind !== 'agent' || agent.scope?.project_id !== projectId) {
+      throw new AppError(404, 'agent_not_found', `Agent ${agentId} not found in project ${projectId}`);
+    }
+
+    // Only the sponsoring owner or a project owner can pause/revoke/modify an agent
+    if (agent.owner_user_id !== ctx.principal.id && ownerRole !== 'owner') {
+      throw new AppError(
+        403,
+        'not_agent_owner',
+        'Only the agent sponsor or a project owner can modify this agent',
+      );
+    }
+
+    const nextScope = req.scope
+      ? {
+          project_id: projectId,
+          allow_paths: req.scope.allow_paths ?? agent.scope?.allow_paths ?? ['**'],
+          deny_paths: req.scope.deny_paths ?? agent.scope?.deny_paths ?? [],
+          ...(req.scope.allow_sections ?? agent.scope?.allow_sections
+            ? { allow_sections: req.scope.allow_sections ?? agent.scope?.allow_sections }
+            : {}),
+          ...(req.scope.co_edit_branch ?? agent.scope?.co_edit_branch
+            ? { co_edit_branch: req.scope.co_edit_branch ?? agent.scope?.co_edit_branch }
+            : {}),
+          can_trigger_webhooks:
+            req.scope.can_trigger_webhooks ?? agent.scope?.can_trigger_webhooks ?? false,
+          subscriptions: {
+            mentions:
+              req.scope.subscriptions?.mentions ?? agent.scope?.subscriptions?.mentions ?? true,
+            topics: req.scope.subscriptions?.topics ?? agent.scope?.subscriptions?.topics ?? [],
+            paths: req.scope.subscriptions?.paths ?? agent.scope?.subscriptions?.paths ?? [],
+            compile_diagnostics:
+              req.scope.subscriptions?.compile_diagnostics ??
+              agent.scope?.subscriptions?.compile_diagnostics ??
+              false,
+          },
+        }
+      : undefined;
+
+    const updated = this.sqlite.updatePrincipal(agentId, {
+      status: req.status,
+      capability: req.capability,
+      role_tag: req.role_tag,
+      scope: nextScope,
+    })!;
+
+    if (req.status === 'revoked') {
+      this.sqlite.revokeSessionsForPrincipal(agentId, new Date().toISOString());
+    }
+
+    this.middleware.logAudit(ctx, projectId, 'agent.update', 'agent', agentId, {
+      status: updated.status,
+      capability: updated.capability,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'agent.status_changed',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        agent_id: agentId,
+        status: updated.status,
+        capability: updated.capability,
+      },
+    });
+    return updated;
+  }
+
+  getAgentBudgetStatus(
+    ctx: AuthContext,
+    projectId: string,
+    threadId?: string,
+  ): {
+    agent_status: Principal['status'];
+    project_agents_paused: boolean;
+    actions_remaining_hour: number;
+    open_proposals: number;
+    max_open_proposals: number;
+    thread_turns_remaining?: number;
+  } {
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'agent.budget',
+    });
+
+    const writesLastHour = this.sqlite.countAgentWritesLastHour(projectId, ctx.principal.id);
+    const openProposals = this.sqlite.countOpenProposalsByAuthor(projectId, ctx.principal.id);
+    let threadTurnsRemaining: number | undefined;
+    if (threadId) {
+      const thread = this.sqlite.getDiscussionThreadById(projectId, threadId);
+      if (thread) {
+        threadTurnsRemaining = Math.max(
+          0,
+          thread.max_agent_turns_without_human - thread.agent_turns_since_human,
+        );
+      }
+    }
+
+    return {
+      agent_status: ctx.principal.status,
+      project_agents_paused: project.policy.agents_paused,
+      actions_remaining_hour: Math.max(0, 40 - writesLastHour),
+      open_proposals: openProposals,
+      max_open_proposals: project.policy.max_open_proposals_per_agent,
+      ...(threadTurnsRemaining !== undefined
+        ? { thread_turns_remaining: threadTurnsRemaining }
+        : {}),
+    };
+  }
+
+  acquireSoftLease(
+    ctx: AuthContext,
+    projectId: string,
+    req: AcquireSoftLeaseRequest,
+  ): { lease: SoftLease; existing_leases: SoftLease[] } {
+    const cleanPath = normalizeRelativePath(req.path);
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'proposer',
+      isWrite: true,
+      paths: [cleanPath],
+      action: 'lease.acquire',
+      targetType: 'lease',
+      targetId: cleanPath,
+    });
+
+    const existing = this.sqlite.listActiveSoftLeases(projectId, cleanPath);
+    const nowMs = Date.now();
+    const lease: SoftLease = {
+      lease_id: createPrefixedId('lse'),
+      project_id: projectId,
+      principal_id: ctx.principal.id,
+      path: cleanPath,
+      section_id: req.section_id ?? null,
+      intent: req.intent,
+      advisory_only: true,
+      acquired_at: new Date(nowMs).toISOString(),
+      expires_at: new Date(nowMs + req.ttl_seconds * 1000).toISOString(),
+    };
+    this.sqlite.insertSoftLease(lease);
+
+    this.eventBus.publish({
+      projectId,
+      type: 'lease.acquired',
+      actorPrincipalId: ctx.principal.id,
+      payload: { lease_id: lease.lease_id, path: cleanPath, section_id: lease.section_id },
+    });
+
+    return { lease, existing_leases: existing };
+  }
+
+  releaseSoftLease(ctx: AuthContext, projectId: string, leaseId: string): void {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'proposer',
+      isWrite: true,
+      action: 'lease.release',
+      targetType: 'lease',
+      targetId: leaseId,
+    });
+    this.sqlite.deleteSoftLease(projectId, leaseId);
+    this.eventBus.publish({
+      projectId,
+      type: 'lease.released',
+      actorPrincipalId: ctx.principal.id,
+      payload: { lease_id: leaseId },
+    });
+  }
+
+  // =========================================================================
+  // Proposals & Two-Stage Merge
+  // =========================================================================
+
+  private assertProposalVisibleTo(ctx: AuthContext, proposal: ProposalInternal): void {
+    if (proposal.visibility === 'team_visible') return;
+    if (
+      ctx.principal.id === proposal.owner_user_id ||
+      ctx.principal.id === proposal.author_principal_id
+    ) {
+      return;
+    }
+    throw new AppError(404, 'proposal_not_found', `Proposal ${proposal.id} not found`);
+  }
+
+  listProposals(
+    ctx: AuthContext,
+    projectId: string,
+    filters?: { status?: string; visibility?: string; author_principal_id?: string },
+  ): Proposal[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'proposal.list',
+    });
+    const all = this.sqlite.listProposals(projectId, filters);
+    // Filter out owner_staged proposals from other collaborators (Sponsor-to-Share P7)
+    return all.filter(
+      (p) =>
+        p.visibility === 'team_visible' ||
+        p.owner_user_id === ctx.principal.id ||
+        p.author_principal_id === ctx.principal.id,
+    );
+  }
+
+  async getProposalDetail(
+    ctx: AuthContext,
+    projectId: string,
+    proposalId: string,
+  ): Promise<ProposalDetailResponse> {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'proposal.read',
+      targetType: 'proposal',
+      targetId: proposalId,
+    });
+
+    const proposal = this.sqlite.getProposalById(projectId, proposalId);
+    if (!proposal) {
+      throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
+    }
+    this.assertProposalVisibleTo(ctx, proposal);
+
+    let conflicts: ConflictHunk[] = [];
+    if (proposal.status === 'open' || proposal.status === 'draft') {
+      const evaluation = await this.mergeEngine.evaluateProposal(projectId, proposalId, ctx.principal);
+      conflicts = evaluation.conflicts;
+    }
+
+    const refreshed = this.sqlite.getProposalById(projectId, proposalId) ?? proposal;
+    const currentFiles = this.crdt.readAllCanonicalTextFiles(projectId);
+    const files: Record<string, { base: string; proposed: string; current: string }> = {};
+
+    for (const filePath of refreshed.files_touched) {
+      const base = (await this.git.readFileAtCommit(projectId, refreshed.base_commit_oid, filePath)) ?? '';
+      const proposed =
+        (await this.git.readFileAtCommit(projectId, refreshed.head_commit_oid, filePath)) ?? '';
+      files[filePath] = {
+        base,
+        proposed,
+        current: currentFiles[filePath] ?? base,
+      };
+    }
+
+    return {
+      ...refreshed,
+      conflicts,
+      files,
+    };
+  }
+
+  async createProposal(
+    ctx: AuthContext,
+    projectId: string,
+    req: CreateProposalRequest,
+  ): Promise<ProposalInternal> {
+    if (req.idempotency_key) {
+      const cached = this.sqlite.getIdempotentResponse<ProposalInternal>(
+        projectId,
+        ctx.principal.id,
+        `create_proposal:${req.idempotency_key}`,
+      );
+      if (cached) return cached;
+    }
+
+    // Validate mandatory rationale (`422`)
+    this.middleware.assertRationalePresent(ctx, projectId, req.rationale);
+
+    const touchedPaths = req.edits.map((e) => normalizeRelativePath(e.path));
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'proposer',
+      isWrite: true,
+      paths: touchedPaths,
+      action: 'proposal.create',
+      targetType: 'proposal',
+    });
+
+    // Enforce max_open_proposals cap (default 5 per agent)
+    this.middleware.assertOpenProposalCap(ctx, project);
+
+    // Ensure canonical live CRDT is materialized in Git before branching
+    const snapAuthor =
+      ctx.principal.kind === 'human'
+        ? ctx.principal
+        : (this.sqlite.getPrincipalById(ctx.principal.owner_user_id!) ?? ctx.principal);
+    const liveHeadRev = await this.crdt.snapshotToGit(projectId, {
+      kind: 'auto',
+      summary: 'Auto-snapshot before proposal branch',
+      authorPrincipal: snapAuthor,
+    });
+
+    let baseRev = liveHeadRev;
+    if (req.base_revision_id) {
+      const found =
+        this.sqlite.getRevisionById(projectId, req.base_revision_id) ??
+        this.sqlite.getRevisionByOid(projectId, req.base_revision_id);
+      if (!found) {
+        throw new AppError(404, 'base_revision_not_found', `Base revision ${req.base_revision_id} not found`);
+      }
+      baseRev = found;
+    }
+
+    const baseFiles = await this.git.readAllTextFilesAtCommit(projectId, baseRev.git_commit_oid);
+    const proposedFiles: Record<string, string> = { ...baseFiles };
+
+    for (const edit of req.edits) {
+      const cleanPath = normalizeRelativePath(edit.path);
+      const baseText = baseFiles[cleanPath] ?? '';
+      proposedFiles[cleanPath] = applyFileEditSpec(baseText, { ...edit, path: cleanPath });
+    }
+
+    // Diff oscillation guard: reject re-submitting content hash matching an already rejected proposal
+    const contentHash = normalizeContentHash(proposedFiles);
+    if (ctx.principal.kind === 'agent') {
+      const priorRejected = this.sqlite.findRejectedProposalByContentHash(projectId, contentHash);
+      if (priorRejected) {
+        this.middleware.logAudit(ctx, projectId, 'denied.edit_oscillation', 'proposal', priorRejected.id, {
+          content_hash: contentHash,
+        });
+        throw new AppError(
+          409,
+          'edit_oscillation_detected',
+          `Proposed edits match previously rejected proposal ${priorRejected.id}`,
+          { rejected_proposal_id: priorRejected.id },
+        );
+      }
+    }
+
+    const proposalId = createPrefixedId('prp');
+    const gitRef = proposalGitRef(proposalId);
+
+    // Build tree preserving binary files from base commit + updated text files
+    const treeInput: Record<string, string | Buffer> = { ...proposedFiles };
+    const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
+    const fileByPath = new Map(activeFiles.map((f) => [f.path, f]));
+    for (const f of activeFiles) {
+      if (f.kind === 'binary' && f.blob_sha256) {
+        const blobData = await this.blobs.get(f.blob_sha256);
+        if (blobData) treeInput[f.path] = blobData;
+      }
+    }
+
+    const treeOid = await this.git.writeTreeFromFiles(projectId, treeInput);
+    const headCommitOid = await this.git.commitTree(projectId, {
+      treeOid,
+      parents: [baseRev.git_commit_oid],
+      message: `${req.title}\n\n${req.rationale}`,
+      authorName: ctx.principal.display_name,
+      authorEmail: `${ctx.principal.handle}@colatex.local`,
+      trailers: {
+        'Proposal-Id': proposalId,
+        ...(ctx.principal.kind === 'agent'
+          ? {
+              'Proposed-by-Agent': `${ctx.principal.display_name} (@${ctx.principal.handle})`,
+              'Agent-Owner': ctx.principal.owner_user_id ?? undefined,
+              'Agent-Harness': ctx.principal.harness_hint ?? undefined,
+            }
+          : {}),
+      },
+    });
+    await this.git.updateRef(projectId, gitRef, headCommitOid);
+
+    const badges = computeVerificationBadges(baseFiles, proposedFiles, null);
+    const now = new Date().toISOString();
+    const ownerUserId =
+      ctx.principal.kind === 'agent' ? ctx.principal.owner_user_id! : ctx.principal.id;
+    const visibility = req.visibility ?? project.policy.default_proposal_visibility;
+
+    const proposal: ProposalInternal = {
+      id: proposalId,
+      project_id: projectId,
+      title: req.title,
+      rationale: req.rationale.trim(),
+      description_md: req.description_md ?? '',
+      git_ref: gitRef,
+      revision_number: 1,
+      base_revision_id: baseRev.id,
+      base_commit_oid: baseRev.git_commit_oid,
+      head_commit_oid: headCommitOid,
+      author_principal_id: ctx.principal.id,
+      owner_user_id: ownerUserId,
+      visibility,
+      status: 'open',
+      mergeability: 'unknown',
+      verification_badges: badges,
+      evaluated_against_head_oid: null,
+      supersedes_proposal_ids: req.supersedes_proposal_ids ?? [],
+      superseded_by_proposal_id: null,
+      merged_revision_id: null,
+      merged_by_principal_id: null,
+      linked_discussion_id: req.linked_discussion_id ?? null,
+      linked_comment_id: req.linked_comment_id ?? null,
+      files_touched: Array.from(new Set(touchedPaths)),
+      content_hash: contentHash,
+      created_at: now,
+      updated_at: now,
+    };
+
+    this.sqlite.insertProposal(proposal);
+
+    // Compute and store proposal hunks with CRDT relative anchors
+    const hunks: ProposalHunk[] = [];
+    for (const filePath of proposal.files_touched) {
+      const docFile = fileByPath.get(filePath);
+      const fileId = docFile?.id ?? filePath;
+      const fileHunks = computeSimpleFileHunks(
+        proposalId,
+        fileId,
+        filePath,
+        baseFiles[filePath] ?? '',
+        proposedFiles[filePath] ?? '',
+      );
+      if (docFile && docFile.kind === 'text') {
+        const liveText = this.crdt.getFileText(projectId, docFile.id);
+        for (const h of fileHunks) {
+          const bounds = computeQuoteBoundsInText(liveText, h.base_text, h.start_line, h.end_line);
+          const rel = this.crdt.computeRelativeAnchor(
+            projectId,
+            docFile.id,
+            bounds.startIdx,
+            bounds.endIdx,
+          );
+          h.base_start_relpos = rel.startRelPos;
+          h.base_end_relpos = rel.endRelPos;
+        }
+      }
+      hunks.push(...fileHunks);
+    }
+    this.sqlite.replaceProposalHunks(proposalId, hunks);
+
+    // Run Two-Stage evaluation immediately so mergeability & clashes are accurate on return
+    await this.mergeEngine.evaluateProposal(projectId, proposalId, snapAuthor);
+    const finalProposal = this.sqlite.getProposalById(projectId, proposalId)!;
+
+    this.middleware.logAudit(ctx, projectId, 'proposal.create', 'proposal', proposalId, {
+      title: proposal.title,
+      files_touched: proposal.files_touched,
+      mergeability: finalProposal.mergeability,
+      visibility: finalProposal.visibility,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'proposal.created',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        proposal_id: proposalId,
+        title: proposal.title,
+        rationale: proposal.rationale,
+        mergeability: finalProposal.mergeability,
+        visibility: finalProposal.visibility,
+        files_touched: finalProposal.files_touched,
+      },
+    });
+
+    if (req.idempotency_key) {
+      this.sqlite.saveIdempotentResponse(
+        projectId,
+        ctx.principal.id,
+        `create_proposal:${req.idempotency_key}`,
+        finalProposal,
+      );
+    }
+
+    return finalProposal;
+  }
+
+  async updateProposal(
+    ctx: AuthContext,
+    projectId: string,
+    proposalId: string,
+    req: UpdateProposalRequest,
+  ): Promise<ProposalInternal> {
+    if (req.idempotency_key) {
+      const cached = this.sqlite.getIdempotentResponse<ProposalInternal>(
+        projectId,
+        ctx.principal.id,
+        `update_proposal:${proposalId}:${req.idempotency_key}`,
+      );
+      if (cached) return cached;
+    }
+
+    const existing = this.sqlite.getProposalById(projectId, proposalId);
+    if (!existing) {
+      throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
+    }
+
+    const touchedPaths = req.edits?.map((e) => normalizeRelativePath(e.path)) ?? [];
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'proposer',
+      isWrite: true,
+      paths: touchedPaths,
+      action: 'proposal.update',
+      targetType: 'proposal',
+      targetId: proposalId,
+    });
+
+    // Agents may only mutate their own proposals; humans who own the agent or are editors can withdraw
+    if (ctx.principal.kind === 'agent' && existing.author_principal_id !== ctx.principal.id) {
+      throw new AppError(
+        403,
+        'not_proposal_author',
+        'Agents may only update their own proposals. Create a new proposal with supersedes_proposal_ids instead.',
+      );
+    }
+
+    if (existing.status === 'merged' || existing.status === 'superseded') {
+      throw new AppError(
+        409,
+        'proposal_immutable',
+        `Proposal ${proposalId} is '${existing.status}' and cannot be updated`,
+      );
+    }
+
+    let nextBaseRevId = existing.base_revision_id;
+    let nextBaseOid = existing.base_commit_oid;
+    let nextHeadOid = existing.head_commit_oid;
+    let nextRevisionNum = existing.revision_number;
+    let nextFilesTouched = existing.files_touched;
+    let nextBadges = existing.verification_badges;
+    let nextContentHash = existing.content_hash;
+
+    const snapAuthor =
+      ctx.principal.kind === 'human'
+        ? ctx.principal
+        : (this.sqlite.getPrincipalById(ctx.principal.owner_user_id!) ?? ctx.principal);
+
+    if (req.rebase_to_latest) {
+      const liveHead = await this.crdt.snapshotToGit(projectId, {
+        kind: 'auto',
+        summary: 'Auto-snapshot for proposal rebase',
+        authorPrincipal: snapAuthor,
+      });
+      nextBaseRevId = liveHead.id;
+      nextBaseOid = liveHead.git_commit_oid;
+    }
+
+    if (req.edits && req.edits.length > 0) {
+      const baseFiles = await this.git.readAllTextFilesAtCommit(projectId, nextBaseOid);
+      const prevProposedFiles = req.rebase_to_latest
+        ? baseFiles
+        : await this.git.readAllTextFilesAtCommit(projectId, existing.head_commit_oid);
+      const updatedFiles: Record<string, string> = { ...prevProposedFiles };
+
+      for (const edit of req.edits) {
+        const cleanPath = normalizeRelativePath(edit.path);
+        updatedFiles[cleanPath] = applyFileEditSpec(updatedFiles[cleanPath] ?? '', {
+          ...edit,
+          path: cleanPath,
+        });
+      }
+
+      nextContentHash = normalizeContentHash(updatedFiles);
+      const treeOid = await this.git.writeTreeFromFiles(projectId, updatedFiles);
+      nextRevisionNum = existing.revision_number + 1;
+      const nextRationale = req.rationale_append
+        ? `${existing.rationale}\n\n[v${nextRevisionNum}] ${req.rationale_append}`
+        : existing.rationale;
+
+      nextHeadOid = await this.git.commitTree(projectId, {
+        treeOid,
+        parents: [existing.head_commit_oid],
+        message: `${req.title ?? existing.title} (v${nextRevisionNum})\n\n${nextRationale}`,
+        authorName: ctx.principal.display_name,
+        authorEmail: `${ctx.principal.handle}@colatex.local`,
+        trailers: { 'Proposal-Id': proposalId },
+      });
+      await this.git.updateRef(projectId, existing.git_ref, nextHeadOid);
+
+      nextFilesTouched = Array.from(new Set([...existing.files_touched, ...touchedPaths]));
+      nextBadges = computeVerificationBadges(baseFiles, updatedFiles, null);
+
+      const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
+      const fileByPath = new Map(activeFiles.map((f) => [f.path, f]));
+      const hunks: ProposalHunk[] = [];
+      for (const filePath of nextFilesTouched) {
+        const docFile = fileByPath.get(filePath);
+        hunks.push(
+          ...computeSimpleFileHunks(
+            proposalId,
+            docFile?.id ?? filePath,
+            filePath,
+            baseFiles[filePath] ?? '',
+            updatedFiles[filePath] ?? '',
+          ),
+        );
+      }
+      this.sqlite.replaceProposalHunks(proposalId, hunks);
+    }
+
+    const nextRationale = req.rationale_append
+      ? `${existing.rationale}\n\n${req.rationale_append}`
+      : existing.rationale;
+
+    const updated = this.sqlite.updateProposal(projectId, proposalId, {
+      title: req.title ?? existing.title,
+      rationale: nextRationale,
+      revision_number: nextRevisionNum,
+      base_revision_id: nextBaseRevId,
+      base_commit_oid: nextBaseOid,
+      head_commit_oid: nextHeadOid,
+      status: req.status ?? existing.status,
+      files_touched: nextFilesTouched,
+      verification_badges: nextBadges,
+      content_hash: nextContentHash,
+    })!;
+
+    if (updated.status === 'open' || updated.status === 'draft') {
+      await this.mergeEngine.evaluateProposal(projectId, proposalId, snapAuthor);
+    }
+
+    const finalProposal = this.sqlite.getProposalById(projectId, proposalId)!;
+    const eventType =
+      req.status === 'withdrawn' ? 'proposal.withdrawn' : 'proposal.updated';
+
+    this.middleware.logAudit(ctx, projectId, eventType, 'proposal', proposalId, {
+      revision_number: finalProposal.revision_number,
+      status: finalProposal.status,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: eventType,
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        proposal_id: proposalId,
+        title: finalProposal.title,
+        revision_number: finalProposal.revision_number,
+        status: finalProposal.status,
+        mergeability: finalProposal.mergeability,
+      },
+    });
+
+    if (req.idempotency_key) {
+      this.sqlite.saveIdempotentResponse(
+        projectId,
+        ctx.principal.id,
+        `update_proposal:${proposalId}:${req.idempotency_key}`,
+        finalProposal,
+      );
+    }
+
+    return finalProposal;
+  }
+
+  updateProposalVisibility(
+    ctx: AuthContext,
+    projectId: string,
+    proposalId: string,
+    req: UpdateProposalVisibilityRequest,
+  ): ProposalInternal {
+    const { ownerRole } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      humanOnly: true,
+      isWrite: true,
+      action: 'proposal.visibility',
+      targetType: 'proposal',
+      targetId: proposalId,
+    });
+
+    const proposal = this.sqlite.getProposalById(projectId, proposalId);
+    if (!proposal) {
+      throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
+    }
+    if (proposal.owner_user_id !== ctx.principal.id && ownerRole !== 'owner') {
+      throw new AppError(
+        403,
+        'not_proposal_sponsor',
+        'Only the sponsoring human owner or project owner can change proposal visibility',
+      );
+    }
+
+    const updated = this.sqlite.updateProposal(projectId, proposalId, {
+      visibility: req.visibility,
+    })!;
+
+    this.middleware.logAudit(ctx, projectId, 'proposal.visibility_changed', 'proposal', proposalId, {
+      visibility: req.visibility,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'proposal.visibility_changed',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        proposal_id: proposalId,
+        title: updated.title,
+        visibility: req.visibility,
+      },
+    });
+    return updated;
+  }
+
+  rejectProposal(
+    ctx: AuthContext,
+    projectId: string,
+    proposalId: string,
+    req: RejectProposalRequest,
+  ): ProposalInternal {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      isWrite: true,
+      action: 'proposal.reject',
+      targetType: 'proposal',
+      targetId: proposalId,
+    });
+
+    const proposal = this.sqlite.getProposalById(projectId, proposalId);
+    if (!proposal) {
+      throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
+    }
+
+    const nextStatus = req.request_revision ? 'open' : 'rejected';
+    const nextDescription = req.reason
+      ? `${proposal.description_md ? `${proposal.description_md}\n\n` : ''}**${req.request_revision ? 'Revision Requested' : 'Rejected'}:** ${req.reason}`
+      : proposal.description_md;
+
+    const updated = this.sqlite.updateProposal(projectId, proposalId, {
+      status: nextStatus,
+      description_md: nextDescription,
+    })!;
+
+    this.middleware.logAudit(ctx, projectId, 'proposal.reject', 'proposal', proposalId, {
+      reason: req.reason ?? null,
+      request_revision: req.request_revision,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: req.request_revision ? 'proposal.updated' : 'proposal.rejected',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        proposal_id: proposalId,
+        title: updated.title,
+        reason: req.reason ?? null,
+        request_revision: req.request_revision,
+      },
+      mentions: [proposal.author_principal_id],
+    });
+    return updated;
+  }
+
+  async checkProposalConflicts(
+    ctx: AuthContext,
+    projectId: string,
+    proposalId: string,
+  ): Promise<{
+    proposal_id: string;
+    mergeability: Proposal['mergeability'];
+    clean_auto_rebase: boolean;
+    head_rev: string;
+    conflicts: ConflictHunk[];
+    clash_groups: ClashGroup[];
+    competing_open_proposals: string[];
+    live_head_vector: Record<string, string>;
+  }> {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'proposal.check_conflicts',
+      targetType: 'proposal',
+      targetId: proposalId,
+    });
+
+    const proposal = this.sqlite.getProposalById(projectId, proposalId);
+    if (!proposal) {
+      throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
+    }
+    this.assertProposalVisibleTo(ctx, proposal);
+
+    const evaluation = await this.mergeEngine.evaluateProposal(projectId, proposalId, ctx.principal);
+    return {
+      proposal_id: proposalId,
+      mergeability: evaluation.mergeability,
+      clean_auto_rebase: evaluation.conflicts.length === 0,
+      head_rev: evaluation.liveHeadOid,
+      conflicts: evaluation.conflicts,
+      clash_groups: evaluation.clashGroups,
+      competing_open_proposals: evaluation.competingOpenProposals,
+      live_head_vector: evaluation.liveHeadVector,
+    };
+  }
+
+  listClashGroups(ctx: AuthContext, projectId: string): ClashGroup[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'proposal.clash_groups',
+    });
+    return this.mergeEngine.computeClashGroups(projectId);
+  }
+
+  compareProposals(
+    ctx: AuthContext,
+    projectId: string,
+    proposalIds: string[],
+  ): CompareProposalsResult {
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'proposal.compare',
+    });
+
+    const proposals = proposalIds.map((pid) => {
+      const p = this.sqlite.getProposalById(projectId, pid);
+      if (!p) throw new AppError(404, 'proposal_not_found', `Proposal ${pid} not found`);
+      this.assertProposalVisibleTo(ctx, p);
+      return p;
+    });
+
+    const pairwiseOverlaps: CompareProposalsResult['pairwise_overlaps'] = [];
+    for (let i = 0; i < proposals.length; i++) {
+      for (let j = i + 1; j < proposals.length; j++) {
+        const a = proposals[i];
+        const b = proposals[j];
+        for (const ha of a.hunks ?? []) {
+          for (const hb of b.hunks ?? []) {
+            if (ha.file_path !== hb.file_path) continue;
+            const aStart = ha.start_line ?? 1;
+            const aEnd = ha.end_line ?? aStart;
+            const bStart = hb.start_line ?? 1;
+            const bEnd = hb.end_line ?? bStart;
+            if (aStart <= bEnd && bStart <= aEnd) {
+              pairwiseOverlaps.push({
+                a: a.id,
+                b: b.id,
+                path: ha.file_path,
+                overlap_lines: [Math.max(aStart, bStart), Math.min(aEnd, bEnd)],
+                clash_type: 'overlapping',
+              });
+            } else if (Math.abs(aEnd - bStart) <= 1 || Math.abs(bEnd - aStart) <= 1) {
+              pairwiseOverlaps.push({
+                a: a.id,
+                b: b.id,
+                path: ha.file_path,
+                overlap_lines: [Math.min(aStart, bStart), Math.max(aEnd, bEnd)],
+                clash_type: 'adjacent',
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const byFile = new Map<string, CompareProposalsResult['side_by_side_hunks'][number]['proposals']>();
+    for (const p of proposals) {
+      const touched = new Set((p.hunks ?? []).map((h) => h.file_path));
+      for (const fp of touched) {
+        const list = byFile.get(fp) ?? [];
+        list.push({
+          proposal_id: p.id,
+          title: p.title,
+          author_principal_id: p.author_principal_id,
+          hunks: (p.hunks ?? []).filter((h) => h.file_path === fp),
+        });
+        byFile.set(fp, list);
+      }
+    }
+
+    return {
+      common_base_rev: proposals[0]?.base_revision_id ?? null,
+      head_rev: project.head_revision_id,
+      pairwise_overlaps: pairwiseOverlaps,
+      side_by_side_hunks: Array.from(byFile.entries()).map(([file_path, list]) => ({
+        file_path,
+        proposals: list,
+      })),
+      clash_groups: this.mergeEngine.computeClashGroups(projectId),
+    };
+  }
+
+  async mergeProposal(
+    ctx: AuthContext,
+    projectId: string,
+    proposalId: string,
+    input: MergeProposalInput,
+  ): Promise<MergeProposalResult> {
+    return this.mergeEngine.resolveAndMergeProposal(ctx, projectId, proposalId, input);
+  }
+
+  // =========================================================================
+  // Anchored Inline Comments
+  // =========================================================================
+
+  listCommentThreads(
+    ctx: AuthContext,
+    projectId: string,
+    filters?: { file_id?: string; status?: string; proposal_id?: string },
+  ): CommentThread[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'comment.list',
+    });
+    return this.sqlite.listCommentThreads(projectId, filters);
+  }
+
+  createComment(
+    ctx: AuthContext,
+    projectId: string,
+    req: CreateCommentRequest,
+  ): CommentThread {
+    if (req.idempotency_key) {
+      const cached = this.sqlite.getIdempotentResponse<CommentThread>(
+        projectId,
+        ctx.principal.id,
+        `create_comment:${req.idempotency_key}`,
+      );
+      if (cached) return cached;
+    }
+
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      isWrite: true,
+      action: 'comment.create',
+      targetType: 'comment',
+    });
+
+    const mentions = this.middleware.assertNoAgentBroadcastAll(
+      ctx,
+      projectId,
+      req.mentions ?? [],
+      req.body_md,
+      req.thread_id ?? null,
+    );
+
+    const file =
+      this.sqlite.getDocumentFileById(projectId, req.file_id) ??
+      this.sqlite.getActiveDocumentFileByPath(projectId, req.file_id);
+    if (!file) {
+      throw new AppError(404, 'file_not_found', `File ${req.file_id} not found`);
+    }
+
+    const now = new Date().toISOString();
+    const baseRevisionId = req.base_revision_id ?? project.head_revision_id ?? 'rev_initial';
+    let threadId = req.thread_id;
+    let startRelPos = req.anchor_start_relpos ?? '';
+    let endRelPos = req.anchor_end_relpos ?? '';
+    let quoteSelector = req.quote_selector;
+
+    if (threadId) {
+      const existingThread = this.sqlite.getCommentThreadById(projectId, threadId);
+      if (!existingThread) {
+        throw new AppError(404, 'comment_thread_not_found', `Comment thread ${threadId} not found`);
+      }
+
+      if (ctx.principal.kind === 'agent') {
+        this.middleware.assertInlineCommentTurnBudget(
+          ctx,
+          projectId,
+          threadId,
+          existingThread.agent_turns_since_human,
+        );
+      }
+
+      startRelPos = existingThread.anchor_start_relpos;
+      endRelPos = existingThread.anchor_end_relpos;
+      quoteSelector = existingThread.quote_selector;
+
+      const nextTurns =
+        ctx.principal.kind === 'human' ? 0 : existingThread.agent_turns_since_human + 1;
+      this.sqlite.updateCommentThread(projectId, threadId, {
+        agent_turns_since_human: nextTurns,
+        updated_at: now,
+      });
+    } else {
+      // Auto-compute Y.RelativePosition anchor if caller did not supply base64 relpos (e.g. MCP agent)
+      if ((!startRelPos || !endRelPos) && file.kind === 'text') {
+        const liveText = this.crdt.getFileText(projectId, file.id);
+        const bounds = computeQuoteBoundsInText(
+          liveText,
+          quoteSelector.exact,
+          req.fallback_start_line,
+          req.fallback_end_line,
+        );
+        const rel = this.crdt.computeRelativeAnchor(projectId, file.id, bounds.startIdx, bounds.endIdx);
+        startRelPos = rel.startRelPos;
+        endRelPos = rel.endRelPos;
+        quoteSelector = {
+          exact: quoteSelector.exact,
+          prefix: quoteSelector.prefix || bounds.prefix,
+          suffix: quoteSelector.suffix || bounds.suffix,
+        };
+      }
+
+      threadId = createPrefixedId('thr');
+      this.sqlite.insertCommentThread({
+        thread_id: threadId,
+        project_id: projectId,
+        file_id: file.id,
+        file_path: file.path,
+        proposal_id: req.proposal_id ?? null,
+        anchor_start_relpos: startRelPos,
+        anchor_end_relpos: endRelPos,
+        quote_selector: quoteSelector,
+        fallback_start_line: req.fallback_start_line,
+        fallback_end_line: req.fallback_end_line,
+        base_revision_id: baseRevisionId,
+        status: 'open',
+        promoted_to_discussion_id: null,
+        linked_proposal_id: req.proposal_id ?? null,
+        agent_turns_since_human: ctx.principal.kind === 'agent' ? 1 : 0,
+        comments: [],
+        created_at: now,
+        updated_at: now,
+      });
+    }
+
+    const comment: AnchoredComment = {
+      id: createPrefixedId('cmt'),
+      thread_id: threadId,
+      project_id: projectId,
+      file_id: file.id,
+      file_path: file.path,
+      proposal_id: req.proposal_id ?? null,
+      anchor_start_relpos: startRelPos,
+      anchor_end_relpos: endRelPos,
+      quote_selector: quoteSelector,
+      fallback_start_line: req.fallback_start_line,
+      fallback_end_line: req.fallback_end_line,
+      base_revision_id: baseRevisionId,
+      author_principal_id: ctx.principal.id,
+      category: req.category ?? 'comment',
+      body_md: req.body_md,
+      mentions,
+      status: 'open',
+      created_at: now,
+      updated_at: now,
+    };
+    this.sqlite.insertAnchoredComment(comment);
+
+    const thread = this.sqlite.getCommentThreadById(projectId, threadId)!;
+    this.middleware.logAudit(ctx, projectId, 'comment.create', 'comment_thread', threadId, {
+      comment_id: comment.id,
+      file_id: file.id,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'comment.created',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        thread_id: threadId,
+        comment_id: comment.id,
+        file_id: file.id,
+        file_path: file.path,
+      },
+      mentions,
+    });
+
+    if (req.idempotency_key) {
+      this.sqlite.saveIdempotentResponse(
+        projectId,
+        ctx.principal.id,
+        `create_comment:${req.idempotency_key}`,
+        thread,
+      );
+    }
+
+    return thread;
+  }
+
+  updateCommentStatus(
+    ctx: AuthContext,
+    projectId: string,
+    threadId: string,
+    req: UpdateCommentStatusRequest,
+  ): CommentThread {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      isWrite: true,
+      action: 'comment.update_status',
+      targetType: 'comment_thread',
+      targetId: threadId,
+    });
+
+    const updated = this.sqlite.updateCommentThread(projectId, threadId, {
+      status: req.status,
+    });
+    if (!updated) {
+      throw new AppError(404, 'comment_thread_not_found', `Comment thread ${threadId} not found`);
+    }
+
+    this.middleware.logAudit(ctx, projectId, 'comment.status_changed', 'comment_thread', threadId, {
+      status: req.status,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'comment.resolved',
+      actorPrincipalId: ctx.principal.id,
+      payload: { thread_id: threadId, status: req.status },
+    });
+    return updated;
+  }
+
+  promoteCommentToDiscussion(
+    ctx: AuthContext,
+    projectId: string,
+    commentThreadId: string,
+    req: PromoteCommentRequest,
+  ): DiscussionThreadInternal {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      isWrite: true,
+      action: 'comment.promote',
+      targetType: 'comment_thread',
+      targetId: commentThreadId,
+    });
+
+    const cThread = this.sqlite.getCommentThreadById(projectId, commentThreadId);
+    if (!cThread) {
+      throw new AppError(
+        404,
+        'comment_thread_not_found',
+        `Comment thread ${commentThreadId} not found`,
+      );
+    }
+
+    const excerpt = cThread.quote_selector.exact
+      ? `> ${cThread.quote_selector.exact}\n\n`
+      : '';
+    const transcript = cThread.comments
+      .map((c) => `- **${c.author_principal_id}**: ${c.body_md}`)
+      .join('\n');
+
+    const discussion = this.createDiscussion(ctx, projectId, {
+      title: req.title,
+      scope_type: 'file',
+      scope_ref: cThread.file_path ?? cThread.file_id,
+      topics: req.topics ?? [],
+      stage: req.initial_stage ?? 'open_qa',
+      invited_handles: req.invited_handles ?? [],
+      promoted_from_comment_thread_id: commentThreadId,
+      initial_message: {
+        message_type: 'comment',
+        body_md: `Promoted from inline comment on \`${cThread.file_path ?? cThread.file_id}\`:\n\n${excerpt}${transcript}`,
+        mentions: [],
+      },
+    });
+
+    this.sqlite.updateCommentThread(projectId, commentThreadId, {
+      promoted_to_discussion_id: discussion.id,
+    });
+
+    this.eventBus.publish({
+      projectId,
+      type: 'comment.promoted',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        comment_thread_id: commentThreadId,
+        discussion_thread_id: discussion.id,
+        title: discussion.title,
+      },
+    });
+
+    return discussion;
+  }
+
+  // =========================================================================
+  // Structured Discussion Board (5-Stage SOP + Blind Round-1 + Guardrails)
+  // =========================================================================
+
+  listDiscussions(ctx: AuthContext, projectId: string): DiscussionThreadInternal[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'discussion.list',
+    });
+    const threads = this.sqlite.listDiscussionThreads(projectId);
+    // Lazily reveal any expired blind_propose rounds
+    return threads.map((t) => this.checkAndRevealBlindRoundIfReady(projectId, t));
+  }
+
+  createDiscussion(
+    ctx: AuthContext,
+    projectId: string,
+    req: CreateDiscussionRequest & {
+      invited_handles?: string[];
+      promoted_from_comment_thread_id?: string | null;
+    },
+  ): DiscussionThreadInternal {
+    if (req.idempotency_key) {
+      const cached = this.sqlite.getIdempotentResponse<DiscussionThreadInternal>(
+        projectId,
+        ctx.principal.id,
+        `create_discussion:${req.idempotency_key}`,
+      );
+      if (cached) return cached;
+    }
+
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      isWrite: true,
+      action: 'discussion.create',
+      targetType: 'discussion',
+    });
+
+    const now = new Date().toISOString();
+    const threadId = createPrefixedId('dsc');
+    const invitedHandles = (req.invited_handles ?? [])
+      .map((h) => h.replace(/^@/, '').trim().toLowerCase())
+      .filter(Boolean);
+
+    const thread: DiscussionThreadInternal = {
+      id: threadId,
+      project_id: projectId,
+      scope_type: req.scope_type ?? 'project',
+      scope_ref: req.scope_ref ?? null,
+      title: req.title,
+      topics: req.topics ?? [],
+      status: 'open',
+      stage: req.stage ?? 'open_qa',
+      blind_round_deadline: req.blind_round_deadline ?? null,
+      invited_handles: invitedHandles,
+      synthesis_card: null,
+      promoted_from_comment_thread_id: req.promoted_from_comment_thread_id ?? null,
+      max_agent_turns_without_human: project.policy.max_agent_turns_without_human,
+      max_turns_per_agent_per_round: project.policy.max_turns_per_agent_per_round,
+      agent_turns_since_human: 0,
+      impasse_detected: false,
+      linked_proposal_ids: [],
+      created_by_principal_id: ctx.principal.id,
+      created_at: now,
+      updated_at: now,
+    };
+
+    this.sqlite.insertDiscussionThread(thread);
+
+    if (req.initial_message) {
+      this.postDiscussionMessage(ctx, projectId, threadId, {
+        message_type: req.initial_message.message_type ?? 'comment',
+        body_md: req.initial_message.body_md,
+        mentions: req.initial_message.mentions ?? [],
+        referenced_hunk_ids: [],
+        linked_proposal_ids: [],
+      });
+    }
+
+    const refreshed = this.sqlite.getDiscussionThreadById(projectId, threadId)!;
+    this.middleware.logAudit(ctx, projectId, 'discussion.create', 'discussion', threadId, {
+      title: thread.title,
+      stage: thread.stage,
+      invited_handles: invitedHandles,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'discussion.created',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        thread_id: threadId,
+        title: thread.title,
+        stage: thread.stage,
+      },
+    });
+
+    if (req.idempotency_key) {
+      this.sqlite.saveIdempotentResponse(
+        projectId,
+        ctx.principal.id,
+        `create_discussion:${req.idempotency_key}`,
+        refreshed,
+      );
+    }
+
+    return refreshed;
+  }
+
+  /**
+   * Checks whether an active `blind_propose` round should automatically reveal
+   * (either `blind_round_deadline` passed OR all invited agents submitted a Round-1 post).
+   */
+  private checkAndRevealBlindRoundIfReady(
+    projectId: string,
+    thread: DiscussionThreadInternal,
+  ): DiscussionThreadInternal {
+    if (thread.stage !== 'blind_propose') return thread;
+
+    const deadlinePassed =
+      thread.blind_round_deadline !== null &&
+      Date.parse(thread.blind_round_deadline) <= Date.now();
+
+    let allInvitedPosted = false;
+    if (thread.invited_handles.length > 0) {
+      const principals = this.sqlite.listProjectPrincipals(projectId);
+      const handleById = new Map(principals.map((p) => [p.id, p.handle.toLowerCase()]));
+      const messages = this.sqlite.listDiscussionMessages(thread.id);
+      const postedHandles = new Set(
+        messages
+          .filter((m) => m.blind_round_hidden)
+          .map((m) => handleById.get(m.author_principal_id))
+          .filter((h): h is string => Boolean(h)),
+      );
+      allInvitedPosted = thread.invited_handles.every((h) => postedHandles.has(h));
+    }
+
+    if (deadlinePassed || allInvitedPosted) {
+      this.sqlite.revealBlindMessages(thread.id);
+      const updated = this.sqlite.updateDiscussionThread(projectId, thread.id, {
+        stage: 'critique',
+      })!;
+      this.eventBus.publish({
+        projectId,
+        type: 'discussion.stage_changed',
+        actorPrincipalId: thread.created_by_principal_id,
+        payload: {
+          thread_id: thread.id,
+          stage: 'critique',
+          blind_round_revealed: true,
+          reason: allInvitedPosted ? 'all_invited_submitted' : 'deadline_expired',
+        },
+      });
+      return updated;
+    }
+
+    return thread;
+  }
+
+  listDiscussionMessages(
+    ctx: AuthContext,
+    projectId: string,
+    threadId: string,
+  ): DiscussionMessage[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'discussion.read_messages',
+      targetType: 'discussion',
+      targetId: threadId,
+    });
+
+    const existing = this.sqlite.getDiscussionThreadById(projectId, threadId);
+    if (!existing) {
+      throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
+    }
+
+    const thread = this.checkAndRevealBlindRoundIfReady(projectId, existing);
+    const messages = this.sqlite.listDiscussionMessages(threadId);
+
+    // Blind Round-1 peer-hiding: during `blind_propose`, peer agents CANNOT see other agents' blind submissions!
+    // Humans and the submitting agent itself CAN see their own submission (and humans see framing + own; agents see framing + human + own).
+    if (thread.stage === 'blind_propose' && ctx.principal.kind === 'agent') {
+      return messages.filter(
+        (m) => !m.blind_round_hidden || m.author_principal_id === ctx.principal.id,
+      );
+    }
+
+    return messages;
+  }
+
+  postDiscussionMessage(
+    ctx: AuthContext,
+    projectId: string,
+    threadId: string,
+    req: PostDiscussionMessageRequest,
+  ): {
+    message: DiscussionMessageInternal;
+    thread: DiscussionThreadInternal;
+    synthesis_card_pinned: boolean;
+    cancelled_pending_wakeups: number;
+  } {
+    if (req.idempotency_key) {
+      const cached = this.sqlite.getIdempotentResponse<{
+        message: DiscussionMessageInternal;
+        thread: DiscussionThreadInternal;
+        synthesis_card_pinned: boolean;
+        cancelled_pending_wakeups: number;
+      }>(projectId, ctx.principal.id, `post_discussion:${threadId}:${req.idempotency_key}`);
+      if (cached) return cached;
+    }
+
+    const isDecision = req.message_type === 'decision';
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      humanOnly: isDecision,
+      isWrite: true,
+      action: isDecision ? 'discussion.decision' : 'discussion.post',
+      targetType: 'discussion',
+      targetId: threadId,
+    });
+
+    let thread = this.sqlite.getDiscussionThreadById(projectId, threadId);
+    if (!thread) {
+      throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
+    }
+    thread = this.checkAndRevealBlindRoundIfReady(projectId, thread);
+
+    // Enforce @all ban for agents (`403`)
+    const mentions = this.middleware.assertNoAgentBroadcastAll(
+      ctx,
+      projectId,
+      req.mentions ?? [],
+      req.body_md,
+      threadId,
+    );
+
+    const linkedProposalIds = req.linked_proposal_ids ?? [];
+    const referencedHunkIds = req.referenced_hunk_ids ?? [];
+
+    // Suppress empty "+1" agreement posts from agents (`422`)
+    this.middleware.assertSubstantiveAgentMessage(
+      ctx,
+      projectId,
+      req.message_type,
+      req.body_md,
+      linkedProposalIds,
+      referencedHunkIds,
+      threadId,
+    );
+
+    const existingMessages = this.sqlite.listDiscussionMessages(threadId);
+    const principals = this.sqlite.listProjectPrincipals(projectId);
+    const principalsById = new Map(principals.map((p) => [p.id, p]));
+
+    let cancelledPendingWakeups = 0;
+
+    if (ctx.principal.kind === 'agent') {
+      // If thread is already awaiting_human or closed/locked, reject further agent posts (`429`)
+      if (thread.stage === 'awaiting_human' || thread.stage === 'closed' || thread.status === 'locked') {
+        this.middleware.logAudit(ctx, projectId, 'denied.thread_human_gate', 'discussion', threadId, {
+          stage: thread.stage,
+          status: thread.status,
+        });
+        throw new AppError(
+          429,
+          'thread_human_gate_reached',
+          `Thread ${threadId} is in '${thread.stage}' stage and waiting for human input`,
+        );
+      }
+
+      // Check total agent turns without human (default 6)
+      if (thread.agent_turns_since_human >= thread.max_agent_turns_without_human) {
+        const card = this.middleware.buildSynthesisCard(
+          thread,
+          existingMessages,
+          principalsById,
+          null,
+          `Agent turn budget (${thread.max_agent_turns_without_human}) exhausted — human review required.`,
+        );
+        this.sqlite.updateDiscussionThread(projectId, threadId, {
+          stage: 'awaiting_human',
+          synthesis_card: card,
+        });
+        this.middleware.logAudit(ctx, projectId, 'denied.turn_budget', 'discussion', threadId, {
+          agent_turns_since_human: thread.agent_turns_since_human,
+          max: thread.max_agent_turns_without_human,
+        });
+        this.eventBus.publish({
+          projectId,
+          type: 'discussion.synthesis_pinned',
+          actorPrincipalId: ctx.principal.id,
+          payload: { thread_id: threadId, reason: 'turn_budget_exhausted', synthesis_card: card },
+        });
+        throw new AppError(
+          429,
+          'thread_human_gate_reached',
+          `Thread reached maximum ${thread.max_agent_turns_without_human} agent turns without human input`,
+          { stage: 'awaiting_human' },
+        );
+      }
+
+      // Check per-agent turns per round since last human message (default 2)
+      let myTurnsSinceHuman = 0;
+      for (let i = existingMessages.length - 1; i >= 0; i--) {
+        const m = existingMessages[i];
+        const author = principalsById.get(m.author_principal_id);
+        if (author && author.kind === 'human') break;
+        if (m.author_principal_id === ctx.principal.id) {
+          myTurnsSinceHuman += 1;
+        }
+      }
+
+      if (myTurnsSinceHuman >= thread.max_turns_per_agent_per_round) {
+        this.middleware.logAudit(
+          ctx,
+          projectId,
+          'denied.per_agent_turn_budget',
+          'discussion',
+          threadId,
+          {
+            my_turns: myTurnsSinceHuman,
+            max_per_agent: thread.max_turns_per_agent_per_round,
+          },
+        );
+        throw new AppError(
+          429,
+          'agent_round_turn_cap_reached',
+          `Agent @${ctx.principal.handle} reached max ${thread.max_turns_per_agent_per_round} turns in this round`,
+          { max_turns_per_agent_per_round: thread.max_turns_per_agent_per_round },
+        );
+      }
+    } else {
+      // Human Priority Interception: immediately cancel queued agent wakeups, reset turn counters & impasse
+      cancelledPendingWakeups = this.eventBus.cancelThreadWakeups(threadId);
+    }
+
+    // Compute artifact hash if message references any proposals
+    let artifactHash: string | null = null;
+    if (linkedProposalIds.length > 0) {
+      const hashes = linkedProposalIds
+        .map((pid) => this.sqlite.getProposalById(projectId, pid)?.head_commit_oid ?? pid)
+        .sort()
+        .join(':');
+      artifactHash = createHash('sha256').update(hashes).digest('hex').slice(0, 16);
+    }
+
+    const blindRoundHidden =
+      thread.stage === 'blind_propose' && ctx.principal.kind === 'agent';
+
+    const now = new Date().toISOString();
+    const message: DiscussionMessageInternal = {
+      id: createPrefixedId('msg'),
+      thread_id: threadId,
+      in_reply_to_id: req.in_reply_to_id ?? null,
+      author_principal_id: ctx.principal.id,
+      message_type: req.message_type,
+      body_md: req.body_md,
+      blind_round_hidden: blindRoundHidden,
+      endorsements: [],
+      mentions,
+      referenced_hunk_ids: referencedHunkIds,
+      linked_proposal_ids: linkedProposalIds,
+      artifact_hash: artifactHash,
+      created_at: now,
+    };
+    this.sqlite.insertDiscussionMessage(message);
+
+    const allMessages = [...existingMessages, message];
+    const mergedLinkedProposals = Array.from(
+      new Set([...thread.linked_proposal_ids, ...linkedProposalIds]),
+    );
+
+    let nextStage: DiscussionStage = thread.stage;
+    let nextStatus = thread.status;
+    let nextTurns =
+      ctx.principal.kind === 'human' ? 0 : thread.agent_turns_since_human + 1;
+    let nextImpasse = ctx.principal.kind === 'human' ? false : thread.impasse_detected;
+    let nextSynthesisCard = thread.synthesis_card;
+    let synthesisCardPinned = false;
+
+    if (ctx.principal.kind === 'human') {
+      if (req.message_type === 'decision') {
+        nextStage = 'closed';
+        nextStatus = 'resolved';
+      } else if (thread.stage === 'awaiting_human') {
+        // Human reply resumes deliberation cleanly
+        nextStage = 'open_qa';
+      }
+    } else {
+      // Agent post state transitions
+      if (req.message_type === 'synthesis') {
+        nextStage = 'awaiting_human';
+        nextSynthesisCard = this.middleware.buildSynthesisCard(
+          thread,
+          allMessages,
+          principalsById,
+          ctx.principal.id,
+        );
+        synthesisCardPinned = true;
+      } else if (this.middleware.detectPingPongImpasse(allMessages, principalsById)) {
+        // Ping-pong loop breaker (A -> B -> A -> B without new artifact diff hash)
+        nextStage = 'awaiting_human';
+        nextImpasse = true;
+        nextSynthesisCard = this.middleware.buildSynthesisCard(
+          thread,
+          allMessages,
+          principalsById,
+          null,
+          'Impasse detected: agents alternated without new proposal diff — human guidance needed.',
+        );
+        synthesisCardPinned = true;
+        this.eventBus.publish({
+          projectId,
+          type: 'discussion.impasse_detected',
+          actorPrincipalId: ctx.principal.id,
+          payload: {
+            thread_id: threadId,
+            impasse_detected: true,
+            synthesis_card: nextSynthesisCard,
+          },
+        });
+      } else if (nextTurns >= thread.max_agent_turns_without_human) {
+        nextStage = 'awaiting_human';
+        nextSynthesisCard = this.middleware.buildSynthesisCard(
+          thread,
+          allMessages,
+          principalsById,
+          null,
+          `Agent turn budget (${thread.max_agent_turns_without_human}) reached — ready for human decision.`,
+        );
+        synthesisCardPinned = true;
+      }
+    }
+
+    let updatedThread = this.sqlite.updateDiscussionThread(projectId, threadId, {
+      stage: nextStage,
+      status: nextStatus,
+      agent_turns_since_human: nextTurns,
+      impasse_detected: nextImpasse,
+      synthesis_card: nextSynthesisCard,
+      linked_proposal_ids: mergedLinkedProposals,
+      updated_at: now,
+    })!;
+
+    // Check if blind_propose just satisfied all invited agents -> auto-reveal!
+    updatedThread = this.checkAndRevealBlindRoundIfReady(projectId, updatedThread);
+
+    if (synthesisCardPinned && updatedThread.synthesis_card) {
+      this.eventBus.publish({
+        projectId,
+        type: 'discussion.synthesis_pinned',
+        actorPrincipalId: ctx.principal.id,
+        payload: {
+          thread_id: threadId,
+          synthesis_card: updatedThread.synthesis_card,
+        },
+      });
+    }
+
+    this.middleware.logAudit(ctx, projectId, 'discussion.post', 'discussion', threadId, {
+      message_id: message.id,
+      message_type: message.message_type,
+      stage: updatedThread.stage,
+      blind_round_hidden: message.blind_round_hidden,
+      impasse_detected: updatedThread.impasse_detected,
+      cancelled_pending_wakeups: cancelledPendingWakeups,
+    });
+
+    this.eventBus.publish({
+      projectId,
+      type: 'discussion.message_posted',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        thread_id: threadId,
+        message_id: message.id,
+        message_type: message.message_type,
+        stage: updatedThread.stage,
+        blind_round_hidden: message.blind_round_hidden,
+        human_interception: ctx.principal.kind === 'human',
+        cancelled_pending_wakeups: cancelledPendingWakeups,
+      },
+      mentions,
+    });
+
+    const result = {
+      message: this.sqlite.getDiscussionMessageById(threadId, message.id) ?? message,
+      thread: updatedThread,
+      synthesis_card_pinned: synthesisCardPinned,
+      cancelled_pending_wakeups: cancelledPendingWakeups,
+    };
+
+    if (req.idempotency_key) {
+      this.sqlite.saveIdempotentResponse(
+        projectId,
+        ctx.principal.id,
+        `post_discussion:${threadId}:${req.idempotency_key}`,
+        result,
+      );
+    }
+
+    return result;
+  }
+
+  endorseDiscussionMessage(
+    ctx: AuthContext,
+    projectId: string,
+    threadId: string,
+    messageId: string,
+    req: EndorseMessageRequest,
+  ): DiscussionMessageInternal {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      isWrite: true,
+      action: 'discussion.endorse',
+      targetType: 'discussion_message',
+      targetId: messageId,
+    });
+
+    const msg = this.sqlite.getDiscussionMessageById(threadId, messageId);
+    if (!msg) {
+      throw new AppError(404, 'message_not_found', `Message ${messageId} not found in thread ${threadId}`);
+    }
+
+    const kind = req.kind ?? 'agree';
+    const existingIdx = msg.endorsements.findIndex(
+      (e) => e.principal_id === ctx.principal.id && e.kind === kind,
+    );
+    const nextEndorsements = [...msg.endorsements];
+    if (existingIdx === -1) {
+      nextEndorsements.push({
+        principal_id: ctx.principal.id,
+        kind,
+        created_at: new Date().toISOString(),
+      });
+    }
+
+    this.sqlite.updateMessageEndorsements(threadId, messageId, nextEndorsements);
+
+    // Non-turn endorsement: does NOT increment agent_turns_since_human or wake agents!
+    this.middleware.logAudit(ctx, projectId, 'discussion.endorse', 'discussion_message', messageId, {
+      thread_id: threadId,
+      kind,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'discussion.endorsed',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        thread_id: threadId,
+        message_id: messageId,
+        kind,
+        endorsement_count: nextEndorsements.length,
+      },
+    });
+
+    return this.sqlite.getDiscussionMessageById(threadId, messageId)!;
+  }
+
+  updateDiscussionStage(
+    ctx: AuthContext,
+    projectId: string,
+    threadId: string,
+    req: UpdateDiscussionStageRequest,
+  ): DiscussionThreadInternal {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      humanOnly: true,
+      isWrite: true,
+      action: 'discussion.update_stage',
+      targetType: 'discussion',
+      targetId: threadId,
+    });
+
+    const thread = this.sqlite.getDiscussionThreadById(projectId, threadId);
+    if (!thread) {
+      throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
+    }
+
+    // Leaving blind_propose reveals all blind messages
+    if (thread.stage === 'blind_propose' && req.stage !== 'blind_propose') {
+      this.sqlite.revealBlindMessages(threadId);
+    }
+
+    let synthesisCard = req.synthesis_card !== undefined ? req.synthesis_card : thread.synthesis_card;
+    if (req.stage === 'awaiting_human' && !synthesisCard) {
+      const messages = this.sqlite.listDiscussionMessages(threadId);
+      const principalsById = new Map(
+        this.sqlite.listProjectPrincipals(projectId).map((p) => [p.id, p]),
+      );
+      synthesisCard = this.middleware.buildSynthesisCard(
+        thread,
+        messages,
+        principalsById,
+        ctx.principal.id,
+      );
+    }
+
+    const updated = this.sqlite.updateDiscussionThread(projectId, threadId, {
+      stage: req.stage,
+      status: req.stage === 'closed' ? 'resolved' : 'open',
+      blind_round_deadline:
+        req.blind_round_deadline !== undefined
+          ? req.blind_round_deadline
+          : thread.blind_round_deadline,
+      synthesis_card: synthesisCard,
+      agent_turns_since_human: 0,
+      impasse_detected: false,
+    })!;
+
+    this.eventBus.publish({
+      projectId,
+      type: 'discussion.stage_changed',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        thread_id: threadId,
+        stage: updated.stage,
+        synthesis_card: updated.synthesis_card,
+      },
+    });
+    return updated;
+  }
+
+  // =========================================================================
+  // Compile Diagnostics & 15s Storm Gate
+  // =========================================================================
+
+  publishCompileReport(
+    ctx: AuthContext,
+    projectId: string,
+    req: PublishCompileReportRequest,
+    opts?: { autoNotifyAgents?: boolean },
+  ): CompileReport {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      isWrite: true,
+      action: 'diagnostics.publish',
+      targetType: 'compile_report',
+      targetId: req.build_id,
+    });
+
+    const report: CompileReport = {
+      ...req,
+      project_id: projectId,
+      compiled_by_principal_id: req.compiled_by_principal_id ?? ctx.principal.id,
+      created_at: req.created_at ?? new Date().toISOString(),
+    };
+
+    const errorDiags = report.diagnostics.filter((d) => d.severity === 'error');
+    const signature =
+      errorDiags.length > 0
+        ? createHash('sha256')
+            .update(errorDiags.map((d) => `${d.path}:${d.line}:${d.message}`).sort().join('\n'))
+            .digest('hex')
+            .slice(0, 16)
+        : null;
+
+    this.sqlite.insertCompileReport(report, signature);
+
+    // Update proposal verification badges if this report targeted a proposal
+    if (report.target.kind === 'proposal') {
+      const prop = this.sqlite.getProposalById(projectId, report.target.proposal_id);
+      if (prop) {
+        const nextStatus =
+          report.status === 'success'
+            ? 'pass'
+            : report.status === 'warnings'
+              ? 'warn'
+              : 'fail';
+        this.sqlite.updateProposal(projectId, prop.id, {
+          verification_badges: {
+            ...prop.verification_badges,
+            compile_status: nextStatus,
+            ...(report.page_count_delta !== undefined
+              ? { page_delta: report.page_count_delta }
+              : {}),
+          },
+        });
+      }
+    }
+
+    this.eventBus.publish({
+      projectId,
+      type: 'compile.report_published',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        build_id: report.build_id,
+        status: report.status,
+        target: report.target,
+        error_count: errorDiags.length,
+        page_count: report.page_count,
+        page_count_delta: report.page_count_delta ?? null,
+      },
+    });
+
+    // 15-second Compile-Error Storm Gate:
+    // Clear timer if build succeeded; otherwise schedule actionable event after delay only if error persists & no human edits occurred
+    if (errorDiags.length === 0) {
+      this.eventBus.cancelDiagnosticStormTimer(projectId);
+    } else if (opts?.autoNotifyAgents) {
+      const publishedAt = Date.now();
+      this.eventBus.scheduleDiagnosticStormTimer(projectId, this.diagnosticStormDelayMs, () => {
+        // Only emit if no human edited during the stabilization window and latest report still has same error
+        if (this.crdt.getLastHumanEditMs(projectId) > publishedAt) return;
+        const latest = this.sqlite.getLatestCompileReport(projectId);
+        if (!latest || latest.build_id !== report.build_id || latest.status !== 'failed') return;
+
+        this.eventBus.publish({
+          projectId,
+          type: 'compile.diagnostics_actionable',
+          actorPrincipalId: ctx.principal.id,
+          payload: {
+            build_id: report.build_id,
+            status: report.status,
+            error_count: errorDiags.length,
+            diagnostics: errorDiags.slice(0, 10),
+          },
+        });
+      });
+    }
+
+    return report;
+  }
+
+  getLatestCompileReport(
+    ctx: AuthContext,
+    projectId: string,
+    opts?: { proposalId?: string; principalId?: string; severity?: 'error' | 'warning' | 'all' },
+  ): CompileReport | null {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'diagnostics.read',
+    });
+
+    const report = this.sqlite.getLatestCompileReport(projectId, {
+      proposalId: opts?.proposalId,
+      principalId: opts?.principalId,
+    });
+    if (!report) return null;
+
+    if (opts?.severity && opts.severity !== 'all') {
+      return {
+        ...report,
+        diagnostics: report.diagnostics.filter((d) => d.severity === opts.severity),
+      };
+    }
+    return report;
+  }
+
+  listCompileReports(ctx: AuthContext, projectId: string): CompileReport[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'diagnostics.list',
+    });
+    return this.sqlite.listCompileReports(projectId);
+  }
+}

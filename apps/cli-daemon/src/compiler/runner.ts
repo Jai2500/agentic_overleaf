@@ -1,0 +1,1006 @@
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  COMPILE_DEBOUNCE_MS,
+  type CompileDiagnostic,
+  type CompileEngine,
+  type CompileReport,
+  type CompileStatus,
+  type CompileTarget,
+  createPrefixedId,
+} from '@colatex/shared';
+import { hashDiagnosticId, parseCompileLogs } from '@colatex/tex-log-parser';
+import { checkEnvironment, type EnvironmentStatus } from './env.js';
+import { loadSyncTeXFile, type SyncTeXIndex } from './synctex.js';
+
+export type LocalEngineChoice =
+  | 'auto'
+  | 'latexmk'
+  | 'pdflatex'
+  | 'xelatex'
+  | 'lualatex'
+  | 'tectonic';
+
+export interface CompilerRunInput {
+  workDir: string;
+  outDir: string;
+  rootTex: string;
+  engine: LocalEngineChoice;
+  shellEscape: boolean;
+  signal: AbortSignal;
+}
+
+export interface CompilerRunOutput {
+  exitCode: number | null;
+  cancelled: boolean;
+  resolvedEngine: CompileEngine;
+  command: string;
+  args: string[];
+  stdout: string;
+  stderr: string;
+  pdfPath: string | null;
+  logPath: string | null;
+  blgPath: string | null;
+  synctexPath: string | null;
+  flsPath: string | null;
+  engineMissing?: boolean;
+  engineMissingMessage?: string;
+}
+
+export interface CompilerDriver {
+  run(input: CompilerRunInput): Promise<CompilerRunOutput>;
+}
+
+export interface StoredBuildRecord {
+  buildId: string;
+  report: CompileReport;
+  pdfPath: string | null;
+  synctex: SyncTeXIndex | null;
+  outDir: string;
+  workDir: string;
+  createdAtMs: number;
+}
+
+export interface BuildLifecycleEvent {
+  type: 'building' | 'succeeded' | 'failed' | 'cancelled';
+  projectId: string;
+  target: CompileTarget;
+  buildId?: string;
+  report?: CompileReport;
+  timestamp: string;
+}
+
+export interface CompilerRunnerOptions {
+  projectId: string;
+  workDir: string;
+  canonicalOutDir: string;
+  rootTex?: string;
+  engine?: LocalEngineChoice;
+  shellEscape?: boolean;
+  debounceMs?: number;
+  compiledByPrincipalId?: string;
+  driver?: CompilerDriver;
+  fileIdByPath?: () => Record<string, string>;
+  onReport?: (report: CompileReport) => Promise<void> | void;
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Count pages in a PDF buffer without external dependencies.
+ * Checks `/Type /Pages ... /Count N` first, then falls back to counting `/Type /Page` leaf objects.
+ */
+export function countPdfPages(pdfBuffer: Buffer): number | null {
+  if (!pdfBuffer || pdfBuffer.length < 8) return null;
+  const text = pdfBuffer.toString('latin1');
+  if (!text.startsWith('%PDF-')) return null;
+
+  // Look for /Type /Pages dictionary with /Count N (take maximum root page tree count)
+  const pagesMatches = text.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,400}?\/Count\s+(\d+)/g);
+  let maxCount = 0;
+  for (const m of pagesMatches) {
+    const n = Number.parseInt(m[1], 10);
+    if (Number.isFinite(n) && n > maxCount) {
+      maxCount = n;
+    }
+  }
+  if (maxCount > 0) return maxCount;
+
+  // Fallback: count individual `/Type /Page` (not `/Pages`)
+  const pageMatches = text.match(/\/Type\s*\/Page\b(?!s)/g);
+  if (pageMatches && pageMatches.length > 0) {
+    return pageMatches.length;
+  }
+  return null;
+}
+
+/**
+ * Parse a TeX `-recorder` `.fls` file to extract normalized project-relative `INPUT` paths.
+ */
+export function parseFlsDependencies(flsContent: string, workDir: string): Set<string> {
+  const deps = new Set<string>();
+  const resolvedRoot = path.resolve(workDir);
+
+  for (const rawLine of flsContent.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith('INPUT ')) continue;
+    const rawPath = trimmed.slice('INPUT '.length).trim();
+    if (!rawPath) continue;
+
+    // Ignore system TeX tree inputs outside the workspace
+    const candidate = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(resolvedRoot, rawPath);
+
+    if (candidate === resolvedRoot || candidate.startsWith(`${resolvedRoot}${path.sep}`)) {
+      const rel = path.relative(resolvedRoot, candidate).replace(/\\/g, '/');
+      if (rel && !rel.startsWith('..') && !rel.startsWith('build/')) {
+        deps.add(rel);
+      }
+    }
+  }
+
+  return deps;
+}
+
+function rootTexStem(rootTex: string): string {
+  const parsed = path.posix.parse(rootTex.replace(/\\/g, '/'));
+  return parsed.name || 'main';
+}
+
+/**
+ * Build exact CLI command & arguments for a local TeX engine.
+ * Enforces `-no-shell-escape` by default; enables `-shell-escape` only when `shellEscape === true`.
+ */
+export function buildTexCommand(params: {
+  selectedBinary: 'latexmk' | 'pdflatex' | 'xelatex' | 'lualatex' | 'tectonic';
+  texFlavor?: 'pdflatex' | 'xelatex' | 'lualatex';
+  outDir: string;
+  rootTex: string;
+  shellEscape: boolean;
+}): { command: string; args: string[]; resolvedEngine: CompileEngine } {
+  const { selectedBinary, texFlavor = 'pdflatex', outDir, rootTex, shellEscape } = params;
+
+  if (selectedBinary === 'latexmk') {
+    const modeFlag =
+      texFlavor === 'xelatex'
+        ? '-xelatex'
+        : texFlavor === 'lualatex'
+          ? '-lualatex'
+          : '-pdf';
+    const args = [
+      modeFlag,
+      '-synctex=1',
+      '-file-line-error',
+      '-interaction=nonstopmode',
+      '-recorder',
+      shellEscape ? '-shell-escape' : '-no-shell-escape',
+      `-outdir=${outDir}`,
+      rootTex,
+    ];
+    return {
+      command: 'latexmk',
+      args,
+      resolvedEngine: texFlavor,
+    };
+  }
+
+  if (selectedBinary === 'tectonic') {
+    const args = [
+      '-X',
+      'compile',
+      rootTex,
+      '--synctex',
+      '--keep-logs',
+      '--outdir',
+      outDir,
+    ];
+    return {
+      command: 'tectonic',
+      args,
+      resolvedEngine: 'tectonic',
+    };
+  }
+
+  // Direct pdflatex / xelatex / lualatex invocation
+  const args = [
+    '-synctex=1',
+    '-file-line-error',
+    '-interaction=nonstopmode',
+    '-recorder',
+    shellEscape ? '-shell-escape' : '-no-shell-escape',
+    `-output-directory=${outDir}`,
+    rootTex,
+  ];
+  return {
+    command: selectedBinary,
+    args,
+    resolvedEngine: selectedBinary,
+  };
+}
+
+/**
+ * Real TeX child-process driver supporting `latexmk`, `pdflatex`, `xelatex`, `lualatex`,
+ * and `tectonic` with graceful engine-missing diagnostics and AbortSignal cancellation.
+ */
+export class NativeTexDriver implements CompilerDriver {
+  private cachedEnv: EnvironmentStatus | null = null;
+  private readonly envChecker: () => Promise<EnvironmentStatus>;
+
+  constructor(envChecker: () => Promise<EnvironmentStatus> = () => checkEnvironment()) {
+    this.envChecker = envChecker;
+  }
+
+  private async getEnv(): Promise<EnvironmentStatus> {
+    if (!this.cachedEnv) {
+      this.cachedEnv = await this.envChecker();
+    }
+    return this.cachedEnv;
+  }
+
+  private resolveBinary(
+    requested: LocalEngineChoice,
+    env: EnvironmentStatus,
+  ):
+    | {
+        ok: true;
+        selectedBinary: 'latexmk' | 'pdflatex' | 'xelatex' | 'lualatex' | 'tectonic';
+        texFlavor: 'pdflatex' | 'xelatex' | 'lualatex';
+      }
+    | { ok: false; message: string; fallbackEngine: CompileEngine } {
+    if (requested === 'auto') {
+      if (env.tools.latexmk.available && env.tools.pdflatex.available) {
+        return { ok: true, selectedBinary: 'latexmk', texFlavor: 'pdflatex' };
+      }
+      if (env.tools.latexmk.available && env.tools.xelatex.available) {
+        return { ok: true, selectedBinary: 'latexmk', texFlavor: 'xelatex' };
+      }
+      if (env.tools.latexmk.available && env.tools.lualatex.available) {
+        return { ok: true, selectedBinary: 'latexmk', texFlavor: 'lualatex' };
+      }
+      if (env.tools.pdflatex.available) {
+        return { ok: true, selectedBinary: 'pdflatex', texFlavor: 'pdflatex' };
+      }
+      if (env.tools.tectonic.available) {
+        return { ok: true, selectedBinary: 'tectonic', texFlavor: 'pdflatex' };
+      }
+      if (env.tools.xelatex.available) {
+        return { ok: true, selectedBinary: 'xelatex', texFlavor: 'xelatex' };
+      }
+      if (env.tools.lualatex.available) {
+        return { ok: true, selectedBinary: 'lualatex', texFlavor: 'lualatex' };
+      }
+      return {
+        ok: false,
+        fallbackEngine: 'pdflatex',
+        message:
+          'No local TeX engine found in PATH (checked latexmk, pdflatex, xelatex, lualatex, tectonic). Install TeX Live, MiKTeX, or Tectonic to enable local PDF compilation.',
+      };
+    }
+
+    if (requested === 'latexmk') {
+      if (!env.tools.latexmk.available) {
+        return {
+          ok: false,
+          fallbackEngine: 'pdflatex',
+          message:
+            'Requested engine "latexmk" is not installed or not in PATH. Install TeX Live / MiKTeX or run `colatex check-env`.',
+        };
+      }
+      return { ok: true, selectedBinary: 'latexmk', texFlavor: 'pdflatex' };
+    }
+
+    if (requested === 'tectonic') {
+      if (!env.tools.tectonic.available) {
+        return {
+          ok: false,
+          fallbackEngine: 'tectonic',
+          message:
+            'Requested engine "tectonic" is not installed or not in PATH. Install Tectonic or switch to `--engine auto`.',
+        };
+      }
+      return { ok: true, selectedBinary: 'tectonic', texFlavor: 'pdflatex' };
+    }
+
+    // pdflatex / xelatex / lualatex: prefer latexmk wrapper if latexmk is also installed
+    if (!env.tools[requested].available) {
+      return {
+        ok: false,
+        fallbackEngine: requested,
+        message: `Requested engine "${requested}" is not installed or not in PATH. Run \`colatex check-env\` to inspect available engines.`,
+      };
+    }
+    if (env.tools.latexmk.available) {
+      return { ok: true, selectedBinary: 'latexmk', texFlavor: requested };
+    }
+    return { ok: true, selectedBinary: requested, texFlavor: requested };
+  }
+
+  async run(input: CompilerRunInput): Promise<CompilerRunOutput> {
+    await fs.mkdir(input.outDir, { recursive: true });
+    const env = await this.getEnv();
+    const resolved = this.resolveBinary(input.engine, env);
+
+    if (!resolved.ok) {
+      return {
+        exitCode: 127,
+        cancelled: false,
+        resolvedEngine: resolved.fallbackEngine,
+        command: input.engine,
+        args: [],
+        stdout: '',
+        stderr: resolved.message,
+        pdfPath: null,
+        logPath: null,
+        blgPath: null,
+        synctexPath: null,
+        flsPath: null,
+        engineMissing: true,
+        engineMissingMessage: resolved.message,
+      };
+    }
+
+    const { command, args, resolvedEngine } = buildTexCommand({
+      selectedBinary: resolved.selectedBinary,
+      texFlavor: resolved.texFlavor,
+      outDir: input.outDir,
+      rootTex: input.rootTex,
+      shellEscape: input.shellEscape,
+    });
+
+    if (input.signal.aborted) {
+      return {
+        exitCode: null,
+        cancelled: true,
+        resolvedEngine,
+        command,
+        args,
+        stdout: '',
+        stderr: '',
+        pdfPath: null,
+        logPath: null,
+        blgPath: null,
+        synctexPath: null,
+        flsPath: null,
+      };
+    }
+
+    const { exitCode, cancelled, stdout, stderr, spawnError } = await new Promise<{
+      exitCode: number | null;
+      cancelled: boolean;
+      stdout: string;
+      stderr: string;
+      spawnError?: NodeJS.ErrnoException;
+    }>((resolve) => {
+      const child = spawn(command, args, {
+        cwd: input.workDir,
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      let outBuf = '';
+      let errBuf = '';
+      let wasCancelled = false;
+      let killTimer: NodeJS.Timeout | null = null;
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        outBuf += chunk.toString('utf8');
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        errBuf += chunk.toString('utf8');
+      });
+
+      const terminateChild = () => {
+        wasCancelled = true;
+        try {
+          if (process.platform !== 'win32' && child.pid) {
+            process.kill(-child.pid, 'SIGTERM');
+          } else {
+            child.kill('SIGTERM');
+          }
+        } catch {
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // already exited
+          }
+        }
+        killTimer = setTimeout(() => {
+          try {
+            if (process.platform !== 'win32' && child.pid) {
+              process.kill(-child.pid, 'SIGKILL');
+            } else {
+              child.kill('SIGKILL');
+            }
+          } catch {
+            // already exited
+          }
+        }, 1500);
+        killTimer.unref();
+      };
+
+      input.signal.addEventListener('abort', terminateChild, { once: true });
+
+      child.on('error', (err: NodeJS.ErrnoException) => {
+        input.signal.removeEventListener('abort', terminateChild);
+        if (killTimer) clearTimeout(killTimer);
+        resolve({
+          exitCode: 127,
+          cancelled: wasCancelled,
+          stdout: outBuf,
+          stderr: errBuf || err.message,
+          spawnError: err,
+        });
+      });
+
+      child.on('close', (code) => {
+        input.signal.removeEventListener('abort', terminateChild);
+        if (killTimer) clearTimeout(killTimer);
+        resolve({
+          exitCode: code,
+          cancelled: wasCancelled,
+          stdout: outBuf,
+          stderr: errBuf,
+        });
+      });
+    });
+
+    if (spawnError?.code === 'ENOENT') {
+      const msg = `TeX command "${command}" could not be executed (ENOENT). Ensure it is installed and on PATH.`;
+      return {
+        exitCode: 127,
+        cancelled: false,
+        resolvedEngine,
+        command,
+        args,
+        stdout,
+        stderr: msg,
+        pdfPath: null,
+        logPath: null,
+        blgPath: null,
+        synctexPath: null,
+        flsPath: null,
+        engineMissing: true,
+        engineMissingMessage: msg,
+      };
+    }
+
+    const stem = rootTexStem(input.rootTex);
+    const pdfCandidate = path.join(input.outDir, `${stem}.pdf`);
+    const logCandidate = path.join(input.outDir, `${stem}.log`);
+    const blgCandidate = path.join(input.outDir, `${stem}.blg`);
+    const synctexGzCandidate = path.join(input.outDir, `${stem}.synctex.gz`);
+    const synctexRawCandidate = path.join(input.outDir, `${stem}.synctex`);
+    const flsCandidate = path.join(input.outDir, `${stem}.fls`);
+
+    const [hasPdf, hasLog, hasBlg, hasSynctexGz, hasSynctexRaw, hasFls] = await Promise.all([
+      fileExists(pdfCandidate),
+      fileExists(logCandidate),
+      fileExists(blgCandidate),
+      fileExists(synctexGzCandidate),
+      fileExists(synctexRawCandidate),
+      fileExists(flsCandidate),
+    ]);
+
+    return {
+      exitCode,
+      cancelled,
+      resolvedEngine,
+      command,
+      args,
+      stdout,
+      stderr,
+      pdfPath: hasPdf ? pdfCandidate : null,
+      logPath: hasLog ? logCandidate : null,
+      blgPath: hasBlg ? blgCandidate : null,
+      synctexPath: hasSynctexGz ? synctexGzCandidate : hasSynctexRaw ? synctexRawCandidate : null,
+      flsPath: hasFls ? flsCandidate : null,
+    };
+  }
+}
+
+/**
+ * Copy cached `.aux` and `.bbl` artifacts from the canonical build directory into a proposal
+ * preview build directory so incremental preview compiles stay fast.
+ */
+export async function seedPreviewBuildCache(
+  canonicalOutDir: string,
+  previewOutDir: string,
+): Promise<string[]> {
+  await fs.mkdir(previewOutDir, { recursive: true });
+  const copied: string[] = [];
+  try {
+    const entries = await fs.readdir(canonicalOutDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (entry.name.endsWith('.aux') || entry.name.endsWith('.bbl')) {
+        const src = path.join(canonicalOutDir, entry.name);
+        const dst = path.join(previewOutDir, entry.name);
+        await fs.copyFile(src, dst);
+        copied.push(entry.name);
+      }
+    }
+  } catch {
+    // canonicalOutDir might not exist yet on first run
+  }
+  return copied;
+}
+
+/**
+ * Orchestrates debounced canonical builds with mid-compile cancellation, `.fls` tracking,
+ * `.log`/`.blg` diagnostic parsing, SyncTeX indexing, and isolated proposal preview builds.
+ */
+export class CompilerRunner extends EventEmitter {
+  readonly projectId: string;
+  readonly workDir: string;
+  readonly canonicalOutDir: string;
+  rootTex: string;
+  engine: LocalEngineChoice;
+  shellEscape: boolean;
+  readonly debounceMs: number;
+  readonly compiledByPrincipalId: string;
+
+  private readonly driver: CompilerDriver;
+  private readonly fileIdByPath: () => Record<string, string>;
+  private readonly onReport?: (report: CompileReport) => Promise<void> | void;
+
+  private debounceTimer: NodeJS.Timeout | null = null;
+  private activeAbort: AbortController | null = null;
+  private activeCanonicalPromise: Promise<CompileReport | null> | null = null;
+  private canonicalGeneration = 0;
+
+  private flsDependencies: Set<string> | null = null;
+  private latestCanonicalBuildId: string | null = null;
+  private readonly buildsById = new Map<string, StoredBuildRecord>();
+  private readonly proposalBuildsById = new Map<string, StoredBuildRecord>();
+
+  constructor(options: CompilerRunnerOptions) {
+    super();
+    this.projectId = options.projectId;
+    this.workDir = path.resolve(options.workDir);
+    this.canonicalOutDir = path.resolve(options.canonicalOutDir);
+    this.rootTex = options.rootTex ?? 'main.tex';
+    this.engine = options.engine ?? 'auto';
+    this.shellEscape = options.shellEscape ?? false;
+    this.debounceMs = options.debounceMs ?? COMPILE_DEBOUNCE_MS;
+    this.compiledByPrincipalId = options.compiledByPrincipalId ?? 'local-daemon';
+    this.driver = options.driver ?? new NativeTexDriver();
+    this.fileIdByPath = options.fileIdByPath ?? (() => ({}));
+    this.onReport = options.onReport;
+  }
+
+  getLatestCanonicalBuild(): StoredBuildRecord | null {
+    if (!this.latestCanonicalBuildId) return null;
+    return this.buildsById.get(this.latestCanonicalBuildId) ?? null;
+  }
+
+  getBuild(buildId: string): StoredBuildRecord | null {
+    if (buildId === 'latest') {
+      return this.getLatestCanonicalBuild();
+    }
+    return this.buildsById.get(buildId) ?? null;
+  }
+
+  getProposalBuild(proposalId: string): StoredBuildRecord | null {
+    return this.proposalBuildsById.get(proposalId) ?? null;
+  }
+
+  getSyncTeX(buildIdOrKey: string): SyncTeXIndex | null {
+    if (buildIdOrKey.startsWith('proposal:')) {
+      const propId = buildIdOrKey.slice('proposal:'.length);
+      return this.proposalBuildsById.get(propId)?.synctex ?? null;
+    }
+    return this.getBuild(buildIdOrKey)?.synctex ?? null;
+  }
+
+  getFlsDependencies(): ReadonlySet<string> | null {
+    return this.flsDependencies;
+  }
+
+  /**
+   * Schedule a debounced canonical rebuild.
+   * - Skips files outside `.fls` inputs once `.fls` is known (unless `force === true` or rootTex changed).
+   * - Cancels any in-flight canonical build immediately when a newer edit arrives!
+   */
+  scheduleBuild(changedRelativePath?: string, opts: { force?: boolean } = {}): boolean {
+    if (!opts.force && changedRelativePath && this.flsDependencies && this.flsDependencies.size > 0) {
+      const normalized = changedRelativePath.replace(/\\/g, '/').replace(/^\.\//, '');
+      const rootNorm = this.rootTex.replace(/\\/g, '/').replace(/^\.\//, '');
+      if (normalized !== rootNorm && !this.flsDependencies.has(normalized)) {
+        return false;
+      }
+    }
+
+    // Cancel active in-flight compile immediately when a newer edit arrives
+    if (this.activeAbort) {
+      this.activeAbort.abort();
+      this.activeAbort = null;
+    }
+
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      void this.triggerCanonicalBuild();
+    }, this.debounceMs);
+
+    return true;
+  }
+
+  /**
+   * Immediately run a canonical build (cancelling any pending debounce or in-flight canonical build).
+   */
+  async triggerCanonicalBuild(opts?: {
+    rootTex?: string;
+    revisionOid?: string;
+  }): Promise<CompileReport> {
+    if (opts?.rootTex) {
+      this.rootTex = opts.rootTex;
+    }
+
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+
+    if (this.activeAbort) {
+      this.activeAbort.abort();
+      this.activeAbort = null;
+    }
+
+    const generation = ++this.canonicalGeneration;
+    const abortController = new AbortController();
+    this.activeAbort = abortController;
+
+    const target: CompileTarget = {
+      kind: 'canonical',
+      ...(opts?.revisionOid ? { revision_oid: opts.revisionOid } : {}),
+    };
+
+    const runPromise = this.executeBuild({
+      workDir: this.workDir,
+      outDir: this.canonicalOutDir,
+      rootTex: this.rootTex,
+      target,
+      signal: abortController.signal,
+      isCanonical: true,
+      generation,
+    });
+
+    this.activeCanonicalPromise = runPromise;
+
+    const report = await runPromise;
+    if (this.activeAbort === abortController) {
+      this.activeAbort = null;
+    }
+
+    if (report) {
+      return report;
+    }
+
+    // If cancelled, wait for the newer canonical build if one superseded us, or return a cancelled failure report
+    if (this.activeCanonicalPromise && this.activeCanonicalPromise !== runPromise) {
+      const next = await this.activeCanonicalPromise;
+      if (next) return next;
+    }
+
+    return {
+      build_id: createPrefixedId('bld'),
+      project_id: this.projectId,
+      target,
+      engine: this.engine === 'tectonic' ? 'tectonic' : 'pdflatex',
+      status: 'failed',
+      duration_ms: 0,
+      page_count: null,
+      diagnostics: [
+        {
+          id: hashDiagnosticId('latexmk', this.rootTex, null, 'build_cancelled', 'Build cancelled'),
+          severity: 'info',
+          source: 'latexmk',
+          file_id: this.fileIdByPath()[this.rootTex] ?? null,
+          path: this.rootTex,
+          line: null,
+          column: null,
+          code: 'build_cancelled',
+          anchor_relpos: null,
+          message: 'Build cancelled due to newer edit.',
+          raw_excerpt: '',
+        },
+      ],
+      compiled_by_principal_id: this.compiledByPrincipalId,
+      created_at: new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Build an isolated proposal preview in `previewOutDir`, reusing `.aux`/`.bbl` from
+   * `canonicalOutDir`, and compute `base_build_id` + `page_count_delta`.
+   */
+  async compileProposalPreview(params: {
+    proposalId: string;
+    previewWorkDir: string;
+    previewOutDir: string;
+    rootTex?: string;
+    signal?: AbortSignal;
+  }): Promise<CompileReport> {
+    await seedPreviewBuildCache(this.canonicalOutDir, params.previewOutDir);
+
+    const abortController = new AbortController();
+    const onExternalAbort = () => abortController.abort();
+    params.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      const target: CompileTarget = {
+        kind: 'proposal',
+        proposal_id: params.proposalId,
+      };
+      const report = await this.executeBuild({
+        workDir: path.resolve(params.previewWorkDir),
+        outDir: path.resolve(params.previewOutDir),
+        rootTex: params.rootTex ?? this.rootTex,
+        target,
+        signal: abortController.signal,
+        isCanonical: false,
+      });
+
+      if (!report) {
+        throw new Error(`Proposal preview build for ${params.proposalId} was cancelled`);
+      }
+      return report;
+    } finally {
+      params.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  /**
+   * Cancel any pending timer or active build cleanly on shutdown.
+   */
+  dispose(): void {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.activeAbort) {
+      this.activeAbort.abort();
+      this.activeAbort = null;
+    }
+  }
+
+  private async executeBuild(params: {
+    workDir: string;
+    outDir: string;
+    rootTex: string;
+    target: CompileTarget;
+    signal: AbortSignal;
+    isCanonical: boolean;
+    generation?: number;
+  }): Promise<CompileReport | null> {
+    const buildId = createPrefixedId('bld');
+    const startedAt = Date.now();
+
+    this.emitLifecycle({
+      type: 'building',
+      projectId: this.projectId,
+      target: params.target,
+      buildId,
+      timestamp: new Date().toISOString(),
+    });
+
+    const runResult = await this.driver.run({
+      workDir: params.workDir,
+      outDir: params.outDir,
+      rootTex: params.rootTex,
+      engine: this.engine,
+      shellEscape: this.shellEscape,
+      signal: params.signal,
+    });
+
+    if (
+      runResult.cancelled ||
+      params.signal.aborted ||
+      (params.isCanonical && params.generation !== undefined && params.generation !== this.canonicalGeneration)
+    ) {
+      this.emitLifecycle({
+        type: 'cancelled',
+        projectId: this.projectId,
+        target: params.target,
+        buildId,
+        timestamp: new Date().toISOString(),
+      });
+      return null;
+    }
+
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const fileIdMap = this.fileIdByPath();
+
+    let diagnostics: CompileDiagnostic[] = [];
+
+    if (runResult.engineMissing) {
+      const msg =
+        runResult.engineMissingMessage ??
+        'No local TeX engine available. Install TeX Live, MiKTeX, or Tectonic.';
+      diagnostics = [
+        {
+          id: hashDiagnosticId('latexmk', params.rootTex, null, 'engine_missing', msg),
+          severity: 'error',
+          source: 'latexmk',
+          file_id: fileIdMap[params.rootTex] ?? null,
+          path: params.rootTex,
+          line: null,
+          column: null,
+          code: 'engine_missing',
+          anchor_relpos: null,
+          message: msg,
+          raw_excerpt: runResult.stderr || msg,
+          hint: 'Run `colatex check-env` to see detected TeX binaries and installation instructions.',
+        },
+      ];
+    } else {
+      const [texLog, blgLog] = await Promise.all([
+        runResult.logPath ? fs.readFile(runResult.logPath, 'utf8').catch(() => undefined) : Promise.resolve(undefined),
+        runResult.blgPath ? fs.readFile(runResult.blgPath, 'utf8').catch(() => undefined) : Promise.resolve(undefined),
+      ]);
+
+      diagnostics = parseCompileLogs({
+        texLog,
+        blgLog,
+        texOptions: {
+          rootDir: params.workDir,
+          fileIdByPath: fileIdMap,
+          defaultPath: params.rootTex,
+        },
+        blgOptions: {
+          fileIdByPath: fileIdMap,
+        },
+      });
+
+      if (runResult.exitCode !== 0 && !diagnostics.some((d) => d.severity === 'error')) {
+        const fallbackMsg =
+          runResult.stderr.trim() ||
+          `TeX engine "${runResult.command}" exited with status ${String(runResult.exitCode)}`;
+        diagnostics.unshift({
+          id: hashDiagnosticId('latexmk', params.rootTex, null, 'compile_failed', fallbackMsg),
+          severity: 'error',
+          source: 'latexmk',
+          file_id: fileIdMap[params.rootTex] ?? null,
+          path: params.rootTex,
+          line: null,
+          column: null,
+          code: 'compile_failed',
+          anchor_relpos: null,
+          message: fallbackMsg,
+          raw_excerpt: runResult.stderr.trim().slice(0, 1000),
+        });
+      }
+    }
+
+    // Parse `.fls` dependencies for canonical builds
+    if (params.isCanonical && runResult.flsPath) {
+      const flsText = await fs.readFile(runResult.flsPath, 'utf8').catch(() => '');
+      if (flsText) {
+        this.flsDependencies = parseFlsDependencies(flsText, params.workDir);
+      }
+    }
+
+    // Count PDF pages if PDF produced
+    let pageCount: number | null = null;
+    if (runResult.pdfPath) {
+      const pdfBuf = await fs.readFile(runResult.pdfPath).catch(() => null);
+      if (pdfBuf) {
+        pageCount = countPdfPages(pdfBuf);
+      }
+    }
+
+    // Index SyncTeX if generated
+    let synctex: SyncTeXIndex | null = null;
+    if (runResult.synctexPath) {
+      synctex = await loadSyncTeXFile(runResult.synctexPath, {
+        rootDir: params.workDir,
+        fileIdByPath: fileIdMap,
+      }).catch(() => null);
+    }
+
+    const hasError =
+      runResult.engineMissing ||
+      runResult.exitCode !== 0 ||
+      diagnostics.some((d) => d.severity === 'error');
+    const hasWarning = diagnostics.some((d) => d.severity === 'warning');
+    const status: CompileStatus = hasError ? 'failed' : hasWarning ? 'warnings' : 'success';
+
+    let baseBuildId: string | null | undefined;
+    let pageCountDelta: number | null | undefined;
+    let pdfUrl: string | undefined;
+
+    if (params.target.kind === 'proposal') {
+      const baseBuild = this.getLatestCanonicalBuild();
+      baseBuildId = baseBuild?.buildId ?? null;
+      if (pageCount !== null && baseBuild?.report.page_count !== null && baseBuild?.report.page_count !== undefined) {
+        pageCountDelta = pageCount - baseBuild.report.page_count;
+      } else {
+        pageCountDelta = null;
+      }
+      if (runResult.pdfPath) {
+        pdfUrl = `/builds/proposal/${encodeURIComponent(params.target.proposal_id)}/output.pdf`;
+      }
+    } else if (runResult.pdfPath) {
+      pdfUrl = `/builds/${encodeURIComponent(buildId)}/output.pdf`;
+    }
+
+    const report: CompileReport = {
+      build_id: buildId,
+      project_id: this.projectId,
+      target: params.target,
+      engine: runResult.resolvedEngine,
+      status,
+      duration_ms: durationMs,
+      page_count: pageCount,
+      ...(baseBuildId !== undefined ? { base_build_id: baseBuildId } : {}),
+      ...(pageCountDelta !== undefined ? { page_count_delta: pageCountDelta } : {}),
+      ...(pdfUrl ? { pdf_url: pdfUrl } : {}),
+      diagnostics,
+      compiled_by_principal_id: this.compiledByPrincipalId,
+      created_at: new Date().toISOString(),
+    };
+
+    const record: StoredBuildRecord = {
+      buildId,
+      report,
+      pdfPath: runResult.pdfPath,
+      synctex,
+      outDir: params.outDir,
+      workDir: params.workDir,
+      createdAtMs: Date.now(),
+    };
+
+    this.buildsById.set(buildId, record);
+    if (params.isCanonical) {
+      this.latestCanonicalBuildId = buildId;
+    } else if (params.target.kind === 'proposal') {
+      this.proposalBuildsById.set(params.target.proposal_id, record);
+    }
+
+    // Keep memory bounded to last 30 builds
+    if (this.buildsById.size > 30) {
+      const oldestKey = this.buildsById.keys().next().value;
+      if (oldestKey && oldestKey !== this.latestCanonicalBuildId) {
+        this.buildsById.delete(oldestKey);
+      }
+    }
+
+    this.emitLifecycle({
+      type: status === 'failed' ? 'failed' : 'succeeded',
+      projectId: this.projectId,
+      target: params.target,
+      buildId,
+      report,
+      timestamp: report.created_at,
+    });
+
+    if (this.onReport) {
+      try {
+        await this.onReport(report);
+      } catch {
+        // Hub publish failures should never crash local compilation
+      }
+    }
+
+    return report;
+  }
+
+  private emitLifecycle(event: BuildLifecycleEvent): void {
+    this.emit('lifecycle', event);
+    this.emit(event.type, event);
+  }
+}

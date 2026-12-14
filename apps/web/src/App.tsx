@@ -1,0 +1,349 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { Principal } from '@colatex/shared';
+import { apiClient } from './api/client';
+import {
+  useComments,
+  useCreateRevision,
+  useCurrentPrincipal,
+  useDiscussions,
+  useLatestDiagnostics,
+  useProjectManifest,
+  useProposals,
+  useRevisions,
+} from './api/queries';
+import { useProjectEventsSse } from './api/sse';
+import { useLocalDaemonConnection } from './api/daemon';
+import {
+  ProjectYjsManager,
+  type AwarenessPresenceUser,
+  type SyncConnectionState,
+} from './stores/yjsManager';
+import { useWorkspaceStore } from './stores/workspaceStore';
+import { nextCalmnessMode } from './stores/calmness';
+import { AuthOnboarding } from './components/AuthOnboarding';
+import { TopWorkspaceBar } from './components/TopWorkspaceBar';
+import { LeftNavPane } from './components/LeftNavPane';
+import { ActivityRail } from './components/ActivityRail';
+import { ConnectAgentModal } from './components/ConnectAgentModal';
+import { LatexEditor } from './editor/LatexEditor';
+import { PdfViewer } from './pdf/PdfViewer';
+import { ClashResolverModal } from './features/ClashResolverModal';
+import { ProvenanceReportModal } from './features/HistoryPanel';
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 15_000,
+      refetchOnWindowFocus: false,
+    },
+  },
+});
+
+const ProjectWorkspace: React.FC<{
+  projectId: string;
+  currentPrincipal: Principal;
+  onBackToProjects: () => void;
+}> = ({ projectId, currentPrincipal, onBackToProjects }) => {
+  const leftPaneOpen = useWorkspaceStore((s) => s.leftPaneOpen);
+  const pdfPaneOpen = useWorkspaceStore((s) => s.pdfPaneOpen);
+  const activeFileId = useWorkspaceStore((s) => s.activeFileId);
+  const openFile = useWorkspaceStore((s) => s.openFile);
+  const cursorLine = useWorkspaceStore((s) => s.cursorLine);
+  const cursorCol = useWorkspaceStore((s) => s.cursorCol);
+  const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
+  const setCalmnessMode = useWorkspaceStore((s) => s.setCalmnessMode);
+  const connectAgentModalOpen = useWorkspaceStore((s) => s.connectAgentModalOpen);
+  const setConnectAgentModalOpen = useWorkspaceStore((s) => s.setConnectAgentModalOpen);
+  const clashResolverProposalId = useWorkspaceStore((s) => s.clashResolverProposalId);
+  const setClashResolverProposalId = useWorkspaceStore((s) => s.setClashResolverProposalId);
+  const provenanceModalOpen = useWorkspaceStore((s) => s.provenanceModalOpen);
+  const setProvenanceModalOpen = useWorkspaceStore((s) => s.setProvenanceModalOpen);
+  const daemon = useWorkspaceStore((s) => s.daemon);
+
+  // Domain 2: Collaboration & VCS Queries + SSE
+  const manifestQuery = useProjectManifest(projectId);
+  const proposalsQuery = useProposals(projectId);
+  const commentsQuery = useComments(projectId);
+  const discussionsQuery = useDiscussions(projectId);
+  const revisionsQuery = useRevisions(projectId);
+  const diagnosticsQuery = useLatestDiagnostics(projectId);
+  const createRevision = useCreateRevision(projectId);
+
+  useProjectEventsSse(projectId, currentPrincipal.id);
+  useLocalDaemonConnection(projectId);
+
+  // Domain 1: Multiplexed Yjs CRDT Manager
+  const [yjsManager, setYjsManager] = useState<ProjectYjsManager | null>(null);
+  const [syncState, setSyncState] = useState<SyncConnectionState>('connecting');
+  const [presenceUsers, setPresenceUsers] = useState<AwarenessPresenceUser[]>([]);
+  const [activeText, setActiveText] = useState('');
+
+  useEffect(() => {
+    const manager = new ProjectYjsManager(projectId, currentPrincipal);
+    setYjsManager(manager);
+    const unsubConn = manager.subscribeConnection(setSyncState);
+    const unsubPres = manager.subscribePresence(setPresenceUsers);
+    return () => {
+      unsubConn();
+      unsubPres();
+      manager.destroy();
+      setYjsManager(null);
+    };
+  }, [projectId, currentPrincipal]);
+
+  // Keyboard shortcuts for Calmness Modes (Cmd/Ctrl+Shift+M cycle, Cmd/Ctrl+Shift+F Focus toggle)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        setCalmnessMode(nextCalmnessMode(useWorkspaceStore.getState().calmnessMode));
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        const current = useWorkspaceStore.getState().calmnessMode;
+        setCalmnessMode(current === 'focus' ? 'co_writing' : 'focus');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [setCalmnessMode]);
+
+  const manifest = manifestQuery.data;
+  const files = manifest?.files ?? [];
+  const principals = manifest?.principals ?? [];
+  const principalsById = useMemo(
+    () => new Map(principals.map((p) => [p.id, p])),
+    [principals],
+  );
+  const agents = useMemo(() => principals.filter((p) => p.kind === 'agent'), [principals]);
+  const proposals = proposalsQuery.data ?? [];
+  const comments = commentsQuery.data ?? [];
+  const discussions = discussionsQuery.data ?? [];
+  const revisions = revisionsQuery.data ?? [];
+  const serverDiagnostics = diagnosticsQuery.data?.diagnostics ?? [];
+  const activeDiagnostics =
+    daemon.diagnostics.length > 0 ? daemon.diagnostics : serverDiagnostics;
+
+  // Auto-open root .tex file on initial manifest load
+  useEffect(() => {
+    if (!manifest || activeFileId) return;
+    const textFiles = manifest.files.filter((f) => !f.deleted_at && f.kind === 'text');
+    const preferred =
+      textFiles.find((f) => f.id === manifest.project.root_tex_file_id) ??
+      textFiles.find((f) => f.path === 'main.tex') ??
+      textFiles[0];
+    if (preferred) {
+      openFile(preferred.id);
+    }
+  }, [manifest, activeFileId, openFile]);
+
+  const clashProposal = useMemo(
+    () =>
+      clashResolverProposalId
+        ? proposals.find((p) => p.id === clashResolverProposalId) ?? null
+        : null,
+    [clashResolverProposalId, proposals],
+  );
+
+  const handleQuickCheckpoint = async () => {
+    const label = window.prompt('Name this checkpoint (e.g. "Draft v2"):');
+    if (!label?.trim()) return;
+    await createRevision.mutateAsync({
+      kind: 'manual',
+      label: label.trim(),
+      summary: `Pinned checkpoint: ${label.trim()}`,
+    });
+  };
+
+  if (manifestQuery.isLoading) {
+    return (
+      <div className="h-screen flex items-center justify-center text-sm text-gray-500">
+        Loading manuscript workspace...
+      </div>
+    );
+  }
+
+  if (manifestQuery.isError || !manifest) {
+    return (
+      <div className="h-screen flex flex-col items-center justify-center gap-3 p-6 text-center">
+        <p className="text-sm font-medium text-gray-800">Unable to load project workspace.</p>
+        <button
+          type="button"
+          onClick={onBackToProjects}
+          className="px-4 py-2 rounded-lg bg-gray-900 text-white text-xs font-medium"
+        >
+          Back to Projects
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-screen flex flex-col overflow-hidden bg-[#F8F9FA]">
+      <TopWorkspaceBar
+        project={manifest.project}
+        principals={principals}
+        presenceUsers={presenceUsers}
+        syncState={syncState}
+        onBackToProjects={onBackToProjects}
+        onQuickCheckpoint={() => void handleQuickCheckpoint()}
+      />
+
+      {/* 3-Pane Core + Collapsible Right Activity Rail */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {leftPaneOpen && (
+          <LeftNavPane
+            projectId={projectId}
+            files={files}
+            activeText={activeText}
+            proposals={proposals}
+          />
+        )}
+
+        <main className="flex-1 flex min-w-0 overflow-hidden">
+          <div className="flex-1 min-w-[320px] h-full overflow-hidden">
+            <LatexEditor
+              projectId={projectId}
+              files={files}
+              yjsManager={yjsManager}
+              proposals={proposals}
+              comments={comments}
+              diagnostics={activeDiagnostics}
+              onActiveTextChange={setActiveText}
+            />
+          </div>
+
+          {pdfPaneOpen && (
+            <div className="w-[42%] min-w-[300px] max-w-[55%] h-full overflow-hidden">
+              <PdfViewer
+                projectId={projectId}
+                agents={agents}
+                serverDiagnostics={serverDiagnostics}
+              />
+            </div>
+          )}
+        </main>
+
+        <ActivityRail
+          project={manifest.project}
+          currentPrincipal={currentPrincipal}
+          principals={principals}
+          principalsById={principalsById}
+          files={files}
+          proposals={proposals}
+          comments={comments}
+          discussions={discussions}
+          revisions={revisions}
+          activeCollaboratorCount={presenceUsers.filter((u) => u.kind === 'human').length}
+        />
+      </div>
+
+      {/* Calm Status Footer */}
+      <footer className="h-6 bg-white border-t border-gray-200 px-3 flex items-center justify-between text-[11px] text-gray-500 shrink-0 select-none">
+        <div className="flex items-center gap-3 font-mono">
+          <span>UTF-8 · LaTeX</span>
+          <span>
+            Ln {cursorLine}, Col {cursorCol}
+          </span>
+        </div>
+        <div className="flex items-center gap-3">
+          <span>
+            CRDT: <strong className="font-medium text-gray-700">{syncState}</strong>
+          </span>
+          <span>Mode: {calmnessMode.replace('_', ' ')}</span>
+          <span className="hidden sm:inline">
+            {presenceUsers.filter((u) => u.kind === 'human').length} human
+            {presenceUsers.filter((u) => u.kind === 'human').length === 1 ? '' : 's'}
+            {agents.filter((a) => a.status === 'active').length > 0 &&
+              ` · ${agents.filter((a) => a.status === 'active').length} agent${agents.filter((a) => a.status === 'active').length === 1 ? '' : 's'}`}
+          </span>
+        </div>
+      </footer>
+
+      {/* Modals */}
+      <ConnectAgentModal
+        projectId={projectId}
+        projectName={manifest.project.name}
+        open={connectAgentModalOpen}
+        onClose={() => setConnectAgentModalOpen(false)}
+      />
+
+      <ClashResolverModal
+        projectId={projectId}
+        proposal={clashProposal}
+        agents={agents}
+        onClose={() => setClashResolverProposalId(null)}
+      />
+
+      <ProvenanceReportModal
+        projectId={projectId}
+        open={provenanceModalOpen}
+        onClose={() => setProvenanceModalOpen(false)}
+      />
+    </div>
+  );
+};
+
+const AppRoot: React.FC = () => {
+  const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
+  const setActiveProjectId = useWorkspaceStore((s) => s.setActiveProjectId);
+
+  const meQuery = useCurrentPrincipal();
+  const [sessionPrincipal, setSessionPrincipal] = useState<Principal | null>(null);
+
+  const principal = sessionPrincipal ?? meQuery.data?.principal ?? null;
+
+  // Support deep link `/?project=<id>`
+  useEffect(() => {
+    if (!principal || activeProjectId || typeof window === 'undefined') return;
+    const urlProject = new URLSearchParams(window.location.search).get('project');
+    if (urlProject) {
+      setActiveProjectId(urlProject);
+    }
+  }, [principal, activeProjectId, setActiveProjectId]);
+
+  const handleSignOut = () => {
+    apiClient.signOut();
+    setSessionPrincipal(null);
+    setActiveProjectId(null);
+    queryClient.clear();
+  };
+
+  if (meQuery.isLoading && !sessionPrincipal) {
+    return (
+      <div className="h-screen flex items-center justify-center bg-[#F8F9FA] text-sm text-gray-500">
+        Connecting to CoLaTeX hub...
+      </div>
+    );
+  }
+
+  if (!principal || !activeProjectId) {
+    return (
+      <AuthOnboarding
+        principal={principal}
+        onAuthenticated={(p) => {
+          setSessionPrincipal(p);
+          void queryClient.invalidateQueries();
+        }}
+        onSelectProject={(id) => setActiveProjectId(id)}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  return (
+    <ProjectWorkspace
+      projectId={activeProjectId}
+      currentPrincipal={principal}
+      onBackToProjects={() => setActiveProjectId(null)}
+    />
+  );
+};
+
+export const App: React.FC = () => (
+  <QueryClientProvider client={queryClient}>
+    <AppRoot />
+  </QueryClientProvider>
+);
+
+export default App;

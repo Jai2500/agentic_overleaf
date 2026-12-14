@@ -1,0 +1,733 @@
+import {
+  API_BASE_PATH,
+  type AuthSessionResponse,
+  type ClashGroup,
+  type CommentThread,
+  type CompileDiagnostic,
+  type CompileReport,
+  type ConflictHunk,
+  type CreateCommentRequest,
+  type CreateDiscussionRequest,
+  type CreateFileRequest,
+  type CreateProjectRequest,
+  type CreateProposalRequest,
+  type CreateRevisionRequest,
+  type DiscussionMessage,
+  type DiscussionThread,
+  type DocumentFile,
+  type EndorseMessageRequest,
+  type MergeProposalRequest,
+  type PostDiscussionMessageRequest,
+  type Principal,
+  type Project,
+  type ProjectManifestResponse,
+  type PromoteCommentRequest,
+  type Proposal,
+  type RegisterAgentRequest,
+  type RegisterAgentResponse,
+  type RegisterHumanRequest,
+  type RejectProposalRequest,
+  type RenameFileRequest,
+  type Revision,
+  type UpdateAgentRequest,
+  type UpdateCommentStatusRequest,
+  type UpdateDiscussionStageRequest,
+  type UpdateProjectPolicyRequest,
+  type UpdateProposalRequest,
+  type UpdateProposalVisibilityRequest,
+} from '@colatex/shared';
+
+const AUTH_TOKEN_STORAGE_KEY = 'colatex_session_token';
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'ApiClientError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export interface ProjectSummary extends Project {
+  invite_code?: string;
+}
+
+export interface ProposalConflictReport {
+  proposal_id: string;
+  mergeability: Proposal['mergeability'];
+  conflicts: ConflictHunk[];
+  clash_groups?: ClashGroup[];
+  live_head_vector?: Record<string, string>;
+}
+
+export interface ProposalDetail extends Proposal {
+  conflicts?: ConflictHunk[];
+  files?: Record<string, { base: string; proposed: string; current?: string }>;
+}
+
+export interface RevisionDiffResponse {
+  from_revision_id: string;
+  to_revision_id: string;
+  files: Array<{
+    path: string;
+    old_content: string;
+    new_content: string;
+    additions: number;
+    deletions: number;
+  }>;
+}
+
+export interface ProvenanceReport {
+  project_id: string;
+  project_name: string;
+  generated_at: string;
+  summary: {
+    total_revisions: number;
+    agent_assisted_merges: number;
+    human_approvers: string[];
+    agents_involved: Array<{
+      id: string;
+      handle: string;
+      display_name: string;
+      owner_user_id: string | null;
+      harness_hint?: string | null;
+      model_hint?: string | null;
+      merged_proposals: number;
+    }>;
+  };
+  entries: Array<{
+    revision_id: string;
+    git_commit_oid: string;
+    created_at: string;
+    proposal_id?: string | null;
+    proposal_title?: string | null;
+    proposed_by?: string | null;
+    approved_by?: string | null;
+    agent_owner?: string | null;
+    harness_hint?: string | null;
+    files_touched?: string[];
+  }>;
+  disclosure_markdown?: string;
+  disclosure_latex?: string;
+}
+
+export interface BlobUploadResponse {
+  sha256: string;
+  size_bytes: number;
+  mime_type: string;
+  url: string;
+}
+
+let inMemoryToken: string | null = null;
+
+export function getAuthToken(): string | null {
+  if (inMemoryToken) return inMemoryToken;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+  }
+  return null;
+}
+
+export function setAuthToken(token: string | null): void {
+  inMemoryToken = token;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    if (token) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  }
+}
+
+/**
+ * Unwraps array responses whether the server returns a bare array or `{ [key]: [...] }` / `{ items: [...] }`.
+ */
+export function unwrapList<T>(data: unknown, ...keys: string[]): T[] {
+  if (Array.isArray(data)) return data as T[];
+  if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>;
+    for (const key of [...keys, 'items', 'data']) {
+      if (Array.isArray(obj[key])) {
+        return obj[key] as T[];
+      }
+    }
+  }
+  return [];
+}
+
+/**
+ * Unwraps single-object responses whether bare or wrapped in `{ [key]: T }`.
+ */
+export function unwrapObject<T>(data: unknown, ...keys: string[]): T {
+  if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>;
+    for (const key of keys) {
+      if (obj[key] !== undefined && obj[key] !== null) {
+        return obj[key] as T;
+      }
+    }
+  }
+  return data as T;
+}
+
+export interface ApiRequestOptions {
+  method?: string;
+  body?: unknown;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  idempotencyKey?: string;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Core relative-URL fetch wrapper (`/api/v1/...`). Zero hardcoded origins for LAN & WAN parity.
+ */
+export async function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+  const {
+    method = 'GET',
+    body,
+    headers = {},
+    signal,
+    idempotencyKey,
+    fetchImpl = fetch,
+  } = options;
+
+  const url = path.startsWith('/') ? path : `${API_BASE_PATH}/${path}`;
+  const reqHeaders: Record<string, string> = {
+    Accept: 'application/json',
+    ...headers,
+  };
+
+  const token = getAuthToken();
+  if (token && !reqHeaders.Authorization) {
+    reqHeaders.Authorization = `Bearer ${token}`;
+  }
+  if (idempotencyKey) {
+    reqHeaders['Idempotency-Key'] = idempotencyKey;
+  }
+
+  let reqBody: BodyInit | undefined;
+  if (body instanceof Blob || body instanceof ArrayBuffer || body instanceof FormData) {
+    reqBody = body as BodyInit;
+  } else if (body !== undefined) {
+    reqHeaders['Content-Type'] = 'application/json';
+    reqBody = JSON.stringify(body);
+  }
+
+  const response = await fetchImpl(url, {
+    method,
+    headers: reqHeaders,
+    body: reqBody,
+    credentials: 'include',
+    signal,
+  });
+
+  const contentType = response.headers.get('content-type') ?? '';
+  const isJson = contentType.includes('application/json');
+
+  if (!response.ok) {
+    let code = `HTTP_${response.status}`;
+    let message = response.statusText || `Request failed (${response.status})`;
+    let details: Record<string, unknown> | undefined;
+
+    if (isJson) {
+      try {
+        const errPayload = (await response.json()) as {
+          error?: { code?: string; message?: string; details?: Record<string, unknown> } | string;
+          message?: string;
+        };
+        if (errPayload.error && typeof errPayload.error === 'object') {
+          code = errPayload.error.code ?? code;
+          message = errPayload.error.message ?? message;
+          details = errPayload.error.details;
+        } else if (typeof errPayload.error === 'string') {
+          message = errPayload.error;
+        } else if (errPayload.message) {
+          message = errPayload.message;
+        }
+      } catch {
+        // Ignore parse failures on error responses
+      }
+    }
+    throw new ApiClientError(response.status, code, message, details);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  if (isJson) {
+    return (await response.json()) as T;
+  }
+  return (await response.text()) as unknown as T;
+}
+
+export function buildProjectUrl(projectId: string, suffix: string): string {
+  const cleanSuffix = suffix.startsWith('/') ? suffix : `/${suffix}`;
+  return `${API_BASE_PATH}/projects/${encodeURIComponent(projectId)}${cleanSuffix}`;
+}
+
+export function buildSseUrl(projectId: string, afterSeq?: number): string {
+  const params = new URLSearchParams();
+  if (afterSeq !== undefined && afterSeq > 0) {
+    params.set('after_seq', String(afterSeq));
+  }
+  const token = getAuthToken();
+  if (token) {
+    params.set('token', token);
+  }
+  const qs = params.toString();
+  return `${buildProjectUrl(projectId, '/events/sse')}${qs ? `?${qs}` : ''}`;
+}
+
+export function buildBlobUrl(projectId: string, sha256: string): string {
+  return buildProjectUrl(projectId, `/blobs/${encodeURIComponent(sha256)}`);
+}
+
+// ---- High-level Typed API Client ----
+
+export const apiClient = {
+  // Auth
+  async createSession(input: RegisterHumanRequest): Promise<AuthSessionResponse> {
+    const res = await apiRequest<AuthSessionResponse>(`${API_BASE_PATH}/auth/session`, {
+      method: 'POST',
+      body: input,
+    });
+    if (res.token) {
+      setAuthToken(res.token);
+    }
+    return res;
+  },
+
+  async getMe(): Promise<{ principal: Principal }> {
+    const res = await apiRequest<unknown>(`${API_BASE_PATH}/auth/me`);
+    const principal = unwrapObject<Principal>(res, 'principal', 'user');
+    return { principal };
+  },
+
+  signOut(): void {
+    setAuthToken(null);
+  },
+
+  // Projects
+  async listProjects(): Promise<ProjectSummary[]> {
+    const res = await apiRequest<unknown>(`${API_BASE_PATH}/projects`);
+    return unwrapList<ProjectSummary>(res, 'projects');
+  },
+
+  async createProject(input: CreateProjectRequest): Promise<ProjectSummary> {
+    const res = await apiRequest<unknown>(`${API_BASE_PATH}/projects`, {
+      method: 'POST',
+      body: input,
+    });
+    return unwrapObject<ProjectSummary>(res, 'project');
+  },
+
+  async joinProject(inviteCode: string): Promise<ProjectSummary> {
+    const res = await apiRequest<unknown>(`${API_BASE_PATH}/projects/join`, {
+      method: 'POST',
+      body: { invite_code: inviteCode },
+    });
+    return unwrapObject<ProjectSummary>(res, 'project');
+  },
+
+  async getProjectManifest(projectId: string): Promise<ProjectManifestResponse> {
+    return apiRequest<ProjectManifestResponse>(buildProjectUrl(projectId, '/manifest'));
+  },
+
+  async updateProjectPolicy(
+    projectId: string,
+    policy: UpdateProjectPolicyRequest,
+  ): Promise<Project> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/policy'), {
+      method: 'PATCH',
+      body: policy,
+    });
+    return unwrapObject<Project>(res, 'project');
+  },
+
+  // Files & Blobs
+  async createFile(projectId: string, input: CreateFileRequest): Promise<DocumentFile> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/files'), {
+      method: 'POST',
+      body: input,
+    });
+    return unwrapObject<DocumentFile>(res, 'file');
+  },
+
+  async renameFile(
+    projectId: string,
+    fileId: string,
+    input: RenameFileRequest,
+  ): Promise<DocumentFile> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/files/${encodeURIComponent(fileId)}`),
+      {
+        method: 'PATCH',
+        body: input,
+      },
+    );
+    return unwrapObject<DocumentFile>(res, 'file');
+  },
+
+  async deleteFile(projectId: string, fileId: string): Promise<void> {
+    await apiRequest<void>(buildProjectUrl(projectId, `/files/${encodeURIComponent(fileId)}`), {
+      method: 'DELETE',
+    });
+  },
+
+  async getFileContent(
+    projectId: string,
+    filePath: string,
+    params?: { rev?: string; proposal_id?: string },
+  ): Promise<string> {
+    const qs = new URLSearchParams();
+    if (params?.rev) qs.set('rev', params.rev);
+    if (params?.proposal_id) qs.set('proposal_id', params.proposal_id);
+    const suffix = `/files/${filePath.split('/').map(encodeURIComponent).join('/')}${qs.toString() ? `?${qs.toString()}` : ''}`;
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, suffix));
+    if (typeof res === 'string') return res;
+    if (res && typeof res === 'object' && 'content' in res) {
+      return String((res as { content: unknown }).content ?? '');
+    }
+    return '';
+  },
+
+  async uploadBlob(projectId: string, file: File): Promise<BlobUploadResponse> {
+    const buffer = await file.arrayBuffer();
+    return apiRequest<BlobUploadResponse>(buildProjectUrl(projectId, '/blobs'), {
+      method: 'POST',
+      body: buffer,
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'X-Filename': encodeURIComponent(file.name),
+      },
+    });
+  },
+
+  // Proposals & Clash Resolution
+  async listProposals(projectId: string): Promise<Proposal[]> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/proposals'));
+    return unwrapList<Proposal>(res, 'proposals');
+  },
+
+  async getProposal(projectId: string, proposalId: string): Promise<ProposalDetail> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}`),
+    );
+    return unwrapObject<ProposalDetail>(res, 'proposal');
+  },
+
+  async createProposal(projectId: string, input: CreateProposalRequest): Promise<Proposal> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/proposals'), {
+      method: 'POST',
+      body: input,
+      idempotencyKey: input.idempotency_key,
+    });
+    return unwrapObject<Proposal>(res, 'proposal');
+  },
+
+  async updateProposal(
+    projectId: string,
+    proposalId: string,
+    input: UpdateProposalRequest,
+  ): Promise<Proposal> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}`),
+      {
+        method: 'PATCH',
+        body: input,
+        idempotencyKey: input.idempotency_key,
+      },
+    );
+    return unwrapObject<Proposal>(res, 'proposal');
+  },
+
+  async updateProposalVisibility(
+    projectId: string,
+    proposalId: string,
+    input: UpdateProposalVisibilityRequest,
+  ): Promise<Proposal> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}/visibility`),
+      {
+        method: 'PATCH',
+        body: input,
+      },
+    );
+    return unwrapObject<Proposal>(res, 'proposal');
+  },
+
+  async checkProposalConflicts(
+    projectId: string,
+    proposalId: string,
+  ): Promise<ProposalConflictReport> {
+    return apiRequest<ProposalConflictReport>(
+      buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}/check-conflicts`),
+      { method: 'POST', body: {} },
+    );
+  },
+
+  async listClashGroups(projectId: string): Promise<ClashGroup[]> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/proposals/conflicts'));
+    return unwrapList<ClashGroup>(res, 'clash_groups', 'clashes');
+  },
+
+  async mergeProposal(
+    projectId: string,
+    proposalId: string,
+    input: MergeProposalRequest,
+  ): Promise<{ proposal: Proposal; revision?: Revision }> {
+    return apiRequest<{ proposal: Proposal; revision?: Revision }>(
+      buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}/merge`),
+      {
+        method: 'POST',
+        body: input,
+        idempotencyKey: input.idempotency_key,
+      },
+    );
+  },
+
+  async rejectProposal(
+    projectId: string,
+    proposalId: string,
+    input: RejectProposalRequest,
+  ): Promise<Proposal> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}/reject`),
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
+    return unwrapObject<Proposal>(res, 'proposal');
+  },
+
+  // Anchored Inline Comments
+  async listComments(projectId: string): Promise<CommentThread[]> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/comments'));
+    return unwrapList<CommentThread>(res, 'threads', 'comments');
+  },
+
+  async createComment(projectId: string, input: CreateCommentRequest): Promise<CommentThread> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/comments'), {
+      method: 'POST',
+      body: input,
+      idempotencyKey: input.idempotency_key,
+    });
+    return unwrapObject<CommentThread>(res, 'thread', 'comment');
+  },
+
+  async updateCommentStatus(
+    projectId: string,
+    threadId: string,
+    input: UpdateCommentStatusRequest,
+  ): Promise<CommentThread> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/comments/${encodeURIComponent(threadId)}`),
+      {
+        method: 'PATCH',
+        body: input,
+      },
+    );
+    return unwrapObject<CommentThread>(res, 'thread');
+  },
+
+  async promoteComment(
+    projectId: string,
+    threadId: string,
+    input: PromoteCommentRequest,
+  ): Promise<DiscussionThread> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/comments/${encodeURIComponent(threadId)}/promote`),
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
+    return unwrapObject<DiscussionThread>(res, 'discussion', 'thread');
+  },
+
+  // Structured Discussion Board
+  async listDiscussions(projectId: string): Promise<DiscussionThread[]> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/discussions'));
+    return unwrapList<DiscussionThread>(res, 'discussions', 'threads');
+  },
+
+  async createDiscussion(
+    projectId: string,
+    input: CreateDiscussionRequest,
+  ): Promise<DiscussionThread> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/discussions'), {
+      method: 'POST',
+      body: input,
+      idempotencyKey: input.idempotency_key,
+    });
+    return unwrapObject<DiscussionThread>(res, 'discussion', 'thread');
+  },
+
+  async listDiscussionMessages(
+    projectId: string,
+    threadId: string,
+  ): Promise<DiscussionMessage[]> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/discussions/${encodeURIComponent(threadId)}/messages`),
+    );
+    return unwrapList<DiscussionMessage>(res, 'messages');
+  },
+
+  async postDiscussionMessage(
+    projectId: string,
+    threadId: string,
+    input: PostDiscussionMessageRequest,
+  ): Promise<DiscussionMessage> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/discussions/${encodeURIComponent(threadId)}/messages`),
+      {
+        method: 'POST',
+        body: input,
+        idempotencyKey: input.idempotency_key,
+      },
+    );
+    return unwrapObject<DiscussionMessage>(res, 'message');
+  },
+
+  async endorseMessage(
+    projectId: string,
+    threadId: string,
+    messageId: string,
+    input: EndorseMessageRequest,
+  ): Promise<DiscussionMessage> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(
+        projectId,
+        `/discussions/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/endorse`,
+      ),
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
+    return unwrapObject<DiscussionMessage>(res, 'message');
+  },
+
+  async updateDiscussionStage(
+    projectId: string,
+    threadId: string,
+    input: UpdateDiscussionStageRequest,
+  ): Promise<DiscussionThread> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/discussions/${encodeURIComponent(threadId)}/stage`),
+      {
+        method: 'PATCH',
+        body: input,
+      },
+    );
+    return unwrapObject<DiscussionThread>(res, 'discussion', 'thread');
+  },
+
+  // Revisions & Provenance
+  async listRevisions(projectId: string): Promise<Revision[]> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/revisions'));
+    return unwrapList<Revision>(res, 'revisions');
+  },
+
+  async createRevision(projectId: string, input: CreateRevisionRequest): Promise<Revision> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/revisions'), {
+      method: 'POST',
+      body: input,
+    });
+    return unwrapObject<Revision>(res, 'revision');
+  },
+
+  async getRevisionDiff(
+    projectId: string,
+    fromId: string,
+    toId: string,
+  ): Promise<RevisionDiffResponse> {
+    return apiRequest<RevisionDiffResponse>(
+      buildProjectUrl(
+        projectId,
+        `/revisions/${encodeURIComponent(fromId)}...${encodeURIComponent(toId)}`,
+      ),
+    );
+  },
+
+  async restoreRevision(
+    projectId: string,
+    revisionId: string,
+    mode: 'direct' | 'proposal' = 'direct',
+  ): Promise<{ revision?: Revision; proposal?: Proposal }> {
+    return apiRequest<{ revision?: Revision; proposal?: Proposal }>(
+      buildProjectUrl(projectId, `/revisions/${encodeURIComponent(revisionId)}/restore`),
+      {
+        method: 'POST',
+        body: { mode },
+      },
+    );
+  },
+
+  async getProvenanceReport(projectId: string): Promise<ProvenanceReport> {
+    return apiRequest<ProvenanceReport>(buildProjectUrl(projectId, '/provenance'));
+  },
+
+  // Agents & Diagnostics
+  async registerAgent(
+    projectId: string,
+    input: RegisterAgentRequest,
+  ): Promise<RegisterAgentResponse> {
+    return apiRequest<RegisterAgentResponse>(buildProjectUrl(projectId, '/agents'), {
+      method: 'POST',
+      body: input,
+    });
+  },
+
+  async updateAgent(
+    projectId: string,
+    agentId: string,
+    input: UpdateAgentRequest,
+  ): Promise<Principal> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/agents/${encodeURIComponent(agentId)}`),
+      {
+        method: 'PATCH',
+        body: input,
+      },
+    );
+    return unwrapObject<Principal>(res, 'principal', 'agent');
+  },
+
+  async getLatestDiagnostics(projectId: string): Promise<CompileReport | null> {
+    try {
+      const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/diagnostics/latest'));
+      if (!res) return null;
+      return unwrapObject<CompileReport>(res, 'report', 'compile_report');
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 404) return null;
+      throw err;
+    }
+  },
+
+  async askAgentToFixDiagnostic(
+    projectId: string,
+    diagnostic: CompileDiagnostic,
+    agentHandle: string,
+  ): Promise<DiscussionThread> {
+    return apiClient.createDiscussion(projectId, {
+      title: `Fix compile ${diagnostic.severity}: ${diagnostic.path}${diagnostic.line ? `:${diagnostic.line}` : ''}`,
+      scope_type: 'diagnostic',
+      scope_ref: `${diagnostic.path}:${diagnostic.line ?? 1}`,
+      topics: ['compile-errors'],
+      stage: 'open_qa',
+      initial_message: {
+        message_type: 'question',
+        body_md: `@${agentHandle} Please create an isolated Proposal to fix this compile ${diagnostic.severity}:\n\n- **File:** \`${diagnostic.path}\`${diagnostic.line ? ` (line ${diagnostic.line})` : ''}\n- **Message:** ${diagnostic.message}${diagnostic.hint ? `\n- **Hint:** ${diagnostic.hint}` : ''}`,
+        mentions: [agentHandle],
+      },
+    });
+  },
+};

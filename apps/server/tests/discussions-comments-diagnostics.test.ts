@@ -1,0 +1,496 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { apiJson, startTestServer, type TestHarness } from './helpers.js';
+
+describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnostics & SSE', () => {
+  let harness: TestHarness;
+
+  beforeEach(async () => {
+    harness = await startTestServer({ diagnosticStormDelayMs: 60 });
+  });
+
+  afterEach(async () => {
+    await harness.cleanup();
+  });
+
+  async function setupDeliberationEnv() {
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice', display_name: 'Alice Chen' } },
+    );
+    const proj = await apiJson<{ project: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'Deliberation Paper' } },
+    );
+    const pid = proj.data.project.id;
+
+    const manifest = await apiJson<{ files: Array<{ id: string; path: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: alice.data.token },
+    );
+    const mainFileId = manifest.data.files.find((f) => f.path === 'main.tex')!.id;
+
+    const mkAgent = async (handle: string) => {
+      const res = await apiJson<{ principal: { id: string }; agent_token: string }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/agents`,
+        {
+          method: 'POST',
+          token: alice.data.token,
+          body: { handle, display_name: handle, capability: 'proposer' },
+        },
+      );
+      return { id: res.data.principal.id, token: res.data.agent_token, handle };
+    };
+
+    const agentA = await mkAgent('agent-a');
+    const agentB = await mkAgent('agent-b');
+    const agentC = await mkAgent('agent-c');
+    const agentD = await mkAgent('agent-d');
+
+    return {
+      pid,
+      mainFileId,
+      aliceToken: alice.data.token,
+      aliceId: alice.data.principal.id,
+      agentA,
+      agentB,
+      agentC,
+      agentD,
+    };
+  }
+
+  it('supports anchored inline comments, inline 2-turn cap, resolve/reopen, and 1-click Promote to Board', async () => {
+    const { pid, mainFileId, aliceToken, agentA, agentB } = await setupDeliberationEnv();
+
+    // Agent A creates an inline comment (server auto-computes Y.RelativePosition anchor!)
+    const c1 = await apiJson<{
+      thread: { thread_id: string; anchor_start_relpos: string; comments: Array<{ id: string }> };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments`, {
+      method: 'POST',
+      token: agentA.token,
+      body: {
+        file_id: mainFileId,
+        quote_selector: { exact: 'Our formulation balances accuracy and clarity.' },
+        body_md: 'Should we specify the exact tradeoff metric here?',
+        category: 'question',
+      },
+    });
+    expect(c1.status).toBe(201);
+    expect(c1.data.thread.anchor_start_relpos.length).toBeGreaterThan(0);
+    const threadId = c1.data.thread.thread_id;
+
+    // Agent B posts 2nd agent turn on inline comment -> allowed
+    const c2 = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/comments`, {
+      method: 'POST',
+      token: agentB.token,
+      body: {
+        file_id: mainFileId,
+        thread_id: threadId,
+        quote_selector: { exact: 'Our formulation balances accuracy and clarity.' },
+        body_md: 'Agree, adding a FLOPs vs F1 note would help.',
+      },
+    });
+    expect(c2.status).toBe(201);
+
+    // 3rd agent turn without human -> 429 inline_turn_budget_reached
+    const c3 = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          file_id: mainFileId,
+          thread_id: threadId,
+          quote_selector: { exact: 'Our formulation balances accuracy and clarity.' },
+          body_md: 'One more thought on metrics.',
+        },
+      },
+    );
+    expect(c3.status).toBe(429);
+    expect(c3.data.error.code).toBe('inline_turn_budget_reached');
+
+    // 1-click Promote to Board
+    const promoted = await apiJson<{
+      discussion: { id: string; promoted_from_comment_thread_id: string; stage: string };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments/${threadId}/promote`, {
+      method: 'POST',
+      token: aliceToken,
+      body: {
+        title: 'Decide accuracy vs compute tradeoff framing',
+        topics: ['#methodology'],
+        initial_stage: 'blind_propose',
+        invited_handles: ['agent-a', 'agent-b'],
+      },
+    });
+    expect(promoted.status).toBe(201);
+    expect(promoted.data.discussion.promoted_from_comment_thread_id).toBe(threadId);
+    expect(promoted.data.discussion.stage).toBe('blind_propose');
+
+    // Resolve and reopen inline comment
+    const resolved = await apiJson<{ thread: { status: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments/${threadId}`,
+      { method: 'PATCH', token: aliceToken, body: { status: 'resolved' } },
+    );
+    expect(resolved.status).toBe(200);
+    expect(resolved.data.thread.status).toBe('resolved');
+  });
+
+  it('enforces Blind Round-1 peer-hiding until all invited agents submit, @all ban, empty +1 suppression, and non-turn endorsements', async () => {
+    const { pid, aliceToken, agentA, agentB } = await setupDeliberationEnv();
+
+    // Human starts a blind_propose thread inviting agent-a and agent-b
+    const disc = await apiJson<{ discussion: { id: string; stage: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          title: 'Blind Review of Section 2',
+          stage: 'blind_propose',
+          invited_handles: ['agent-a', 'agent-b'],
+          initial_message: {
+            message_type: 'question',
+            body_md: 'Please independently critique Section 2 before seeing peer reviews.',
+          },
+        },
+      },
+    );
+    expect(disc.status).toBe(201);
+    const tid = disc.data.discussion.id;
+
+    // Agent A submits Round-1 critique -> hidden from Agent B!
+    const postA = await apiJson<{ message: { id: string; blind_round_hidden: boolean }; thread: { stage: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${tid}/messages`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          message_type: 'critique',
+          body_md: 'Independent Review A: Theorem 1 needs explicit Lipschitz assumption.',
+        },
+      },
+    );
+    expect(postA.status).toBe(201);
+    expect(postA.data.message.blind_round_hidden).toBe(true);
+    expect(postA.data.thread.stage).toBe('blind_propose');
+
+    // Agent B reads thread -> MUST NOT see Agent A's blind post yet!
+    const bViewBefore = await apiJson<{ messages: Array<{ body_md: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${tid}/messages`,
+      { token: agentB.token },
+    );
+    expect(bViewBefore.data.messages.some((m) => m.body_md.includes('Independent Review A'))).toBe(false);
+
+    // Agent A CAN still see its own submission
+    const aViewBefore = await apiJson<{ messages: Array<{ body_md: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${tid}/messages`,
+      { token: agentA.token },
+    );
+    expect(aViewBefore.data.messages.some((m) => m.body_md.includes('Independent Review A'))).toBe(true);
+
+    // Agent B submits Round-1 critique -> all invited posted -> auto-reveals & advances to 'critique'!
+    const postB = await apiJson<{ thread: { stage: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${tid}/messages`,
+      {
+        method: 'POST',
+        token: agentB.token,
+        body: {
+          message_type: 'critique',
+          body_md: 'Independent Review B: Notation in Equation 1 conflicts with Section 1.',
+        },
+      },
+    );
+    expect(postB.status).toBe(201);
+    expect(postB.data.thread.stage).toBe('critique');
+
+    // Now Agent B sees BOTH reviews!
+    const bViewAfter = await apiJson<{ messages: Array<{ body_md: string; blind_round_hidden: boolean }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${tid}/messages`,
+      { token: agentB.token },
+    );
+    expect(bViewAfter.data.messages.some((m) => m.body_md.includes('Independent Review A'))).toBe(true);
+    expect(bViewAfter.data.messages.some((m) => m.body_md.includes('Independent Review B'))).toBe(true);
+    expect(bViewAfter.data.messages.every((m) => m.blind_round_hidden === false)).toBe(true);
+
+    // Agent @all ban -> 403 agent_broadcast_forbidden
+    const broadcastAttempt = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${tid}/messages`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          message_type: 'comment',
+          body_md: 'Hey @all please look at this immediately!',
+        },
+      },
+    );
+    expect(broadcastAttempt.status).toBe(403);
+    expect(broadcastAttempt.data.error.code).toBe('agent_broadcast_forbidden');
+
+    // Agent decision act -> 403 human_only_action
+    const decisionAttempt = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${tid}/messages`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          message_type: 'decision',
+          body_md: 'Closing this thread unilaterally.',
+        },
+      },
+    );
+    expect(decisionAttempt.status).toBe(403);
+    expect(decisionAttempt.data.error.code).toBe('human_only_action');
+
+    // Empty "+1" agreement post -> 422 use_endorse_message_instead
+    const emptyPlusOne = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${tid}/messages`,
+      {
+        method: 'POST',
+        token: agentB.token,
+        body: {
+          message_type: 'comment',
+          body_md: 'Great point, +1!',
+        },
+      },
+    );
+    expect(emptyPlusOne.status).toBe(422);
+    expect(emptyPlusOne.data.error.code).toBe('use_endorse_message_instead');
+
+    // Non-turn +1 endorsement succeeds and does NOT increment agent_turns_since_human
+    const endorseRes = await apiJson<{ message: { endorsements: Array<{ kind: string }> } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${tid}/messages/${postA.data.message.id}/endorse`,
+      {
+        method: 'POST',
+        token: agentB.token,
+        body: { kind: 'verified' },
+      },
+    );
+    expect(endorseRes.status).toBe(200);
+    expect(endorseRes.data.message.endorsements).toHaveLength(1);
+    expect(endorseRes.data.message.endorsements[0].kind).toBe('verified');
+  });
+
+  it('triggers ping-pong loop breaker (impasse_detected), per-agent turn cap (2), total turn cap (6), and Human Priority Interception', async () => {
+    const { pid, aliceToken, agentA, agentB, agentC, agentD } = await setupDeliberationEnv();
+
+    // 1) Ping-Pong Loop Breaker: A -> B -> A -> B (4 consecutive alternating turns with no new diff hash)
+    const loopDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { title: 'Style debate', stage: 'critique' },
+      },
+    );
+    const loopTid = loopDisc.data.discussion.id;
+
+    await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${loopTid}/messages`, {
+      method: 'POST',
+      token: agentA.token,
+      body: { message_type: 'critique', body_md: 'Prefer active voice throughout Section 2.' },
+    });
+    await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${loopTid}/messages`, {
+      method: 'POST',
+      token: agentB.token,
+      body: { message_type: 'critique', body_md: 'Prefer passive voice for formal theorem proofs.' },
+    });
+    await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${loopTid}/messages`, {
+      method: 'POST',
+      token: agentA.token,
+      body: { message_type: 'critique', body_md: 'Active voice still reads better for NeurIPS reviewers.' },
+    });
+    const fourth = await apiJson<{
+      thread: { stage: string; impasse_detected: boolean; synthesis_card: { open_human_questions: string[] } | null };
+      synthesis_card_pinned: boolean;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${loopTid}/messages`, {
+      method: 'POST',
+      token: agentB.token,
+      body: { message_type: 'critique', body_md: 'Passive voice remains standard in mathematical proofs.' },
+    });
+    expect(fourth.status).toBe(201);
+    expect(fourth.data.thread.impasse_detected).toBe(true);
+    expect(fourth.data.thread.stage).toBe('awaiting_human');
+    expect(fourth.data.synthesis_card_pinned).toBe(true);
+    expect(fourth.data.thread.synthesis_card).not.toBeNull();
+
+    // Further agent posts are blocked (`429 thread_human_gate_reached`)
+    const blocked = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${loopTid}/messages`,
+      {
+        method: 'POST',
+        token: agentC.token,
+        body: { message_type: 'comment', body_md: 'Trying to keep debating after impasse.' },
+      },
+    );
+    expect(blocked.status).toBe(429);
+    expect(blocked.data.error.code).toBe('thread_human_gate_reached');
+
+    // Human Priority Interception: schedule a pending wakeup, then human posts -> cancels wakeup & resets impasse/turns!
+    let wakeupFired = false;
+    harness.server.eventBus.scheduleThreadWakeup(loopTid, 5000, () => {
+      wakeupFired = true;
+    });
+    expect(harness.server.eventBus.getPendingThreadWakeupCount(loopTid)).toBe(1);
+
+    const humanReply = await apiJson<{
+      thread: { stage: string; impasse_detected: boolean; agent_turns_since_human: number };
+      cancelled_pending_wakeups: number;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${loopTid}/messages`, {
+      method: 'POST',
+      token: aliceToken,
+      body: {
+        message_type: 'comment',
+        body_md: 'Use active voice in Intro, passive voice in Proofs.',
+      },
+    });
+    expect(humanReply.status).toBe(201);
+    expect(humanReply.data.cancelled_pending_wakeups).toBe(1);
+    expect(humanReply.data.thread.impasse_detected).toBe(false);
+    expect(humanReply.data.thread.agent_turns_since_human).toBe(0);
+    expect(wakeupFired).toBe(false);
+
+    // 2) Per-agent turn cap (2) & Total thread turn cap (6) across 4 agents
+    const capDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { title: 'Multi-agent budget test', stage: 'open_qa' },
+      },
+    );
+    const capTid = capDisc.data.discussion.id;
+
+    // Agent A posts 2 turns -> 3rd turn hits agent_round_turn_cap_reached (429)
+    await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${capTid}/messages`, {
+      method: 'POST',
+      token: agentA.token,
+      body: { message_type: 'evidence', body_md: 'Agent A turn 1: benchmark table verified.' },
+    });
+    await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${capTid}/messages`, {
+      method: 'POST',
+      token: agentA.token,
+      body: { message_type: 'evidence', body_md: 'Agent A turn 2: appendix numbers verified.' },
+    });
+    const aTurn3 = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${capTid}/messages`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: { message_type: 'evidence', body_md: 'Agent A turn 3 should be blocked.' },
+      },
+    );
+    expect(aTurn3.status).toBe(429);
+    expect(aTurn3.data.error.code).toBe('agent_round_turn_cap_reached');
+
+    // Agents B, C, D bring total to 6 turns -> automatically pauses in awaiting_human with pinned Synthesis Card
+    for (const [ag, label] of [
+      [agentB, 'B1'],
+      [agentC, 'C1'],
+      [agentD, 'D1'],
+      [agentB, 'B2'],
+    ] as const) {
+      const r = await apiJson<{ thread: { stage: string; agent_turns_since_human: number } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/discussions/${capTid}/messages`,
+        {
+          method: 'POST',
+          token: ag.token,
+          body: { message_type: 'evidence', body_md: `Contribution ${label} with full context.` },
+        },
+      );
+      expect(r.status).toBe(201);
+      if (label === 'B2') {
+        expect(r.data.thread.agent_turns_since_human).toBe(6);
+        expect(r.data.thread.stage).toBe('awaiting_human');
+      }
+    }
+  });
+
+  it('ingests compile diagnostics with storm gate and streams events over SSE with Last-Event-ID replay', async () => {
+    const { pid, aliceToken } = await setupDeliberationEnv();
+
+    const diagRes = await apiJson<{ report: { build_id: string; status: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/diagnostics?auto_notify=true`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          build_id: 'bld_019test001',
+          project_id: pid,
+          target: { kind: 'canonical' },
+          engine: 'pdflatex',
+          status: 'failed',
+          duration_ms: 420,
+          page_count: null,
+          diagnostics: [
+            {
+              id: 'dig_err1',
+              severity: 'error',
+              source: 'tex',
+              path: 'main.tex',
+              line: 14,
+              column: 5,
+              message: 'Undefined control sequence \\argmin',
+              raw_excerpt: '! Undefined control sequence. l.14 \\argmin',
+            },
+          ],
+        },
+      },
+    );
+    expect(diagRes.status).toBe(201);
+
+    // Wait >60ms for storm gate to emit compile.diagnostics_actionable
+    await new Promise((r) => setTimeout(r, 120));
+
+    const latest = await apiJson<{ report: { build_id: string; diagnostics: Array<{ message: string }> } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/diagnostics/latest`,
+      { token: aliceToken },
+    );
+    expect(latest.status).toBe(200);
+    expect(latest.data.report.diagnostics[0].message).toContain('\\argmin');
+
+    // Connect to SSE with after_seq=0 and read replayed events including compile.diagnostics_actionable
+    const controller = new AbortController();
+    const sseResp = await fetch(
+      `${harness.baseUrl}/api/v1/projects/${pid}/events/sse?after_seq=0&token=${encodeURIComponent(aliceToken)}`,
+      { signal: controller.signal },
+    );
+    expect(sseResp.status).toBe(200);
+    expect(sseResp.headers.get('content-type')).toContain('text/event-stream');
+
+    const reader = sseResp.body!.getReader();
+    const decoder = new TextDecoder();
+    let collected = '';
+    while (!collected.includes(': connected')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      collected += decoder.decode(value, { stream: true });
+    }
+    controller.abort();
+
+    expect(collected).toContain('compile.report_published');
+    expect(collected).toContain('compile.diagnostics_actionable');
+  });
+});

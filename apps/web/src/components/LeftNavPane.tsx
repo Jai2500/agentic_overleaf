@@ -1,0 +1,356 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  FileText,
+  FileCode2,
+  Image as ImageIcon,
+  Plus,
+  Upload,
+  Pencil,
+  Trash2,
+  ListTree,
+  Check,
+  X,
+  Folder,
+} from 'lucide-react';
+import { parseLatexOutline, type LatexSection } from '@colatex/latex-merge';
+import type { DocumentFile, Proposal } from '@colatex/shared';
+import { apiClient } from '../api/client';
+import { useCreateFile, useDeleteFile, useRenameFile } from '../api/queries';
+import { useWorkspaceStore } from '../stores/workspaceStore';
+
+interface LeftNavPaneProps {
+  projectId: string;
+  files: DocumentFile[];
+  activeText: string;
+  proposals: Proposal[];
+}
+
+export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
+  projectId,
+  files,
+  activeText,
+  proposals,
+}) => {
+  const activeFileId = useWorkspaceStore((s) => s.activeFileId);
+  const openFile = useWorkspaceStore((s) => s.openFile);
+  const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
+  const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
+
+  const createFile = useCreateFile(projectId);
+  const renameFile = useRenameFile(projectId);
+  const deleteFile = useDeleteFile(projectId);
+
+  const [creatingFile, setCreatingFile] = useState(false);
+  const [newPath, setNewPath] = useState('');
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renamePath, setRenamePath] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  const visibleFiles = useMemo(
+    () =>
+      files
+        .filter((f) => !f.deleted_at)
+        .sort((a, b) => a.path.localeCompare(b.path)),
+    [files],
+  );
+
+  const activeFile = visibleFiles.find((f) => f.id === activeFileId) ?? null;
+
+  const outline: LatexSection[] = useMemo(() => {
+    if (!activeFile || !activeFile.path.endsWith('.tex') || !activeText) return [];
+    return parseLatexOutline(activeText, activeFile.path);
+  }, [activeFile, activeText]);
+
+  const openProposalCountByPath = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of proposals) {
+      if (p.status !== 'open' && p.status !== 'draft') continue;
+      for (const path of p.files_touched) {
+        counts.set(path, (counts.get(path) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [proposals]);
+
+  const handleCreateFile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = newPath.trim();
+    if (!cleaned) return;
+    setFileError(null);
+    try {
+      const mimeType = cleaned.endsWith('.bib')
+        ? 'application/x-bibtex'
+        : cleaned.endsWith('.tex')
+          ? 'text/x-tex'
+          : 'text/plain';
+      const created = await createFile.mutateAsync({
+        path: cleaned,
+        kind: 'text',
+        mime_type: mimeType,
+        initial_content: cleaned.endsWith('.tex')
+          ? `% ${cleaned}\n\\section{New Section}\n\n`
+          : '',
+      });
+      setNewPath('');
+      setCreatingFile(false);
+      openFile(created.id);
+    } catch (err) {
+      setFileError(err instanceof Error ? err.message : 'Failed to create file');
+    }
+  };
+
+  const handleRenameSubmit = async (fileId: string) => {
+    if (!renamePath.trim()) {
+      setRenamingId(null);
+      return;
+    }
+    setFileError(null);
+    try {
+      await renameFile.mutateAsync({ fileId, input: { new_path: renamePath.trim() } });
+      setRenamingId(null);
+    } catch (err) {
+      setFileError(err instanceof Error ? err.message : 'Failed to rename file');
+    }
+  };
+
+  const handleDelete = async (file: DocumentFile) => {
+    setFileError(null);
+    try {
+      await deleteFile.mutateAsync(file.id);
+    } catch (err) {
+      setFileError(err instanceof Error ? err.message : 'Failed to delete file');
+    }
+  };
+
+  const handleUploadBlob = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploading(true);
+    setFileError(null);
+    try {
+      const blob = await apiClient.uploadBlob(projectId, file);
+      const targetPath = file.name.includes('/') ? file.name : `figures/${file.name}`;
+      await createFile.mutateAsync({
+        path: targetPath,
+        kind: 'binary',
+        mime_type: blob.mime_type || file.type || 'application/octet-stream',
+        blob_sha256: blob.sha256,
+        size_bytes: blob.size_bytes ?? file.size,
+      });
+    } catch (err) {
+      setFileError(err instanceof Error ? err.message : 'Upload failed');
+    } finally {
+      setUploading(false);
+      if (uploadInputRef.current) uploadInputRef.current.value = '';
+    }
+  };
+
+  const renderFileIcon = (file: DocumentFile) => {
+    if (file.kind === 'binary') return <ImageIcon className="w-3.5 h-3.5 text-emerald-600 shrink-0" />;
+    if (file.path.endsWith('.bib')) return <FileCode2 className="w-3.5 h-3.5 text-amber-600 shrink-0" />;
+    return <FileText className="w-3.5 h-3.5 text-indigo-600 shrink-0" />;
+  };
+
+  return (
+    <aside className="w-60 bg-[#FBFBFC] border-r border-gray-200 flex flex-col h-full shrink-0 select-none">
+      {/* Files Section */}
+      <div className="flex flex-col flex-1 min-h-0">
+        <div className="flex items-center justify-between px-3 h-9 border-b border-gray-200/80">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
+            <Folder className="w-3.5 h-3.5" />
+            Files
+          </span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setCreatingFile((v) => !v)}
+              className="p-1 rounded hover:bg-gray-200/70 text-gray-600"
+              title="New .tex / .bib file"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => uploadInputRef.current?.click()}
+              disabled={uploading}
+              className="p-1 rounded hover:bg-gray-200/70 text-gray-600 disabled:opacity-40"
+              title="Upload figure or binary asset"
+            >
+              <Upload className="w-3.5 h-3.5" />
+            </button>
+            <input
+              ref={uploadInputRef}
+              type="file"
+              onChange={(e) => void handleUploadBlob(e)}
+              className="hidden"
+            />
+          </div>
+        </div>
+
+        {creatingFile && (
+          <form onSubmit={(e) => void handleCreateFile(e)} className="p-2 border-b border-gray-200 bg-white space-y-1.5">
+            <input
+              value={newPath}
+              onChange={(e) => setNewPath(e.target.value)}
+              placeholder="sections/method.tex"
+              className="w-full rounded border border-gray-300 px-2 py-1 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              autoFocus
+            />
+            <div className="flex justify-end gap-1">
+              <button
+                type="button"
+                onClick={() => setCreatingFile(false)}
+                className="px-2 py-0.5 text-[11px] text-gray-500 hover:text-gray-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!newPath.trim() || createFile.isPending}
+                className="px-2 py-0.5 rounded bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700"
+              >
+                Add
+              </button>
+            </div>
+          </form>
+        )}
+
+        {fileError && (
+          <div className="px-3 py-1.5 text-[11px] bg-red-50 text-red-700 border-b border-red-100">
+            {fileError}
+          </div>
+        )}
+
+        <div className="flex-1 overflow-y-auto py-1.5 px-1.5 space-y-0.5">
+          {visibleFiles.map((file) => {
+            const isActive = file.id === activeFileId;
+            const proposalCount = openProposalCountByPath.get(file.path) ?? 0;
+
+            if (renamingId === file.id) {
+              return (
+                <div key={file.id} className="flex items-center gap-1 px-1.5 py-1 bg-white rounded border border-indigo-300">
+                  <input
+                    value={renamePath}
+                    onChange={(e) => setRenamePath(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleRenameSubmit(file.id);
+                      if (e.key === 'Escape') setRenamingId(null);
+                    }}
+                    className="flex-1 min-w-0 text-xs font-mono focus:outline-none"
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleRenameSubmit(file.id)}
+                    className="text-emerald-600 hover:text-emerald-800"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRenamingId(null)}
+                    className="text-gray-400 hover:text-gray-600"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={file.id}
+                onClick={() => openFile(file.id)}
+                className={`group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md text-xs cursor-pointer transition-colors ${
+                  isActive
+                    ? 'bg-indigo-50 text-indigo-900 font-medium'
+                    : 'text-gray-700 hover:bg-gray-100'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {renderFileIcon(file)}
+                  <span className="truncate font-mono text-[11.5px]">{file.path}</span>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  {calmnessMode !== 'focus' && proposalCount > 0 && (
+                    <span
+                      className="px-1.5 py-0.2 rounded-full bg-indigo-100 text-indigo-700 text-[10px] font-semibold"
+                      title={`${proposalCount} open proposal(s)`}
+                    >
+                      {proposalCount}P
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setRenamingId(file.id);
+                      setRenamePath(file.path);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-gray-200 text-gray-500"
+                    title="Rename file"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDelete(file);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-red-100 text-gray-500 hover:text-red-600"
+                    title="Delete file"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Live Parsed LaTeX Outline */}
+      <div className="h-[42%] border-t border-gray-200 flex flex-col min-h-[140px]">
+        <div className="flex items-center justify-between px-3 h-8 border-b border-gray-200/70">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
+            <ListTree className="w-3.5 h-3.5" />
+            Outline
+          </span>
+          <span className="text-[10px] text-gray-400">{outline.length} sections</span>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+          {outline.length === 0 ? (
+            <p className="text-[11px] text-gray-400 px-2 py-3">
+              {activeFile?.path.endsWith('.tex')
+                ? 'No \\section{} headings found yet.'
+                : 'Open a .tex file to see its live outline.'}
+            </p>
+          ) : (
+            outline.map((sec) => {
+              const indent = Math.max(0, sec.level - 2) * 12;
+              return (
+                <button
+                  key={sec.section_id}
+                  type="button"
+                  onClick={() => activeFile && jumpToEditorLine(activeFile.path, sec.start_line, 1)}
+                  style={{ paddingLeft: `${8 + indent}px` }}
+                  className="w-full text-left pr-2 py-1 rounded-md text-xs text-gray-700 hover:bg-gray-100 hover:text-indigo-700 flex items-center justify-between gap-2 transition-colors"
+                >
+                  <span className="truncate">{sec.title}</span>
+                  <span className="text-[10px] font-mono text-gray-400 shrink-0">
+                    L{sec.start_line}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </aside>
+  );
+};
