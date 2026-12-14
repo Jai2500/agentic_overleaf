@@ -409,6 +409,7 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
 
     const wsDir = path.join(tmp, 'ws');
+    let seenManifestUrl = '';
     const opened = await openWorkspace({
       hubUrl: 'http://127.0.0.1:1',
       projectId: 'prj_nomcp',
@@ -416,7 +417,9 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       writeMcpConfig: false,
       fetchImpl: (async (input: string | URL | Request) => {
         const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        if (u.endsWith('/manifest')) {
+        const parsed = new URL(u);
+        if (parsed.pathname.endsWith('/manifest')) {
+          seenManifestUrl = u;
           return new Response(
             JSON.stringify({
               project: {
@@ -440,6 +443,7 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       }) as typeof fetch,
     });
 
+    expect(seenManifestUrl).toContain('/manifest?ensure_snapshot=true');
     expect(opened.harnessFiles).toEqual(['AGENTS.md', 'CLAUDE.md']);
     await expect(fs.access(path.join(wsDir, '.mcp.json'))).rejects.toThrow();
   });

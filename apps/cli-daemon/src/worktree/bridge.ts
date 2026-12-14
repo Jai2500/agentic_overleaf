@@ -879,7 +879,7 @@ export async function openWorkspace(
   const baseDir = path.join(sidecarDir, BASE_SNAPSHOT_DIR_NAME);
   await fs.mkdir(baseDir, { recursive: true });
 
-  const manifest = await hub.getManifest();
+  const manifest = await hub.getManifest({ ensureSnapshot: true });
   const activeTextFiles = manifest.files.filter((f) => !f.deleted_at && f.kind === 'text');
   const activeBinaryFiles = manifest.files.filter((f) => !f.deleted_at && f.kind === 'binary');
 

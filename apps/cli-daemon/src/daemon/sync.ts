@@ -143,8 +143,12 @@ export class HubClient {
     return (await res.json()) as T;
   }
 
-  async getManifest(): Promise<ProjectManifestResponse> {
-    return this.requestJson<ProjectManifestResponse>(`${this.projectApiBase}/manifest`);
+  async getManifest(opts?: { ensureSnapshot?: boolean }): Promise<ProjectManifestResponse> {
+    const url = new URL(`${this.projectApiBase}/manifest`);
+    if (opts?.ensureSnapshot) {
+      url.searchParams.set('ensure_snapshot', 'true');
+    }
+    return this.requestJson<ProjectManifestResponse>(url.toString());
   }
 
   async getFile(

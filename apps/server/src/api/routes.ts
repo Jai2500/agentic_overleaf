@@ -182,11 +182,16 @@ export function registerApiRoutes(app: FastifyInstance, kernel: DomainKernel): v
     return { project };
   });
 
-  app.get<{ Params: { projectId: string } }>(
+  app.get<{
+    Params: { projectId: string };
+    Querystring: { ensure_snapshot?: string };
+  }>(
     `${API_BASE_PATH}/projects/:projectId/manifest`,
     async (req) => {
       const ctx = authenticate(req);
-      return kernel.getProjectManifest(ctx, req.params.projectId);
+      const ensureSnapshot =
+        req.query.ensure_snapshot === 'true' || req.query.ensure_snapshot === '1';
+      return kernel.getProjectManifest(ctx, req.params.projectId, { ensureSnapshot });
     },
   );
 

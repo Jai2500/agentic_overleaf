@@ -792,4 +792,123 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
     expect(propCrlfOnly.status).toBe(201);
     expect(propCrlfOnly.data.proposal.hunks).toHaveLength(0);
   });
+
+  it('auto-snapshots unsaved live Yjs edits on manifest?ensure_snapshot=true and read_document so proposals never diff against stale pre-edit commits', async () => {
+    const { pid, mainFileId, aliceToken, agentAToken, agentBToken } = await setupProjectWithAgents();
+
+    // Seed initial document with \usepackage[utf8]{inputenc} on line 2 and commit to Git
+    const seededText = [
+      '\\documentclass[11pt]{article}',
+      '\\usepackage[utf8]{inputenc}',
+      '\\usepackage{amsmath,amssymb}',
+      '\\usepackage{hyperref}',
+      '',
+      '\\title{Original Title}',
+      '\\begin{document}',
+      '\\maketitle',
+      'Body text.',
+      '\\end{document}',
+      '',
+    ].join('\n');
+    harness.server.crdt.applyMinimalDeltaMerge(pid, mainFileId, seededText, { kind: 'seed' });
+    const initRev = await apiJson<{ revision: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/revisions`,
+      { method: 'POST', token: aliceToken, body: { label: 'Initial commit with inputenc' } },
+    );
+    const staleRevId = initRev.data.revision.id;
+
+    // Human edits main.tex LIVE in Yjs (removing line 2 inputenc + editing title) WITHOUT creating a Git checkpoint!
+    const liveEditedText = [
+      '\\documentclass[11pt]{article}',
+      '\\usepackage{amsmath,amssymb}',
+      '\\usepackage{hyperref}',
+      '',
+      '\\title{Human Live Edited Title}',
+      '\\begin{document}',
+      '\\maketitle',
+      'Body text.',
+      '\\end{document}',
+      '',
+    ].join('\n');
+    harness.server.crdt.applyMinimalDeltaMerge(pid, mainFileId, liveEditedText, { kind: 'seed' });
+
+    // Path A: Agent A opens workspace using GET /manifest?ensure_snapshot=true -> gets fresh revision matching live Yjs!
+    const manifestFresh = await apiJson<{
+      project: { head_revision_id: string };
+      latest_revision_id: string;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/manifest?ensure_snapshot=true`, {
+      token: agentAToken,
+    });
+    expect(manifestFresh.status).toBe(200);
+    expect(manifestFresh.data.project.head_revision_id).not.toBe(staleRevId);
+    expect(manifestFresh.data.latest_revision_id).toBe(manifestFresh.data.project.head_revision_id);
+
+    // Agent A proposes adding ONLY 1 line (`\usepackage{graphicx}`) on top of liveEditedText
+    const withGraphicx = liveEditedText.replace(
+      '\\usepackage{hyperref}',
+      '\\usepackage{graphicx}\n\\usepackage{hyperref}',
+    );
+    const propA = await apiJson<{
+      proposal: {
+        id: string;
+        hunks: Array<{ start_line: number; base_text: string; proposed_text: string }>;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agentAToken,
+      body: {
+        title: 'Add graphicx package',
+        rationale: 'Needed for figure inclusion.',
+        base_revision_id: manifestFresh.data.project.head_revision_id,
+        edits: [{ path: 'main.tex', new_content: withGraphicx }],
+      },
+    });
+    expect(propA.status).toBe(201);
+    expect(propA.data.proposal.hunks).toHaveLength(1);
+    expect(propA.data.proposal.hunks[0].base_text).toBe('');
+    expect(propA.data.proposal.hunks[0].proposed_text).toBe('\\usepackage{graphicx}');
+
+    // Path B: Human makes ANOTHER unsaved live Yjs edit, then Agent B calls GET /files/main.tex (read_document)
+    const liveEditedText2 = liveEditedText.replace('Body text.', 'Updated human body text.');
+    harness.server.crdt.applyMinimalDeltaMerge(pid, mainFileId, liveEditedText2, { kind: 'seed' });
+
+    const readLive = await apiJson<{ rev_id: string; content: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files/main.tex`,
+      { token: agentBToken },
+    );
+    expect(readLive.status).toBe(200);
+    expect(readLive.data.content).toBe(liveEditedText2);
+    expect(readLive.data.rev_id).not.toBe(manifestFresh.data.project.head_revision_id);
+
+    // Agent B adds ONLY `\usepackage{graphicx}` using `base_revision_id: readLive.data.rev_id`
+    const propB = await apiJson<{
+      proposal: {
+        id: string;
+        hunks: Array<{ start_line: number; base_text: string; proposed_text: string }>;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agentBToken,
+      body: {
+        title: 'Add graphicx via read_document rev_id',
+        rationale: 'Adds graphicx cleanly without human edits leaking into diff.',
+        base_revision_id: readLive.data.rev_id,
+        edits: [
+          {
+            path: 'main.tex',
+            new_content: readLive.data.content.replace(
+              '\\usepackage{hyperref}',
+              '\\usepackage{graphicx}\n\\usepackage{hyperref}',
+            ),
+          },
+        ],
+      },
+    });
+    expect(propB.status).toBe(201);
+    expect(propB.data.proposal.hunks).toHaveLength(1);
+    expect(propB.data.proposal.hunks[0].base_text).toBe('');
+    expect(propB.data.proposal.hunks[0].proposed_text).toBe('\\usepackage{graphicx}');
+  });
 });

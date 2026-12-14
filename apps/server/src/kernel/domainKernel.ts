@@ -417,14 +417,42 @@ export class DomainKernel {
     return project;
   }
 
-  getProjectManifest(ctx: AuthContext, projectId: string): ProjectManifestResponse & {
-    invite_code?: string;
-    head_commit_oid?: string | null;
-  } {
-    const { project } = this.middleware.authorize(ctx, projectId, {
+  private resolveAutoSnapshotAuthor(ctx: AuthContext, projectId: string): Principal {
+    if (ctx.principal.kind === 'human') return ctx.principal;
+    if (ctx.principal.owner_user_id) {
+      const sponsor = this.sqlite.getPrincipalById(ctx.principal.owner_user_id);
+      if (sponsor) return sponsor;
+    }
+    const members = this.sqlite.listProjectMembers(projectId);
+    const owner = members.find((m) => m.role === 'owner' && m.principal)?.principal;
+    return owner ?? members[0]?.principal ?? ctx.principal;
+  }
+
+  async getProjectManifest(
+    ctx: AuthContext,
+    projectId: string,
+    opts?: { ensureSnapshot?: boolean },
+  ): Promise<
+    ProjectManifestResponse & {
+      invite_code?: string;
+      head_commit_oid?: string | null;
+      latest_revision_id?: string | null;
+    }
+  > {
+    let { project } = this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'observer',
       action: 'project.manifest',
     });
+
+    if (opts?.ensureSnapshot) {
+      await this.crdt.snapshotToGit(projectId, {
+        kind: 'auto',
+        summary: 'Auto-snapshot live CRDT state for manifest',
+        authorPrincipal: this.resolveAutoSnapshotAuthor(ctx, projectId),
+      });
+      project = this.sqlite.getProjectById(projectId) ?? project;
+    }
+
     const files = this.sqlite.listDocumentFiles(projectId, false);
     const principals = this.sqlite.listProjectPrincipals(projectId);
     const headRev = project.head_revision_id
@@ -437,6 +465,7 @@ export class DomainKernel {
       principals,
       ...(ctx.principal.kind === 'human' ? { invite_code: project.invite_code } : {}),
       head_commit_oid: headRev?.git_commit_oid ?? null,
+      latest_revision_id: project.head_revision_id ?? null,
     };
   }
 
@@ -693,6 +722,23 @@ export class DomainKernel {
       if (docFile && docFile.kind === 'text') {
         fileId = docFile.id;
         content = this.crdt.getFileText(projectId, docFile.id);
+
+        // Ensure the returned `rev_id` genuinely matches the live CRDT text byte-for-byte
+        // so agents passing `base_revision_id: rev_id` never diff against a stale pre-edit commit.
+        const headRev = project.head_revision_id
+          ? this.sqlite.getRevisionById(projectId, project.head_revision_id)
+          : null;
+        const gitContent = headRev
+          ? await this.git.readFileAtCommit(projectId, headRev.git_commit_oid, cleanPath)
+          : null;
+        if (!headRev || gitContent !== content) {
+          const freshRev = await this.crdt.snapshotToGit(projectId, {
+            kind: 'auto',
+            summary: 'Auto-snapshot live CRDT state on read',
+            authorPrincipal: this.resolveAutoSnapshotAuthor(ctx, projectId),
+          });
+          revId = freshRev.id;
+        }
       } else {
         const headOid = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
         if (headOid) {
