@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   BookOpen,
   Plus,
@@ -9,10 +9,19 @@ import {
   LogOut,
   Users,
   Copy,
+  Upload,
+  FileArchive,
+  Loader2,
+  X,
 } from 'lucide-react';
 import type { Principal } from '@colatex/shared';
-import { apiClient, extractInviteCode, type ProjectSummary } from '../api/client';
-import { useCreateProject, useProjects } from '../api/queries';
+import {
+  apiClient,
+  deriveProjectNameFromZipFilename,
+  extractInviteCode,
+  type ProjectSummary,
+} from '../api/client';
+import { useCreateProject, useImportProjectZip, useProjects } from '../api/queries';
 import { PrincipalAvatar } from './PrincipalBadge';
 import { ThemePicker } from './ThemePicker';
 
@@ -29,6 +38,22 @@ function slugifyHandle(name: string): string {
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
   return cleaned || `author-${Math.floor(Math.random() * 900 + 100)}`;
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function isZipFile(file: File): boolean {
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.zip')) return true;
+  return (
+    file.type === 'application/zip' ||
+    file.type === 'application/x-zip-compressed' ||
+    file.type === 'multipart/x-zip'
+  );
 }
 
 const AVATAR_PALETTE = [
@@ -64,8 +89,15 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
 
+  const [zipFile, setZipFile] = useState<File | null>(null);
+  const [zipProjectName, setZipProjectName] = useState('');
+  const [zipDragActive, setZipDragActive] = useState(false);
+  const [zipError, setZipError] = useState<string | null>(null);
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
+
   const projectsQuery = useProjects(Boolean(principal));
   const createProject = useCreateProject();
+  const importProjectZip = useImportProjectZip();
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -119,6 +151,43 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       onSelectProject(project.id);
     } catch (err) {
       setProjectError(err instanceof Error ? err.message : 'Invalid invite code');
+    }
+  };
+
+  const handleSelectZipFile = (file: File | null) => {
+    setZipError(null);
+    if (!file) {
+      setZipFile(null);
+      setZipProjectName('');
+      return;
+    }
+    if (!isZipFile(file)) {
+      setZipError('Please choose a valid .zip archive (e.g., an Overleaf or LaTeX export).');
+      return;
+    }
+    setZipFile(file);
+    setZipProjectName(deriveProjectNameFromZipFilename(file.name));
+  };
+
+  const handleImportZip = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!zipFile) return;
+    setZipError(null);
+    try {
+      const resolvedName =
+        zipProjectName.trim() || deriveProjectNameFromZipFilename(zipFile.name);
+      const res = await importProjectZip.mutateAsync({
+        file: zipFile,
+        projectName: resolvedName,
+      });
+      setZipFile(null);
+      setZipProjectName('');
+      if (zipInputRef.current) {
+        zipInputRef.current.value = '';
+      }
+      onSelectProject(res.project.id);
+    } catch (err) {
+      setZipError(err instanceof Error ? err.message : 'Failed to import .zip project');
     }
   };
 
@@ -386,6 +455,156 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
               className="w-full rounded-lg bg-gray-900 text-white py-2 text-xs font-medium hover:bg-gray-800 disabled:opacity-50"
             >
               {createProject.isPending ? 'Creating...' : 'Create Manuscript'}
+            </button>
+          </form>
+
+          <form
+            onSubmit={(e) => void handleImportZip(e)}
+            className="rounded-xl border p-5 space-y-3.5"
+            style={{
+              backgroundColor: 'var(--cx-surface)',
+              borderColor: 'var(--cx-border)',
+              color: 'var(--cx-text)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+                <Upload className="w-4 h-4 text-indigo-600" />
+                Import .zip Project
+              </div>
+              <span className="text-[10px] font-mono text-gray-500">Overleaf / TeX</span>
+            </div>
+
+            <input
+              ref={zipInputRef}
+              type="file"
+              accept=".zip,application/zip"
+              className="hidden"
+              onChange={(e) => {
+                const picked = e.target.files?.[0] ?? null;
+                handleSelectZipFile(picked);
+              }}
+            />
+
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => zipInputRef.current?.click()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  zipInputRef.current?.click();
+                }
+              }}
+              onDragEnter={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setZipDragActive(true);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!zipDragActive) setZipDragActive(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setZipDragActive(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setZipDragActive(false);
+                const dropped = e.dataTransfer.files?.[0] ?? null;
+                handleSelectZipFile(dropped);
+              }}
+              className="rounded-lg border border-dashed px-3 py-4 text-center cursor-pointer transition-colors"
+              style={{
+                backgroundColor: zipDragActive
+                  ? 'color-mix(in srgb, var(--cx-accent) 12%, var(--cx-surface-subtle))'
+                  : 'var(--cx-surface-subtle)',
+                borderColor: zipDragActive ? 'var(--cx-accent)' : 'var(--cx-border-strong)',
+              }}
+            >
+              {zipFile ? (
+                <div className="flex items-center justify-between gap-2 text-left">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileArchive className="w-4 h-4 shrink-0 text-indigo-600" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-gray-900 truncate">{zipFile.name}</p>
+                      <p className="text-[11px] text-gray-500 font-mono">
+                        {formatFileSize(zipFile.size)}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSelectZipFile(null);
+                      if (zipInputRef.current) zipInputRef.current.value = '';
+                    }}
+                    className="p-1 rounded text-gray-500 hover:text-gray-800 hover:bg-gray-200/70 shrink-0"
+                    title="Remove selected .zip"
+                    aria-label="Remove selected zip file"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <FileArchive className="w-5 h-5 mx-auto text-gray-400" />
+                  <p className="text-xs font-medium text-gray-800">
+                    Drop a <code className="font-mono">.zip</code> archive or click to browse
+                  </p>
+                  <p className="text-[11px] text-gray-500">
+                    Imports `.tex`, `.bib`, styles, and figures cleanly
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {zipFile && (
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-gray-700">Project Name</label>
+                <input
+                  type="text"
+                  value={zipProjectName}
+                  onChange={(e) => setZipProjectName(e.target.value)}
+                  placeholder="Imported Project"
+                  required
+                  className="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  style={{
+                    backgroundColor: 'var(--cx-surface)',
+                    borderColor: 'var(--cx-border-strong)',
+                    color: 'var(--cx-text)',
+                  }}
+                />
+              </div>
+            )}
+
+            {zipError && (
+              <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {zipError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={!zipFile || !zipProjectName.trim() || importProjectZip.isPending}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 text-white py-2 text-xs font-medium hover:bg-indigo-700 disabled:opacity-50 transition-colors"
+            >
+              {importProjectZip.isPending ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  Importing ZIP...
+                </>
+              ) : (
+                <>
+                  <Upload className="w-3.5 h-3.5" />
+                  Import &amp; Open Project
+                </>
+              )}
             </button>
           </form>
 

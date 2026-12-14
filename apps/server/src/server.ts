@@ -129,10 +129,12 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   await app.register(fastifyCookie);
   await app.register(fastifyWebsocket);
 
-  // Raw binary body parser for figure/PDF blob uploads
+  // Raw binary body parser for figure/PDF/ZIP uploads
   const binaryMimeTypes = [
     'application/octet-stream',
     'application/pdf',
+    'application/zip',
+    'application/x-zip-compressed',
     'image/png',
     'image/jpeg',
     'image/gif',

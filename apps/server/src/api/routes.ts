@@ -226,6 +226,63 @@ export function registerApiRoutes(
     return reply.code(201).send({ project });
   });
 
+  app.post<{
+    Querystring: {
+      name?: string;
+      default_proposal_visibility?: 'team_visible' | 'owner_staged';
+    };
+  }>(`${API_BASE_PATH}/projects/import-zip`, async (req, reply) => {
+    const ctx = authenticate(req);
+    const zipBuffer = Buffer.isBuffer(req.body) ? req.body : null;
+    if (!zipBuffer || zipBuffer.length === 0) {
+      throw new AppError(
+        400,
+        'invalid_zip',
+        'Expected non-empty binary ZIP payload (Content-Type: application/zip)',
+      );
+    }
+
+    let projectName = req.query.name?.trim() || '';
+    if (!projectName) {
+      const rawHeader = req.headers['x-project-name'];
+      if (typeof rawHeader === 'string' && rawHeader.trim()) {
+        try {
+          projectName = decodeURIComponent(rawHeader.trim());
+        } catch {
+          projectName = rawHeader.trim();
+        }
+      }
+    }
+    if (!projectName) {
+      projectName = 'Imported Project';
+    }
+
+    const vis = req.query.default_proposal_visibility;
+    const defaultProposalVisibility =
+      vis === 'team_visible' || vis === 'owner_staged' ? vis : undefined;
+
+    const result = await kernel.importProjectFromZip(ctx, {
+      name: projectName,
+      zipBuffer,
+      defaultProposalVisibility,
+    });
+    return reply.code(201).send(result);
+  });
+
+  app.get<{
+    Params: { projectId: string };
+    Querystring: { token?: string };
+  }>(`${API_BASE_PATH}/projects/:projectId/export.zip`, async (req, reply) => {
+    const ctx = authenticate(req, req.query.token);
+    const { filename, buffer } = await kernel.exportProjectToZip(ctx, req.params.projectId);
+    const safeFilename = filename.replace(/["\\\r\n]/g, '_');
+    reply.header('Content-Type', 'application/zip');
+    reply.header('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    reply.header('Cache-Control', 'no-store');
+    reply.header('Content-Length', String(buffer.length));
+    return reply.send(buffer);
+  });
+
   app.post(`${API_BASE_PATH}/projects/join`, async (req) => {
     const ctx = authenticate(req);
     const body = parseBody(JoinProjectSchema, req.body);

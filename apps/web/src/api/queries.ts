@@ -168,6 +168,17 @@ export function useCreateProject() {
   });
 }
 
+export function useImportProjectZip() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ file, projectName }: { file: File; projectName?: string }) =>
+      apiClient.importProjectZip(file, projectName),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.projects });
+    },
+  });
+}
+
 export function useCreateFile(projectId: string) {
   const qc = useQueryClient();
   return useMutation({

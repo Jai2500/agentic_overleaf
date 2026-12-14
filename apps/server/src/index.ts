@@ -13,6 +13,16 @@ export { LocalBlobStore, type BlobStore } from './adapters/blobs.js';
 export { BareGitStore } from './adapters/git.js';
 export { RealtimeEventBus } from './adapters/eventBus.js';
 export {
+  buildZipBuffer,
+  classifyImportedFile,
+  crc32,
+  detectRootTexPath,
+  extractZipEntries,
+  type ExtractZipOptions,
+  type ExtractZipResult,
+  type ZipEntry,
+} from './adapters/zip.js';
+export {
   CrdtManager,
   YJS_TEXT_FIELD,
   YJS_MANIFEST_MAP_FIELD,

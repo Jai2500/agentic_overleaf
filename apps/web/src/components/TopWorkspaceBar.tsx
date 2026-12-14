@@ -9,7 +9,9 @@ import {
   WifiOff,
   Check,
   Copy,
+  Download,
   Link2,
+  Loader2,
   LogOut,
   X,
   Code2,
@@ -18,6 +20,7 @@ import {
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import type { CalmnessMode, Principal, Project } from '@colatex/shared';
+import { apiClient } from '../api/client';
 import type { AwarenessPresenceUser, SyncConnectionState } from '../stores/yjsManager';
 import { useWorkspaceStore, type WorkspaceViewMode } from '../stores/workspaceStore';
 import {
@@ -68,6 +71,8 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   const [shareOpen, setShareOpen] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [downloadingZip, setDownloadingZip] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const caps = getCalmnessCapabilities(calmnessMode);
   const digestSummary = summarizeDigestItems(digestItems);
@@ -102,6 +107,21 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
       setTimeout(() => setCopiedCode(false), 1800);
     } catch {
       // ignore
+    }
+  };
+
+  const handleExportZip = async () => {
+    if (downloadingZip) return;
+    setDownloadingZip(true);
+    setExportError(null);
+    try {
+      await apiClient.downloadProjectZip(project.id, project.name);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to export .zip';
+      setExportError(msg);
+      setTimeout(() => setExportError(null), 4000);
+    } finally {
+      setDownloadingZip(false);
     }
   };
 
@@ -147,6 +167,21 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
         >
           <BookmarkCheck className="w-3.5 h-3.5 text-indigo-600" />
           Checkpoint
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handleExportZip()}
+          disabled={downloadingZip}
+          className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 text-[11px] text-gray-600 hover:bg-gray-50 hover:text-gray-900 disabled:opacity-60 transition-colors"
+          title={exportError ? `Export failed: ${exportError}` : 'Export full project as .zip archive'}
+        >
+          {downloadingZip ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+          ) : (
+            <Download className="w-3.5 h-3.5 text-gray-500" />
+          )}
+          {downloadingZip ? 'Exporting...' : exportError ? 'Export Failed' : 'Export .zip'}
         </button>
 
         <div className="relative">

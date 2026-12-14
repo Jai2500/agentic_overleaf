@@ -59,6 +59,19 @@ export interface ProjectSummary extends Project {
   invite_code?: string;
 }
 
+export interface ProjectZipImportSummary {
+  imported_files_count: number;
+  text_files_count: number;
+  binary_files_count: number;
+  root_tex_path: string | null;
+  skipped_count: number;
+}
+
+export interface ProjectZipImportResponse {
+  project: ProjectSummary;
+  import_summary: ProjectZipImportSummary;
+}
+
 export interface HubCompileStatusResponse {
   enabled: boolean;
   available: boolean;
@@ -310,6 +323,46 @@ export function buildHubBuildPdfUrl(projectId: string, buildId: string): string 
 }
 
 /**
+ * Derives a clean, human-readable project name from an uploaded `.zip` filename.
+ * Strips directory prefixes and trailing `.zip`, tidies underscores/hyphens,
+ * and falls back to `'Imported Project'` if nothing usable remains.
+ */
+export function deriveProjectNameFromZipFilename(filename: string): string {
+  const baseName = (filename.split(/[/\\]/).pop() ?? '').trim();
+  const withoutZip = baseName.replace(/\.zip$/i, '');
+  const tidied = withoutZip
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return tidied || 'Imported Project';
+}
+
+function buildZipExportFilename(projectName?: string, fallbackId?: string): string {
+  const raw = (projectName?.trim() || fallbackId?.trim() || 'colatex-project')
+    .replace(/\.zip$/i, '')
+    .replace(/[<>:"/\\|?*\u0000-\u001F]+/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return `${raw || 'colatex-project'}.zip`;
+}
+
+function parseFilenameFromContentDisposition(header: string | null): string | null {
+  if (!header) return null;
+  const utf8Match = header.match(/filename\*=UTF-8''([^;\r\n]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim());
+      if (decoded) return decoded;
+    } catch {
+      // fall through
+    }
+  }
+  const plainMatch = header.match(/filename="([^"]+)"|filename=([^;\r\n]+)/i);
+  const candidate = (plainMatch?.[1] ?? plainMatch?.[2] ?? '').trim();
+  return candidate || null;
+}
+
+/**
  * Extracts a bare `inv_...` invite code from either a raw code or a full/relative
  * invite URL such as `https://example.trycloudflare.com/?project=prj_1&invite=inv_abc`.
  */
@@ -392,6 +445,91 @@ export const apiClient = {
       body: input,
     });
     return unwrapObject<ProjectSummary>(res, 'project');
+  },
+
+  async importProjectZip(
+    file: File,
+    projectName?: string,
+    fetchImpl?: typeof fetch,
+  ): Promise<ProjectZipImportResponse> {
+    const resolvedName = (projectName?.trim() || deriveProjectNameFromZipFilename(file.name)).trim();
+    const buffer =
+      typeof file.arrayBuffer === 'function'
+        ? await file.arrayBuffer()
+        : await new Response(file).arrayBuffer();
+    return apiRequest<ProjectZipImportResponse>(`${API_BASE_PATH}/projects/import-zip`, {
+      method: 'POST',
+      body: buffer,
+      headers: {
+        'Content-Type': 'application/zip',
+        'X-Project-Name': encodeURIComponent(resolvedName),
+      },
+      fetchImpl,
+    });
+  },
+
+  async downloadProjectZip(
+    projectId: string,
+    projectName?: string,
+    fetchImpl: typeof fetch = fetch,
+  ): Promise<void> {
+    const url = buildProjectUrl(projectId, '/export.zip');
+    const headers: Record<string, string> = {
+      Accept: 'application/zip, application/octet-stream',
+    };
+    const token = getAuthToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const response = await fetchImpl(url, {
+      method: 'GET',
+      headers,
+      credentials: 'include',
+    });
+
+    if (!response.ok) {
+      let code = `HTTP_${response.status}`;
+      let message = response.statusText || `Export failed (${response.status})`;
+      const contentType = response.headers.get('content-type') ?? '';
+      if (contentType.includes('application/json')) {
+        try {
+          const errPayload = (await response.json()) as {
+            error?: { code?: string; message?: string } | string;
+            message?: string;
+          };
+          if (errPayload.error && typeof errPayload.error === 'object') {
+            code = errPayload.error.code ?? code;
+            message = errPayload.error.message ?? message;
+          } else if (typeof errPayload.error === 'string') {
+            message = errPayload.error;
+          } else if (errPayload.message) {
+            message = errPayload.message;
+          }
+        } catch {
+          // Ignore JSON parse errors on error payloads
+        }
+      }
+      throw new ApiClientError(response.status, code, message);
+    }
+
+    const blob = await response.blob();
+    const filename =
+      parseFilenameFromContentDisposition(response.headers.get('content-disposition')) ??
+      buildZipExportFilename(projectName, projectId);
+
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
   },
 
   async joinProject(inviteCode: string, fetchImpl?: typeof fetch): Promise<ProjectSummary> {

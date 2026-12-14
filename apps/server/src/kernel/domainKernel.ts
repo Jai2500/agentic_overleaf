@@ -33,6 +33,7 @@ import {
   type ProposalAsset,
   type ProposalFileEditInput,
   type ProposalHunk,
+  type ProposalVisibility,
   type PublishCompileReportRequest,
   type RegisterAgentRequest,
   type RegisterAgentResponse,
@@ -50,6 +51,12 @@ import {
 import type { BlobStore } from '../adapters/blobs.js';
 import type { RealtimeEventBus } from '../adapters/eventBus.js';
 import type { BareGitStore } from '../adapters/git.js';
+import {
+  buildZipBuffer,
+  classifyImportedFile,
+  detectRootTexPath,
+  extractZipEntries,
+} from '../adapters/zip.js';
 import type {
   DiscussionMessageInternal,
   DiscussionThreadInternal,
@@ -140,6 +147,14 @@ export interface ProvenanceReport {
   }>;
   disclosure_markdown: string;
   disclosure_latex: string;
+}
+
+export interface ProjectZipImportSummary {
+  imported_files_count: number;
+  text_files_count: number;
+  binary_files_count: number;
+  root_tex_path: string | null;
+  skipped_count: number;
 }
 
 export interface CompareProposalsResult {
@@ -413,6 +428,184 @@ export class DomainKernel {
     });
 
     return this.sqlite.getProjectById(projectId)!;
+  }
+
+  async importProjectFromZip(
+    ctx: AuthContext,
+    opts: {
+      name: string;
+      zipBuffer: Buffer;
+      defaultProposalVisibility?: ProposalVisibility;
+    },
+  ): Promise<{ project: ProjectRowExtra; import_summary: ProjectZipImportSummary }> {
+    if (ctx.principal.kind !== 'human') {
+      throw new AppError(403, 'human_only_action', 'Only human principals can import projects');
+    }
+
+    const projectName = opts.name.trim().slice(0, 120) || 'Imported Project';
+    const { entries, skippedCount } = extractZipEntries(opts.zipBuffer);
+    if (entries.length === 0) {
+      throw new AppError(
+        400,
+        'empty_zip',
+        'ZIP archive contains no usable project files after filtering junk entries',
+      );
+    }
+
+    const projectId = createPrefixedId('prj');
+    const now = new Date().toISOString();
+    const repoPath = await this.git.initBareRepo(projectId);
+
+    const policy = ProjectPolicySchema.parse({
+      default_proposal_visibility: opts.defaultProposalVisibility ?? DEFAULT_PROPOSAL_VISIBILITY,
+    });
+
+    const project: ProjectRowExtra = {
+      id: projectId,
+      name: projectName,
+      root_tex_file_id: null,
+      default_engine: 'pdflatex',
+      git_repo_path: repoPath,
+      head_revision_id: null,
+      policy,
+      invite_code: generateInviteCode(),
+      created_at: now,
+      updated_at: now,
+    };
+
+    this.sqlite.insertProject(project);
+    this.sqlite.upsertProjectMember(projectId, ctx.principal.id, 'owner');
+
+    const textPaths: string[] = [];
+    const textContents = new Map<string, string>();
+    const fileIdByPath = new Map<string, string>();
+    let firstTextFileId: string | null = null;
+    let textFilesCount = 0;
+    let binaryFilesCount = 0;
+
+    for (const entry of entries) {
+      const cleanPath = normalizeRelativePath(entry.path);
+      const { kind, mimeType } = classifyImportedFile(cleanPath, entry.data);
+      const fileId = createPrefixedId('fil');
+      fileIdByPath.set(cleanPath, fileId);
+
+      if (kind === 'text') {
+        const text = entry.data.toString('utf8').replace(/\r\n/g, '\n');
+        const docFile: DocumentFile = {
+          id: fileId,
+          project_id: projectId,
+          path: cleanPath,
+          kind: 'text',
+          mime_type: mimeType,
+          yjs_doc_key: fileDocKey(projectId, fileId),
+          blob_sha256: null,
+          size_bytes: Buffer.byteLength(text, 'utf8'),
+          deleted_at: null,
+          updated_at: now,
+        };
+        this.sqlite.insertDocumentFile(docFile);
+        this.crdt.setInitialFileText(projectId, fileId, text);
+        textPaths.push(cleanPath);
+        textContents.set(cleanPath, text);
+        if (!firstTextFileId) firstTextFileId = fileId;
+        textFilesCount += 1;
+      } else {
+        const stored = await this.blobs.put(entry.data);
+        const docFile: DocumentFile = {
+          id: fileId,
+          project_id: projectId,
+          path: cleanPath,
+          kind: 'binary',
+          mime_type: mimeType,
+          yjs_doc_key: null,
+          blob_sha256: stored.sha256,
+          size_bytes: stored.sizeBytes,
+          deleted_at: null,
+          updated_at: now,
+        };
+        this.sqlite.insertDocumentFile(docFile);
+        binaryFilesCount += 1;
+      }
+    }
+
+    const detectedRootPath = detectRootTexPath(textPaths, textContents);
+    const rootFileId =
+      (detectedRootPath ? fileIdByPath.get(detectedRootPath) : null) ?? firstTextFileId;
+    if (rootFileId) {
+      this.sqlite.updateProject(projectId, { root_tex_file_id: rootFileId });
+    }
+
+    this.crdt.syncManifestDoc(projectId);
+
+    await this.crdt.snapshotToGit(projectId, {
+      kind: 'import',
+      label: 'Initial import from ZIP',
+      summary: `Initial import from ZIP (${entries.length} file${entries.length === 1 ? '' : 's'})`,
+      authorPrincipal: ctx.principal,
+      forceCommit: true,
+    });
+
+    const summary: ProjectZipImportSummary = {
+      imported_files_count: entries.length,
+      text_files_count: textFilesCount,
+      binary_files_count: binaryFilesCount,
+      root_tex_path: detectedRootPath,
+      skipped_count: skippedCount,
+    };
+
+    this.middleware.logAudit(ctx, projectId, 'project.import_zip', 'project', projectId, {
+      name: projectName,
+      ...summary,
+    });
+
+    return {
+      project: this.sqlite.getProjectById(projectId)!,
+      import_summary: summary,
+    };
+  }
+
+  async exportProjectToZip(
+    ctx: AuthContext,
+    projectId: string,
+  ): Promise<{ filename: string; buffer: Buffer }> {
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'project.export_zip',
+    });
+
+    const liveText = this.crdt.readAllCanonicalTextFiles(projectId);
+    const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
+    const zipEntries: Array<{ path: string; data: Buffer }> = [];
+
+    for (const file of activeFiles) {
+      if (file.kind === 'text') {
+        const content = liveText[file.path] ?? this.crdt.getFileText(projectId, file.id);
+        zipEntries.push({
+          path: file.path,
+          data: Buffer.from(content, 'utf8'),
+        });
+      } else if (file.blob_sha256) {
+        const blob = await this.blobs.get(file.blob_sha256);
+        if (blob) {
+          zipEntries.push({
+            path: file.path,
+            data: blob,
+          });
+        }
+      }
+    }
+
+    const safeSlug =
+      project.name
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 64) || project.id;
+
+    return {
+      filename: `${safeSlug}.zip`,
+      buffer: buildZipBuffer(zipEntries),
+    };
   }
 
   joinProjectByInviteCode(ctx: AuthContext, inviteCode: string): ProjectRowExtra {
