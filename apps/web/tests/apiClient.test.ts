@@ -14,7 +14,12 @@ import {
   unwrapList,
   unwrapObject,
 } from '../src/api/client';
-import { parseAvatarUrl } from '../src/components/PrincipalBadge';
+import {
+  DEFAULT_HARNESS_AVATAR_URLS,
+  getDefaultHarnessAvatarUrl,
+  isDefaultHarnessAvatarUrl,
+  parseAvatarUrl,
+} from '../src/components/PrincipalBadge';
 import { handleProjectEvent } from '../src/api/sse';
 import { queryKeys } from '../src/api/queries';
 import {
@@ -481,5 +486,29 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
     expect(blocked.reachable).toBe(false);
     expect(blocked.pnaBlocked).toBe(true);
     expect(blocked.error).toBe('Failed to fetch');
+  });
+
+  it('resolves default brand avatar URLs for Claude Code, Codex, and Antigravity harnesses', () => {
+    expect(getDefaultHarnessAvatarUrl('claude-code')).toBe(
+      DEFAULT_HARNESS_AVATAR_URLS['claude-code'],
+    );
+    expect(getDefaultHarnessAvatarUrl('Claude')).toBe(
+      DEFAULT_HARNESS_AVATAR_URLS['claude-code'],
+    );
+    expect(getDefaultHarnessAvatarUrl('codex')).toBe(DEFAULT_HARNESS_AVATAR_URLS.codex);
+    expect(getDefaultHarnessAvatarUrl('OpenAI')).toBe(DEFAULT_HARNESS_AVATAR_URLS.codex);
+    expect(getDefaultHarnessAvatarUrl('antigravity')).toBe(
+      DEFAULT_HARNESS_AVATAR_URLS.antigravity,
+    );
+    expect(getDefaultHarnessAvatarUrl('agy')).toBe(DEFAULT_HARNESS_AVATAR_URLS.antigravity);
+    expect(getDefaultHarnessAvatarUrl('custom')).toBeNull();
+    expect(getDefaultHarnessAvatarUrl(null)).toBeNull();
+
+    expect(isDefaultHarnessAvatarUrl(DEFAULT_HARNESS_AVATAR_URLS['claude-code'])).toBe(true);
+    expect(isDefaultHarnessAvatarUrl('https://example.com/custom.png')).toBe(false);
+    expect(parseAvatarUrl(DEFAULT_HARNESS_AVATAR_URLS.antigravity)).toEqual({
+      kind: 'image',
+      src: DEFAULT_HARNESS_AVATAR_URLS.antigravity,
+    });
   });
 });

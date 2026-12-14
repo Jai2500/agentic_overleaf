@@ -17,7 +17,10 @@ import {
   AGENT_COLOR_SWATCHES,
   AGENT_EMOJI_PRESETS,
   AGENT_HARNESS_OPTIONS,
+  DEFAULT_HARNESS_AVATAR_URLS,
   PrincipalBadge,
+  getDefaultHarnessAvatarUrl,
+  isDefaultHarnessAvatarUrl,
   type PrincipalWithAvatar,
 } from './PrincipalBadge';
 
@@ -69,7 +72,7 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   const [capability, setCapability] = useState<AgentCapability>('proposer');
   const [harnessHint, setHarnessHint] = useState('claude-code');
   const [avatarColor, setAvatarColor] = useState<string>(AGENT_COLOR_SWATCHES[0].hex);
-  const [avatarUrl, setAvatarUrl] = useState<string>('emoji:🤖');
+  const [avatarUrl, setAvatarUrl] = useState<string>(DEFAULT_HARNESS_AVATAR_URLS['claude-code']);
   const [allowPaths, setAllowPaths] = useState('**');
   const [denyPaths, setDenyPaths] = useState('figures/**');
   const [activeTab, setActiveTab] = useState<HarnessTab>('mcp');
@@ -79,7 +82,18 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
 
   if (!open) return null;
 
-  const isCustomImageUrl = /^(https?:\/\/|data:image\/)/i.test(avatarUrl.trim());
+  const defaultBrandUrl = getDefaultHarnessAvatarUrl(harnessHint);
+  const isCustomImageUrl =
+    /^(https?:\/\/|data:image\/)/i.test(avatarUrl.trim()) &&
+    !isDefaultHarnessAvatarUrl(avatarUrl);
+
+  const handleHarnessChange = (nextHarness: string) => {
+    setHarnessHint(nextHarness);
+    const trimmed = avatarUrl.trim();
+    if (!trimmed || trimmed === 'emoji:🤖' || isDefaultHarnessAvatarUrl(trimmed)) {
+      setAvatarUrl(getDefaultHarnessAvatarUrl(nextHarness) ?? 'emoji:🤖');
+    }
+  };
   const previewOwner: Principal = {
     id: 'preview_owner',
     kind: 'human',
@@ -250,7 +264,7 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                 </label>
                 <select
                   value={harnessHint}
-                  onChange={(e) => setHarnessHint(e.target.value)}
+                  onChange={(e) => handleHarnessChange(e.target.value)}
                   className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
                   {AGENT_HARNESS_OPTIONS.map((opt) => (
@@ -317,10 +331,38 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                   </div>
                 </div>
 
-                {/* Emoji Presets */}
+                {/* Brand Icon & Emoji Presets */}
                 <div className="space-y-1">
                   <span className="block text-[10px] font-medium text-gray-500">Badge Icon / Emoji</span>
                   <div className="flex items-center gap-1 flex-wrap">
+                    {defaultBrandUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setAvatarUrl(defaultBrandUrl)}
+                        title="Use official harness brand icon"
+                        aria-label="Use harness brand icon"
+                        aria-pressed={avatarUrl.trim() === defaultBrandUrl}
+                        style={
+                          avatarUrl.trim() === defaultBrandUrl
+                            ? {
+                                borderColor: avatarColor,
+                                backgroundColor: 'rgba(255, 255, 255, 0.96)',
+                                boxShadow: `0 0 0 1px ${avatarColor}`,
+                              }
+                            : {
+                                borderColor: 'var(--cx-border)',
+                                backgroundColor: 'rgba(255, 255, 255, 0.96)',
+                              }
+                        }
+                        className="w-6 h-6 rounded-md border p-0.5 flex items-center justify-center transition-colors shrink-0"
+                      >
+                        <img
+                          src={defaultBrandUrl}
+                          alt="Brand icon"
+                          className="w-full h-full object-contain"
+                        />
+                      </button>
+                    )}
                     {AGENT_EMOJI_PRESETS.map((emoji) => {
                       const token = `emoji:${emoji}`;
                       const active = avatarUrl.trim() === token;

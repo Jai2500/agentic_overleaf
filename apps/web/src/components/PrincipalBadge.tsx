@@ -17,6 +17,36 @@ export const AGENT_COLOR_SWATCHES = [
 
 export const AGENT_EMOJI_PRESETS = ['🤖', '✨', '🔬', '📝', '🧠', '⚡'] as const;
 
+export const DEFAULT_HARNESS_AVATAR_URLS = {
+  'claude-code':
+    'https://thumb.wikimedia.org/wikipedia/commons/thumb/5/58/Claude-ai-icon.svg/1280px-Claude-ai-icon.svg.png?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=thumbnail',
+  codex:
+    'https://thumb.wikimedia.org/wikipedia/commons/thumb/1/13/ChatGPT-Logo.png/1280px-ChatGPT-Logo.png?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=thumbnail',
+  antigravity:
+    'https://antigravity.google/assets/image/brand/antigravity-icon__full-color.png',
+} as const;
+
+export function getDefaultHarnessAvatarUrl(harnessHint?: string | null): string | null {
+  const normalized = harnessHint?.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === 'claude-code' || normalized === 'claude') {
+    return DEFAULT_HARNESS_AVATAR_URLS['claude-code'];
+  }
+  if (normalized === 'codex' || normalized === 'openai') {
+    return DEFAULT_HARNESS_AVATAR_URLS.codex;
+  }
+  if (normalized === 'antigravity' || normalized === 'agy') {
+    return DEFAULT_HARNESS_AVATAR_URLS.antigravity;
+  }
+  return null;
+}
+
+export function isDefaultHarnessAvatarUrl(avatarUrl?: string | null): boolean {
+  const trimmed = avatarUrl?.trim();
+  if (!trimmed) return false;
+  return (Object.values(DEFAULT_HARNESS_AVATAR_URLS) as readonly string[]).includes(trimmed);
+}
+
 export const AGENT_HARNESS_OPTIONS = [
   { value: 'claude-code', label: 'Claude Code' },
   { value: 'antigravity', label: 'Antigravity (agy)' },
@@ -93,11 +123,18 @@ export const PrincipalAvatar: React.FC<{
 }) => {
   const [imgError, setImgError] = useState(false);
 
+  const effectiveAvatarUrl =
+    avatarUrl?.trim()
+      ? avatarUrl.trim()
+      : kind === 'agent'
+        ? getDefaultHarnessAvatarUrl(harnessHint)
+        : null;
+
   useEffect(() => {
     setImgError(false);
-  }, [avatarUrl]);
+  }, [effectiveAvatarUrl]);
 
-  const parsed = parseAvatarUrl(avatarUrl);
+  const parsed = parseAvatarUrl(effectiveAvatarUrl);
   const initials = displayName
     .split(/\s+/)
     .slice(0, 2)
@@ -115,14 +152,14 @@ export const PrincipalAvatar: React.FC<{
       return (
         <span
           title={title ?? displayName}
-          style={{ borderColor: tintBorder, backgroundColor: tintBg }}
-          className={`inline-flex items-center justify-center ${dim} rounded-lg border overflow-hidden shrink-0`}
+          style={{ borderColor: tintBorder, backgroundColor: 'rgba(255, 255, 255, 0.95)' }}
+          className={`inline-flex items-center justify-center ${dim} rounded-lg border overflow-hidden shrink-0 p-0.5`}
         >
           <img
             src={parsed.src}
             alt={displayName}
             onError={() => setImgError(true)}
-            className="w-full h-full object-cover"
+            className="w-full h-full object-contain"
           />
         </span>
       );

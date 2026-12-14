@@ -18,7 +18,9 @@ import {
   AGENT_EMOJI_PRESETS,
   AGENT_HARNESS_OPTIONS,
   PrincipalBadge,
+  getDefaultHarnessAvatarUrl,
   getPrincipalAvatarUrl,
+  isDefaultHarnessAvatarUrl,
   type PrincipalWithAvatar,
 } from '../components/PrincipalBadge';
 
@@ -56,6 +58,14 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
     setEditAvatarUrl(getPrincipalAvatarUrl(agent) ?? '');
     setEditRoleTag(agent.role_tag ?? '');
     setEditHarnessHint(agent.harness_hint ?? '');
+  };
+
+  const handleEditHarnessChange = (nextHarness: string) => {
+    setEditHarnessHint(nextHarness);
+    const trimmed = editAvatarUrl.trim();
+    if (!trimmed || trimmed === 'emoji:🤖' || isDefaultHarnessAvatarUrl(trimmed)) {
+      setEditAvatarUrl(getDefaultHarnessAvatarUrl(nextHarness) ?? '');
+    }
   };
 
   const handleSaveIdentity = async (agentId: string) => {
@@ -135,7 +145,10 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
             const isPaused = agent.status === 'paused';
             const isRevoked = agent.status === 'revoked';
             const isEditing = editingAgentId === agent.id;
-            const editIsImageUrl = /^(https?:\/\/|data:image\/)/i.test(editAvatarUrl.trim());
+            const editDefaultBrandUrl = getDefaultHarnessAvatarUrl(editHarnessHint);
+            const editIsImageUrl =
+              /^(https?:\/\/|data:image\/)/i.test(editAvatarUrl.trim()) &&
+              !isDefaultHarnessAvatarUrl(editAvatarUrl);
             const previewEditedAgent: PrincipalWithAvatar = {
               ...agent,
               display_name: editName.trim() || agent.display_name,
@@ -296,7 +309,7 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
                           </label>
                           <select
                             value={editHarnessHint}
-                            onChange={(e) => setEditHarnessHint(e.target.value)}
+                            onChange={(e) => handleEditHarnessChange(e.target.value)}
                             className="w-full rounded-md border border-gray-300 bg-white px-2 py-1 text-[11px] focus:outline-none focus:ring-2 focus:ring-indigo-500"
                           >
                             <option value="">Default (AGENT)</option>
@@ -343,6 +356,34 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
                             );
                           })}
                           <span className="w-px h-4 bg-gray-300 mx-0.5" />
+                          {editDefaultBrandUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setEditAvatarUrl(editDefaultBrandUrl)}
+                              title="Use official harness brand icon"
+                              aria-label="Use harness brand icon"
+                              aria-pressed={editAvatarUrl.trim() === editDefaultBrandUrl}
+                              style={
+                                editAvatarUrl.trim() === editDefaultBrandUrl
+                                  ? {
+                                      borderColor: editColor,
+                                      backgroundColor: 'rgba(255, 255, 255, 0.96)',
+                                      boxShadow: `0 0 0 1px ${editColor}`,
+                                    }
+                                  : {
+                                      borderColor: 'var(--cx-border)',
+                                      backgroundColor: 'rgba(255, 255, 255, 0.96)',
+                                    }
+                              }
+                              className="w-5 h-5 rounded border p-0.5 flex items-center justify-center shrink-0"
+                            >
+                              <img
+                                src={editDefaultBrandUrl}
+                                alt="Brand icon"
+                                className="w-full h-full object-contain"
+                              />
+                            </button>
+                          )}
                           {AGENT_EMOJI_PRESETS.map((emoji) => {
                             const token = `emoji:${emoji}`;
                             const active = editAvatarUrl.trim() === token;
