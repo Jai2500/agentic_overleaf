@@ -19,6 +19,8 @@ export interface DaemonHealthResponse {
   page_count?: number | null;
   auto_compile?: boolean;
   pairing_required?: boolean;
+  terminal_enabled?: boolean;
+  terminal_cwd?: string | null;
 }
 
 export interface DaemonEventMessage {
@@ -37,6 +39,8 @@ export interface DaemonEventMessage {
   latest_build_id?: string | null;
   latest_report?: CompileReport | null;
   auto_compile?: boolean;
+  terminal_enabled?: boolean;
+  terminal_cwd?: string | null;
   stage?: string;
   report?: CompileReport | null;
   error?: string;
@@ -78,11 +82,44 @@ export function buildDaemonLaunchCommand(
   return `npm run colatex -- daemon --hub ${hubOrigin} --project ${projectId} --token ${token} ${pairingFlag}`;
 }
 
+export function buildDaemonTerminalLaunchCommand(
+  projectId: string,
+  origin?: string,
+  pairingToken?: string,
+): string {
+  const base = buildDaemonLaunchCommand(projectId, origin, pairingToken);
+  return `${base} --enable-terminal --terminal-cwd ./claude-work`;
+}
+
+export function buildDaemonTerminalWsUrl(
+  daemonUrl: string,
+  cols: number,
+  rows: number,
+  pairingToken?: string,
+): string {
+  const wsBase = normalizeDaemonUrl(daemonUrl).replace(/^http/, 'ws');
+  const params = new URLSearchParams({
+    cols: String(Math.max(20, Math.floor(cols))),
+    rows: String(Math.max(5, Math.floor(rows))),
+  });
+  if (pairingToken && pairingToken.trim()) {
+    params.set('pairing', pairingToken.trim());
+  }
+  return `${wsBase}/ws/terminal?${params.toString()}`;
+}
+
 export function healthResponseToDaemonPatch(
   health: DaemonHealthResponse | undefined,
   current: Pick<
     LocalDaemonState,
-    'activeBuildId' | 'lastCompileStatus' | 'lastCompileMs' | 'pageCount' | 'diagnostics' | 'autoCompile'
+    | 'activeBuildId'
+    | 'lastCompileStatus'
+    | 'lastCompileMs'
+    | 'pageCount'
+    | 'diagnostics'
+    | 'autoCompile'
+    | 'terminalEnabled'
+    | 'terminalCwd'
   >,
 ): Partial<LocalDaemonState> {
   const latestReport = health?.latest_report ?? null;
@@ -100,6 +137,12 @@ export function healthResponseToDaemonPatch(
     diagnostics: latestReport?.diagnostics ?? current.diagnostics,
     autoCompile:
       typeof health?.auto_compile === 'boolean' ? health.auto_compile : current.autoCompile,
+    terminalEnabled:
+      typeof health?.terminal_enabled === 'boolean'
+        ? health.terminal_enabled
+        : current.terminalEnabled,
+    terminalCwd:
+      health?.terminal_cwd !== undefined ? health.terminal_cwd : current.terminalCwd,
     lastError: null,
   };
 }
@@ -142,7 +185,10 @@ export async function triggerLocalCompileFromStore(): Promise<void> {
     stageLabel: 'Building...',
   });
   try {
-    if (daemon.pdfViewMode === 'proposal_preview' && daemon.previewingProposalId) {
+    if (
+      (daemon.pdfViewMode === 'proposal_preview' || daemon.pdfViewMode === 'visual_diff') &&
+      daemon.previewingProposalId
+    ) {
       const report = await buildProposalPreview(
         daemon.daemonUrl,
         daemon.previewingProposalId,
@@ -378,6 +424,14 @@ export function useLocalDaemonConnection(projectId: string | null): void {
                   typeof msg.auto_compile === 'boolean'
                     ? msg.auto_compile
                     : currentDaemon.autoCompile,
+                terminalEnabled:
+                  typeof msg.terminal_enabled === 'boolean'
+                    ? msg.terminal_enabled
+                    : currentDaemon.terminalEnabled,
+                terminalCwd:
+                  msg.terminal_cwd !== undefined
+                    ? msg.terminal_cwd
+                    : currentDaemon.terminalCwd,
               });
             } else if (
               msg.type === 'build.started' ||

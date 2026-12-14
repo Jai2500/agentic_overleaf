@@ -10,6 +10,8 @@ export * from './compiler/env.js';
 export * from './compiler/synctex.js';
 export * from './compiler/runner.js';
 export * from './daemon/sync.js';
+export * from './daemon/pid.js';
+export * from './daemon/terminal.js';
 export * from './daemon/server.js';
 export * from './mcp-bridge/stdio.js';
 export * from './worktree/bridge.js';

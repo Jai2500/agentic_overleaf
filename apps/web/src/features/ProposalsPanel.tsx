@@ -14,6 +14,7 @@ import {
   RotateCcw,
   FileText,
   Layers,
+  ScanEye,
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';
@@ -207,9 +208,12 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     }
   };
 
-  const handlePdfPreview = async (proposalId: string) => {
+  const handlePdfPreview = async (
+    proposalId: string,
+    mode: 'proposal_preview' | 'visual_diff' = 'proposal_preview',
+  ) => {
     setActionError(null);
-    if (daemon.previewingProposalId === proposalId && daemon.pdfViewMode === 'proposal_preview') {
+    if (daemon.previewingProposalId === proposalId && daemon.pdfViewMode === mode) {
       setProposalPreview(null);
       return;
     }
@@ -220,7 +224,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     setPreviewLoadingId(proposalId);
     try {
       const report = await buildProposalPreview(daemon.daemonUrl, proposalId, daemon.pairingToken);
-      setProposalPreview(proposalId, report.page_count_delta ?? null, report.build_id);
+      setProposalPreview(proposalId, report.page_count_delta ?? null, report.build_id, mode);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'PDF preview build failed');
     } finally {
@@ -625,7 +629,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                     <button
                       type="button"
                       disabled={previewLoadingId === proposal.id}
-                      onClick={() => void handlePdfPreview(proposal.id)}
+                      onClick={() => void handlePdfPreview(proposal.id, 'proposal_preview')}
                       className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
                         daemon.previewingProposalId === proposal.id && daemon.pdfViewMode === 'proposal_preview'
                           ? 'bg-indigo-100 border-indigo-300 text-indigo-800'
@@ -634,6 +638,21 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                     >
                       <Layers className="w-3 h-3" />
                       {previewLoadingId === proposal.id ? 'Building...' : 'PDF Preview'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={previewLoadingId === proposal.id}
+                      onClick={() => void handlePdfPreview(proposal.id, 'visual_diff')}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
+                        daemon.previewingProposalId === proposal.id && daemon.pdfViewMode === 'visual_diff'
+                          ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                      }`}
+                      title="Compare rendered Base PDF vs Proposal PDF with pixel-level Visual Diff"
+                    >
+                      <ScanEye className="w-3 h-3" />
+                      Visual Diff
                     </button>
 
                     {isStaged && proposal.owner_user_id === currentPrincipal.id && (

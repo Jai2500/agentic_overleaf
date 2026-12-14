@@ -25,6 +25,7 @@ export interface ServerConfig {
   dataDir: string;
   staticWebDir?: string;
   diagnosticStormDelayMs?: number;
+  autoSnapshotIdleMs?: number;
   logger?: boolean;
 }
 
@@ -59,7 +60,28 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   const eventBus = new RealtimeEventBus(sqlite);
   const auth = new AuthService(sqlite);
   const middleware = new MiddlewarePipeline(sqlite);
-  const crdt = new CrdtManager({ sqlite, git, blobs, auth, middleware });
+  const crdt = new CrdtManager({
+    sqlite,
+    git,
+    blobs,
+    auth,
+    middleware,
+    autoSnapshotIdleMs: config.autoSnapshotIdleMs,
+    onAutoSnapshot: (projectId, revision) => {
+      eventBus.publish({
+        projectId,
+        type: 'revision.created',
+        actorPrincipalId: revision.created_by_principal_id,
+        payload: {
+          revision_id: revision.id,
+          git_commit_oid: revision.git_commit_oid,
+          kind: revision.kind,
+          label: revision.label,
+          summary: revision.summary,
+        },
+      });
+    },
+  });
   const mergeEngine = new MergeEngine({ sqlite, git, crdt, eventBus, middleware });
   const kernel = new DomainKernel({
     sqlite,
@@ -120,6 +142,11 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     });
   });
 
+  // Flush any pending dirty CRDT snapshots before Fastify closes
+  app.addHook('onClose', async () => {
+    await crdt.flushAllDirtySnapshots();
+  });
+
   // Attach Hocuspocus CRDT WebSocket Gateway at `/ws/yjs`
   app.get(YJS_WS_PATH, { websocket: true }, (socket, req) => {
     crdt.handleWebSocketConnection(socket, req.raw);
@@ -169,6 +196,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   const stop = async () => {
     if (closed) return;
     closed = true;
+    await crdt.flushAllDirtySnapshots();
     eventBus.close();
     await crdt.destroy();
     await app.close();

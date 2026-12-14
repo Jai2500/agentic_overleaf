@@ -468,12 +468,32 @@ export class NativeTexDriver implements CompilerDriver {
       shellEscape: input.shellEscape,
     });
 
+    const resolvedExecutable = env.tools[resolved.selectedBinary]?.path || command;
+    const extraPathDirs: string[] = [];
+    if (env.tools[resolved.selectedBinary]?.path) {
+      extraPathDirs.push(path.dirname(env.tools[resolved.selectedBinary].path!));
+    }
+    for (const helper of ['pdflatex', 'xelatex', 'lualatex', 'biber', 'bibtex', 'tectonic'] as const) {
+      const p = env.tools[helper]?.path;
+      if (p) {
+        const d = path.dirname(p);
+        if (!extraPathDirs.includes(d)) extraPathDirs.push(d);
+      }
+    }
+    const childEnv: NodeJS.ProcessEnv =
+      extraPathDirs.length > 0
+        ? {
+            ...process.env,
+            PATH: `${extraPathDirs.join(path.delimiter)}${process.env.PATH ? `${path.delimiter}${process.env.PATH}` : ''}`,
+          }
+        : process.env;
+
     if (input.signal.aborted) {
       return {
         exitCode: null,
         cancelled: true,
         resolvedEngine,
-        command,
+        command: resolvedExecutable,
         args,
         stdout: '',
         stderr: '',
@@ -492,8 +512,9 @@ export class NativeTexDriver implements CompilerDriver {
       stderr: string;
       spawnError?: NodeJS.ErrnoException;
     }>((resolve) => {
-      const child = spawn(command, args, {
+      const child = spawn(resolvedExecutable, args, {
         cwd: input.workDir,
+        env: childEnv,
         detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
       });

@@ -10,6 +10,7 @@ import {
 import { WebSocket, WebSocketServer } from 'ws';
 import type { EnvironmentStatus } from '../compiler/env.js';
 import type { BuildLifecycleEvent, CompilerRunner } from '../compiler/runner.js';
+import { spawnTerminalSession, type TerminalSession } from './terminal.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 
@@ -31,6 +32,10 @@ export interface DaemonServerOptions {
   localOnly?: boolean;
   autoCompile?: boolean;
   onAutoCompileChange?: (enabled: boolean) => void;
+  idleTimeoutMs?: number;
+  onIdleTimeout?: () => Promise<void> | void;
+  terminalEnabled?: boolean;
+  terminalCwd?: string;
   environment?: EnvironmentStatus;
   version?: string;
   materializeProposal?: ProposalMaterializer;
@@ -53,6 +58,8 @@ export interface DaemonHealthResponse {
   paired: boolean;
   local_only: boolean;
   auto_compile: boolean;
+  terminal_enabled: boolean;
+  terminal_cwd: string | null;
 }
 
 export interface OriginPolicyOptions {
@@ -158,13 +165,22 @@ export class DaemonServer {
   readonly version: string;
   private autoCompileEnabled: boolean;
   private readonly onAutoCompileChange?: (enabled: boolean) => void;
+  readonly idleTimeoutMs: number;
+  private readonly onIdleTimeout?: () => Promise<void> | void;
+  readonly terminalEnabled: boolean;
+  readonly terminalCwd: string;
   private environment?: EnvironmentStatus;
   private readonly materializeProposal?: ProposalMaterializer;
   private readonly beforeCanonicalBuild?: () => Promise<void> | void;
 
   private readonly server: http.Server;
   private readonly wss: WebSocketServer;
+  private readonly terminalWss: WebSocketServer;
+  private readonly activeTerminals = new Set<TerminalSession>();
   private keepaliveTimer: NodeJS.Timeout | null = null;
+  private idleCheckTimer: NodeJS.Timeout | null = null;
+  private lastActivityAt = Date.now();
+  private activeBuildsCount = 0;
   private readonly lifecycleHandler: (event: BuildLifecycleEvent) => void;
   private readonly proposalBuildQueues = new Map<string, Promise<unknown>>();
 
@@ -186,6 +202,13 @@ export class DaemonServer {
     this.localOnly = options.localOnly ?? false;
     this.autoCompileEnabled = options.autoCompile ?? false;
     this.onAutoCompileChange = options.onAutoCompileChange;
+    this.idleTimeoutMs =
+      typeof options.idleTimeoutMs === 'number' && options.idleTimeoutMs > 0
+        ? options.idleTimeoutMs
+        : 0;
+    this.onIdleTimeout = options.onIdleTimeout;
+    this.terminalEnabled = options.terminalEnabled ?? false;
+    this.terminalCwd = options.terminalCwd ?? process.cwd();
     this.environment = options.environment;
     this.version = options.version ?? '0.1.0';
     this.materializeProposal = options.materializeProposal;
@@ -196,11 +219,18 @@ export class DaemonServer {
     });
 
     this.wss = new WebSocketServer({ noServer: true });
+    this.terminalWss = new WebSocketServer({ noServer: true });
     this.server.on('upgrade', (req, socket, head) => {
       this.handleUpgrade(req, socket, head);
     });
 
     this.lifecycleHandler = (event) => {
+      this.touchActivity();
+      if (event.type === 'building') {
+        this.activeBuildsCount += 1;
+      } else {
+        this.activeBuildsCount = Math.max(0, this.activeBuildsCount - 1);
+      }
       this.broadcastLifecycleEvent(event);
     };
     this.compiler.on('lifecycle', this.lifecycleHandler);
@@ -252,8 +282,40 @@ export class DaemonServer {
           client.ping();
         }
       }
+      for (const client of this.terminalWss.clients) {
+        if (client.readyState === WebSocket.OPEN) {
+          client.ping();
+        }
+      }
     }, WS_KEEPALIVE_INTERVAL_MS);
     this.keepaliveTimer.unref();
+
+    this.touchActivity();
+    if (this.idleTimeoutMs > 0) {
+      const checkIntervalMs = Math.min(Math.max(40, Math.floor(this.idleTimeoutMs / 4)), 15_000);
+      this.idleCheckTimer = setInterval(() => {
+        if (
+          this.wss.clients.size > 0 ||
+          this.terminalWss.clients.size > 0 ||
+          this.activeBuildsCount > 0
+        ) {
+          this.touchActivity();
+          return;
+        }
+        if (Date.now() - this.lastActivityAt >= this.idleTimeoutMs) {
+          if (this.idleCheckTimer) {
+            clearInterval(this.idleCheckTimer);
+            this.idleCheckTimer = null;
+          }
+          if (this.onIdleTimeout) {
+            void this.onIdleTimeout();
+          } else {
+            void this.stop();
+          }
+        }
+      }, checkIntervalMs);
+      this.idleCheckTimer.unref();
+    }
 
     return {
       host: this.host,
@@ -262,12 +324,28 @@ export class DaemonServer {
     };
   }
 
+  touchActivity(): void {
+    this.lastActivityAt = Date.now();
+  }
+
   async stop(): Promise<void> {
     this.compiler.off('lifecycle', this.lifecycleHandler);
     if (this.keepaliveTimer) {
       clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
     }
+    if (this.idleCheckTimer) {
+      clearInterval(this.idleCheckTimer);
+      this.idleCheckTimer = null;
+    }
+    for (const term of this.activeTerminals) {
+      try {
+        term.kill();
+      } catch {
+        // ignore
+      }
+    }
+    this.activeTerminals.clear();
     for (const client of this.wss.clients) {
       try {
         client.terminate();
@@ -275,9 +353,18 @@ export class DaemonServer {
         // ignore
       }
     }
+    for (const client of this.terminalWss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // ignore
+      }
+    }
     await new Promise<void>((resolve) => {
-      this.wss.close(() => {
-        this.server.close(() => resolve());
+      this.terminalWss.close(() => {
+        this.wss.close(() => {
+          this.server.close(() => resolve());
+        });
       });
     });
   }
@@ -345,9 +432,16 @@ export class DaemonServer {
     socket: import('node:stream').Duplex,
     head: Buffer,
   ): void {
+    this.touchActivity();
     const url = new URL(req.url ?? '/', this.baseUrl);
-    if (url.pathname !== '/ws/events') {
+    if (url.pathname !== '/ws/events' && url.pathname !== '/ws/terminal') {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    if (url.pathname === '/ws/terminal' && !this.terminalEnabled) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return;
     }
@@ -365,8 +459,18 @@ export class DaemonServer {
       return;
     }
 
+    if (url.pathname === '/ws/terminal') {
+      this.terminalWss.handleUpgrade(req, socket, head, (ws) => {
+        this.terminalWss.emit('connection', ws, req);
+        void this.attachTerminalSocket(ws, url);
+      });
+      return;
+    }
+
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       this.wss.emit('connection', ws, req);
+      ws.on('message', () => this.touchActivity());
+      ws.on('close', () => this.touchActivity());
       const latest = this.compiler.getLatestCanonicalBuild();
       ws.send(
         JSON.stringify({
@@ -375,10 +479,110 @@ export class DaemonServer {
           latest_build_id: latest?.buildId ?? null,
           latest_report: latest?.report ?? null,
           auto_compile: this.autoCompileEnabled,
+          terminal_enabled: this.terminalEnabled,
+          terminal_cwd: this.terminalEnabled ? this.terminalCwd : null,
           timestamp: new Date().toISOString(),
         }),
       );
     });
+  }
+
+  private async attachTerminalSocket(ws: WebSocket, url: URL): Promise<void> {
+    const colsRaw = Number.parseInt(url.searchParams.get('cols') ?? '100', 10);
+    const rowsRaw = Number.parseInt(url.searchParams.get('rows') ?? '30', 10);
+    const cwdParam = url.searchParams.get('cwd')?.trim();
+    const cwd = cwdParam || this.terminalCwd;
+
+    let session: TerminalSession;
+    try {
+      session = await spawnTerminalSession({
+        cwd,
+        cols: Number.isFinite(colsRaw) ? colsRaw : 100,
+        rows: Number.isFinite(rowsRaw) ? rowsRaw : 30,
+      });
+    } catch (err) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'exit',
+            exitCode: 1,
+            signal: null,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        ws.close();
+      }
+      return;
+    }
+
+    this.activeTerminals.add(session);
+
+    const cleanup = () => {
+      this.activeTerminals.delete(session);
+      this.touchActivity();
+      try {
+        session.kill();
+      } catch {
+        // ignore
+      }
+    };
+
+    if (ws.readyState !== WebSocket.OPEN) {
+      cleanup();
+      return;
+    }
+
+    session.onOutput((data) => {
+      this.touchActivity();
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'output', data }));
+      }
+    });
+
+    session.onExit(({ exitCode, signal }) => {
+      this.activeTerminals.delete(session);
+      this.touchActivity();
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'exit', exitCode, signal }));
+        ws.close();
+      }
+    });
+
+    ws.on('message', (raw) => {
+      this.touchActivity();
+      try {
+        const msg = JSON.parse(raw.toString('utf8')) as {
+          type?: string;
+          data?: string;
+          cols?: number;
+          rows?: number;
+        };
+        if (msg.type === 'input' && typeof msg.data === 'string') {
+          session.write(msg.data);
+        } else if (
+          msg.type === 'resize' &&
+          typeof msg.cols === 'number' &&
+          typeof msg.rows === 'number'
+        ) {
+          session.resize(msg.cols, msg.rows);
+        }
+      } catch {
+        // Ignore malformed control frames
+      }
+    });
+
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+
+    ws.send(
+      JSON.stringify({
+        type: 'ready',
+        pid: session.pid,
+        cwd: session.cwd,
+        shell: session.shell,
+        pty: session.pty,
+      }),
+    );
   }
 
   private broadcastLifecycleEvent(event: BuildLifecycleEvent): void {
@@ -425,6 +629,7 @@ export class DaemonServer {
   }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    this.touchActivity();
     this.applyCorsAndPnaHeaders(req, res);
 
     if (req.method === 'OPTIONS') {
@@ -457,6 +662,8 @@ export class DaemonServer {
           paired: this.isPaired(req, url),
           local_only: this.localOnly,
           auto_compile: this.autoCompileEnabled,
+          terminal_enabled: this.terminalEnabled,
+          terminal_cwd: this.terminalEnabled ? this.terminalCwd : null,
         };
         sendJson(res, 200, health);
         return;

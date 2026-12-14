@@ -14,6 +14,7 @@ import {
   Code2,
   Columns2,
   FileText,
+  Terminal as TerminalIcon,
 } from 'lucide-react';
 import type { CalmnessMode, Principal, Project } from '@colatex/shared';
 import type { AwarenessPresenceUser, SyncConnectionState } from '../stores/yjsManager';
@@ -57,6 +58,8 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
   const setConnectAgentModalOpen = useWorkspaceStore((s) => s.setConnectAgentModalOpen);
   const setDiagnosticsDrawerOpen = useWorkspaceStore((s) => s.setDiagnosticsDrawerOpen);
+  const terminalDrawerOpen = useWorkspaceStore((s) => s.terminalDrawerOpen);
+  const setTerminalDrawerOpen = useWorkspaceStore((s) => s.setTerminalDrawerOpen);
   const daemon = useWorkspaceStore((s) => s.daemon);
 
   const [copiedInvite, setCopiedInvite] = useState(false);
@@ -363,6 +366,28 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
             );
           })}
         </div>
+
+        {/* Subtle Opt-In Local Agent Terminal Toggle */}
+        <button
+          type="button"
+          onClick={() => setTerminalDrawerOpen(!terminalDrawerOpen)}
+          className={`relative p-1.5 rounded-md transition-colors ${
+            terminalDrawerOpen
+              ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200'
+              : 'text-gray-500 hover:bg-gray-100 hover:text-gray-900'
+          }`}
+          title={
+            daemon.terminalEnabled
+              ? 'Toggle Local Agent Terminal (live PTY ready)'
+              : 'Local Agent Terminal (opt-in via --enable-terminal)'
+          }
+          aria-label="Toggle local agent terminal"
+        >
+          <TerminalIcon className="w-4 h-4" />
+          {daemon.terminalEnabled && (
+            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-500" />
+          )}
+        </button>
 
         <ThemePicker />
       </div>

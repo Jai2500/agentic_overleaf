@@ -5,6 +5,7 @@ import type WebSocket from 'ws';
 import { computeMinimalTextOps } from '@colatex/latex-merge';
 import {
   CANONICAL_MAIN_REF,
+  CRDT_MATERIALIZE_QUIESCENCE_MS,
   WS_KEEPALIVE_INTERVAL_MS,
   createPrefixedId,
   fileDocKey,
@@ -64,6 +65,14 @@ export class CrdtManager {
   private readonly middleware: MiddlewarePipeline;
   /** Tracks last live human edit timestamp per project for the 15s compile-error storm gate. */
   private readonly lastHumanEditAt = new Map<string, number>();
+  /** Tracks projects with un-snapshotted CRDT edits and their debounced idle auto-snapshot timer. */
+  private readonly dirtyProjects = new Map<
+    string,
+    { lastPrincipalId: string | null; timer: NodeJS.Timeout | null }
+  >();
+  private readonly autoSnapshotIdleMs: number;
+  private readonly onAutoSnapshot?: (projectId: string, revision: Revision) => void;
+  private destroyed = false;
 
   constructor(deps: {
     sqlite: SqliteStore;
@@ -71,12 +80,16 @@ export class CrdtManager {
     blobs: BlobStore;
     auth: AuthService;
     middleware: MiddlewarePipeline;
+    autoSnapshotIdleMs?: number;
+    onAutoSnapshot?: (projectId: string, revision: Revision) => void;
   }) {
     this.sqlite = deps.sqlite;
     this.git = deps.git;
     this.blobs = deps.blobs;
     this.auth = deps.auth;
     this.middleware = deps.middleware;
+    this.autoSnapshotIdleMs = deps.autoSnapshotIdleMs ?? CRDT_MATERIALIZE_QUIESCENCE_MS;
+    this.onAutoSnapshot = deps.onAutoSnapshot;
 
     this.hocuspocus = new Hocuspocus({
       name: 'colatex-crdt',
@@ -133,8 +146,13 @@ export class CrdtManager {
       },
       onChange: async ({ documentName, context }) => {
         const projectId = parseProjectIdFromDocKey(documentName);
-        if (projectId && context?.principal?.kind === 'human') {
+        if (!projectId) return;
+        const principal = context?.principal as Principal | undefined;
+        if (principal?.kind === 'human') {
           this.lastHumanEditAt.set(projectId, Date.now());
+        }
+        if (documentName.includes(':file:')) {
+          this.markProjectDirty(projectId, principal?.id ?? null);
         }
       },
     });
@@ -148,8 +166,97 @@ export class CrdtManager {
     return this.lastHumanEditAt.get(projectId) ?? 0;
   }
 
-  recordHumanEdit(projectId: string): void {
+  recordHumanEdit(projectId: string, principalId?: string | null): void {
     this.lastHumanEditAt.set(projectId, Date.now());
+    this.markProjectDirty(projectId, principalId ?? null);
+  }
+
+  private clearProjectDirty(projectId: string): void {
+    const existing = this.dirtyProjects.get(projectId);
+    if (existing?.timer) {
+      clearTimeout(existing.timer);
+    }
+    this.dirtyProjects.delete(projectId);
+  }
+
+  private markProjectDirty(projectId: string, principalId: string | null): void {
+    if (this.destroyed) return;
+    const prev = this.dirtyProjects.get(projectId);
+    if (prev?.timer) {
+      clearTimeout(prev.timer);
+    }
+    const lastPrincipalId = principalId ?? prev?.lastPrincipalId ?? null;
+    let timer: NodeJS.Timeout | null = null;
+    if (this.autoSnapshotIdleMs > 0) {
+      timer = setTimeout(() => {
+        void this.runAutoSnapshot(projectId).catch(() => undefined);
+      }, this.autoSnapshotIdleMs);
+      timer.unref();
+    }
+    this.dirtyProjects.set(projectId, { lastPrincipalId, timer });
+  }
+
+  private resolveAutoSnapshotAuthor(projectId: string, preferredPrincipalId: string | null): Principal | null {
+    if (preferredPrincipalId) {
+      const p = this.sqlite.getPrincipalById(preferredPrincipalId);
+      if (p) {
+        if (p.kind === 'human') return p;
+        if (p.owner_user_id) {
+          const sponsor = this.sqlite.getPrincipalById(p.owner_user_id);
+          if (sponsor) return sponsor;
+        }
+        return p;
+      }
+    }
+    const members = this.sqlite.listProjectMembers(projectId);
+    const owner = members.find((m) => m.role === 'owner' && m.principal)?.principal;
+    return owner ?? members[0]?.principal ?? null;
+  }
+
+  private async runAutoSnapshot(projectId: string): Promise<Revision | null> {
+    const entry = this.dirtyProjects.get(projectId);
+    if (!entry) return null;
+    this.clearProjectDirty(projectId);
+
+    const project = this.sqlite.getProjectById(projectId);
+    if (!project) return null;
+
+    const authorPrincipal = this.resolveAutoSnapshotAuthor(projectId, entry.lastPrincipalId);
+    if (!authorPrincipal) return null;
+
+    const priorHeadRevId = project.head_revision_id;
+    const priorHeadOid = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
+
+    const revision = await this.snapshotToGit(projectId, {
+      kind: 'auto',
+      summary: 'Auto-snapshot after editing pause',
+      authorPrincipal,
+    });
+
+    if (revision.id !== priorHeadRevId || revision.git_commit_oid !== priorHeadOid) {
+      this.onAutoSnapshot?.(projectId, revision);
+      return revision;
+    }
+    return null;
+  }
+
+  /**
+   * Flush all dirty projects' live Yjs edits to Git cleanly (e.g. on graceful shutdown)
+   * and clear all pending idle timers.
+   */
+  async flushAllDirtySnapshots(): Promise<void> {
+    for (const [docKey, doc] of this.hocuspocus.documents.entries()) {
+      this.persistDoc(docKey, doc);
+    }
+
+    const projectIds = Array.from(this.dirtyProjects.keys());
+    for (const projectId of projectIds) {
+      try {
+        await this.runAutoSnapshot(projectId);
+      } catch {
+        this.clearProjectDirty(projectId);
+      }
+    }
   }
 
   private persistDoc(docKey: string, doc: Y.Doc): void {
@@ -479,10 +586,15 @@ export class CrdtManager {
       updated_at: now,
     });
 
+    this.clearProjectDirty(projectId);
+
     return revision;
   }
 
   async destroy(): Promise<void> {
+    if (this.destroyed) return;
+    await this.flushAllDirtySnapshots();
+    this.destroyed = true;
     // Persist all open live documents before shutting down
     for (const [docKey, doc] of this.hocuspocus.documents.entries()) {
       this.persistDoc(docKey, doc);

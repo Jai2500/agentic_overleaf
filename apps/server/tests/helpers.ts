@@ -12,13 +12,17 @@ export interface TestHarness {
 
 export async function startTestServer(opts?: {
   diagnosticStormDelayMs?: number;
+  autoSnapshotIdleMs?: number;
+  dataDir?: string;
+  keepDataDirOnCleanup?: boolean;
 }): Promise<TestHarness> {
-  const dataDir = mkdtempSync(path.join(os.tmpdir(), 'colatex-server-test-'));
+  const dataDir = opts?.dataDir ?? mkdtempSync(path.join(os.tmpdir(), 'colatex-server-test-'));
   const server = await createServer({
     port: 0,
     host: '127.0.0.1',
     dataDir,
     diagnosticStormDelayMs: opts?.diagnosticStormDelayMs ?? 120,
+    autoSnapshotIdleMs: opts?.autoSnapshotIdleMs,
     logger: false,
   });
   const info = await server.start();
@@ -30,7 +34,9 @@ export async function startTestServer(opts?: {
     dataDir,
     cleanup: async () => {
       await server.stop();
-      rmSync(dataDir, { recursive: true, force: true });
+      if (!opts?.keepDataDirOnCleanup) {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
     },
   };
 }

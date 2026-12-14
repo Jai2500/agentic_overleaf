@@ -14,6 +14,11 @@ import {
   type LocalEngineChoice,
   NativeTexDriver,
 } from './compiler/runner.js';
+import {
+  removeDaemonPidFile,
+  stopDaemonByPort,
+  writeDaemonPidFile,
+} from './daemon/pid.js';
 import { DaemonServer, type DaemonHealthResponse } from './daemon/server.js';
 import { HubClient, ProjectMirror } from './daemon/sync.js';
 import { McpStdioBridge } from './mcp-bridge/stdio.js';
@@ -71,6 +76,16 @@ function formatCompileCheckSummary(result: CheckProposalWithDaemonResult): strin
     }
   }
   return `${lines.join('\n')}\n`;
+}
+
+function collectListOption(val: string, prev: string[]): string[] {
+  return [
+    ...prev,
+    ...val
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ];
 }
 
 export interface CreateCliOptions {
@@ -131,14 +146,28 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
     .option(
       '--allowed-origin <origin>',
       'Additional allowed browser Origin (repeatable or comma-separated)',
-      (val: string, prev: string[]) => [
-        ...prev,
-        ...val
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
-      ],
+      collectListOption,
       [] as string[],
+    )
+    .option(
+      '--tex-bin <dir>',
+      'Additional directory containing TeX binaries (repeatable; also reads COLATEX_TEX_BIN)',
+      collectListOption,
+      [] as string[],
+    )
+    .option(
+      '--idle-timeout <minutes>',
+      'Automatically shut down after N idle minutes with no connected browsers (0 = disabled)',
+      '0',
+    )
+    .option(
+      '--enable-terminal',
+      'Opt-in to expose a loopback-only local PTY terminal at WS /ws/terminal (disabled by default)',
+      false,
+    )
+    .option(
+      '--terminal-cwd <dir>',
+      'Default working directory for the opt-in local PTY terminal (defaults to current directory)',
     )
     .option('--cache-dir <dir>', 'Override local project cache directory (default ~/.cache/colatex)')
     .option('--no-yjs', 'Disable live Yjs WebSocket mirroring (REST sync only)')
@@ -153,9 +182,19 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
           `Invalid --engine "${engineChoice}". Expected one of: ${Array.from(VALID_ENGINES).join(', ')}`,
         );
       }
+      const idleMinutes = Number.parseFloat(String(cmdOpts.idleTimeout ?? '0'));
+      if (!Number.isFinite(idleMinutes) || idleMinutes < 0) {
+        throw new Error(`Invalid --idle-timeout value: ${String(cmdOpts.idleTimeout)}`);
+      }
+      const idleTimeoutMs = Math.round(idleMinutes * 60_000);
+      const extraBinDirs =
+        Array.isArray(cmdOpts.texBin) && cmdOpts.texBin.length > 0
+          ? (cmdOpts.texBin as string[])
+          : undefined;
+      const cacheDir = cmdOpts.cacheDir ? String(cmdOpts.cacheDir) : undefined;
 
       const token = resolveToken(cmdOpts.token);
-      const envStatus = await checkEnvironment();
+      const envStatus = await checkEnvironment({ extraBinDirs });
       const pairingToken =
         cmdOpts.pairing === false
           ? undefined
@@ -224,7 +263,27 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
           ? (cmdOpts.allowedOrigin as string[])
           : undefined;
 
-      const daemon = new DaemonServer({
+      let shutdownStarted = false;
+      let boundPort = port;
+      let daemon!: DaemonServer;
+
+      const shutdown = async (reason?: string) => {
+        if (shutdownStarted) return;
+        shutdownStarted = true;
+        out.write(
+          `\nShutting down CoLaTeX Companion Daemon${reason ? ` (${reason})` : ''}...\n`,
+        );
+        compiler.dispose();
+        mirror.stop();
+        await daemon.stop().catch(() => undefined);
+        await removeDaemonPidFile(boundPort, cacheDir, process.pid).catch(() => undefined);
+        process.exit(0);
+      };
+
+      const terminalEnabled = Boolean(cmdOpts.enableTerminal);
+      const terminalCwd = cmdOpts.terminalCwd ? String(cmdOpts.terminalCwd) : process.cwd();
+
+      daemon = new DaemonServer({
         host: DEFAULT_DAEMON_HOST,
         port,
         projectId: hub.projectId,
@@ -237,6 +296,10 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         onAutoCompileChange: (enabled) => {
           autoCompile = enabled;
         },
+        idleTimeoutMs,
+        onIdleTimeout: () => shutdown(`idle for ${idleMinutes}m`),
+        terminalEnabled,
+        terminalCwd,
         environment: envStatus,
         materializeProposal: (proposalId, inlineFiles) =>
           mirror.materializeProposal(proposalId, inlineFiles),
@@ -250,14 +313,31 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
       });
 
       const started = await daemon.start();
+      boundPort = started.port;
+      const pidFile = await writeDaemonPidFile(
+        {
+          pid: process.pid,
+          port: started.port,
+          project_id: hub.projectId,
+          url: started.url,
+          started_at: new Date().toISOString(),
+        },
+        cacheDir,
+      );
+
       out.write(`CoLaTeX Companion Daemon listening on ${started.url}\n`);
       out.write(`  Project:        ${hub.projectId}\n`);
       out.write(`  Root TeX:       ${compiler.rootTex}\n`);
       out.write(`  Engine:         ${engineChoice} (recommended: ${envStatus.recommendedEngine})\n`);
       out.write(`  Auto-compile:   ${autoCompile ? 'enabled' : 'disabled (on-save / Ctrl+S)'}\n`);
       out.write(`  Shell escape:   ${compiler.shellEscape ? 'ENABLED (opt-in)' : 'disabled (-no-shell-escape)'}\n`);
+      out.write(`  Terminal PTY:   ${terminalEnabled ? `ENABLED (cwd: ${terminalCwd})` : 'disabled (opt-in via --enable-terminal)'}\n`);
+      if (idleTimeoutMs > 0) {
+        out.write(`  Idle timeout:   ${idleMinutes} min\n`);
+      }
       out.write(`  Local-only:     ${mirror.localOnly ? 'yes' : 'no'}\n`);
       out.write(`  Workspace dir:  ${mirror.paths.workDir}\n`);
+      out.write(`  PID file:       ${pidFile} (PID ${process.pid})\n`);
       if (pairingToken) {
         out.write(`  Pairing token:  ${pairingToken}\n`);
       }
@@ -265,16 +345,34 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
       // Kick off initial compile asynchronously
       void compiler.triggerCanonicalBuild();
 
-      const shutdown = async () => {
-        out.write('\nShutting down CoLaTeX Companion Daemon...\n');
-        compiler.dispose();
-        mirror.stop();
-        await daemon.stop();
-        process.exit(0);
-      };
+      process.once('SIGINT', () => void shutdown('SIGINT'));
+      process.once('SIGTERM', () => void shutdown('SIGTERM'));
+    });
 
-      process.once('SIGINT', () => void shutdown());
-      process.once('SIGTERM', () => void shutdown());
+  // 1b. `colatex stop`
+  program
+    .command('stop')
+    .description('Gracefully stop a running CoLaTeX Companion Daemon using its PID file')
+    .option('--port <port>', 'Daemon loopback port', String(DEFAULT_DAEMON_PORT))
+    .option('--cache-dir <dir>', 'Override local daemon cache directory (default ~/.cache/colatex)')
+    .option('--json', 'Output structured JSON', false)
+    .action(async (cmdOpts) => {
+      const port = Number.parseInt(String(cmdOpts.port), 10);
+      if (!Number.isFinite(port) || port < 1 || port > 65535) {
+        throw new Error(`Invalid port: ${String(cmdOpts.port)}`);
+      }
+      const res = await stopDaemonByPort({
+        port,
+        cacheRoot: cmdOpts.cacheDir ? String(cmdOpts.cacheDir) : undefined,
+      });
+      if (cmdOpts.json) {
+        out.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        out.write(`${res.message}\n`);
+      }
+      if (res.status === 'timeout') {
+        process.exitCode = 1;
+      }
     });
 
   // 2. `colatex mcp-stdio`
@@ -532,9 +630,19 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
     .description(
       'Detect installed local TeX engines (latexmk, pdflatex, xelatex, lualatex, biber, bibtex, tectonic) and git',
     )
+    .option(
+      '--tex-bin <dir>',
+      'Additional directory containing TeX binaries (repeatable; also reads COLATEX_TEX_BIN)',
+      collectListOption,
+      [] as string[],
+    )
     .option('--json', 'Output structured JSON', false)
     .action(async (cmdOpts) => {
-      const env = await checkEnvironment();
+      const extraBinDirs =
+        Array.isArray(cmdOpts.texBin) && cmdOpts.texBin.length > 0
+          ? (cmdOpts.texBin as string[])
+          : undefined;
+      const env = await checkEnvironment({ extraBinDirs });
       if (cmdOpts.json) {
         out.write(`${JSON.stringify(env, null, 2)}\n`);
       } else {
@@ -548,10 +656,20 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
     .description('Check local CoLaTeX Companion Daemon status and TeX toolchain readiness')
     .option('--port <port>', 'Daemon loopback port', String(DEFAULT_DAEMON_PORT))
     .option('--pairing-token <tok>', 'Optional X-Colatex-Pairing token')
+    .option(
+      '--tex-bin <dir>',
+      'Additional directory containing TeX binaries (repeatable; also reads COLATEX_TEX_BIN)',
+      collectListOption,
+      [] as string[],
+    )
     .option('--json', 'Output structured JSON', false)
     .action(async (cmdOpts) => {
       const port = Number.parseInt(String(cmdOpts.port), 10);
-      const env = await checkEnvironment();
+      const extraBinDirs =
+        Array.isArray(cmdOpts.texBin) && cmdOpts.texBin.length > 0
+          ? (cmdOpts.texBin as string[])
+          : undefined;
+      const env = await checkEnvironment({ extraBinDirs });
       const daemonUrl = `http://${DEFAULT_DAEMON_HOST}:${port}/health`;
       let daemonHealth: DaemonHealthResponse | null = null;
       let daemonError: string | null = null;

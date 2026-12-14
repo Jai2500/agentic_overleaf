@@ -158,6 +158,8 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
         pageCount: null,
         diagnostics: [],
         autoCompile: false,
+        terminalEnabled: false,
+        terminalCwd: null,
       },
     );
     expect(patch.activeBuildId).toBe('bld_99');

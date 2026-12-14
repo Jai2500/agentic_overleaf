@@ -33,6 +33,7 @@ import { LeftNavPane } from './components/LeftNavPane';
 import { ActivityRail } from './components/ActivityRail';
 import { ConnectAgentModal } from './components/ConnectAgentModal';
 import { ResizeHandle } from './components/ResizeHandle';
+import { LocalTerminalDrawer } from './components/LocalTerminalDrawer';
 import { LatexEditor } from './editor/LatexEditor';
 import { PdfViewer } from './pdf/PdfViewer';
 import { ClashResolverModal } from './features/ClashResolverModal';
@@ -308,6 +309,9 @@ const ProjectWorkspace: React.FC<{
           activeCollaboratorCount={presenceUsers.filter((u) => u.kind === 'human').length}
         />
       </div>
+
+      {/* Opt-In Embedded Local Agent Terminal Drawer */}
+      <LocalTerminalDrawer projectId={projectId} />
 
       {/* Calm Status Footer */}
       <footer className="h-6 bg-white border-t border-gray-200 px-3 flex items-center justify-between text-[11px] text-gray-500 shrink-0 select-none">

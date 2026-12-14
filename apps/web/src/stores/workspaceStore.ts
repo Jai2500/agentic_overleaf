@@ -17,7 +17,7 @@ import {
 } from './themes';
 
 export type ActivityTab = 'proposals' | 'comments' | 'discussions' | 'history' | 'agents';
-export type PdfViewMode = 'live' | 'proposal_preview';
+export type PdfViewMode = 'live' | 'proposal_preview' | 'visual_diff';
 export type DaemonStatus = 'disconnected' | 'connected' | 'compiling' | 'pna_blocked';
 export type AutocompleteAcceptKey = 'tab_and_enter' | 'tab' | 'enter';
 export type WorkspaceViewMode = 'split' | 'editor_only' | 'pdf_only';
@@ -34,6 +34,10 @@ export const RIGHT_DRAWER_MIN = 280;
 export const RIGHT_DRAWER_MAX = 640;
 export const RIGHT_DRAWER_DEFAULT = 360;
 
+export const TERMINAL_HEIGHT_MIN = 160;
+export const TERMINAL_HEIGHT_MAX = 560;
+export const TERMINAL_HEIGHT_DEFAULT = 260;
+
 export function clampLeftPaneWidth(px: number): number {
   if (!Number.isFinite(px)) return LEFT_PANE_DEFAULT;
   return Math.round(Math.max(LEFT_PANE_MIN, Math.min(LEFT_PANE_MAX, px)));
@@ -47,6 +51,11 @@ export function clampPdfSplitPercent(pct: number): number {
 export function clampRightDrawerWidth(px: number): number {
   if (!Number.isFinite(px)) return RIGHT_DRAWER_DEFAULT;
   return Math.round(Math.max(RIGHT_DRAWER_MIN, Math.min(RIGHT_DRAWER_MAX, px)));
+}
+
+export function clampTerminalDrawerHeight(px: number): number {
+  if (!Number.isFinite(px)) return TERMINAL_HEIGHT_DEFAULT;
+  return Math.round(Math.max(TERMINAL_HEIGHT_MIN, Math.min(TERMINAL_HEIGHT_MAX, px)));
 }
 
 export interface SyncTeXEditorTarget {
@@ -74,6 +83,8 @@ export interface LocalDaemonState {
   previewingProposalId: string | null;
   proposalPreviewBuildId: string | null;
   proposalPreviewPageDelta: number | null;
+  terminalEnabled: boolean;
+  terminalCwd: string | null;
   lastError: string | null;
 }
 
@@ -93,6 +104,8 @@ export interface WorkspaceStoreState {
   drawerOpen: boolean;
   activeDrawerTab: ActivityTab;
   diagnosticsDrawerOpen: boolean;
+  terminalDrawerOpen: boolean;
+  terminalDrawerHeight: number;
 
   // Calmness Mode + 15s Active Typing Shield + Digest queue
   calmnessMode: CalmnessMode;
@@ -139,6 +152,8 @@ export interface WorkspaceStoreState {
   openDrawerTab: (tab: ActivityTab) => void;
   closeDrawer: () => void;
   setDiagnosticsDrawerOpen: (open: boolean) => void;
+  setTerminalDrawerOpen: (open: boolean) => void;
+  setTerminalDrawerHeight: (height: number) => void;
 
   setCalmnessMode: (mode: CalmnessMode) => void;
   recordKeystroke: (timestamp?: number) => void;
@@ -159,10 +174,12 @@ export interface WorkspaceStoreState {
   setSyncTeXPdfHighlight: (result: SyncTeXForwardResult | null) => void;
 
   updateDaemon: (patch: Partial<LocalDaemonState>) => void;
+  setPdfViewMode: (mode: PdfViewMode) => void;
   setProposalPreview: (
     proposalId: string | null,
     pageDelta?: number | null,
     buildId?: string | null,
+    mode?: 'proposal_preview' | 'visual_diff',
   ) => void;
 
   setThemePreset: (preset: ThemePreferenceId) => void;
@@ -192,6 +209,8 @@ const initialDaemonState: LocalDaemonState = {
   previewingProposalId: null,
   proposalPreviewBuildId: null,
   proposalPreviewPageDelta: null,
+  terminalEnabled: false,
+  terminalCwd: null,
   lastError: null,
 };
 
@@ -226,6 +245,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       drawerOpen: false,
       activeDrawerTab: 'proposals',
       diagnosticsDrawerOpen: false,
+      terminalDrawerOpen: false,
+      terminalDrawerHeight: TERMINAL_HEIGHT_DEFAULT,
 
       calmnessMode: DEFAULT_CALMNESS_MODE,
       lastKeystrokeAt: null,
@@ -315,6 +336,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
 
       closeDrawer: () => set({ drawerOpen: false }),
       setDiagnosticsDrawerOpen: (open) => set({ diagnosticsDrawerOpen: open }),
+      setTerminalDrawerOpen: (open) => set({ terminalDrawerOpen: open }),
+      setTerminalDrawerHeight: (height) =>
+        set({ terminalDrawerHeight: clampTerminalDrawerHeight(height) }),
 
       setCalmnessMode: (mode) =>
         set((state) => ({
@@ -367,11 +391,25 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           daemon: { ...state.daemon, ...patch },
         })),
 
-      setProposalPreview: (proposalId, pageDelta = null, buildId = null) =>
+      setPdfViewMode: (mode) =>
         set((state) => ({
           daemon: {
             ...state.daemon,
-            pdfViewMode: proposalId ? 'proposal_preview' : 'live',
+            pdfViewMode:
+              mode !== 'live' && !state.daemon.previewingProposalId ? 'live' : mode,
+          },
+        })),
+
+      setProposalPreview: (
+        proposalId,
+        pageDelta = null,
+        buildId = null,
+        mode = 'proposal_preview',
+      ) =>
+        set((state) => ({
+          daemon: {
+            ...state.daemon,
+            pdfViewMode: proposalId ? mode : 'live',
             previewingProposalId: proposalId,
             proposalPreviewBuildId: proposalId ? (buildId ?? String(Date.now())) : null,
             proposalPreviewPageDelta: pageDelta,
@@ -420,6 +458,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         pdfPaneOpen: state.pdfPaneOpen,
         pdfSplitPercent: state.pdfSplitPercent,
         rightDrawerWidth: state.rightDrawerWidth,
+        terminalDrawerOpen: state.terminalDrawerOpen,
+        terminalDrawerHeight: state.terminalDrawerHeight,
         calmnessMode: state.calmnessMode,
         collapseAgentChatter: state.collapseAgentChatter,
         theme: state.theme,
@@ -448,6 +488,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           leftPaneWidth: clampLeftPaneWidth(p.leftPaneWidth ?? current.leftPaneWidth),
           pdfSplitPercent: clampPdfSplitPercent(p.pdfSplitPercent ?? current.pdfSplitPercent),
           rightDrawerWidth: clampRightDrawerWidth(p.rightDrawerWidth ?? current.rightDrawerWidth),
+          terminalDrawerHeight: clampTerminalDrawerHeight(
+            p.terminalDrawerHeight ?? current.terminalDrawerHeight,
+          ),
           theme: {
             ...current.theme,
             ...(p.theme ?? {}),

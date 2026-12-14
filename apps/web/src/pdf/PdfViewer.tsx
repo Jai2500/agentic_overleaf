@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import {
   RefreshCw,
@@ -14,6 +14,8 @@ import {
   Sparkles,
   FileWarning,
   Layers,
+  ScanEye,
+  Columns3,
   ChevronUp,
   ChevronDown,
   Lock,
@@ -32,6 +34,10 @@ import {
   triggerLocalCompileFromStore,
 } from '../api/daemon';
 import { apiClient } from '../api/client';
+import {
+  computeCanvasPixelDiff,
+  extractNormalizedCanvasRgba,
+} from './visualPdfDiff';
 
 // Configure PDF.js worker using Vite-resolvable ESM worker URL
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -244,6 +250,197 @@ const PdfPageCard: React.FC<PdfPageCardProps> = ({
   );
 };
 
+interface VisualDiffPageMetrics {
+  hasVisualChange: boolean;
+  changedRatio: number;
+  isNewPage: boolean;
+  isDeletedPage: boolean;
+}
+
+interface VisualDiffPageCardProps {
+  baseDoc: pdfjsLib.PDFDocumentProxy | null;
+  propDoc: pdfjsLib.PDFDocumentProxy;
+  docVersion: number;
+  pageNumber: number;
+  scale: number;
+  layout: 'overlay' | 'side_by_side';
+  shouldInvertPdf: boolean;
+  registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
+  onMetrics: (pageNumber: number, metrics: VisualDiffPageMetrics) => void;
+}
+
+async function renderPdfPageToOffscreen(
+  doc: pdfjsLib.PDFDocumentProxy,
+  pageNumber: number,
+  renderScale: number,
+): Promise<HTMLCanvasElement> {
+  const page = await doc.getPage(pageNumber);
+  const viewport = page.getViewport({ scale: renderScale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.floor(viewport.width));
+  canvas.height = Math.max(1, Math.floor(viewport.height));
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport }).promise;
+  }
+  return canvas;
+}
+
+const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = ({
+  baseDoc,
+  propDoc,
+  docVersion,
+  pageNumber,
+  scale,
+  layout,
+  shouldInvertPdf,
+  registerPageEl,
+  onMetrics,
+}) => {
+  const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const propCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [pageStatus, setPageStatus] = useState<VisualDiffPageMetrics | null>(null);
+
+  const hasBase = Boolean(baseDoc && pageNumber <= baseDoc.numPages);
+  const hasProp = pageNumber <= propDoc.numPages;
+
+  useEffect(() => {
+    let cancelled = false;
+    const renderScale = layout === 'side_by_side' ? Math.max(0.45, scale * 0.55) : scale;
+
+    (async () => {
+      const [baseOff, propOff] = await Promise.all([
+        hasBase && baseDoc ? renderPdfPageToOffscreen(baseDoc, pageNumber, renderScale) : Promise.resolve(null),
+        hasProp ? renderPdfPageToOffscreen(propDoc, pageNumber, renderScale) : Promise.resolve(null),
+      ]);
+      if (cancelled) return;
+
+      const width = Math.max(baseOff?.width ?? 0, propOff?.width ?? 0, 1);
+      const height = Math.max(baseOff?.height ?? 0, propOff?.height ?? 0, 1);
+
+      const baseRgba = extractNormalizedCanvasRgba(baseOff, width, height);
+      const propRgba = extractNormalizedCanvasRgba(propOff, width, height);
+      const diff = computeCanvasPixelDiff(baseRgba, propRgba, width, height);
+
+      if (cancelled) return;
+
+      const diffCanvas = diffCanvasRef.current;
+      if (diffCanvas) {
+        diffCanvas.width = width;
+        diffCanvas.height = height;
+        diffCanvas.style.width = `${width}px`;
+        diffCanvas.style.height = `${height}px`;
+        const ctx = diffCanvas.getContext('2d');
+        if (ctx) {
+          const imgData = ctx.createImageData(width, height);
+          imgData.data.set(diff.diffData);
+          ctx.putImageData(imgData, 0, 0);
+        }
+      }
+
+      if (layout === 'side_by_side') {
+        const drawTarget = (
+          target: HTMLCanvasElement | null,
+          source: HTMLCanvasElement | null,
+        ) => {
+          if (!target) return;
+          target.width = width;
+          target.height = height;
+          target.style.width = `${width}px`;
+          target.style.height = `${height}px`;
+          const ctx = target.getContext('2d');
+          if (!ctx) return;
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, width, height);
+          if (source) ctx.drawImage(source, 0, 0);
+        };
+        drawTarget(baseCanvasRef.current, baseOff);
+        drawTarget(propCanvasRef.current, propOff);
+      }
+
+      const metrics: VisualDiffPageMetrics = {
+        hasVisualChange: diff.hasVisualChange || !hasBase || !hasProp,
+        changedRatio: diff.changedRatio,
+        isNewPage: !hasBase && hasProp,
+        isDeletedPage: hasBase && !hasProp,
+      };
+      setPageStatus(metrics);
+      onMetrics(pageNumber, metrics);
+    })().catch(() => {
+      // Ignore cancelled visual diff render
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [baseDoc, propDoc, docVersion, pageNumber, scale, layout, hasBase, hasProp, onMetrics]);
+
+  const badge = pageStatus?.isNewPage
+    ? { label: '+ New Page', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' }
+    : pageStatus?.isDeletedPage
+      ? { label: '- Removed Page', cls: 'bg-red-100 text-red-800 border-red-200' }
+      : pageStatus?.hasVisualChange
+        ? { label: 'Changed', cls: 'bg-amber-100 text-amber-900 border-amber-200' }
+        : { label: 'Unchanged', cls: 'bg-gray-100 text-gray-500 border-gray-200' };
+
+  return (
+    <div
+      ref={(el) => registerPageEl(pageNumber, el)}
+      data-pdf-page={pageNumber}
+      className="flex flex-col items-center gap-1.5"
+    >
+      <div className="flex items-center gap-2 text-[11px] font-mono text-gray-600">
+        <span className="font-semibold">Page {pageNumber}</span>
+        <span className={`font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded border ${badge.cls}`}>
+          {badge.label}
+        </span>
+      </div>
+
+      {layout === 'side_by_side' ? (
+        <div className="flex flex-wrap items-start justify-center gap-3">
+          <div className="flex flex-col items-center gap-1">
+            <span className="text-[10px] font-medium text-gray-500">Base (Live)</span>
+            <div className="shadow-md bg-white border border-gray-200 rounded-xs overflow-hidden">
+              <canvas
+                ref={baseCanvasRef}
+                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
+              />
+            </div>
+          </div>
+          <div className="flex flex-col items-center gap-1">
+            <span className="text-[10px] font-semibold text-indigo-700">Visual Diff</span>
+            <div className="shadow-md bg-white border-2 border-indigo-300 rounded-xs overflow-hidden">
+              <canvas
+                ref={diffCanvasRef}
+                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
+              />
+            </div>
+          </div>
+          <div className="flex flex-col items-center gap-1">
+            <span className="text-[10px] font-medium text-emerald-700">Proposal</span>
+            <div className="shadow-md bg-white border border-emerald-200 rounded-xs overflow-hidden">
+              <canvas
+                ref={propCanvasRef}
+                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
+              />
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="relative inline-block shadow-md bg-white border border-gray-200 rounded-xs overflow-hidden">
+          <canvas
+            ref={diffCanvasRef}
+            className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
+          />
+        </div>
+      )}
+    </div>
+  );
+};
+
 interface PdfViewerProps {
   projectId: string;
   agents: Principal[];
@@ -257,7 +454,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 }) => {
   const daemon = useWorkspaceStore((s) => s.daemon);
   const updateDaemon = useWorkspaceStore((s) => s.updateDaemon);
-  const setProposalPreview = useWorkspaceStore((s) => s.setProposalPreview);
+  const setPdfViewMode = useWorkspaceStore((s) => s.setPdfViewMode);
   const diagnosticsDrawerOpen = useWorkspaceStore((s) => s.diagnosticsDrawerOpen);
   const setDiagnosticsDrawerOpen = useWorkspaceStore((s) => s.setDiagnosticsDrawerOpen);
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
@@ -269,20 +466,27 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const pageElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
+  const baseDiffDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [baseDiffDoc, setBaseDiffDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [pdfVersion, setPdfVersion] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [numPages, setNumPages] = useState(0);
   const [scale, setScale] = useState(1.15);
   const [loadingPdf, setLoadingPdf] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
+  const [diffLayout, setDiffLayout] = useState<'overlay' | 'side_by_side'>('overlay');
+  const [diffMetricsByPage, setDiffMetricsByPage] = useState<
+    Record<number, VisualDiffPageMetrics>
+  >({});
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [askingAgentId, setAskingAgentId] = useState<string | null>(null);
   const [modKeyHeld, setModKeyHeld] = useState(false);
 
   const daemonOffline = daemon.status === 'disconnected' || daemon.status === 'pna_blocked';
+  const isVisualDiff = daemon.pdfViewMode === 'visual_diff' && Boolean(daemon.previewingProposalId);
 
   const diagnostics = daemon.diagnostics.length > 0 ? daemon.diagnostics : serverDiagnostics;
   const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
@@ -291,16 +495,22 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     (a) => a.status === 'active' && (a.capability === 'proposer' || a.capability === 'co-editor'),
   );
 
+  const proposalPdfUrl = daemon.previewingProposalId
+    ? daemonProposalPdfUrl(
+        daemon.daemonUrl,
+        daemon.previewingProposalId,
+        daemon.proposalPreviewBuildId,
+      )
+    : null;
+  const livePdfUrl = daemon.activeBuildId
+    ? daemonPdfUrl(daemon.daemonUrl, daemon.activeBuildId)
+    : null;
+
   const activePdfUrl =
-    daemon.pdfViewMode === 'proposal_preview' && daemon.previewingProposalId
-      ? daemonProposalPdfUrl(
-          daemon.daemonUrl,
-          daemon.previewingProposalId,
-          daemon.proposalPreviewBuildId,
-        )
-      : daemon.activeBuildId
-        ? daemonPdfUrl(daemon.daemonUrl, daemon.activeBuildId)
-        : null;
+    (daemon.pdfViewMode === 'proposal_preview' || daemon.pdfViewMode === 'visual_diff') &&
+    proposalPdfUrl
+      ? proposalPdfUrl
+      : livePdfUrl;
 
   const registerPageEl = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
     if (el) {
@@ -310,53 +520,99 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
   }, []);
 
-  // Load PDF bytes via fetch() -> Uint8Array whenever activePdfUrl changes
+  const handleDiffPageMetrics = useCallback(
+    (pageNumber: number, metrics: VisualDiffPageMetrics) => {
+      setDiffMetricsByPage((prev) => {
+        const cur = prev[pageNumber];
+        if (
+          cur &&
+          cur.hasVisualChange === metrics.hasVisualChange &&
+          cur.isNewPage === metrics.isNewPage &&
+          cur.isDeletedPage === metrics.isDeletedPage
+        ) {
+          return prev;
+        }
+        return { ...prev, [pageNumber]: metrics };
+      });
+    },
+    [],
+  );
+
+  // Load primary PDF (and Base PDF in parallel when in Visual Diff mode) via fetch() -> Uint8Array
   useEffect(() => {
     if (!activePdfUrl || daemonOffline) return;
     let cancelled = false;
     const controller = new AbortController();
-    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+    const loadingTasks: pdfjsLib.PDFDocumentLoadingTask[] = [];
 
     setLoadingPdf(true);
     setPdfError(null);
+    setDiffMetricsByPage({});
 
     const headers: Record<string, string> = {};
     if (daemon.pairingToken) {
       headers['X-Colatex-Pairing'] = daemon.pairingToken;
     }
 
+    const fetchPdfDoc = async (url: string): Promise<pdfjsLib.PDFDocumentProxy> => {
+      const res = await fetch(url, {
+        headers,
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch compiled PDF (HTTP ${res.status})`);
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const task = pdfjsLib.getDocument({ data: bytes });
+      loadingTasks.push(task);
+      return task.promise;
+    };
+
     (async () => {
       try {
-        const res = await fetch(activePdfUrl, {
-          headers,
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        if (!res.ok) {
-          throw new Error(`Failed to fetch compiled PDF (HTTP ${res.status})`);
-        }
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        if (cancelled) return;
+        const [primaryDoc, maybeBaseDoc] = await Promise.all([
+          fetchPdfDoc(activePdfUrl),
+          isVisualDiff && livePdfUrl
+            ? fetchPdfDoc(livePdfUrl).catch(() => null)
+            : Promise.resolve(null),
+        ]);
 
-        loadingTask = pdfjsLib.getDocument({ data: bytes });
-        const doc = await loadingTask.promise;
         if (cancelled) {
-          void doc.destroy();
+          void primaryDoc.destroy();
+          if (maybeBaseDoc) void maybeBaseDoc.destroy();
           return;
         }
-        const prev = pdfDocRef.current;
-        pdfDocRef.current = doc;
-        setPdfDoc(doc);
-        setNumPages(doc.numPages);
-        if (useWorkspaceStore.getState().daemon.pageCount === null && doc.numPages > 0) {
-          updateDaemon({ pageCount: doc.numPages });
+
+        const prevPrimary = pdfDocRef.current;
+        const prevBase = baseDiffDocRef.current;
+        pdfDocRef.current = primaryDoc;
+        baseDiffDocRef.current = maybeBaseDoc;
+
+        const totalPages = isVisualDiff
+          ? Math.max(primaryDoc.numPages, maybeBaseDoc?.numPages ?? 0)
+          : primaryDoc.numPages;
+
+        setPdfDoc(primaryDoc);
+        setBaseDiffDoc(maybeBaseDoc);
+        setNumPages(totalPages);
+        if (
+          !isVisualDiff &&
+          daemon.pdfViewMode === 'live' &&
+          useWorkspaceStore.getState().daemon.pageCount === null &&
+          primaryDoc.numPages > 0
+        ) {
+          updateDaemon({ pageCount: primaryDoc.numPages });
         }
-        setCurrentPage((prevPage) => Math.max(1, Math.min(prevPage, doc.numPages)));
+        setCurrentPage((prevPage) => Math.max(1, Math.min(prevPage, totalPages || 1)));
         setPdfVersion((v) => v + 1);
         setLoadingPdf(false);
-        if (prev && prev !== doc) {
-          // Delay teardown slightly so new pages take over cleanly
-          setTimeout(() => void prev.destroy(), 250);
+
+        if (prevPrimary && prevPrimary !== primaryDoc) {
+          setTimeout(() => void prevPrimary.destroy(), 250);
+        }
+        if (prevBase && prevBase !== maybeBaseDoc) {
+          setTimeout(() => void prevBase.destroy(), 250);
         }
       } catch (err) {
         if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
@@ -370,11 +626,26 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     return () => {
       cancelled = true;
       controller.abort();
-      if (loadingTask) {
-        void loadingTask.destroy();
+      for (const t of loadingTasks) {
+        void t.destroy();
       }
     };
-  }, [activePdfUrl, daemonOffline, daemon.pairingToken, updateDaemon]);
+  }, [
+    activePdfUrl,
+    livePdfUrl,
+    isVisualDiff,
+    daemon.pdfViewMode,
+    daemonOffline,
+    daemon.pairingToken,
+    updateDaemon,
+  ]);
+
+  const changedDiffPages = useMemo(() => {
+    return Object.entries(diffMetricsByPage)
+      .map(([p, m]) => ({ page: Number(p), ...m }))
+      .filter((entry) => entry.hasVisualChange)
+      .sort((a, b) => a.page - b.page);
+  }, [diffMetricsByPage]);
 
   // Track visible currentPage smoothly as the user scrolls through the multi-page stack
   const handleViewportScroll = useCallback(() => {
@@ -527,7 +798,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           </button>
 
           <label
-            className="hidden lg:inline-flex items-center gap-1 text-[11px] text-gray-600 cursor-pointer px-1.5"
+            className="hidden xl:inline-flex items-center gap-1 text-[11px] text-gray-600 cursor-pointer px-1"
             title="Auto-compile after typing pauses (off by default — press Ctrl+S / Cmd+S to recompile on save)"
           >
             <input
@@ -539,12 +810,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             Auto
           </label>
 
-          {/* Live vs Proposal Preview Toggle */}
+          {/* 3-Way PDF Preview Switcher: Live | Proposal | Visual Diff */}
           {daemon.previewingProposalId && (
-            <div className="inline-flex items-center rounded-md border border-gray-200 bg-gray-50 p-0.5 text-[11px]">
+            <div
+              className="inline-flex items-center rounded-md border border-gray-200 bg-gray-50 p-0.5 text-[11px]"
+              role="group"
+              aria-label="PDF comparison mode"
+            >
               <button
                 type="button"
-                onClick={() => setProposalPreview(null)}
+                onClick={() => setPdfViewMode('live')}
                 className={`px-2 py-0.5 rounded ${
                   daemon.pdfViewMode === 'live'
                     ? 'bg-white shadow-xs text-gray-900 font-medium'
@@ -555,13 +830,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  setProposalPreview(
-                    daemon.previewingProposalId,
-                    daemon.proposalPreviewPageDelta,
-                    daemon.proposalPreviewBuildId,
-                  )
-                }
+                onClick={() => setPdfViewMode('proposal_preview')}
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded ${
                   daemon.pdfViewMode === 'proposal_preview'
                     ? 'bg-indigo-600 text-white font-medium'
@@ -576,6 +845,18 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                     {daemon.proposalPreviewPageDelta.toFixed(1)}p)
                   </span>
                 )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPdfViewMode('visual_diff')}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded ${
+                  daemon.pdfViewMode === 'visual_diff'
+                    ? 'bg-emerald-600 text-white font-medium'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                <ScanEye className="w-3 h-3" />
+                Visual Diff
               </button>
             </div>
           )}
@@ -654,6 +935,64 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         </div>
       </div>
 
+      {/* Visual Diff Summary Bar */}
+      {isVisualDiff && !daemonOffline && (
+        <div className="px-3 py-1.5 bg-white border-b border-gray-200 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-gray-800">
+              {changedDiffPages.length > 0
+                ? `${changedDiffPages.length} page${changedDiffPages.length === 1 ? '' : 's'} changed:`
+                : 'Comparing Base vs Proposal:'}
+            </span>
+            {changedDiffPages.map((p) => (
+              <button
+                key={p.page}
+                type="button"
+                onClick={() => scrollToPage(p.page)}
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] border transition-colors ${
+                  p.isNewPage
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                    : p.isDeletedPage
+                      ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                      : 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
+                }`}
+              >
+                p.{p.page}
+                {p.isNewPage ? ' (new)' : p.isDeletedPage ? ' (removed)' : ''}
+              </button>
+            ))}
+            {daemon.proposalPreviewPageDelta !== null && (
+              <span className="font-mono text-[10px] text-gray-500">
+                · {daemon.proposalPreviewPageDelta >= 0 ? '+' : ''}
+                {daemon.proposalPreviewPageDelta}p
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="inline-flex items-center gap-1 text-[10px] text-gray-600">
+              <span className="w-2 h-2 rounded-full bg-red-500 inline-block" />
+              Removed
+            </span>
+            <span className="inline-flex items-center gap-1 text-[10px] text-gray-600">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
+              Added
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setDiffLayout((l) => (l === 'overlay' ? 'side_by_side' : 'overlay'))
+              }
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-gray-200 bg-gray-50 hover:bg-gray-100 text-[10px] font-medium text-gray-700"
+              title="Toggle Overlay Diff vs Side-by-Side (Base | Diff | Proposal)"
+            >
+              <Columns3 className="w-3 h-3" />
+              {diffLayout === 'overlay' ? 'Overlay Diff' : 'Side-by-Side'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Continuous Multi-Page PDF Viewport */}
       <div
         ref={viewportRef}
@@ -729,7 +1068,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           <div className="flex flex-col items-center gap-4 relative w-full">
             {loadingPdf && (
               <div className="sticky top-1 z-20 px-2.5 py-0.5 rounded-full bg-gray-900/80 text-white text-[10px] shadow-xs">
-                Updating PDF...
+                {isVisualDiff ? 'Rendering visual diff...' : 'Updating PDF...'}
               </div>
             )}
             {pdfError && (
@@ -738,28 +1077,43 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               </div>
             )}
             {pdfDoc &&
-              Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) => (
-                <PdfPageCard
-                  key={pageNum}
-                  doc={pdfDoc}
-                  docVersion={pdfVersion}
-                  pageNumber={pageNum}
-                  scale={scale}
-                  shouldInvertPdf={shouldInvertPdf}
-                  modKeyHeld={modKeyHeld}
-                  highlightRects={
-                    synctexPdfHighlight && synctexPdfHighlight.page === pageNum
-                      ? synctexPdfHighlight.rects
-                      : []
-                  }
-                  registerPageEl={registerPageEl}
-                  onInverseSync={(p, x, y) => void handleInverseSync(p, x, y)}
-                />
-              ))}
+              Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) =>
+                isVisualDiff ? (
+                  <VisualDiffPageCard
+                    key={`diff-${pageNum}`}
+                    baseDoc={baseDiffDoc}
+                    propDoc={pdfDoc}
+                    docVersion={pdfVersion}
+                    pageNumber={pageNum}
+                    scale={scale}
+                    layout={diffLayout}
+                    shouldInvertPdf={shouldInvertPdf}
+                    registerPageEl={registerPageEl}
+                    onMetrics={handleDiffPageMetrics}
+                  />
+                ) : (
+                  <PdfPageCard
+                    key={pageNum}
+                    doc={pdfDoc}
+                    docVersion={pdfVersion}
+                    pageNumber={pageNum}
+                    scale={scale}
+                    shouldInvertPdf={shouldInvertPdf}
+                    modKeyHeld={modKeyHeld}
+                    highlightRects={
+                      synctexPdfHighlight && synctexPdfHighlight.page === pageNum
+                        ? synctexPdfHighlight.rects
+                        : []
+                    }
+                    registerPageEl={registerPageEl}
+                    onInverseSync={(p, x, y) => void handleInverseSync(p, x, y)}
+                  />
+                ),
+              )}
           </div>
         )}
 
-        {activePdfUrl && !daemonOffline && (
+        {activePdfUrl && !daemonOffline && !isVisualDiff && (
           <div className="mt-4 pb-2 text-[11px] text-gray-500 text-center">
             Double-click or{' '}
             <kbd className="px-1 py-0.5 bg-white border border-gray-300 rounded text-[10px]">Ctrl</kbd>/
