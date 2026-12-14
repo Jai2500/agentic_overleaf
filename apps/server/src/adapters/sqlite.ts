@@ -1132,6 +1132,18 @@ export class SqliteStore {
     return this.getProposalById(projectId, proposalId);
   }
 
+  setProposalLinkedDiscussionId(
+    projectId: string,
+    proposalId: string,
+    discussionId: string,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE proposals SET linked_discussion_id = ?, updated_at = ? WHERE project_id = ? AND id = ?`,
+      )
+      .run(discussionId, new Date().toISOString(), projectId, proposalId);
+  }
+
   replaceProposalHunks(proposalId: string, hunks: ProposalHunk[]): void {
     const tx = this.db.transaction(() => {
       this.db.prepare(`DELETE FROM proposal_hunks WHERE proposal_id = ?`).run(proposalId);
@@ -1537,6 +1549,22 @@ export class SqliteStore {
         threadId,
       );
     return this.getDiscussionThreadById(projectId, threadId);
+  }
+
+  addLinkedProposalToDiscussion(
+    projectId: string,
+    threadId: string,
+    proposalId: string,
+  ): void {
+    const existing = this.getDiscussionThreadById(projectId, threadId);
+    if (!existing) return;
+    if (existing.linked_proposal_ids.includes(proposalId)) return;
+    const nextIds = [...existing.linked_proposal_ids, proposalId];
+    this.db
+      .prepare(
+        `UPDATE discussion_threads SET linked_proposal_ids_json = ?, updated_at = ? WHERE project_id = ? AND id = ?`,
+      )
+      .run(JSON.stringify(nextIds), new Date().toISOString(), projectId, threadId);
   }
 
   insertDiscussionMessage(msg: DiscussionMessageInternal): void {

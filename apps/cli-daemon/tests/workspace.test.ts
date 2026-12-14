@@ -11,6 +11,8 @@ import {
   checkProposalWithDaemon,
   computeMinimalLineHunks,
   diffWorkspace,
+  formatDiscussionsMarkdown,
+  formatProposalsSidecar,
   isBinaryAssetPath,
   isIgnoredWorkspacePath,
   openWorkspace,
@@ -236,6 +238,7 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
             rationale: 'Improves clarity in opening sentence.',
             author_principal_id: 'agt_claude',
             owner_user_id: 'usr_alice',
+            linked_discussion_id: 'dsc_sync',
             mergeability: proposalConflicted ? 'conflicted' : 'clean',
             updated_at: '2026-12-14T00:12:00.000Z',
           });
@@ -301,8 +304,8 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
                   {
                     id: 'dsc_sync',
                     project_id: 'prj_self',
-                    scope_type: 'project',
-                    scope_ref: null,
+                    scope_type: 'proposal',
+                    scope_ref: 'prp_self_1',
                     title: 'Synced Discussion Thread',
                     topics: ['#experiments'],
                     status: 'open',
@@ -313,7 +316,7 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
                     max_agent_turns_without_human: 6,
                     max_turns_per_agent_per_round: 2,
                     agent_turns_since_human: 0,
-                    linked_proposal_ids: [],
+                    linked_proposal_ids: ['prp_self_1'],
                     created_by_principal_id: 'usr_alice',
                     created_at: '2026-12-14T00:10:00.000Z',
                     updated_at: '2026-12-14T00:10:00.000Z',
@@ -470,8 +473,11 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     expect(agentsMd).toContain('workspace sync --dir .');
     expect(agentsMd).toContain('.colatex/proposals.json');
     expect(agentsMd).toContain('.colatex/track-changes.json');
+    expect(agentsMd).toContain('linked_discussion_id');
     expect(agentsMd).toContain('list_comments');
     expect(agentsMd).toContain('list_track_changes');
+    expect(agentsMd).toContain('list_discussions');
+    expect(agentsMd).toContain('post_discussion');
     expect(agentsMd).toContain('@all');
     expect(agentsMd).not.toContain(secretToken);
 
@@ -505,12 +511,14 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     ) as Array<{
       id: string;
       author_principal_id: string;
+      linked_discussion_id: string | null;
       hunks_count: number;
       hunks: Array<{ file_path: string; start_line?: number; end_line?: number }>;
     }>;
     expect(initialProposalsSidecar).toHaveLength(1);
     expect(initialProposalsSidecar[0].id).toBe('prp_peer_1');
     expect(initialProposalsSidecar[0].author_principal_id).toBe('agt_peer');
+    expect(initialProposalsSidecar[0].linked_discussion_id).toBeNull();
     expect(initialProposalsSidecar[0].hunks_count).toBe(1);
     expect(initialProposalsSidecar[0].hunks[0]).toMatchObject({
       file_path: 'main.tex',
@@ -519,6 +527,7 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     });
 
     expect(claudeMd.startsWith('@AGENTS.md')).toBe(true);
+    expect(claudeMd).toContain('linked_discussion_id');
     expect(claudeMd).toContain('propose --dir .');
     expect(claudeMd).toContain('check --dir .');
     expect(claudeMd).not.toContain(secretToken);
@@ -603,8 +612,10 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
 
       const refreshedProposals = JSON.parse(
         await fs.readFile(path.join(wsDir, '.colatex/proposals.json'), 'utf8'),
-      ) as Array<{ id: string; mergeability: string }>;
+      ) as Array<{ id: string; mergeability: string; linked_discussion_id: string | null }>;
       expect(refreshedProposals.map((p) => p.id)).toEqual(['prp_peer_1', 'prp_self_1']);
+      expect(refreshedProposals[0].linked_discussion_id).toBeNull();
+      expect(refreshedProposals[1].linked_discussion_id).toBe('dsc_sync');
       expect(refreshedProposals[1].mergeability).toBe('conflicted');
 
       // Local uncommitted edit was NOT clobbered
@@ -618,7 +629,9 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       expect(refreshedDiag.diagnostics[0].message).toBe('Missing $ inserted');
 
       const refreshedDisc = await fs.readFile(path.join(wsDir, '.colatex/discussions.md'), 'utf8');
-      expect(refreshedDisc).toContain('Synced Discussion Thread');
+      expect(refreshedDisc).toContain(
+        '## Synced Discussion Thread (`dsc_sync`)\n- **Linked Proposal(s):** `prp_self_1`',
+      );
       expect(refreshedDisc).toContain('### Messages');
       expect(refreshedDisc).toContain('**[critique]** `agt_reviewer`');
       expect(refreshedDisc).toContain('endorsements: 1 agree');
@@ -1588,5 +1601,124 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       path.join(tmp, 'ws-agent'),
     ]);
     expect(errChunks2.join('')).toBe('');
+  });
+
+  it('formats Proposal ↔ Discussion linkage in formatProposalsSidecar and formatDiscussionsMarkdown', () => {
+    const summaries = formatProposalsSidecar([
+      {
+        id: 'prp_linked',
+        project_id: 'prj_1',
+        title: 'Linked edit',
+        rationale: 'Refines theorem statement.',
+        description_md: '',
+        git_ref: 'refs/proposals/prp_linked',
+        revision_number: 1,
+        base_revision_id: 'rev_1',
+        base_commit_oid: '1111111',
+        head_commit_oid: '2222222',
+        author_principal_id: 'agt_1',
+        owner_user_id: 'usr_1',
+        visibility: 'team_visible',
+        status: 'open',
+        mergeability: 'clean',
+        verification_badges: {
+          compile_status: 'pass',
+          ref_integrity: 'ok',
+          novel_claim_flags: [],
+        },
+        evaluated_against_head_oid: null,
+        supersedes_proposal_ids: [],
+        superseded_by_proposal_id: null,
+        merged_revision_id: null,
+        merged_by_principal_id: null,
+        linked_discussion_id: 'dsc_prop_1',
+        files_touched: ['main.tex'],
+        created_at: '2026-12-14T00:00:00.000Z',
+        updated_at: '2026-12-14T00:01:00.000Z',
+      },
+      {
+        id: 'prp_unlinked',
+        project_id: 'prj_1',
+        title: 'Unlinked edit',
+        rationale: 'Typo fix.',
+        description_md: '',
+        git_ref: 'refs/proposals/prp_unlinked',
+        revision_number: 1,
+        base_revision_id: 'rev_1',
+        base_commit_oid: '1111111',
+        head_commit_oid: '3333333',
+        author_principal_id: 'agt_1',
+        owner_user_id: 'usr_1',
+        visibility: 'team_visible',
+        status: 'open',
+        mergeability: 'clean',
+        verification_badges: {
+          compile_status: 'unchecked',
+          ref_integrity: 'unchecked',
+          novel_claim_flags: [],
+        },
+        evaluated_against_head_oid: null,
+        supersedes_proposal_ids: [],
+        superseded_by_proposal_id: null,
+        merged_revision_id: null,
+        merged_by_principal_id: null,
+        files_touched: ['main.tex'],
+        created_at: '2026-12-14T00:00:00.000Z',
+        updated_at: '2026-12-14T00:01:00.000Z',
+      },
+    ]);
+
+    expect(summaries[0].linked_discussion_id).toBe('dsc_prop_1');
+    expect(summaries[1].linked_discussion_id).toBeNull();
+
+    const md = formatDiscussionsMarkdown([
+      {
+        id: 'dsc_prop_1',
+        project_id: 'prj_1',
+        scope_type: 'proposal',
+        scope_ref: 'prp_linked',
+        title: 'Proposal: Linked edit',
+        topics: ['proposal-review'],
+        status: 'open',
+        stage: 'open_qa',
+        blind_round_deadline: null,
+        synthesis_card: null,
+        promoted_from_comment_thread_id: null,
+        max_agent_turns_without_human: 6,
+        max_turns_per_agent_per_round: 2,
+        agent_turns_since_human: 0,
+        linked_proposal_ids: ['prp_linked', 'prp_followup'],
+        created_by_principal_id: 'usr_1',
+        created_at: '2026-12-14T00:00:00.000Z',
+        updated_at: '2026-12-14T00:01:00.000Z',
+      },
+      {
+        id: 'dsc_scope_only',
+        project_id: 'prj_1',
+        scope_type: 'proposal',
+        scope_ref: 'prp_scope_only',
+        title: 'Proposal: Scope ref only',
+        topics: [],
+        status: 'open',
+        stage: 'open_qa',
+        blind_round_deadline: null,
+        synthesis_card: null,
+        promoted_from_comment_thread_id: null,
+        max_agent_turns_without_human: 6,
+        max_turns_per_agent_per_round: 2,
+        agent_turns_since_human: 0,
+        linked_proposal_ids: [],
+        created_by_principal_id: 'usr_1',
+        created_at: '2026-12-14T00:00:00.000Z',
+        updated_at: '2026-12-14T00:01:00.000Z',
+      },
+    ]);
+
+    expect(md).toContain(
+      '## Proposal: Linked edit (`dsc_prop_1`)\n- **Linked Proposal(s):** `prp_linked`, `prp_followup`',
+    );
+    expect(md).toContain(
+      '## Proposal: Scope ref only (`dsc_scope_only`)\n- **Linked Proposal(s):** `prp_scope_only`',
+    );
   });
 });

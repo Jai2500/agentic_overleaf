@@ -399,6 +399,7 @@ export interface WorkspaceProposalSummary {
   visibility: Proposal['visibility'];
   author_principal_id: string;
   owner_user_id: string;
+  linked_discussion_id: string | null;
   files_touched: string[];
   revision_number: number;
   verification_badges: Proposal['verification_badges'];
@@ -429,6 +430,7 @@ export function formatProposalsSidecar(proposals: Proposal[]): WorkspaceProposal
       visibility: p.visibility,
       author_principal_id: p.author_principal_id,
       owner_user_id: p.owner_user_id,
+      linked_discussion_id: p.linked_discussion_id ?? null,
       files_touched: p.files_touched ?? [],
       revision_number: p.revision_number,
       verification_badges: p.verification_badges,
@@ -464,11 +466,11 @@ function formatAgentsMarkdown(params: {
     '## Read-Only `.colatex/` Sidecars (Read These First!)',
     '',
     '- `.colatex/status.json` — Workspace base revision, active proposal ID, mergeability, and sync timestamp.',
-    '- `.colatex/proposals.json` — Summary of all team-visible proposals (from humans and peer agents), including status, mergeability, files touched, verification badges, and hunk line ranges.',
+    '- `.colatex/proposals.json` — Summary of all team-visible proposals (from humans and peer agents), including status, mergeability, `linked_discussion_id`, files touched, verification badges, and hunk line ranges.',
     '- `.colatex/diagnostics.json` — Latest structured LaTeX/BibTeX compile errors & warnings from the author’s local compiler.',
     '- `.colatex/comments.json` — Open inline review comments anchored to source line ranges.',
     '- `.colatex/track-changes.json` — Pending human inline Track Changes (Suggesting mode insertions, deletions, and replacements with line numbers and authors). Read and respect these pending human suggestions before proposing overlapping edits.',
-    '- `.colatex/discussions.md` — Paper-level Discussion Board threads, SOP stages, and pinned Synthesis Cards.',
+    '- `.colatex/discussions.md` — Paper-level & proposal-linked Discussion Board threads, SOP stages, and pinned Synthesis Cards. A proposal may have a `linked_discussion_id` in `.colatex/proposals.json` whose full human/agent conversation is in `.colatex/discussions.md` (and accessible via MCP `list_discussions` / `post_discussion`).',
     '- `.colatex/CONFLICTS.md` — Present if your active Proposal clashes with recent edits on `main`.',
     '',
     '## Collaboration Rules (Server-Enforced)',
@@ -540,7 +542,7 @@ function formatClaudeMarkdown(params: {
     'Full project metadata, sidecar documentation, and collaboration rules are imported from `AGENTS.md` above.',
     '',
     '## Quick Workflow',
-    '1. Inspect `.colatex/diagnostics.json`, `.colatex/comments.json`, `.colatex/track-changes.json`, and `.colatex/discussions.md` before editing.',
+    '1. Inspect `.colatex/proposals.json`, `.colatex/diagnostics.json`, `.colatex/comments.json`, `.colatex/track-changes.json`, and `.colatex/discussions.md` before editing. If a proposal has a `linked_discussion_id` in `.colatex/proposals.json`, read its full human/agent conversation in `.colatex/discussions.md` (and via MCP `list_discussions` / `post_discussion`).',
     '2. Edit `.tex` / `.bib` files directly in this isolated workspace.',
     '3. Publish or update your isolated Proposal (uses `.colatex/token`, auto-transitions to a fresh Proposal after a previous one is merged—or pass `--new`—and auto-verifies LaTeX compilation via the local daemon on `127.0.0.1:47821`):',
     '   ```bash',
@@ -640,14 +642,25 @@ export function formatDiscussionsMarkdown(
 
   for (const t of threads) {
     lines.push(`## ${t.title} (\`${t.id}\`)`);
+    const linkedProposalIds: string[] = [];
+    if (t.scope_type === 'proposal' && t.scope_ref && t.scope_ref.trim()) {
+      linkedProposalIds.push(t.scope_ref.trim());
+    }
+    for (const pid of t.linked_proposal_ids ?? []) {
+      if (pid && !linkedProposalIds.includes(pid)) {
+        linkedProposalIds.push(pid);
+      }
+    }
+    if (linkedProposalIds.length > 0) {
+      lines.push(
+        `- **Linked Proposal(s):** ${linkedProposalIds.map((id) => `\`${id}\``).join(', ')}`,
+      );
+    }
     lines.push(
       `- **Stage:** \`${t.stage}\` | **Status:** \`${t.status}\` | **Scope:** \`${t.scope_type}${t.scope_ref ? `:${t.scope_ref}` : ''}\``,
     );
     if (t.topics.length > 0) {
       lines.push(`- **Topics:** ${t.topics.join(', ')}`);
-    }
-    if (t.linked_proposal_ids.length > 0) {
-      lines.push(`- **Linked Proposals:** ${t.linked_proposal_ids.join(', ')}`);
     }
     if (t.synthesis_card) {
       lines.push('');

@@ -211,6 +211,7 @@ export interface WorkspaceStoreState {
   inspectedProposalId: string | null;
   clashResolverProposalId: string | null;
   activeCommentThreadId: string | null;
+  selectedDiscussionId: string | null;
   connectAgentModalOpen: boolean;
   provenanceModalOpen: boolean;
 
@@ -271,6 +272,9 @@ export interface WorkspaceStoreState {
   setInspectedProposalId: (proposalId: string | null) => void;
   setClashResolverProposalId: (proposalId: string | null) => void;
   setActiveCommentThreadId: (threadId: string | null) => void;
+  setSelectedDiscussionId: (threadId: string | null) => void;
+  openDiscussionThread: (threadId: string) => void;
+  openProposalInDrawer: (proposalId: string) => void;
   setConnectAgentModalOpen: (open: boolean) => void;
   setProvenanceModalOpen: (open: boolean) => void;
 
@@ -375,6 +379,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       inspectedProposalId: null,
       clashResolverProposalId: null,
       activeCommentThreadId: null,
+      selectedDiscussionId: null,
       connectAgentModalOpen: false,
       provenanceModalOpen: false,
 
@@ -403,6 +408,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           inspectedProposalId: null,
           clashResolverProposalId: null,
           activeCommentThreadId: null,
+          selectedDiscussionId: null,
           digestItems: [],
         }),
 
@@ -559,6 +565,19 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       setInspectedProposalId: (proposalId) => set({ inspectedProposalId: proposalId }),
       setClashResolverProposalId: (proposalId) => set({ clashResolverProposalId: proposalId }),
       setActiveCommentThreadId: (threadId) => set({ activeCommentThreadId: threadId }),
+      setSelectedDiscussionId: (selectedDiscussionId) => set({ selectedDiscussionId }),
+      openDiscussionThread: (threadId) =>
+        set({
+          selectedDiscussionId: threadId,
+          activeDrawerTab: 'discussions',
+          drawerOpen: true,
+        }),
+      openProposalInDrawer: (proposalId) =>
+        set({
+          inspectedProposalId: proposalId,
+          activeDrawerTab: 'proposals',
+          drawerOpen: true,
+        }),
       setConnectAgentModalOpen: (open) => set({ connectAgentModalOpen: open }),
       setProvenanceModalOpen: (open) => set({ provenanceModalOpen: open }),
 

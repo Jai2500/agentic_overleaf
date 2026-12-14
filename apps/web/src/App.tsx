@@ -336,6 +336,7 @@ const ProjectWorkspace: React.FC<{
             <LatexEditor
               projectId={projectId}
               files={files}
+              principalsById={principalsById}
               yjsManager={yjsManager}
               proposals={proposals}
               comments={comments}

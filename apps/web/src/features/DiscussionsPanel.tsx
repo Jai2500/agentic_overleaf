@@ -12,6 +12,8 @@ import {
   Send,
   EyeOff,
   Eye,
+  Copy,
+  Check,
 } from 'lucide-react';
 import type {
   DiscussionMessage,
@@ -21,6 +23,7 @@ import type {
   DocumentFile,
   Principal,
   Project,
+  Proposal,
 } from '@colatex/shared';
 import {
   useCreateDiscussion,
@@ -33,12 +36,33 @@ import {
 } from '../api/queries';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { PrincipalBadge } from '../components/PrincipalBadge';
+import { MentionTextarea } from '../components/MentionTextarea';
 
 interface DiscussionsPanelProps {
   project: Project;
   files: DocumentFile[];
   principalsById: Map<string, Principal>;
   discussions: DiscussionThread[];
+  proposals?: Proposal[];
+}
+
+export function resolveDiscussionLinkedProposalId(thread: DiscussionThread): string | null {
+  if (thread.scope_type === 'proposal' && thread.scope_ref?.trim()) {
+    return thread.scope_ref.trim();
+  }
+  const firstLinked = thread.linked_proposal_ids?.[0]?.trim();
+  return firstLinked || null;
+}
+
+export function buildDiscussionAgentPrompt(
+  thread: DiscussionThread,
+  linkedProposal?: Proposal | null,
+): string {
+  const proposalId = linkedProposal?.id ?? resolveDiscussionLinkedProposalId(thread);
+  if (proposalId) {
+    return `Run \`colatex workspace sync\`, read discussion \`${thread.id}\` ("${thread.title}") on proposal \`${proposalId}\` in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), reply on that thread via MCP \`post_discussion\`, and if revisions are requested update the proposal with \`colatex propose\`.`;
+  }
+  return `Run \`colatex workspace sync\`, read discussion \`${thread.id}\` ("${thread.title}") in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), and reply via MCP \`post_discussion\`.`;
 }
 
 const STAGE_STYLES: Record<DiscussionStage, { label: string; className: string }> = {
@@ -70,12 +94,23 @@ const ThreadDetailView: React.FC<{
   project: Project;
   files: DocumentFile[];
   thread: DiscussionThread;
+  linkedProposal: Proposal | null;
+  linkedProposalId: string | null;
   principalsById: Map<string, Principal>;
   onBack: () => void;
-}> = ({ project, files, thread, principalsById, onBack }) => {
+}> = ({
+  project,
+  files,
+  thread,
+  linkedProposal,
+  linkedProposalId,
+  principalsById,
+  onBack,
+}) => {
   const collapseAgentChatter = useWorkspaceStore((s) => s.collapseAgentChatter);
   const setCollapseAgentChatter = useWorkspaceStore((s) => s.setCollapseAgentChatter);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
+  const openProposalInDrawer = useWorkspaceStore((s) => s.openProposalInDrawer);
 
   const messagesQuery = useDiscussionMessages(project.id, thread.id);
   const postMessage = usePostDiscussionMessage(project.id, thread.id);
@@ -86,6 +121,7 @@ const ThreadDetailView: React.FC<{
 
   const [msgType, setMsgType] = useState<DiscussionMessageType>('comment');
   const [body, setBody] = useState('');
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [spawnTitle, setSpawnTitle] = useState(`Proposal from: ${thread.title}`);
   const [spawnRationale, setSpawnRationale] = useState('');
@@ -153,6 +189,17 @@ const ThreadDetailView: React.FC<{
     openDrawerTab('proposals');
   };
 
+  const handleCopyAgentPrompt = async () => {
+    const prompt = buildDiscussionAgentPrompt(thread, linkedProposal);
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
@@ -166,12 +213,43 @@ const ThreadDetailView: React.FC<{
             <ChevronLeft className="w-3.5 h-3.5" />
             All Topics
           </button>
-          <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${stageMeta.className}`}>
-            {stageMeta.label}
-          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleCopyAgentPrompt()}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
+                copiedPrompt
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                  : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-indigo-50 hover:border-indigo-300 hover:text-indigo-800'
+              }`}
+              title="Copy a ready-to-paste prompt for Claude Code, agy, or Codex"
+            >
+              {copiedPrompt ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+              {copiedPrompt ? 'Copied!' : 'Copy Agent Prompt'}
+            </button>
+            <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${stageMeta.className}`}>
+              {stageMeta.label}
+            </span>
+          </div>
         </div>
 
         <h3 className="text-xs font-semibold text-gray-900 leading-snug">{thread.title}</h3>
+
+        {linkedProposalId && (
+          <div className="flex items-center">
+            <button
+              type="button"
+              onClick={() => openProposalInDrawer(linkedProposalId)}
+              className="inline-flex items-center gap-1.5 max-w-full px-2 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 transition-colors"
+              title={`Jump back to Proposal ${linkedProposalId}`}
+            >
+              <GitPullRequest className="w-3 h-3 shrink-0" />
+              <span className="truncate">
+                {linkedProposal ? linkedProposal.title : linkedProposalId}
+              </span>
+            </button>
+          </div>
+        )}
 
         {/* Turn Budget Meter + Pause Agents + Collapse A2A Chatter */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -494,12 +572,14 @@ const ThreadDetailView: React.FC<{
         </div>
 
         <div className="flex items-end gap-1.5">
-          <textarea
+          <MentionTextarea
             value={body}
-            onChange={(e) => setBody(e.target.value)}
+            onChange={setBody}
+            principalsById={principalsById}
+            popupPlacement="top"
             rows={2}
             placeholder="Write a reply (@handle to mention; human reply intercepts queued agent turns)..."
-            className="flex-1 rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
           />
           <button
             type="submit"
@@ -519,24 +599,36 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
   files,
   principalsById,
   discussions,
+  proposals = [],
 }) => {
   const createDiscussion = useCreateDiscussion(project.id);
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const selectedDiscussionId = useWorkspaceStore((s) => s.selectedDiscussionId);
+  const setSelectedDiscussionId = useWorkspaceStore((s) => s.setSelectedDiscussionId);
+  const openProposalInDrawer = useWorkspaceStore((s) => s.openProposalInDrawer);
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newStage, setNewStage] = useState<DiscussionStage>('open_qa');
   const [newBody, setNewBody] = useState('');
 
-  const selectedThread = discussions.find((d) => d.id === selectedThreadId) ?? null;
+  const proposalsById = useMemo(
+    () => new Map(proposals.map((p) => [p.id, p])),
+    [proposals],
+  );
+
+  const selectedThread = discussions.find((d) => d.id === selectedDiscussionId) ?? null;
 
   if (selectedThread) {
+    const linkedProposalId = resolveDiscussionLinkedProposalId(selectedThread);
+    const linkedProposal = linkedProposalId ? proposalsById.get(linkedProposalId) ?? null : null;
     return (
       <ThreadDetailView
         project={project}
         files={files}
         thread={selectedThread}
+        linkedProposal={linkedProposal}
+        linkedProposalId={linkedProposalId}
         principalsById={principalsById}
-        onBack={() => setSelectedThreadId(null)}
+        onBack={() => setSelectedDiscussionId(null)}
       />
     );
   }
@@ -562,7 +654,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
     setNewTitle('');
     setNewBody('');
     setCreating(false);
-    setSelectedThreadId(created.id);
+    setSelectedDiscussionId(created.id);
   };
 
   return (
@@ -601,12 +693,14 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
             <option value="framing">5-Stage SOP: Framing</option>
             <option value="blind_propose">5-Stage SOP: Blind Round-1 (Independent Proposals)</option>
           </select>
-          <textarea
+          <MentionTextarea
             value={newBody}
-            onChange={(e) => setNewBody(e.target.value)}
+            onChange={setNewBody}
+            principalsById={principalsById}
+            popupPlacement="bottom"
             rows={2}
             placeholder="Opening question or framing note (@handle to invite specific reviewers)..."
-            className="w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-xs"
+            className="w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
           />
           <div className="flex justify-end gap-1.5">
             <button
@@ -639,12 +733,23 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
         ) : (
           discussions.map((thread) => {
             const stageMeta = STAGE_STYLES[thread.stage] ?? STAGE_STYLES.open_qa;
+            const linkedProposalId = resolveDiscussionLinkedProposalId(thread);
+            const linkedProposal = linkedProposalId
+              ? proposalsById.get(linkedProposalId) ?? null
+              : null;
             return (
-              <button
+              <div
                 key={thread.id}
-                type="button"
-                onClick={() => setSelectedThreadId(thread.id)}
-                className="w-full text-left rounded-xl border border-gray-200 hover:border-indigo-300 bg-white p-3 space-y-1.5 transition-colors"
+                role="button"
+                tabIndex={0}
+                onClick={() => setSelectedDiscussionId(thread.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setSelectedDiscussionId(thread.id);
+                  }
+                }}
+                className="w-full text-left rounded-xl border border-gray-200 hover:border-indigo-300 bg-white p-3 space-y-1.5 transition-colors cursor-pointer"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full border ${stageMeta.className}`}>
@@ -657,13 +762,31 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
                 <div className="text-xs font-semibold text-gray-900 leading-snug">
                   {thread.title}
                 </div>
-                {thread.synthesis_card && (
-                  <div className="inline-flex items-center gap-1 text-[10px] text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
-                    <Pin className="w-2.5 h-2.5" />
-                    Synthesis Card Ready
-                  </div>
-                )}
-              </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {linkedProposalId && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openProposalInDrawer(linkedProposalId);
+                      }}
+                      className="inline-flex items-center gap-1 max-w-full px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-[10px] font-medium text-indigo-800 hover:bg-indigo-100 transition-colors"
+                      title={`Jump to Proposal ${linkedProposalId}`}
+                    >
+                      <GitPullRequest className="w-2.5 h-2.5 shrink-0" />
+                      <span className="truncate">
+                        {linkedProposal ? linkedProposal.title : linkedProposalId}
+                      </span>
+                    </button>
+                  )}
+                  {thread.synthesis_card && (
+                    <div className="inline-flex items-center gap-1 text-[10px] text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
+                      <Pin className="w-2.5 h-2.5" />
+                      Synthesis Card Ready
+                    </div>
+                  )}
+                </div>
+              </div>
             );
           })
         )}

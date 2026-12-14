@@ -291,6 +291,7 @@ export function useCreateDiscussion(projectId: string) {
     mutationFn: (input: CreateDiscussionRequest) => apiClient.createDiscussion(projectId, input),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
     },
   });
 }

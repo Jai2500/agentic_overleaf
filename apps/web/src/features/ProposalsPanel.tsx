@@ -22,11 +22,19 @@ import {
   List,
   MapPin,
   RefreshCw,
+  MessagesSquare,
 } from 'lucide-react';
-import type { DocumentFile, Principal, Proposal, VerificationBadges } from '@colatex/shared';
+import type {
+  DiscussionThread,
+  DocumentFile,
+  Principal,
+  Proposal,
+  VerificationBadges,
+} from '@colatex/shared';
 import type { ProjectYjsManager } from '../stores/yjsManager';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import {
+  useCreateDiscussion,
   useCreateProposal,
   useMergeProposal,
   useRejectProposal,
@@ -57,6 +65,7 @@ interface ProposalsPanelProps {
   files: DocumentFile[];
   yjsManager?: ProjectYjsManager | null;
   proposals: Proposal[];
+  discussions?: DiscussionThread[];
   loading?: boolean;
   fetching?: boolean;
   loadError?: string | null;
@@ -145,6 +154,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   files,
   yjsManager = null,
   proposals,
+  discussions = [],
   loading = false,
   fetching = false,
   loadError = null,
@@ -157,6 +167,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const setProposalPreview = useWorkspaceStore((s) => s.setProposalPreview);
   const openProposalFileTab = useWorkspaceStore((s) => s.openProposalFileTab);
   const closeProposalTabsForProposal = useWorkspaceStore((s) => s.closeProposalTabsForProposal);
+  const openDiscussionThread = useWorkspaceStore((s) => s.openDiscussionThread);
   const reviewAlignmentMode = useWorkspaceStore((s) => s.reviewAlignmentMode);
   const setReviewAlignmentMode = useWorkspaceStore((s) => s.setReviewAlignmentMode);
   const activeTrackedChangeId = useWorkspaceStore((s) => s.activeTrackedChangeId);
@@ -167,6 +178,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
   const daemon = useWorkspaceStore((s) => s.daemon);
 
+  const createDiscussion = useCreateDiscussion(projectId);
   const createProposal = useCreateProposal(projectId);
   const updateVisibility = useUpdateProposalVisibility(projectId);
   const mergeProposal = useMergeProposal(projectId);
@@ -177,6 +189,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
   const [actionError, setActionError] = useState<string | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
+  const [openingDiscussionForId, setOpeningDiscussionForId] = useState<string | null>(null);
   const [revisingProposalId, setRevisingProposalId] = useState<string | null>(null);
   const [revisionReason, setRevisionReason] = useState('');
   const [promoteTcOpen, setPromoteTcOpen] = useState(false);
@@ -468,6 +481,32 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     }
   };
 
+  const handleDiscussProposal = async (
+    proposal: Proposal,
+    linkedDiscussion: DiscussionThread | null,
+  ) => {
+    setActionError(null);
+    if (linkedDiscussion) {
+      openDiscussionThread(linkedDiscussion.id);
+      return;
+    }
+    setOpeningDiscussionForId(proposal.id);
+    try {
+      const created = await createDiscussion.mutateAsync({
+        title: `Proposal: ${proposal.title}`,
+        scope_type: 'proposal',
+        scope_ref: proposal.id,
+        stage: 'open_qa',
+        topics: ['proposal-review'],
+      });
+      openDiscussionThread(created.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to open proposal discussion');
+    } finally {
+      setOpeningDiscussionForId(null);
+    }
+  };
+
   const renderProposalCard = (
     proposal: Proposal,
     anchorLine: number | null,
@@ -481,6 +520,11 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     const isOpen = proposal.status === 'open' || proposal.status === 'draft';
     const isRevising = revisingProposalId === proposal.id;
     const revisionNotes = parseRevisionRequests(proposal.description_md);
+    const linkedDiscussion =
+      discussions.find((d) => d.id === proposal.linked_discussion_id) ??
+      discussions.find((d) => d.scope_type === 'proposal' && d.scope_ref === proposal.id) ??
+      null;
+    const isOpeningDiscussion = openingDiscussionForId === proposal.id;
     const fileChanges = classifyProposalFileChanges(proposal, existingFilePaths);
     const fileChangeByPath = new Map(fileChanges.map((fc) => [fc.path, fc]));
 
@@ -960,6 +1004,29 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
 
                     <button
                       type="button"
+                      disabled={isOpeningDiscussion}
+                      onClick={() => void handleDiscussProposal(proposal, linkedDiscussion)}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                        linkedDiscussion
+                          ? 'bg-indigo-50 border-indigo-200 text-indigo-800 hover:bg-indigo-100'
+                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                      }`}
+                      title={
+                        linkedDiscussion
+                          ? `Open linked discussion: ${linkedDiscussion.title}`
+                          : 'Start a linked discussion thread for this proposal'
+                      }
+                    >
+                      <MessagesSquare className="w-3 h-3" />
+                      {isOpeningDiscussion
+                        ? 'Opening...'
+                        : linkedDiscussion
+                          ? 'Discussion'
+                          : 'Discuss'}
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => {
                         if (isRevising) {
                           setRevisingProposalId(null);
@@ -987,6 +1054,34 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                       title="Reject proposal"
                     >
                       <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Closed Proposal Discussion Link */}
+                {!isOpen && (
+                  <div className="pt-1.5 border-t border-gray-100 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      disabled={isOpeningDiscussion}
+                      onClick={() => void handleDiscussProposal(proposal, linkedDiscussion)}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                        linkedDiscussion
+                          ? 'bg-indigo-50 border-indigo-200 text-indigo-800 hover:bg-indigo-100'
+                          : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                      }`}
+                      title={
+                        linkedDiscussion
+                          ? `Open linked discussion: ${linkedDiscussion.title}`
+                          : 'Start a discussion thread referencing this proposal'
+                      }
+                    >
+                      <MessagesSquare className="w-3 h-3" />
+                      {isOpeningDiscussion
+                        ? 'Opening...'
+                        : linkedDiscussion
+                          ? 'Open Discussion'
+                          : 'Discuss'}
                     </button>
                   </div>
                 )}

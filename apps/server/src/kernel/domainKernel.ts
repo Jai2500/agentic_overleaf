@@ -1759,6 +1759,10 @@ export class DomainKernel {
 
     this.sqlite.insertProposal(proposal);
 
+    if (req.linked_discussion_id) {
+      this.sqlite.addLinkedProposalToDiscussion(projectId, req.linked_discussion_id, proposalId);
+    }
+
     // Compute and store proposal hunks for text files with CRDT relative anchors
     const hunks: ProposalHunk[] = [];
     for (const filePath of Array.from(new Set(textTouchedPaths))) {
@@ -2605,11 +2609,21 @@ export class DomainKernel {
       .map((h) => h.replace(/^@/, '').trim().toLowerCase())
       .filter(Boolean);
 
+    const scopeType = req.scope_type ?? 'project';
+    const scopeRef = req.scope_ref?.trim() || null;
+    let linkedProposal: ProposalInternal | null = null;
+    if (scopeType === 'proposal' && scopeRef) {
+      linkedProposal = this.sqlite.getProposalById(projectId, scopeRef);
+      if (linkedProposal) {
+        this.assertProposalVisibleTo(ctx, linkedProposal);
+      }
+    }
+
     const thread: DiscussionThreadInternal = {
       id: threadId,
       project_id: projectId,
-      scope_type: req.scope_type ?? 'project',
-      scope_ref: req.scope_ref ?? null,
+      scope_type: scopeType,
+      scope_ref: scopeRef,
       title: req.title,
       topics: req.topics ?? [],
       status: 'open',
@@ -2622,13 +2636,26 @@ export class DomainKernel {
       max_turns_per_agent_per_round: project.policy.max_turns_per_agent_per_round,
       agent_turns_since_human: 0,
       impasse_detected: false,
-      linked_proposal_ids: [],
+      linked_proposal_ids: linkedProposal ? [linkedProposal.id] : [],
       created_by_principal_id: ctx.principal.id,
       created_at: now,
       updated_at: now,
     };
 
     this.sqlite.insertDiscussionThread(thread);
+
+    if (linkedProposal && !linkedProposal.linked_discussion_id) {
+      this.sqlite.setProposalLinkedDiscussionId(projectId, linkedProposal.id, threadId);
+      this.eventBus.publish({
+        projectId,
+        type: 'proposal.updated',
+        actorPrincipalId: ctx.principal.id,
+        payload: {
+          proposal_id: linkedProposal.id,
+          linked_discussion_id: threadId,
+        },
+      });
+    }
 
     if (req.initial_message) {
       this.postDiscussionMessage(ctx, projectId, threadId, {

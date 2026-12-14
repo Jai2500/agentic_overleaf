@@ -20,6 +20,7 @@ import {
 import type { ProjectYjsManager } from '../stores/yjsManager';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { PrincipalBadge } from '../components/PrincipalBadge';
+import { MentionTextarea } from '../components/MentionTextarea';
 import {
   acceptAllTrackedChanges,
   acceptTrackedChange,
@@ -195,6 +196,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
   const handleReply = async (thread: CommentThread) => {
     const body = (replyDrafts[thread.thread_id] ?? '').trim();
     if (!body) return;
+    const mentions = Array.from(body.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]);
     await createComment.mutateAsync({
       file_id: thread.file_id,
       thread_id: thread.thread_id,
@@ -205,7 +207,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
       fallback_end_line: thread.fallback_end_line,
       category: 'comment',
       body_md: body,
-      mentions: [],
+      mentions,
     });
     setReplyDrafts((prev) => ({ ...prev, [thread.thread_id]: '' }));
   };
@@ -395,23 +397,26 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
 
         {/* Reply Input */}
         {thread.status !== 'resolved' && (
-          <div className="flex items-center gap-1.5 pt-1">
-            <input
+          <div className="flex items-end gap-1.5 pt-1">
+            <MentionTextarea
               value={replyDrafts[thread.thread_id] ?? ''}
-              onChange={(e) =>
+              onChange={(next) =>
                 setReplyDrafts((prev) => ({
                   ...prev,
-                  [thread.thread_id]: e.target.value,
+                  [thread.thread_id]: next,
                 }))
               }
+              principalsById={principalsById}
+              popupPlacement="top"
+              rows={1}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
                   void handleReply(thread);
                 }
               }}
-              placeholder="Reply..."
-              className="flex-1 rounded-md border border-gray-200 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-amber-400"
+              placeholder="Reply (@handle to mention)..."
+              className="w-full rounded-md border border-gray-200 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-amber-400 resize-none"
             />
             <button
               type="button"

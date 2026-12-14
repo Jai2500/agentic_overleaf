@@ -145,6 +145,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                 files={files}
                 yjsManager={yjsManager}
                 proposals={proposals}
+                discussions={discussions}
                 loading={proposalsLoading}
                 fetching={proposalsFetching}
                 loadError={proposalsError}
@@ -166,6 +167,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                 files={files}
                 principalsById={principalsById}
                 discussions={discussions}
+                proposals={proposals}
               />
             )}
             {activeDrawerTab === 'history' && (

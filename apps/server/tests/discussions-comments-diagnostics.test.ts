@@ -577,4 +577,197 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
       unsubscribe();
     }
   });
+
+  it('auto-links proposals and discussions bidirectionally and broadcasts proposal.updated', async () => {
+    const { pid, aliceToken, agentA } = await setupDeliberationEnv();
+
+    // Join a second human collaborator (Bob) via invite code
+    const manifestRes = await apiJson<{ invite_code: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: aliceToken },
+    );
+    expect(manifestRes.status).toBe(200);
+    const bobRes = await apiJson<{ token: string }>(harness.baseUrl, '/api/v1/auth/session', {
+      method: 'POST',
+      body: {
+        handle: 'bob',
+        display_name: 'Bob Rivera',
+        invite_code: manifestRes.data.invite_code,
+      },
+    });
+    expect(bobRes.status).toBe(200);
+    const bobToken = bobRes.data.token;
+    const agentToken = agentA.token;
+
+    // 1. Create a team-visible proposal
+    const prop1Res = await apiJson<{
+      proposal: { id: string; linked_discussion_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: aliceToken,
+      body: {
+        title: 'Refine introduction framing',
+        rationale: 'Tighten the problem statement before review.',
+        visibility: 'team_visible',
+        edits: [
+          {
+            path: 'main.tex',
+            new_content:
+              '\\documentclass{article}\n\\begin{document}\n\\section{Introduction}\nRefined framing.\n\\end{document}\n',
+          },
+        ],
+      },
+    });
+    expect(prop1Res.status).toBe(201);
+    const prop1Id = prop1Res.data.proposal.id;
+    expect(prop1Res.data.proposal.linked_discussion_id).toBeNull();
+
+    // 2. Create an owner_staged proposal by Alice's agent -> Bob cannot link a discussion to it
+    const stagedPropRes = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentToken,
+        body: {
+          title: 'Private staged draft',
+          rationale: 'Staged for Alice before sharing.',
+          visibility: 'owner_staged',
+          edits: [
+            {
+              path: 'main.tex',
+              new_content:
+                '\\documentclass{article}\n\\begin{document}\n\\section{Draft}\nPrivate.\n\\end{document}\n',
+            },
+          ],
+        },
+      },
+    );
+    expect(stagedPropRes.status).toBe(201);
+    const bobBlocked = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: bobToken,
+        body: {
+          title: 'Sneak peek discussion',
+          scope_type: 'proposal',
+          scope_ref: stagedPropRes.data.proposal.id,
+          stage: 'open_qa',
+        },
+      },
+    );
+    expect(bobBlocked.status).toBe(404);
+
+    // 3. Subscribe to eventBus and create a proposal-scoped discussion on prop1
+    const receivedEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = harness.server.eventBus.subscribe(pid, (ev) => {
+      receivedEvents.push({ type: ev.type, payload: ev.payload });
+    });
+
+    let discussionId: string;
+    try {
+      const discRes = await apiJson<{
+        discussion: {
+          id: string;
+          scope_type: string;
+          scope_ref: string | null;
+          linked_proposal_ids: string[];
+        };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, {
+        method: 'POST',
+        token: bobToken,
+        body: {
+          title: 'Proposal: Refine introduction framing',
+          scope_type: 'proposal',
+          scope_ref: prop1Id,
+          stage: 'open_qa',
+          topics: ['proposal-review'],
+        },
+      });
+      expect(discRes.status).toBe(201);
+      discussionId = discRes.data.discussion.id;
+      expect(discRes.data.discussion.scope_type).toBe('proposal');
+      expect(discRes.data.discussion.scope_ref).toBe(prop1Id);
+      expect(discRes.data.discussion.linked_proposal_ids).toEqual([prop1Id]);
+
+      // Proposal's linked_discussion_id is automatically populated
+      const prop1After = await apiJson<{
+        proposal: { id: string; linked_discussion_id: string | null };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${prop1Id}`, {
+        token: aliceToken,
+      });
+      expect(prop1After.status).toBe(200);
+      expect(prop1After.data.proposal.linked_discussion_id).toBe(discussionId);
+
+      // proposal.updated event broadcast with linked_discussion_id
+      const linkEvents = receivedEvents.filter(
+        (e) =>
+          e.type === 'proposal.updated' &&
+          e.payload.proposal_id === prop1Id &&
+          e.payload.linked_discussion_id === discussionId,
+      );
+      expect(linkEvents).toHaveLength(1);
+
+      // A second discussion on prop1 does NOT overwrite prop1's original linked_discussion_id
+      const disc2Res = await apiJson<{
+        discussion: { id: string; linked_proposal_ids: string[] };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          title: 'Secondary follow-up thread',
+          scope_type: 'proposal',
+          scope_ref: prop1Id,
+          stage: 'open_qa',
+        },
+      });
+      expect(disc2Res.status).toBe(201);
+      expect(disc2Res.data.discussion.linked_proposal_ids).toEqual([prop1Id]);
+
+      const prop1StillOriginal = await apiJson<{
+        proposal: { linked_discussion_id: string | null };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${prop1Id}`, {
+        token: aliceToken,
+      });
+      expect(prop1StillOriginal.data.proposal.linked_discussion_id).toBe(discussionId);
+    } finally {
+      unsubscribe();
+    }
+
+    // 4. Spawning a new proposal with linked_discussion_id appends to discussion.linked_proposal_ids
+    const prop2Res = await apiJson<{
+      proposal: { id: string; linked_discussion_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: aliceToken,
+      body: {
+        title: 'Revised introduction after discussion',
+        rationale: 'Incorporate reviewer feedback from linked thread.',
+        linked_discussion_id: discussionId,
+        edits: [
+          {
+            path: 'main.tex',
+            new_content:
+              '\\documentclass{article}\n\\begin{document}\n\\section{Introduction}\nRevised framing per discussion.\n\\end{document}\n',
+          },
+        ],
+      },
+    });
+    expect(prop2Res.status).toBe(201);
+    const prop2Id = prop2Res.data.proposal.id;
+    expect(prop2Res.data.proposal.linked_discussion_id).toBe(discussionId);
+
+    const discussionsRes = await apiJson<{
+      discussions: Array<{ id: string; linked_proposal_ids: string[] }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, {
+      token: aliceToken,
+    });
+    expect(discussionsRes.status).toBe(200);
+    const linkedThread = discussionsRes.data.discussions.find((d) => d.id === discussionId);
+    expect(linkedThread).toBeDefined();
+    expect(linkedThread!.linked_proposal_ids).toEqual([prop1Id, prop2Id]);
+  });
 });

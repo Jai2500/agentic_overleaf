@@ -28,6 +28,7 @@ import type {
   CommentThread,
   CompileDiagnostic,
   DocumentFile,
+  Principal,
   Proposal,
 } from '@colatex/shared';
 import {
@@ -50,6 +51,7 @@ import {
   extractMinimalOverlayHunks,
 } from '../features/lineDiff';
 import { BinaryAssetViewer } from '../components/BinaryAssetViewer';
+import { MentionTextarea } from '../components/MentionTextarea';
 import { ProposalFilePreview } from '../components/ProposalFilePreview';
 import {
   buildCalmnessExtensions,
@@ -84,6 +86,7 @@ import {
 interface LatexEditorProps {
   projectId: string;
   files: DocumentFile[];
+  principalsById?: Map<string, Principal>;
   yjsManager: ProjectYjsManager | null;
   proposals: Proposal[];
   comments: CommentThread[];
@@ -135,12 +138,15 @@ export function buildAutocompleteExtensions(
 export const LatexEditor: React.FC<LatexEditorProps> = ({
   projectId,
   files,
+  principalsById,
   yjsManager,
   proposals,
   comments,
   diagnostics,
   onActiveTextChange,
 }) => {
+  const emptyPrincipalsMap = useMemo(() => new Map<string, Principal>(), []);
+  const effectivePrincipalsById = principalsById ?? emptyPrincipalsMap;
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const openFileIds = useWorkspaceStore((s) => s.openFileIds);
   const openFile = useWorkspaceStore((s) => s.openFile);
@@ -630,7 +636,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       fallback_end_line: selectionDraft.endLine,
       category: 'comment',
       body_md: commentBody.trim(),
-      mentions: [],
+      mentions: Array.from(commentBody.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]),
     });
     setCommentBody('');
     setCommentComposerOpen(false);
@@ -1188,9 +1194,11 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
-          <textarea
+          <MentionTextarea
             value={commentBody}
-            onChange={(e) => setCommentBody(e.target.value)}
+            onChange={setCommentBody}
+            principalsById={effectivePrincipalsById}
+            popupPlacement="bottom"
             placeholder="Write a comment (use @handle to mention a co-author or agent)..."
             rows={2}
             style={{
