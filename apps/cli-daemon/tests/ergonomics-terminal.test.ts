@@ -13,6 +13,7 @@ import {
   writeDaemonPidFile,
 } from '../src/daemon/pid.js';
 import { DaemonServer } from '../src/daemon/server.js';
+import { buildTerminalEnv, spawnTerminalSession } from '../src/daemon/terminal.js';
 
 async function writeFakeExecutable(filePath: string, versionOutput: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -291,5 +292,64 @@ describe('Daemon ergonomics (--tex-bin, condabin discovery, PID/stop, idle-timeo
     expect(readyMsg!.pty).toBe(true);
     expect(combinedOutput).toContain('COLATEX_PTY_HELLO_123');
     expect(exitMsg).toEqual({ exitCode: 0, signal: null });
+  });
+
+  it('strips npm_* env vars and keeps active node on PATH in buildTerminalEnv() and live PTY sessions', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-pty-env-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const nodeBinDir = path.dirname(process.execPath);
+    const cleaned = buildTerminalEnv({
+      PATH: '/usr/bin:/bin:/usr/bin',
+      HOME: '/home/tester',
+      CUSTOM_KEEP: 'hello',
+      npm_config_prefix: '/some/bad/prefix',
+      npm_lifecycle_event: 'colatex',
+      npm_execpath: '/usr/lib/node_modules/npm/bin/npm-cli.js',
+      npm_package_name: 'colatex',
+      INIT_CWD: '/some/dir',
+    });
+
+    expect(cleaned.npm_config_prefix).toBeUndefined();
+    expect(cleaned.npm_lifecycle_event).toBeUndefined();
+    expect(cleaned.npm_execpath).toBeUndefined();
+    expect(cleaned.npm_package_name).toBeUndefined();
+    expect(cleaned.INIT_CWD).toBeUndefined();
+    expect(cleaned.CUSTOM_KEEP).toBe('hello');
+    expect(cleaned.HOME).toBe('/home/tester');
+    expect(cleaned.TERM).toBe('xterm-256color');
+    expect(cleaned.COLORTERM).toBe('truecolor');
+    expect(cleaned.LANG).toBe('C.UTF-8');
+
+    const pathParts = (cleaned.PATH ?? '').split(path.delimiter);
+    expect(pathParts[0]).toBe(nodeBinDir);
+    expect(pathParts.filter((p) => p === '/usr/bin')).toHaveLength(1);
+
+    // Live PTY verification: node -v works and npm_config_prefix is unset even if parent had it
+    const session = await spawnTerminalSession({
+      cwd: tmp,
+      env: {
+        npm_config_prefix: '/bad/npm/prefix',
+        npm_lifecycle_event: 'colatex',
+      },
+    });
+    cleanups.push(async () => {
+      session.kill();
+    });
+
+    let output = '';
+    const exitPromise = new Promise<{ exitCode: number | null; signal: string | null }>((resolve) => {
+      session.onOutput((chunk) => {
+        output += chunk;
+      });
+      session.onExit((info) => resolve(info));
+    });
+
+    session.write('echo "PREFIX=${npm_config_prefix:-UNSET}" && node -v && exit 0\n');
+    const exitInfo = await exitPromise;
+
+    expect(exitInfo.exitCode).toBe(0);
+    expect(output).toContain('PREFIX=UNSET');
+    expect(output).toContain(process.version);
   });
 });

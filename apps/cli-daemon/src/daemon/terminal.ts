@@ -267,6 +267,59 @@ function killProcessGroupSafe(child: ChildProcess): void {
   timer.unref();
 }
 
+/**
+ * Build a clean environment for the embedded PTY terminal:
+ * - Strips all `npm_*` variables (such as `npm_config_prefix`, `npm_execpath`,
+ *   `npm_lifecycle_*`, `npm_package_*`) and `INIT_CWD` so `nvm.sh` / `fnm` / `volta`
+ *   in `~/.bashrc` / `~/.zshrc` initialize cleanly without dropping `node` off `PATH`.
+ * - Ensures the active Node binary directory (`path.dirname(process.execPath)`) is
+ *   present on `PATH` (prepending if missing and deduplicating entries).
+ * - Sets `TERM=xterm-256color`, `COLORTERM=truecolor`, and default `LANG=C.UTF-8`.
+ */
+export function buildTerminalEnv(baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const source = baseEnv ?? process.env;
+  const cleaned: NodeJS.ProcessEnv = {};
+
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (/^npm_/i.test(key) || key === 'INIT_CWD') {
+      continue;
+    }
+    cleaned[key] = value;
+  }
+
+  const nodeBinDir = path.dirname(process.execPath);
+  const existingPathEntries = (cleaned.PATH ?? '')
+    .split(path.delimiter)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+
+  const dedupedPath: string[] = [];
+  const seen = new Set<string>();
+  const addEntry = (entry: string) => {
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      dedupedPath.push(entry);
+    }
+  };
+
+  if (nodeBinDir && !existingPathEntries.includes(nodeBinDir)) {
+    addEntry(nodeBinDir);
+  }
+  for (const entry of existingPathEntries) {
+    addEntry(entry);
+  }
+
+  cleaned.PATH = dedupedPath.join(path.delimiter);
+  cleaned.TERM = 'xterm-256color';
+  cleaned.COLORTERM = 'truecolor';
+  if (!cleaned.LANG) {
+    cleaned.LANG = 'C.UTF-8';
+  }
+
+  return cleaned;
+}
+
 function spawnPlainShellSession(params: {
   shell: string;
   cwd: string;
@@ -278,7 +331,7 @@ function spawnPlainShellSession(params: {
 
   const child = spawn(params.shell, [], {
     cwd: params.cwd,
-    env: { ...params.env, TERM: 'xterm-256color' },
+    env: params.env,
     detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -339,7 +392,7 @@ export async function spawnTerminalSession(
   const cwd = resolveWorkingDir(options.cwd);
   const cols = clampInt(options.cols, 20, 400, 100);
   const rows = clampInt(options.rows, 5, 200, 30);
-  const env: NodeJS.ProcessEnv = { ...process.env, ...options.env };
+  const env = buildTerminalEnv(options.env ? { ...process.env, ...options.env } : process.env);
 
   const python3 = options.forcePlain ? null : findPython3Binary();
   if (!python3) {
