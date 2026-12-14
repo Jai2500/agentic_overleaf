@@ -34,6 +34,7 @@ export interface DaemonServerOptions {
   environment?: EnvironmentStatus;
   version?: string;
   materializeProposal?: ProposalMaterializer;
+  beforeCanonicalBuild?: () => Promise<void> | void;
 }
 
 export interface DaemonHealthResponse {
@@ -159,6 +160,7 @@ export class DaemonServer {
   private readonly onAutoCompileChange?: (enabled: boolean) => void;
   private environment?: EnvironmentStatus;
   private readonly materializeProposal?: ProposalMaterializer;
+  private readonly beforeCanonicalBuild?: () => Promise<void> | void;
 
   private readonly server: http.Server;
   private readonly wss: WebSocketServer;
@@ -186,6 +188,7 @@ export class DaemonServer {
     this.environment = options.environment;
     this.version = options.version ?? '0.1.0';
     this.materializeProposal = options.materializeProposal;
+    this.beforeCanonicalBuild = options.beforeCanonicalBuild;
 
     this.server = http.createServer((req, res) => {
       void this.handleHttp(req, res);
@@ -495,6 +498,9 @@ export class DaemonServer {
         const body = await readJsonBody(req);
         const rootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
         const revisionOid = typeof body.revision_oid === 'string' ? body.revision_oid : undefined;
+        if (this.beforeCanonicalBuild) {
+          await this.beforeCanonicalBuild();
+        }
         if (url.searchParams.get('async') === 'true') {
           void this.compiler.triggerCanonicalBuild({ rootTex, revisionOid });
           sendJson(res, 202, { status: 'building', project_id: this.projectId });

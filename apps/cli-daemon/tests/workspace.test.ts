@@ -8,6 +8,8 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createCliProgram } from '../src/cli.js';
 import {
+  checkProposalWithDaemon,
+  computeMinimalLineHunks,
   diffWorkspace,
   isBinaryAssetPath,
   isIgnoredWorkspacePath,
@@ -305,12 +307,14 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     expect(agentsMd).toContain('ICML 2026 Paper');
     expect(agentsMd).toContain('prj_self');
     expect(agentsMd).toContain('propose --dir .');
+    expect(agentsMd).toContain('check --dir .');
     expect(agentsMd).toContain('workspace sync --dir .');
     expect(agentsMd).toContain('@all');
     expect(agentsMd).not.toContain(secretToken);
 
     expect(claudeMd.startsWith('@AGENTS.md')).toBe(true);
     expect(claudeMd).toContain('propose --dir .');
+    expect(claudeMd).toContain('check --dir .');
     expect(claudeMd).not.toContain(secretToken);
 
     const mcpConfig = JSON.parse(mcpJsonRaw) as {
@@ -702,5 +706,280 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     expect(await fs.readFile(path.join(wsDir, 'figures/loss_curve.pdf'), 'utf8')).toContain(
       'external loss curve',
     );
+  });
+
+  it('compile-verifies proposals via local daemon on `colatex propose` and `colatex check`, and degrades cleanly when offline', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-check-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    // Mock Hub server
+    const mockHub = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_chk/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_chk',
+              name: 'Check Paper',
+              root_tex_file_id: 'fil_main',
+              default_engine: 'tectonic',
+              git_repo_path: 'repos/prj_chk.git',
+              head_revision_id: 'rev_1',
+              policy: {},
+              created_at: '2026-12-14T00:00:00.000Z',
+              updated_at: '2026-12-14T00:00:00.000Z',
+            },
+            files: [
+              {
+                id: 'fil_main',
+                project_id: 'prj_chk',
+                path: 'main.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_chk:file:fil_main',
+                blob_sha256: null,
+                size_bytes: 50,
+                deleted_at: null,
+                updated_at: '2026-12-14T00:00:00.000Z',
+              },
+            ],
+            principals: [],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_chk/files/main.tex') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ path: 'main.tex', content: 'Base text.\n' }));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_chk/proposals') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_chk_1',
+            project_id: 'prj_chk',
+            title: 'Test edit',
+            rationale: 'Verify daemon check.',
+            description_md: '',
+            git_ref: 'refs/proposals/prp_chk_1',
+            revision_number: 1,
+            base_revision_id: 'rev_1',
+            base_commit_oid: '1111111aaaaaaa',
+            head_commit_oid: '2222222bbbbbbb',
+            author_principal_id: 'agt_1',
+            owner_user_id: 'usr_1',
+            visibility: 'team_visible',
+            status: 'open',
+            mergeability: 'clean',
+            verification_badges: {
+              compile_status: 'unchecked',
+              ref_integrity: 'unchecked',
+              novel_claim_flags: [],
+            },
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: ['main.tex'],
+            created_at: '2026-12-14T00:00:00.000Z',
+            updated_at: '2026-12-14T00:00:00.000Z',
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === 'GET' &&
+        (url.pathname.endsWith('/comments') || url.pathname.endsWith('/discussions'))
+      ) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('[]');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const hubPort = (mockHub.address() as AddressInfo).port;
+
+    // Mock Local Daemon server handling POST /builds/proposal/:proposalId
+    let daemonMode: 'warnings' | 'failed' = 'warnings';
+    let seenPairingHeader = '';
+    const mockDaemon = http.createServer((req, res) => {
+      seenPairingHeader = String(req.headers['x-colatex-pairing'] ?? '');
+      if (req.method === 'POST' && req.url === '/builds/proposal/prp_chk_1') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            build_id: 'bld_prop_1',
+            project_id: 'prj_chk',
+            target: { kind: 'proposal', proposal_id: 'prp_chk_1' },
+            engine: 'tectonic',
+            status: daemonMode,
+            duration_ms: 350,
+            page_count: 3,
+            base_build_id: 'bld_base_1',
+            page_count_delta: 1,
+            pdf_url: '/builds/proposal/prp_chk_1/output.pdf',
+            diagnostics:
+              daemonMode === 'warnings'
+                ? [
+                    {
+                      id: 'dig_w1',
+                      severity: 'warning',
+                      source: 'tex',
+                      file_id: 'fil_main',
+                      path: 'main.tex',
+                      line: 1,
+                      column: null,
+                      message: "Reference `fig:missing' undefined",
+                      raw_excerpt: '',
+                      anchor_relpos: null,
+                    },
+                  ]
+                : [
+                    {
+                      id: 'dig_e1',
+                      severity: 'error',
+                      source: 'tex',
+                      file_id: 'fil_main',
+                      path: 'main.tex',
+                      line: 1,
+                      column: null,
+                      message: 'Undefined control sequence: \\badmacro',
+                      raw_excerpt: 'l.1 \\badmacro',
+                      anchor_relpos: null,
+                    },
+                  ],
+            compiled_by_principal_id: 'local-daemon',
+            created_at: '2026-12-14T00:05:00.000Z',
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockDaemon.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockDaemon.close(() => resolve())));
+    const daemonPort = (mockDaemon.address() as AddressInfo).port;
+    const daemonUrl = `http://127.0.0.1:${daemonPort}`;
+
+    const wsDir = path.join(tmp, 'chk-ws');
+    await openWorkspace({
+      hubUrl: `http://127.0.0.1:${hubPort}`,
+      projectId: 'prj_chk',
+      token: 'colatex_agt_chk',
+      dir: wsDir,
+    });
+    await fs.writeFile(path.join(wsDir, 'main.tex'), 'Updated text with \\ref{fig:missing}.\n');
+
+    // 1. `colatex propose` auto-verifies via local daemon and prints Compile: warn + diagnostic
+    const proposeOut = new PassThrough();
+    const proposeErr = new PassThrough();
+    const proposeChunks: string[] = [];
+    proposeOut.on('data', (c) => proposeChunks.push(c.toString('utf8')));
+
+    const cli1 = createCliProgram({ stdout: proposeOut, stderr: proposeErr });
+    await cli1.parseAsync([
+      'node',
+      'colatex',
+      'propose',
+      '--dir',
+      wsDir,
+      '--title',
+      'Test edit',
+      '--rationale',
+      'Verify daemon check.',
+      '--daemon-url',
+      daemonUrl,
+      '--pairing-token',
+      'clp_pair_99',
+    ]);
+
+    const proposeText = proposeChunks.join('');
+    expect(seenPairingHeader).toBe('clp_pair_99');
+    expect(proposeText).toContain('Proposal created: prp_chk_1');
+    expect(proposeText).toContain('Compile:       warn (tectonic, 350ms, 3 pp (delta +1 pp))');
+    expect(proposeText).toContain("[WARNING] main.tex:1: Reference `fig:missing' undefined");
+
+    // 2. `colatex check` on a failing compile sets non-zero exitCode and prints error diagnostics
+    daemonMode = 'failed';
+    const checkOut = new PassThrough();
+    const checkErr = new PassThrough();
+    const checkChunks: string[] = [];
+    checkOut.on('data', (c) => checkChunks.push(c.toString('utf8')));
+
+    const prevExitCode = process.exitCode;
+    try {
+      const cli2 = createCliProgram({ stdout: checkOut, stderr: checkErr });
+      await cli2.parseAsync([
+        'node',
+        'colatex',
+        'check',
+        '--dir',
+        wsDir,
+        '--daemon-url',
+        daemonUrl,
+      ]);
+      expect(process.exitCode).toBe(1);
+      const checkText = checkChunks.join('');
+      expect(checkText).toContain('Compile:       fail');
+      expect(checkText).toContain('[ERROR] main.tex:1: Undefined control sequence: \\badmacro');
+    } finally {
+      process.exitCode = prevExitCode ?? 0;
+    }
+
+    // 3. Offline daemon degrades gracefully (reachable: false) without throwing
+    const offline = await checkProposalWithDaemon({
+      dir: wsDir,
+      daemonUrl: 'http://127.0.0.1:49993',
+    });
+    expect(offline.reachable).toBe(false);
+    expect(offline.proposalId).toBe('prp_chk_1');
+  });
+
+  it('normalizes CRLF vs LF to 0 hunks and splits disjoint edits into separate minimal LCS hunks', () => {
+    const lines = Array.from({ length: 30 }, (_, i) => `Line ${i + 1} content`);
+    const baseLf = `${lines.join('\n')}\n`;
+    const baseCrlf = `${lines.join('\r\n')}\r\n`;
+
+    // (a) CRLF vs LF produces 0 diff hunks
+    expect(computeMinimalLineHunks(baseLf, baseCrlf)).toEqual([]);
+    expect(computeMinimalLineHunks(baseCrlf, baseLf)).toEqual([]);
+
+    // (b) Editing line 3 and line 25 emits 2 separate minimal hunks without unchanged middle lines
+    const modified = [...lines];
+    modified[2] = '\\usepackage{graphicx}';
+    modified[24] = '\\section{Results and Ablations}';
+    const hunks = computeMinimalLineHunks(baseLf, `${modified.join('\n')}\n`);
+
+    expect(hunks).toHaveLength(2);
+    expect(hunks[0]).toEqual({
+      start_line: 3,
+      end_line: 3,
+      expected_text: 'Line 3 content',
+      replacement_text: '\\usepackage{graphicx}',
+    });
+    expect(hunks[1]).toEqual({
+      start_line: 25,
+      end_line: 25,
+      expected_text: 'Line 25 content',
+      replacement_text: '\\section{Results and Ablations}',
+    });
+
+    // (c) Pure insertions at two disjoint spots also stay minimal & separate
+    const inserted = [...lines];
+    inserted.splice(25, 0, '\\begin{figure}', '\\end{figure}');
+    inserted.splice(3, 0, '\\usepackage{graphicx}');
+    const insertHunks = computeMinimalLineHunks(baseLf, `${inserted.join('\n')}\n`);
+    expect(insertHunks).toHaveLength(2);
+    expect(insertHunks[0].start_line).toBe(3);
+    expect(insertHunks[0].replacement_text).toBe('Line 3 content\n\\usepackage{graphicx}');
+    expect(insertHunks[1].start_line).toBe(25);
+    expect(insertHunks[1].replacement_text).toBe('Line 25 content\n\\begin{figure}\n\\end{figure}');
   });
 });

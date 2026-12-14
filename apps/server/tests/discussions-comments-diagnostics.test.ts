@@ -493,4 +493,88 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
     expect(collected).toContain('compile.report_published');
     expect(collected).toContain('compile.diagnostics_actionable');
   });
+
+  it('updates proposal verification_badges.compile_status (success->pass, warnings->warn, failed->fail) and broadcasts proposal.updated on proposal CompileReport', async () => {
+    const { pid, aliceToken, agentA } = await setupDeliberationEnv();
+
+    const propRes = await apiJson<{
+      proposal: { id: string; verification_badges: { compile_status: string } };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agentA.token,
+      body: {
+        title: 'Add ablation subsection',
+        rationale: 'Documents ablation settings clearly',
+        edits: [
+          {
+            path: 'main.tex',
+            new_content:
+              '\\documentclass{article}\n\\begin{document}\n\\section{Ablations}\nClean build test.\n\\end{document}\n',
+          },
+        ],
+      },
+    });
+    expect(propRes.status).toBe(201);
+    const proposalId = propRes.data.proposal.id;
+    expect(propRes.data.proposal.verification_badges.compile_status).toBe('unchecked');
+
+    const receivedEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = harness.server.eventBus.subscribe(pid, (ev) => {
+      receivedEvents.push({ type: ev.type, payload: ev.payload });
+    });
+
+    try {
+      const cases = [
+        { buildId: 'bld_prop_pass', status: 'success' as const, expectedBadge: 'pass', delta: 1 },
+        { buildId: 'bld_prop_warn', status: 'warnings' as const, expectedBadge: 'warn', delta: 0 },
+        { buildId: 'bld_prop_fail', status: 'failed' as const, expectedBadge: 'fail', delta: null },
+      ];
+
+      for (const tc of cases) {
+        const postRes = await apiJson(
+          harness.baseUrl,
+          `/api/v1/projects/${pid}/diagnostics`,
+          {
+            method: 'POST',
+            token: aliceToken,
+            body: {
+              build_id: tc.buildId,
+              project_id: pid,
+              target: { kind: 'proposal', proposal_id: proposalId },
+              engine: 'tectonic',
+              status: tc.status,
+              duration_ms: 210,
+              page_count: tc.status === 'failed' ? null : 3,
+              page_count_delta: tc.delta,
+              diagnostics: [],
+            },
+          },
+        );
+        expect(postRes.status).toBe(201);
+
+        const detailRes = await apiJson<{
+          proposal: {
+            verification_badges: { compile_status: string; page_delta?: number | null };
+          };
+        }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${proposalId}`, {
+          token: aliceToken,
+        });
+        expect(detailRes.status).toBe(200);
+        expect(detailRes.data.proposal.verification_badges.compile_status).toBe(tc.expectedBadge);
+        expect(detailRes.data.proposal.verification_badges.page_delta).toBe(tc.delta);
+      }
+
+      const proposalUpdatedEvents = receivedEvents.filter(
+        (e) => e.type === 'proposal.updated' && e.payload.proposal_id === proposalId,
+      );
+      expect(proposalUpdatedEvents).toHaveLength(3);
+      expect(
+        proposalUpdatedEvents.map(
+          (e) => (e.payload.verification_badges as { compile_status: string }).compile_status,
+        ),
+      ).toEqual(['pass', 'warn', 'fail']);
+    } finally {
+      unsubscribe();
+    }
+  });
 });

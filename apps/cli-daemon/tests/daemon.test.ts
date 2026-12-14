@@ -564,4 +564,182 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
       }),
     ).toBe(true);
   });
+
+  it('refreshes newly uploaded/updated binary figures in materializeProposal() and beforeCanonicalBuild', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-late-fig-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const figV1 = Buffer.from('PNG_CURVE_V1_BYTES');
+    const figV1Sha = crypto.createHash('sha256').update(figV1).digest('hex');
+    const figV2 = Buffer.from('PNG_CURVE_V2_UPDATED_BYTES');
+    const figV2Sha = crypto.createHash('sha256').update(figV2).digest('hex');
+
+    let manifestStage: 0 | 1 | 2 = 0;
+
+    const hubClient = new HubClient({
+      hubUrl: 'http://127.0.0.1:1',
+      projectId: 'prj_late',
+      fetchImpl: (async (input: string | URL | Request) => {
+        const u =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (u.endsWith('/manifest')) {
+          const files: Array<Record<string, unknown>> = [
+            {
+              id: 'fil_main',
+              project_id: 'prj_late',
+              path: 'main.tex',
+              kind: 'text',
+              mime_type: 'text/x-tex',
+              yjs_doc_key: 'prj_late:file:fil_main',
+              blob_sha256: null,
+              size_bytes: 30,
+              deleted_at: null,
+              updated_at: new Date().toISOString(),
+            },
+          ];
+          if (manifestStage >= 1) {
+            files.push({
+              id: 'fil_curve',
+              project_id: 'prj_late',
+              path: 'figures/test_curve.png',
+              kind: 'binary',
+              mime_type: 'image/png',
+              yjs_doc_key: null,
+              blob_sha256: manifestStage === 1 ? figV1Sha : figV2Sha,
+              size_bytes: manifestStage === 1 ? figV1.length : figV2.length,
+              deleted_at: null,
+              updated_at: new Date().toISOString(),
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              project: {
+                id: 'prj_late',
+                name: 'Late Figure Paper',
+                root_tex_file_id: 'fil_main',
+                default_engine: 'pdflatex',
+                git_repo_path: 'repos/prj_late.git',
+                head_revision_id: 'rev_1',
+                policy: {},
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+              files,
+              principals: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (u.includes('/files/main.tex')) {
+          return new Response(JSON.stringify({ path: 'main.tex', content: '% canonical\n' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (u.endsWith(`/blobs/${figV1Sha}`)) {
+          return new Response(figV1, { status: 200 });
+        }
+        if (u.endsWith(`/blobs/${figV2Sha}`)) {
+          return new Response(figV2, { status: 200 });
+        }
+        if (u.endsWith('/proposals/prp_late_fig')) {
+          return new Response(
+            JSON.stringify({
+              id: 'prp_late_fig',
+              project_id: 'prj_late',
+              title: 'Include test curve',
+              rationale: 'Adds figure',
+              git_ref: 'refs/proposals/prp_late_fig',
+              files_touched: ['main.tex'],
+              files: {
+                'main.tex': {
+                  base: '% canonical\n',
+                  proposed: '\\includegraphics{figures/test_curve.png}\n',
+                  current: '% canonical\n',
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const mirror = new ProjectMirror({
+      hub: hubClient,
+      cacheRoot: path.join(tmp, 'cache'),
+      connectYjs: false,
+    });
+    await mirror.start();
+
+    // Initially figures/test_curve.png does NOT exist
+    await expect(
+      fs.access(path.join(mirror.paths.workDir, 'figures/test_curve.png')),
+    ).rejects.toThrow();
+
+    // Now an agent uploads figures/test_curve.png (v1) after daemon started!
+    manifestStage = 1;
+    const { previewWorkDir } = await mirror.materializeProposal('prp_late_fig');
+    expect(await fs.readFile(path.join(previewWorkDir, 'figures/test_curve.png'))).toEqual(figV1);
+    expect(await fs.readFile(path.join(mirror.paths.workDir, 'figures/test_curve.png'))).toEqual(
+      figV1,
+    );
+
+    // Now the figure is updated to v2; trigger POST /builds/trigger with beforeCanonicalBuild wired
+    manifestStage = 2;
+    let bytesSeenDuringCanonicalCompile: Buffer | null = null;
+    const compiler = new CompilerRunner({
+      projectId: 'prj_late',
+      workDir: mirror.paths.workDir,
+      canonicalOutDir: mirror.paths.canonicalBuildDir,
+      driver: {
+        async run(input: CompilerRunInput): Promise<CompilerRunOutput> {
+          await fs.mkdir(input.outDir, { recursive: true });
+          bytesSeenDuringCanonicalCompile = await fs.readFile(
+            path.join(input.workDir, 'figures/test_curve.png'),
+          );
+          const pdfPath = path.join(input.outDir, 'main.pdf');
+          await fs.writeFile(pdfPath, createPdf(2));
+          return {
+            exitCode: 0,
+            cancelled: false,
+            resolvedEngine: 'pdflatex',
+            command: 'mock',
+            args: [],
+            stdout: '',
+            stderr: '',
+            pdfPath,
+            logPath: null,
+            blgPath: null,
+            synctexPath: null,
+            flsPath: null,
+          };
+        },
+      },
+    });
+
+    const daemon = new DaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      projectId: 'prj_late',
+      compiler,
+      beforeCanonicalBuild: async () => {
+        await mirror.refreshManifestAssets();
+      },
+    });
+    const started = await daemon.start();
+    cleanups.push(async () => {
+      compiler.dispose();
+      await daemon.stop();
+    });
+
+    const res = await fetch(`${started.url}/builds/trigger`, { method: 'POST' });
+    expect(res.status).toBe(200);
+    expect(bytesSeenDuringCanonicalCompile).toEqual(figV2);
+  });
 });

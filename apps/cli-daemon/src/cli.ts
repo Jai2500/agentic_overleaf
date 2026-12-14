@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
+  DEFAULT_DAEMON_URL,
 } from '@colatex/shared';
 import { Command } from 'commander';
 import {
@@ -17,10 +18,12 @@ import { DaemonServer, type DaemonHealthResponse } from './daemon/server.js';
 import { HubClient, ProjectMirror } from './daemon/sync.js';
 import { McpStdioBridge } from './mcp-bridge/stdio.js';
 import {
+  checkProposalWithDaemon,
   openWorkspace,
   proposeWorkspace,
   syncWorkspace,
   uploadWorkspaceAsset,
+  type CheckProposalWithDaemonResult,
 } from './worktree/bridge.js';
 
 const VALID_ENGINES = new Set<LocalEngineChoice>([
@@ -36,6 +39,38 @@ function resolveToken(explicitToken?: string, tokenEnv?: string): string | undef
   if (explicitToken && explicitToken.trim()) return explicitToken.trim();
   if (tokenEnv && process.env[tokenEnv]) return process.env[tokenEnv];
   return process.env.COLATEX_AGENT_TOKEN ?? process.env.COLATEX_TOKEN;
+}
+
+function formatCompileCheckSummary(result: CheckProposalWithDaemonResult): string {
+  if (!result.reachable) {
+    return '  Compile check: daemon offline — compile unchecked\n';
+  }
+  if (result.error || !result.report) {
+    return `  Compile check: error (${result.error ?? 'missing report'})\n`;
+  }
+  const report = result.report;
+  const badge =
+    report.status === 'success' ? 'pass' : report.status === 'warnings' ? 'warn' : 'fail';
+  const deltaStr =
+    typeof report.page_count_delta === 'number'
+      ? ` (delta ${report.page_count_delta >= 0 ? '+' : ''}${report.page_count_delta} pp)`
+      : '';
+  const pagesStr =
+    report.page_count !== null && report.page_count !== undefined
+      ? `, ${report.page_count} pp${deltaStr}`
+      : '';
+  const lines: string[] = [
+    `  Compile:       ${badge} (${report.engine}, ${report.duration_ms}ms${pagesStr})`,
+  ];
+  const notable = report.diagnostics.filter((d) => d.severity === 'error' || d.severity === 'warning');
+  for (const d of notable) {
+    const loc = d.line ? `${d.path}:${d.line}` : d.path || '<tex>';
+    lines.push(`    [${d.severity.toUpperCase()}] ${loc}: ${d.message}`);
+    if (d.hint) {
+      lines.push(`      hint: ${d.hint}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
 }
 
 export interface CreateCliOptions {
@@ -205,6 +240,13 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         environment: envStatus,
         materializeProposal: (proposalId, inlineFiles) =>
           mirror.materializeProposal(proposalId, inlineFiles),
+        beforeCanonicalBuild: async () => {
+          await mirror.refreshManifestAssets().catch((err) => {
+            errOut.write(
+              `[colatex daemon] manifest asset refresh warning: ${err instanceof Error ? err.message : String(err)}\n`,
+            );
+          });
+        },
       });
 
       const started = await daemon.start();
@@ -375,6 +417,9 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
     .option('--hub <url>', 'Override Hub Server URL from .colatex/workspace.json')
     .option('--project <id>', 'Override project ID from .colatex/workspace.json')
     .option('--token <tok>', 'Scoped Bearer token')
+    .option('--no-verify', 'Skip automatic local-daemon compile verification after proposing')
+    .option('--daemon-url <url>', 'Local companion daemon URL for compile verification', DEFAULT_DAEMON_URL)
+    .option('--pairing-token <tok>', 'Optional X-Colatex-Pairing token for local daemon')
     .option('--json', 'Output structured JSON', false)
     .action(async (cmdOpts) => {
       const token = resolveToken(cmdOpts.token);
@@ -386,6 +431,9 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         hubUrl: cmdOpts.hub ? String(cmdOpts.hub) : undefined,
         projectId: cmdOpts.project ? String(cmdOpts.project) : undefined,
         token,
+        verifyWithDaemon: cmdOpts.verify !== false,
+        daemonUrl: cmdOpts.daemonUrl ? String(cmdOpts.daemonUrl) : undefined,
+        daemonPairingToken: cmdOpts.pairingToken ? String(cmdOpts.pairingToken) : undefined,
       });
 
       if (cmdOpts.json) {
@@ -407,6 +455,40 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
       }
       if (result.uploadedAssets.length > 0) {
         out.write(`  Uploaded figs: ${result.uploadedAssets.join(', ')}\n`);
+      }
+      if (result.compileCheck) {
+        out.write(formatCompileCheckSummary(result.compileCheck));
+      }
+    });
+
+  // 4c. `colatex check`
+  program
+    .command('check')
+    .description(
+      'Compile-verify the active Proposal via the running local CoLaTeX Companion Daemon and report diagnostics',
+    )
+    .requiredOption('--dir <path>', 'Path to local workspace created by `colatex workspace open`')
+    .option('--proposal-id <id>', 'Proposal ID to verify (defaults to active proposal in .colatex/workspace.json)')
+    .option('--daemon-url <url>', 'Local companion daemon URL', DEFAULT_DAEMON_URL)
+    .option('--pairing-token <tok>', 'Optional X-Colatex-Pairing token for local daemon')
+    .option('--json', 'Output structured JSON', false)
+    .action(async (cmdOpts) => {
+      const result = await checkProposalWithDaemon({
+        dir: String(cmdOpts.dir),
+        proposalId: cmdOpts.proposalId ? String(cmdOpts.proposalId) : undefined,
+        daemonUrl: cmdOpts.daemonUrl ? String(cmdOpts.daemonUrl) : undefined,
+        pairingToken: cmdOpts.pairingToken ? String(cmdOpts.pairingToken) : undefined,
+      });
+
+      if (cmdOpts.json) {
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        out.write(`Proposal compile verification: ${result.proposalId} (via ${result.daemonUrl})\n`);
+        out.write(formatCompileCheckSummary(result));
+      }
+
+      if (!result.reachable || result.error || result.report?.status === 'failed') {
+        process.exitCode = 1;
       }
     });
 

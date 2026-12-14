@@ -669,4 +669,127 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
     expect(oscillate.status).toBe(409);
     expect(oscillate.data.error.code).toBe('edit_oscillation_detected');
   });
+
+  it('splits multi-location edits at line 3 and line 25 into 2 minimal LCS hunks (via hunks and via new_content) and ignores CRLF vs LF differences', async () => {
+    const { pid, mainFileId, aliceToken, agentAToken, agentBToken } = await setupProjectWithAgents();
+
+    // Seed a 30-line LaTeX file
+    const lines = [
+      '\\documentclass{article}', // 1
+      '\\usepackage{amsmath}', // 2
+      '\\usepackage{hyperref}', // 3  <-- will edit line 3
+      '', // 4
+      '\\title{Multi Hunk Test}', // 5
+      '\\begin{document}', // 6
+      '\\maketitle', // 7
+      ...Array.from({ length: 16 }, (_, idx) => `Unchanged body line ${idx + 8}.`), // 8..23
+      '\\section{Results}', // 24
+      'Original result line 25.', // 25  <-- will edit line 25
+      'Trailing line 26.', // 26
+      'Trailing line 27.', // 27
+      'Trailing line 28.', // 28
+      '\\end{document}', // 29
+      '', // 30
+    ];
+    const baseText = lines.join('\n');
+    harness.server.crdt.applyMinimalDeltaMerge(pid, mainFileId, baseText, { kind: 'seed' });
+
+    const baseRev = await apiJson<{ revision: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/revisions`,
+      { method: 'POST', token: aliceToken, body: { label: '30-line base' } },
+    );
+    const baseRevId = baseRev.data.revision.id;
+
+    // 1) Create proposal via multi-hunk `edits[].hunks` (supplied in ascending order to verify descending application!)
+    const propViaHunks = await apiJson<{
+      proposal: {
+        id: string;
+        hunks: Array<{ start_line: number; end_line: number; base_text: string; proposed_text: string }>;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agentAToken,
+      body: {
+        title: 'Add graphicx and update Results via hunks',
+        rationale: 'Adds graphicx package on line 3 and updates results on line 25.',
+        base_revision_id: baseRevId,
+        edits: [
+          {
+            path: 'main.tex',
+            hunks: [
+              {
+                start_line: 3,
+                end_line: 3,
+                expected_text: '\\usepackage{hyperref}',
+                replacement_text: '\\usepackage{graphicx}\n\\usepackage{hyperref}',
+              },
+              {
+                start_line: 25,
+                end_line: 25,
+                expected_text: 'Original result line 25.',
+                replacement_text: 'Updated result line 25 with figure.',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(propViaHunks.status).toBe(201);
+    expect(propViaHunks.data.proposal.hunks).toHaveLength(2);
+    expect(propViaHunks.data.proposal.hunks[0].start_line).toBe(3);
+    expect(propViaHunks.data.proposal.hunks[0].proposed_text).toBe('\\usepackage{graphicx}');
+    expect(propViaHunks.data.proposal.hunks[0].base_text).not.toContain('Unchanged body line');
+    expect(propViaHunks.data.proposal.hunks[1].start_line).toBe(25);
+    expect(propViaHunks.data.proposal.hunks[1].base_text).toBe('Original result line 25.');
+    expect(propViaHunks.data.proposal.hunks[1].proposed_text).toBe(
+      'Updated result line 25 with figure.',
+    );
+
+    // 2) Create proposal via full `new_content` (with CRLF line endings!) editing the exact same 2 lines
+    const modifiedLines = [...lines];
+    modifiedLines[2] = '\\usepackage{graphicx}\n\\usepackage{hyperref}';
+    modifiedLines[24] = 'Updated result line 25 via full content.';
+    const crlfModified = modifiedLines.join('\r\n');
+
+    const propViaContent = await apiJson<{
+      proposal: {
+        id: string;
+        hunks: Array<{ start_line: number; end_line: number; base_text: string; proposed_text: string }>;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agentBToken,
+      body: {
+        title: 'Add graphicx and update Results via content',
+        rationale: 'Same two edits submitted via full CRLF new_content.',
+        base_revision_id: baseRevId,
+        edits: [{ path: 'main.tex', new_content: crlfModified }],
+      },
+    });
+    expect(propViaContent.status).toBe(201);
+    expect(propViaContent.data.proposal.hunks).toHaveLength(2);
+    expect(propViaContent.data.proposal.hunks[0].start_line).toBe(3);
+    expect(propViaContent.data.proposal.hunks[0].base_text).not.toContain('Unchanged body line');
+    expect(propViaContent.data.proposal.hunks[1].start_line).toBe(25);
+    expect(propViaContent.data.proposal.hunks[1].proposed_text).toBe(
+      'Updated result line 25 via full content.',
+    );
+
+    // 3) Pure CRLF vs LF submission with identical text produces 0 hunks
+    const propCrlfOnly = await apiJson<{
+      proposal: { id: string; hunks: unknown[] };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agentBToken,
+      body: {
+        title: 'CRLF-only submission',
+        rationale: 'Verifies CRLF vs LF produces zero spurious hunks.',
+        base_revision_id: baseRevId,
+        edits: [{ path: 'main.tex', new_content: baseText.replace(/\n/g, '\r\n') }],
+      },
+    });
+    expect(propCrlfOnly.status).toBe(201);
+    expect(propCrlfOnly.data.proposal.hunks).toHaveLength(0);
+  });
 });

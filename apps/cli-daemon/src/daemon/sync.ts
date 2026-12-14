@@ -410,6 +410,7 @@ export class ProjectMirror {
 
   private filesById = new Map<string, DocumentFile>();
   private fileIdByPathMap: Record<string, string> = {};
+  private readonly workBinaryShaByPath = new Map<string, string>();
   private rootTexPath = 'main.tex';
 
   private wsClient: HocuspocusProviderWebsocket | null = null;
@@ -480,11 +481,69 @@ export class ProjectMirror {
     await Promise.all(
       activeFiles.map(async (file) => {
         if (file.kind === 'binary' && file.blob_sha256) {
-          await this.ensureHardlinkedBlob(file.blob_sha256, this.paths.workDir, file.path);
+          const sha = file.blob_sha256.toLowerCase();
+          await this.ensureHardlinkedBlob(sha, this.paths.workDir, file.path);
+          this.workBinaryShaByPath.set(file.path, sha);
         } else if (file.kind === 'text') {
           const fetched = await this.hub.getFile(file.path);
           const targetPath = resolveSafeProjectPath(this.paths.workDir, file.path);
           await atomicWriteFile(targetPath, fetched.content);
+        }
+      }),
+    );
+
+    return manifest;
+  }
+
+  /**
+   * Re-fetch the project manifest from Hub, download & hardlink any newly added or
+   * updated binary figure assets (comparing `blob_sha256`), and attach live Yjs sync
+   * for any newly added text files without restarting the daemon.
+   */
+  async refreshManifestAssets(): Promise<ProjectManifestResponse> {
+    const manifest = await this.hub.getManifest();
+    const prevIds = new Set(this.filesById.keys());
+
+    this.filesById.clear();
+    this.fileIdByPathMap = {};
+
+    const activeFiles = manifest.files.filter((f) => !f.deleted_at);
+    for (const file of activeFiles) {
+      this.filesById.set(file.id, file);
+      this.fileIdByPathMap[file.path] = file.id;
+      if (manifest.project.root_tex_file_id && file.id === manifest.project.root_tex_file_id) {
+        this.rootTexPath = file.path;
+      }
+    }
+
+    await Promise.all(
+      activeFiles.map(async (file) => {
+        if (file.kind === 'binary' && file.blob_sha256) {
+          const sha = file.blob_sha256.toLowerCase();
+          const destPath = resolveSafeProjectPath(this.paths.workDir, file.path);
+          let existsOnDisk = false;
+          try {
+            await fs.access(destPath);
+            existsOnDisk = true;
+          } catch {
+            existsOnDisk = false;
+          }
+
+          if (!existsOnDisk || this.workBinaryShaByPath.get(file.path) !== sha) {
+            await this.ensureHardlinkedBlob(sha, this.paths.workDir, file.path);
+            this.workBinaryShaByPath.set(file.path, sha);
+          }
+        } else if (file.kind === 'text' && !prevIds.has(file.id)) {
+          try {
+            const fetched = await this.hub.getFile(file.path);
+            const targetPath = resolveSafeProjectPath(this.paths.workDir, file.path);
+            await atomicWriteFile(targetPath, fetched.content);
+          } catch (err) {
+            this.onSyncError?.(err instanceof Error ? err : new Error(String(err)));
+          }
+          if (this.connectYjs && this.wsClient) {
+            this.attachFileYjsDoc(file);
+          }
         }
       }),
     );
@@ -537,6 +596,11 @@ export class ProjectMirror {
     await fs.rm(previewWorkDir, { recursive: true, force: true });
     await fs.mkdir(previewWorkDir, { recursive: true });
     await fs.mkdir(previewOutDir, { recursive: true });
+
+    // 0. Refresh manifest so any newly uploaded binary figures/files since startup are fetched & hardlinked
+    await this.refreshManifestAssets().catch((err) => {
+      this.onSyncError?.(err instanceof Error ? err : new Error(String(err)));
+    });
 
     // 1. Copy canonical text files & hardlink binary blobs into previewWorkDir
     await this.copyCanonicalTreeToPreview(previewWorkDir);

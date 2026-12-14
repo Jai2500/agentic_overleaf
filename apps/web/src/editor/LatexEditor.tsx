@@ -42,6 +42,7 @@ import {
   createLatexThemeExtensions,
   latexLanguageSupport,
 } from './latexLanguage';
+import { extractMinimalOverlayHunks } from '../features/lineDiff';
 import {
   buildCalmnessExtensions,
   calmnessCompartment,
@@ -372,7 +373,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     view.dispatch({ effects: setProposalMarkersEffect.of(markers) });
   }, [proposals, activeFile, calmnessMode]);
 
-  // Sync non-destructive proposal inline diff overlay
+  // Sync non-destructive proposal inline diff overlay (only changed spans, never striking unchanged middle lines)
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !activeFile || !caps.showProposalGutter) return;
@@ -380,12 +381,13 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     if (inspectedProposal?.hunks) {
       for (const h of inspectedProposal.hunks) {
         if (h.file_id === activeFile.id || h.file_path === activeFile.path) {
-          hunks.push({
-            startLine: h.start_line ?? 1,
-            endLine: h.end_line ?? h.start_line ?? 1,
-            baseText: h.base_text,
-            proposedText: h.proposed_text,
-          });
+          hunks.push(
+            ...extractMinimalOverlayHunks(
+              h.base_text,
+              h.proposed_text,
+              h.start_line ?? 1,
+            ),
+          );
         }
       }
     }

@@ -162,7 +162,7 @@ function normalizeRelativePath(raw: string): string {
 
 function applyFileEditSpec(baseContent: string, edit: ProposalFileEditInput): string {
   if (edit.new_content !== undefined) {
-    return edit.new_content;
+    return edit.new_content.replace(/\r\n/g, '\n');
   }
   if (!edit.hunks || edit.hunks.length === 0) {
     throw new AppError(
@@ -172,30 +172,34 @@ function applyFileEditSpec(baseContent: string, edit: ProposalFileEditInput): st
     );
   }
 
-  // Apply hunks in reverse line order so line numbers remain stable across multiple hunks
-  const sortedHunks = [...edit.hunks].sort((a, b) => b.start_line - a.start_line);
+  // Apply hunks in descending line order so earlier insertions/deletions never shift later start_lines
+  const sortedHunks = [...edit.hunks].sort(
+    (a, b) => b.start_line - a.start_line || b.end_line - a.end_line,
+  );
   let text = baseContent.replace(/\r\n/g, '\n');
 
   for (const hunk of sortedHunks) {
+    const expectedText = hunk.expected_text.replace(/\r\n/g, '\n');
+    const replacementText = hunk.replacement_text.replace(/\r\n/g, '\n');
     const lines = text.split('\n');
-    const startIdx = Math.max(0, hunk.start_line - 1);
-    const endIdx = Math.min(lines.length, hunk.end_line);
+    const startIdx = Math.max(0, Math.min(lines.length, hunk.start_line - 1));
+    const endIdx = Math.max(startIdx, Math.min(lines.length, hunk.end_line));
     const slice = lines.slice(startIdx, endIdx).join('\n');
 
-    if (hunk.expected_text.length > 0) {
-      if (slice === hunk.expected_text) {
-        const replacementLines = hunk.replacement_text.split('\n');
+    if (expectedText.length > 0) {
+      if (slice === expectedText) {
+        const replacementLines = replacementText === '' ? [] : replacementText.split('\n');
         lines.splice(startIdx, endIdx - startIdx, ...replacementLines);
         text = lines.join('\n');
         continue;
       }
       // Fallback: if expected_text appears uniquely in the file, replace that exact span
-      const firstPos = text.indexOf(hunk.expected_text);
-      if (firstPos !== -1 && text.indexOf(hunk.expected_text, firstPos + 1) === -1) {
+      const firstPos = text.indexOf(expectedText);
+      if (firstPos !== -1 && text.indexOf(expectedText, firstPos + 1) === -1) {
         text =
           text.slice(0, firstPos) +
-          hunk.replacement_text +
-          text.slice(firstPos + hunk.expected_text.length);
+          replacementText +
+          text.slice(firstPos + expectedText.length);
         continue;
       }
       throw new AppError(
@@ -206,8 +210,13 @@ function applyFileEditSpec(baseContent: string, edit: ProposalFileEditInput): st
       );
     }
 
-    const replacementLines = hunk.replacement_text.split('\n');
-    lines.splice(startIdx, endIdx - startIdx, ...replacementLines);
+    // Pure insertion or blank-line replacement when expected_text is empty
+    const replacementLines = replacementText === '' ? [] : replacementText.split('\n');
+    if (startIdx < lines.length && lines[startIdx] === '' && endIdx - startIdx === 1) {
+      lines.splice(startIdx, 1, ...replacementLines);
+    } else {
+      lines.splice(startIdx, 0, ...replacementLines);
+    }
     text = lines.join('\n');
   }
 
@@ -2969,19 +2978,34 @@ export class DomainKernel {
     if (report.target.kind === 'proposal') {
       const prop = this.sqlite.getProposalById(projectId, report.target.proposal_id);
       if (prop) {
-        const nextStatus =
+        const nextStatus: Proposal['verification_badges']['compile_status'] =
           report.status === 'success'
             ? 'pass'
             : report.status === 'warnings'
               ? 'warn'
               : 'fail';
-        this.sqlite.updateProposal(projectId, prop.id, {
-          verification_badges: {
-            ...prop.verification_badges,
-            compile_status: nextStatus,
-            ...(report.page_count_delta !== undefined
-              ? { page_delta: report.page_count_delta }
-              : {}),
+        const nextBadges = {
+          ...prop.verification_badges,
+          compile_status: nextStatus,
+          ...(report.page_count_delta !== undefined
+            ? { page_delta: report.page_count_delta }
+            : {}),
+        };
+        const updatedProp = this.sqlite.updateProposal(projectId, prop.id, {
+          verification_badges: nextBadges,
+        });
+        this.eventBus.publish({
+          projectId,
+          type: 'proposal.updated',
+          actorPrincipalId: ctx.principal.id,
+          payload: {
+            proposal_id: prop.id,
+            title: updatedProp?.title ?? prop.title,
+            revision_number: updatedProp?.revision_number ?? prop.revision_number,
+            status: updatedProp?.status ?? prop.status,
+            mergeability: updatedProp?.mergeability ?? prop.mergeability,
+            verification_badges: nextBadges,
+            build_id: report.build_id,
           },
         });
       }

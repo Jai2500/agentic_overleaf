@@ -26,6 +26,11 @@ import {
 } from '../api/queries';
 import { buildProposalPreview } from '../api/daemon';
 import { PrincipalBadge } from '../components/PrincipalBadge';
+import {
+  buildSideBySideRows,
+  collapseDiffContext,
+  computeLineDiff,
+} from './lineDiff';
 
 interface ProposalsPanelProps {
   projectId: string;
@@ -385,43 +390,154 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
 
                     {isDiffExpanded && (
                       <div className="mt-2 space-y-2">
-                        {proposal.hunks.map((hunk) => (
-                          <div
-                            key={hunk.id}
-                            className="rounded-lg border border-gray-200 overflow-hidden text-[11px] font-mono"
-                          >
-                            <div className="px-2 py-1 bg-gray-50 border-b border-gray-200 text-[10px] text-gray-600 flex justify-between">
-                              <span>
-                                {hunk.file_path}
-                                {hunk.start_line ? `:${hunk.start_line}` : ''}
-                              </span>
-                              <span>{hunk.status}</span>
+                        {proposal.hunks.map((hunk) => {
+                          const startLine = hunk.start_line ?? 1;
+                          const diffLines = computeLineDiff(
+                            hunk.base_text,
+                            hunk.proposed_text,
+                            startLine,
+                          );
+                          const displayRows = collapseDiffContext(diffLines, 2);
+                          const hasDiffChanges = diffLines.some((l) => l.kind !== 'context');
+
+                          return (
+                            <div
+                              key={hunk.id}
+                              className="rounded-lg border border-gray-200 overflow-hidden text-[11px] font-mono"
+                            >
+                              <div className="px-2 py-1 bg-gray-50 border-b border-gray-200 text-[10px] text-gray-600 flex justify-between">
+                                <span>
+                                  {hunk.file_path}
+                                  {hunk.start_line ? `:${hunk.start_line}` : ''}
+                                </span>
+                                <span>{hunk.status}</span>
+                              </div>
+                              {!hasDiffChanges ? (
+                                <div className="px-2.5 py-2 text-[11px] text-gray-500 bg-white font-sans">
+                                  No textual line changes (line endings normalized).
+                                </div>
+                              ) : diffLayout === 'side-by-side' ? (
+                                <div className="divide-y divide-gray-100 bg-white">
+                                  {buildSideBySideRows(displayRows).map((row, idx) => {
+                                    if (row.kind === 'collapsed') {
+                                      return (
+                                        <div
+                                          key={`col-${idx}`}
+                                          className="px-2 py-0.5 bg-gray-50 text-[10px] text-gray-400 text-center select-none"
+                                        >
+                                          ⋯ {row.hiddenCount} unchanged line
+                                          {row.hiddenCount === 1 ? '' : 's'} ⋯
+                                        </div>
+                                      );
+                                    }
+                                    if (row.kind === 'context') {
+                                      return (
+                                        <div
+                                          key={`ctx-${idx}`}
+                                          className="grid grid-cols-2 divide-x divide-gray-200 text-gray-600"
+                                        >
+                                          <div className="flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words">
+                                            <span className="w-6 text-right text-gray-400 select-none shrink-0">
+                                              {row.oldLine ?? ''}
+                                            </span>
+                                            <span className="min-w-0 flex-1">{row.text || ' '}</span>
+                                          </div>
+                                          <div className="flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words">
+                                            <span className="w-6 text-right text-gray-400 select-none shrink-0">
+                                              {row.newLine ?? ''}
+                                            </span>
+                                            <span className="min-w-0 flex-1">{row.text || ' '}</span>
+                                          </div>
+                                        </div>
+                                      );
+                                    }
+                                    return (
+                                      <div
+                                        key={`chg-${idx}`}
+                                        className="grid grid-cols-2 divide-x divide-gray-200"
+                                      >
+                                        <div
+                                          className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
+                                            row.left
+                                              ? 'bg-red-50/80 text-red-900'
+                                              : 'bg-gray-50/40 text-gray-300'
+                                          }`}
+                                        >
+                                          <span className="w-6 text-right text-red-400 select-none shrink-0">
+                                            {row.left?.line ?? ''}
+                                          </span>
+                                          <span className="min-w-0 flex-1">
+                                            {row.left ? row.left.text || ' ' : ''}
+                                          </span>
+                                        </div>
+                                        <div
+                                          className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
+                                            row.right
+                                              ? 'bg-emerald-50/80 text-emerald-900'
+                                              : 'bg-gray-50/40 text-gray-300'
+                                          }`}
+                                        >
+                                          <span className="w-6 text-right text-emerald-500 select-none shrink-0">
+                                            {row.right?.line ?? ''}
+                                          </span>
+                                          <span className="min-w-0 flex-1">
+                                            {row.right ? row.right.text || ' ' : ''}
+                                          </span>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <div className="bg-white divide-y divide-gray-100/60">
+                                  {displayRows.map((row, idx) => {
+                                    if (row.kind === 'collapsed') {
+                                      return (
+                                        <div
+                                          key={`ucol-${idx}`}
+                                          className="px-2 py-0.5 bg-gray-50 text-[10px] text-gray-400 text-center select-none"
+                                        >
+                                          ⋯ {row.hiddenCount} unchanged line
+                                          {row.hiddenCount === 1 ? '' : 's'} ⋯
+                                        </div>
+                                      );
+                                    }
+                                    const isDel = row.kind === 'del';
+                                    const isAdd = row.kind === 'add';
+                                    return (
+                                      <div
+                                        key={`uln-${idx}`}
+                                        className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
+                                          isDel
+                                            ? 'bg-red-50/80 text-red-900'
+                                            : isAdd
+                                              ? 'bg-emerald-50/80 text-emerald-900'
+                                              : 'text-gray-600'
+                                        }`}
+                                      >
+                                        <span className="w-6 text-right text-gray-400 select-none shrink-0">
+                                          {isAdd ? row.newLine ?? '' : row.oldLine ?? ''}
+                                        </span>
+                                        <span
+                                          className={`w-3 select-none shrink-0 font-semibold ${
+                                            isDel
+                                              ? 'text-red-600'
+                                              : isAdd
+                                                ? 'text-emerald-600'
+                                                : 'text-gray-300'
+                                          }`}
+                                        >
+                                          {isDel ? '-' : isAdd ? '+' : ' '}
+                                        </span>
+                                        <span className="min-w-0 flex-1">{row.text || ' '}</span>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
-                            {diffLayout === 'side-by-side' ? (
-                              <div className="grid grid-cols-2 divide-x divide-gray-200">
-                                <pre className="p-2 bg-red-50/60 text-red-900 whitespace-pre-wrap break-words">
-                                  {hunk.base_text || '(empty)'}
-                                </pre>
-                                <pre className="p-2 bg-emerald-50/60 text-emerald-900 whitespace-pre-wrap break-words">
-                                  {hunk.proposed_text || '(deleted)'}
-                                </pre>
-                              </div>
-                            ) : (
-                              <div className="p-2 space-y-1 bg-white">
-                                {hunk.base_text && (
-                                  <pre className="bg-red-50 text-red-900 px-1.5 py-0.5 rounded whitespace-pre-wrap break-words">
-                                    - {hunk.base_text}
-                                  </pre>
-                                )}
-                                {hunk.proposed_text && (
-                                  <pre className="bg-emerald-50 text-emerald-900 px-1.5 py-0.5 rounded whitespace-pre-wrap break-words">
-                                    + {hunk.proposed_text}
-                                  </pre>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>

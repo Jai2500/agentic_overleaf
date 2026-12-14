@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_DAEMON_URL,
   MCP_ENDPOINT_PATH,
   type CommentThread,
   type CompileReport,
@@ -158,7 +159,26 @@ export interface ProposeWorkspaceOptions {
   hubUrl?: string;
   projectId?: string;
   token?: string;
+  verifyWithDaemon?: boolean;
+  daemonUrl?: string;
+  daemonPairingToken?: string;
   fetchImpl?: FetchLike;
+}
+
+export interface CheckProposalWithDaemonOptions {
+  dir: string;
+  proposalId?: string;
+  daemonUrl?: string;
+  pairingToken?: string;
+  fetchImpl?: FetchLike;
+}
+
+export interface CheckProposalWithDaemonResult {
+  reachable: boolean;
+  proposalId: string;
+  daemonUrl: string;
+  report?: CompileReport;
+  error?: string;
 }
 
 export interface ProposeWorkspaceResult {
@@ -167,6 +187,7 @@ export interface ProposeWorkspaceResult {
   uploadedAssets: string[];
   proposal?: Proposal;
   action?: 'created' | 'updated';
+  compileCheck?: CheckProposalWithDaemonResult;
 }
 
 export interface UploadWorkspaceAssetOptions {
@@ -375,18 +396,24 @@ function formatAgentsMarkdown(params: {
     '',
     'Authentication is pre-configured via `.colatex/token` (no `--token` flag needed):',
     '',
-    '### 1. Publish or Update Your Isolated Proposal',
+    '### 1. Publish or Update Your Isolated Proposal (Auto-Verifies Compile via Local Daemon)',
     '```bash',
     `${params.cliCommand} propose --dir . --title "Concise summary of your change" --rationale "1-2 sentence explanation of why this edit is needed."`,
     '```',
-    '*(Subsequent runs automatically update your active Proposal revision unless you pass `--proposal-id <id>`.)*',
+    '*(Subsequent runs automatically update your active Proposal revision unless you pass `--proposal-id <id>`, and automatically compile-verify your Proposal via the running local CoLaTeX daemon on `127.0.0.1:47821` even if TeX is not on your shell PATH!)*',
     '',
-    '### 2. Refresh Sidecars From the Hub (Preserves Local Edits)',
+    '### 2. Compile-Verify Your Active Proposal Anytime via Local Daemon',
+    '```bash',
+    `${params.cliCommand} check --dir .`,
+    '```',
+    '*(Compiles your Proposal in isolation via the local companion daemon, prints any LaTeX/BibTeX diagnostics + page delta, and updates the UI `Compile: pass/warn/fail` badge automatically.)*',
+    '',
+    '### 3. Refresh Sidecars From the Hub (Preserves Local Edits)',
     '```bash',
     `${params.cliCommand} workspace sync --dir .`,
     '```',
     '',
-    '### 3. Generate & Upload Figures / Plots (`.png`, `.jpg`, `.svg`, `.eps`, Vector `.pdf`)',
+    '### 4. Generate & Upload Figures / Plots (`.png`, `.jpg`, `.svg`, `.eps`, Vector `.pdf`)',
     '- Save generated plots anywhere in the workspace (e.g. `figures/ablation.pdf` or `figures/loss.png`) and run `propose --dir . ...` — new/updated figure assets are automatically uploaded to content-addressed Hub storage and registered alongside your `.tex` proposal! (The compiled root output `' + compiledRootPdfPath(params.rootTex) + '` is automatically ignored.)',
     '- Or upload a plot directly from outside this directory:',
     '```bash',
@@ -426,17 +453,21 @@ function formatClaudeMarkdown(params: {
     '## Quick Workflow',
     '1. Inspect `.colatex/diagnostics.json`, `.colatex/comments.json`, and `.colatex/discussions.md` before editing.',
     '2. Edit `.tex` / `.bib` files directly in this isolated workspace.',
-    '3. Publish or update your isolated Proposal (uses `.colatex/token` automatically):',
+    '3. Publish or update your isolated Proposal (uses `.colatex/token` and auto-verifies LaTeX compilation via the local daemon on `127.0.0.1:47821` even without TeX on PATH):',
     '   ```bash',
     `   ${params.cliCommand} propose --dir . --title "Short title" --rationale "1-2 sentence rationale."`,
     '   ```',
-    '4. Refresh sidecars anytime without losing local edits:',
+    '4. Re-run isolated LaTeX compile verification anytime via the running local daemon:',
+    '   ```bash',
+    `   ${params.cliCommand} check --dir .`,
+    '   ```',
+    '5. Refresh sidecars anytime without losing local edits:',
     '   ```bash',
     `   ${params.cliCommand} workspace sync --dir .`,
     '   ```',
     ...(params.hasMcpConfig
       ? [
-          '5. CoLaTeX MCP tools are pre-configured in `.mcp.json` for comments, discussions, conflict checks, and proposal inspection.',
+          '6. CoLaTeX MCP tools are pre-configured in `.mcp.json` for comments, discussions, conflict checks, and proposal inspection.',
         ]
       : []),
     '',
@@ -578,17 +609,29 @@ function formatConflictsMarkdown(proposal: Proposal): string {
 }
 
 /**
- * Compute a minimal single-span line hunk between `baseText` and `currentText`
- * (compatible with `ProposalEditHunkInputSchema`).
+ * Normalize CRLF/CR line endings to LF (`\n`).
  */
-export function computeSingleSpanHunk(
+export function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+/**
+ * Compute minimal line-level multi-hunk diffs using LCS between `baseText` and `currentText`,
+ * normalizing `\r\n` -> `\n` so CRLF vs LF produces 0 hunks and disjoint edits produce separate
+ * crisp hunks without unchanged middle lines.
+ */
+export function computeMinimalLineHunks(
   baseText: string,
   currentText: string,
 ): ProposalEditHunkInput[] {
-  if (baseText === currentText) return [];
-  const baseLines = baseText.split('\n');
-  const curLines = currentText.split('\n');
+  const normBase = normalizeLineEndings(baseText);
+  const normCur = normalizeLineEndings(currentText);
+  if (normBase === normCur) return [];
 
+  const baseLines = normBase.split('\n');
+  const curLines = normCur.split('\n');
+
+  // Trim identical outer prefix & suffix lines first
   let prefix = 0;
   const minLen = Math.min(baseLines.length, curLines.length);
   while (prefix < minLen && baseLines[prefix] === curLines[prefix]) {
@@ -602,21 +645,153 @@ export function computeSingleSpanHunk(
     curEnd -= 1;
   }
 
-  const startLine = Math.min(prefix + 1, Math.max(1, baseLines.length));
-  const endLine = Math.max(startLine, baseEnd + 1);
-  const expectedText =
-    prefix <= baseEnd ? baseLines.slice(prefix, baseEnd + 1).join('\n') : '';
-  const replacementText =
-    prefix <= curEnd ? curLines.slice(prefix, curEnd + 1).join('\n') : '';
+  const a = prefix <= baseEnd ? baseLines.slice(prefix, baseEnd + 1) : [];
+  const b = prefix <= curEnd ? curLines.slice(prefix, curEnd + 1) : [];
 
-  return [
-    {
-      start_line: startLine,
-      end_line: endLine,
-      expected_text: expectedText,
-      replacement_text: replacementText,
-    },
-  ];
+  type EditOp = { kind: 'eq' | 'del' | 'add'; baseIdx: number; curIdx: number };
+  const ops: EditOp[] = [];
+
+  const m = a.length;
+  const n = b.length;
+
+  if (m === 0) {
+    for (let j = 0; j < n; j++) {
+      ops.push({ kind: 'add', baseIdx: prefix, curIdx: prefix + j });
+    }
+  } else if (n === 0) {
+    for (let i = 0; i < m; i++) {
+      ops.push({ kind: 'del', baseIdx: prefix + i, curIdx: prefix });
+    }
+  } else if (m * n <= 2_000_000) {
+    // Exact bottom-up LCS DP table over the changed middle slice
+    const cols = n + 1;
+    const dp = new Int32Array((m + 1) * cols);
+    for (let i = m - 1; i >= 0; i--) {
+      const rowOffset = i * cols;
+      const nextRowOffset = (i + 1) * cols;
+      for (let j = n - 1; j >= 0; j--) {
+        if (a[i] === b[j]) {
+          dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
+        } else {
+          const down = dp[nextRowOffset + j];
+          const right = dp[rowOffset + j + 1];
+          dp[rowOffset + j] = down >= right ? down : right;
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (a[i] === b[j]) {
+        ops.push({ kind: 'eq', baseIdx: prefix + i, curIdx: prefix + j });
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+        ops.push({ kind: 'del', baseIdx: prefix + i, curIdx: prefix + j });
+        i += 1;
+      } else {
+        ops.push({ kind: 'add', baseIdx: prefix + i, curIdx: prefix + j });
+        j += 1;
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: 'del', baseIdx: prefix + i, curIdx: prefix + j });
+      i += 1;
+    }
+    while (j < n) {
+      ops.push({ kind: 'add', baseIdx: prefix + i, curIdx: prefix + j });
+      j += 1;
+    }
+  } else {
+    // Safety fallback for extraordinarily large diffs
+    for (let i = 0; i < m; i++) {
+      ops.push({ kind: 'del', baseIdx: prefix + i, curIdx: prefix });
+    }
+    for (let j = 0; j < n; j++) {
+      ops.push({ kind: 'add', baseIdx: prefix + m, curIdx: prefix + j });
+    }
+  }
+
+  // Group contiguous non-'eq' runs into separate minimal hunks
+  const hunks: ProposalEditHunkInput[] = [];
+  let idx = 0;
+  while (idx < ops.length) {
+    if (ops[idx].kind === 'eq') {
+      idx += 1;
+      continue;
+    }
+
+    let bStart = Number.POSITIVE_INFINITY;
+    let bEndExcl = -1;
+    let cStart = Number.POSITIVE_INFINITY;
+    let cEndExcl = -1;
+    const insertPointBase = ops[idx].baseIdx;
+
+    while (idx < ops.length && ops[idx].kind !== 'eq') {
+      const op = ops[idx];
+      if (op.kind === 'del') {
+        if (op.baseIdx < bStart) bStart = op.baseIdx;
+        if (op.baseIdx + 1 > bEndExcl) bEndExcl = op.baseIdx + 1;
+      } else {
+        if (op.curIdx < cStart) cStart = op.curIdx;
+        if (op.curIdx + 1 > cEndExcl) cEndExcl = op.curIdx + 1;
+      }
+      idx += 1;
+    }
+
+    const hasDel = bEndExcl > bStart;
+    const hasAdd = cEndExcl > cStart;
+
+    if (hasDel) {
+      hunks.push({
+        start_line: bStart + 1,
+        end_line: bEndExcl,
+        expected_text: baseLines.slice(bStart, bEndExcl).join('\n'),
+        replacement_text: hasAdd ? curLines.slice(cStart, cEndExcl).join('\n') : '',
+      });
+    } else if (hasAdd) {
+      const inserted = curLines.slice(cStart, cEndExcl);
+      if (insertPointBase > 0 && insertPointBase - 1 < baseLines.length) {
+        // Anchor pure insertion cleanly onto the preceding unchanged line
+        const anchorIdx = insertPointBase - 1;
+        hunks.push({
+          start_line: anchorIdx + 1,
+          end_line: anchorIdx + 1,
+          expected_text: baseLines[anchorIdx],
+          replacement_text: [baseLines[anchorIdx], ...inserted].join('\n'),
+        });
+      } else if (baseLines.length > 0) {
+        // Insertion at very top of file: anchor onto line 1
+        hunks.push({
+          start_line: 1,
+          end_line: 1,
+          expected_text: baseLines[0],
+          replacement_text: [...inserted, baseLines[0]].join('\n'),
+        });
+      } else {
+        hunks.push({
+          start_line: 1,
+          end_line: 1,
+          expected_text: '',
+          replacement_text: inserted.join('\n'),
+        });
+      }
+    }
+  }
+
+  return hunks;
+}
+
+/**
+ * Compute minimal line hunks between `baseText` and `currentText`
+ * (compatible with `ProposalEditHunkInputSchema`; delegates to `computeMinimalLineHunks`).
+ */
+export function computeSingleSpanHunk(
+  baseText: string,
+  currentText: string,
+): ProposalEditHunkInput[] {
+  return computeMinimalLineHunks(baseText, currentText);
 }
 
 async function listWorkspaceTextFiles(rootDir: string, rootTex = 'main.tex'): Promise<string[]> {
@@ -1107,14 +1282,17 @@ export async function diffWorkspace(dir: string): Promise<WorkspaceDiffResult> {
     // Skip binary files heuristically (contains NUL byte)
     if (currentContent.includes('\0')) continue;
 
-    if (!isNew && currentContent === baseContent) {
+    const normBase = normalizeLineEndings(baseContent);
+    const normCurrent = normalizeLineEndings(currentContent);
+
+    if (!isNew && normCurrent === normBase) {
       continue;
     }
 
-    const hunks = isNew ? undefined : computeSingleSpanHunk(baseContent, currentContent);
+    const hunks = isNew ? undefined : computeMinimalLineHunks(normBase, normCurrent);
     const edit: ProposalFileEditInput = {
       path: relPath,
-      new_content: currentContent,
+      new_content: normCurrent,
       ...(hunks && hunks.length > 0 ? { hunks } : {}),
     };
 
@@ -1268,13 +1446,95 @@ export async function proposeWorkspace(
     );
   }
 
+  // Optional compile verification via running local CoLaTeX Companion Daemon
+  let compileCheck: CheckProposalWithDaemonResult | undefined;
+  if (options.verifyWithDaemon) {
+    compileCheck = await checkProposalWithDaemon({
+      dir: resolvedDir,
+      proposalId: proposal.id,
+      daemonUrl: options.daemonUrl,
+      pairingToken: options.daemonPairingToken,
+      fetchImpl: options.fetchImpl,
+    });
+  }
+
   return {
     skipped: false,
     changedFiles: diff.changedFiles.map((f) => f.path),
     uploadedAssets,
     proposal,
     action,
+    ...(compileCheck ? { compileCheck } : {}),
   };
+}
+
+/**
+ * Compile-verify an isolated Proposal through the running local CoLaTeX Companion Daemon
+ * (`POST <daemonUrl>/builds/proposal/<proposalId>`), which compiles in isolation and
+ * publishes the resulting `CompileReport` to the Hub (updating the UI Compile badge).
+ */
+export async function checkProposalWithDaemon(
+  options: CheckProposalWithDaemonOptions,
+): Promise<CheckProposalWithDaemonResult> {
+  const resolvedDir = path.resolve(options.dir);
+  const metadata = await readWorkspaceMetadata(resolvedDir);
+  const proposalId = options.proposalId ?? metadata.active_proposal_id;
+  if (!proposalId) {
+    throw new Error(
+      'No active proposal ID found in workspace. Run `colatex propose` first or pass --proposal-id <id>.',
+    );
+  }
+
+  const daemonUrl = (
+    options.daemonUrl ??
+    process.env.COLATEX_DAEMON_URL ??
+    DEFAULT_DAEMON_URL
+  ).replace(/\/+$/, '');
+  const pairingToken = options.pairingToken ?? process.env.COLATEX_DAEMON_PAIRING;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (pairingToken) {
+    headers['X-Colatex-Pairing'] = pairingToken;
+  }
+
+  try {
+    const res = await fetchImpl(
+      `${daemonUrl}/builds/proposal/${encodeURIComponent(proposalId)}`,
+      {
+        method: 'POST',
+        headers,
+        body: '{}',
+      },
+    );
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return {
+        reachable: true,
+        proposalId,
+        daemonUrl,
+        error: `Daemon HTTP ${res.status}: ${errText || res.statusText}`,
+      };
+    }
+
+    const report = (await res.json()) as CompileReport;
+    return {
+      reachable: true,
+      proposalId,
+      daemonUrl,
+      report,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      proposalId,
+      daemonUrl,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /**

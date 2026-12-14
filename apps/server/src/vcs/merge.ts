@@ -137,8 +137,153 @@ export function computeVerificationBadges(
   };
 }
 
+interface LineEditSpan {
+  baseStart: number;
+  baseEnd: number;
+  propStart: number;
+  propEnd: number;
+}
+
 /**
- * Compute diff line range hunks between `baseText` and `proposedText` for a single file.
+ * Compute minimal line-level edit spans using Myers O(ND) shortest edit script
+ * (with common prefix/suffix trimming and bounded fallback for huge diffs).
+ */
+function computeMinimalLineSpans(
+  baseLines: readonly string[],
+  propLines: readonly string[],
+  maxD = 2500,
+): LineEditSpan[] {
+  const n = baseLines.length;
+  const m = propLines.length;
+
+  let prefix = 0;
+  const minLen = Math.min(n, m);
+  while (prefix < minLen && baseLines[prefix] === propLines[prefix]) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < n - prefix &&
+    suffix < m - prefix &&
+    baseLines[n - 1 - suffix] === propLines[m - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const a = baseLines.slice(prefix, n - suffix);
+  const b = propLines.slice(prefix, m - suffix);
+  const aLen = a.length;
+  const bLen = b.length;
+
+  if (aLen === 0 && bLen === 0) return [];
+  if (aLen === 0 || bLen === 0) {
+    return [
+      {
+        baseStart: prefix,
+        baseEnd: prefix + aLen,
+        propStart: prefix,
+        propEnd: prefix + bLen,
+      },
+    ];
+  }
+
+  // Myers O(ND) over middle slice [prefix .. len - suffix)
+  const limit = Math.min(aLen + bLen, maxD);
+  const offset = limit;
+  const v = new Int32Array(2 * limit + 1);
+  const trace: Int32Array[] = [];
+  let foundD = -1;
+
+  for (let d = 0; d <= limit; d++) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      const kIdx = k + offset;
+      let x =
+        k === -d || (k !== d && v[kIdx - 1] < v[kIdx + 1]) ? v[kIdx + 1] : v[kIdx - 1] + 1;
+      let y = x - k;
+      while (x < aLen && y < bLen && a[x] === b[y]) {
+        x += 1;
+        y += 1;
+      }
+      v[kIdx] = x;
+      if (x >= aLen && y >= bLen) {
+        foundD = d;
+        break;
+      }
+    }
+    if (foundD !== -1) break;
+  }
+
+  if (foundD === -1) {
+    return [
+      {
+        baseStart: prefix,
+        baseEnd: prefix + aLen,
+        propStart: prefix,
+        propEnd: prefix + bLen,
+      },
+    ];
+  }
+
+  // Backtrack matched (aIdx, bIdx) pairs
+  const matches: Array<[number, number]> = [];
+  let x = aLen;
+  let y = bLen;
+  for (let d = foundD; d > 0; d--) {
+    const vd = trace[d];
+    const k = x - y;
+    const kIdx = k + offset;
+    const prevK = k === -d || (k !== d && vd[kIdx - 1] < vd[kIdx + 1]) ? k + 1 : k - 1;
+    const prevX = vd[prevK + offset];
+    const prevY = prevX - prevK;
+
+    while (x > prevX && y > prevY) {
+      matches.push([x - 1, y - 1]);
+      x -= 1;
+      y -= 1;
+    }
+    if (x === prevX) y -= 1;
+    else x -= 1;
+  }
+  while (x > 0 && y > 0) {
+    matches.push([x - 1, y - 1]);
+    x -= 1;
+    y -= 1;
+  }
+  matches.reverse();
+
+  // Convert gaps between matched lines into minimal contiguous edit spans
+  const spans: LineEditSpan[] = [];
+  let aCur = 0;
+  let bCur = 0;
+  for (const [ax, by] of matches) {
+    if (aCur < ax || bCur < by) {
+      spans.push({
+        baseStart: prefix + aCur,
+        baseEnd: prefix + ax,
+        propStart: prefix + bCur,
+        propEnd: prefix + by,
+      });
+    }
+    aCur = ax + 1;
+    bCur = by + 1;
+  }
+  if (aCur < aLen || bCur < bLen) {
+    spans.push({
+      baseStart: prefix + aCur,
+      baseEnd: prefix + aLen,
+      propStart: prefix + bCur,
+      propEnd: prefix + bLen,
+    });
+  }
+
+  return spans;
+}
+
+/**
+ * Compute minimal LCS/Myers line-level diff hunks between `baseText` and `proposedText`
+ * for a single file (normalizing CRLF -> LF so line-ending differences produce 0 hunks).
  */
 export function computeSimpleFileHunks(
   proposalId: string,
@@ -147,50 +292,41 @@ export function computeSimpleFileHunks(
   baseText: string,
   proposedText: string,
 ): ProposalHunk[] {
-  if (baseText === proposedText) return [];
-  const baseLines = baseText.split('\n');
-  const propLines = proposedText.split('\n');
+  const normBase = baseText.replace(/\r\n/g, '\n');
+  const normProp = proposedText.replace(/\r\n/g, '\n');
+  if (normBase === normProp) return [];
 
-  let prefix = 0;
-  const minLen = Math.min(baseLines.length, propLines.length);
-  while (prefix < minLen && baseLines[prefix] === propLines[prefix]) {
-    prefix += 1;
-  }
+  const baseLines = normBase.split('\n');
+  const propLines = normProp.split('\n');
+  const spans = computeMinimalLineSpans(baseLines, propLines);
+  if (spans.length === 0) return [];
 
-  let suffix = 0;
-  while (
-    suffix < baseLines.length - prefix &&
-    suffix < propLines.length - prefix &&
-    baseLines[baseLines.length - 1 - suffix] === propLines[propLines.length - 1 - suffix]
-  ) {
-    suffix += 1;
-  }
+  const syntax = filePath.toLowerCase().endsWith('.tex') ? checkLatexSyntax(normProp) : null;
+  const unitKind: ProposalHunk['unit_kind'] = filePath.toLowerCase().endsWith('.bib')
+    ? 'bib_entry'
+    : 'sentence';
 
-  const startLine = Math.max(1, prefix + 1);
-  const endLine = Math.max(startLine, baseLines.length - suffix);
-  const baseSlice = baseLines.slice(prefix, baseLines.length - suffix).join('\n');
-  const propSlice = propLines.slice(prefix, propLines.length - suffix).join('\n');
-  const syntax = filePath.toLowerCase().endsWith('.tex') ? checkLatexSyntax(proposedText) : null;
-
-  return [
-    {
+  return spans.map((span) => {
+    const startLine = Math.max(1, span.baseStart + 1);
+    const endLine = span.baseEnd > span.baseStart ? span.baseEnd : startLine;
+    return {
       id: createPrefixedId('hnk'),
       proposal_id: proposalId,
       file_id: fileId,
       file_path: filePath,
       section_path: null,
-      unit_kind: filePath.toLowerCase().endsWith('.bib') ? 'bib_entry' : 'sentence',
+      unit_kind: unitKind,
       base_start_relpos: null,
       base_end_relpos: null,
       start_line: startLine,
       end_line: endLine,
-      base_text: baseSlice,
-      proposed_text: propSlice,
+      base_text: baseLines.slice(span.baseStart, span.baseEnd).join('\n'),
+      proposed_text: propLines.slice(span.propStart, span.propEnd).join('\n'),
       canonical_text_at_eval: null,
       status: 'clean',
       syntax_risk: syntax?.syntax_risk ?? 'none',
-    },
-  ];
+    };
+  });
 }
 
 function applyResolutionsToMergedText(
