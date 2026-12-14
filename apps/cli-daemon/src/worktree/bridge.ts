@@ -9,6 +9,7 @@ import {
   MCP_ENDPOINT_PATH,
   type CommentThread,
   type CompileReport,
+  type DiscussionMessage,
   type DiscussionThread,
   type DocumentFile,
   type Proposal,
@@ -25,9 +26,17 @@ import {
 
 const SIDECAR_DIR_NAME = '.colatex';
 const BASE_SNAPSHOT_DIR_NAME = '.base';
+const LAST_PROPOSED_DIR_NAME = '.last-proposed';
 const WORKSPACE_META_FILE = 'workspace.json';
 const WORKSPACE_TOKEN_FILE = 'token';
 const BASE_BLOBS_FILE = '.base-blobs.json';
+
+const TERMINAL_PROPOSAL_STATUSES = new Set<Proposal['status']>([
+  'merged',
+  'rejected',
+  'superseded',
+  'withdrawn',
+]);
 
 /** Root-level agent harness files that must NEVER be proposed into the LaTeX paper. */
 const IGNORED_ROOT_HARNESS_FILES = new Set(['agents.md', 'claude.md', '.mcp.json']);
@@ -130,6 +139,10 @@ export interface SyncWorkspaceResult {
   dir: string;
   projectId: string;
   syncedAt: string;
+  rebased: boolean;
+  clearedTerminalProposalId: string | null;
+  updatedFiles: string[];
+  conflictedFiles: string[];
   updatedSidecars: string[];
   hasConflicts: boolean;
 }
@@ -156,6 +169,7 @@ export interface ProposeWorkspaceOptions {
   title?: string;
   rationale?: string;
   proposalId?: string;
+  forceNew?: boolean;
   hubUrl?: string;
   projectId?: string;
   token?: string;
@@ -187,6 +201,7 @@ export interface ProposeWorkspaceResult {
   uploadedAssets: string[];
   proposal?: Proposal;
   action?: 'created' | 'updated';
+  rebasedFromTerminalProposalId?: string | null;
   compileCheck?: CheckProposalWithDaemonResult;
 }
 
@@ -450,7 +465,7 @@ function formatAgentsMarkdown(params: {
     '```bash',
     `${params.cliCommand} propose --dir . --title "Concise summary of your change" --rationale "1-2 sentence explanation of why this edit is needed."`,
     '```',
-    '*(Subsequent runs automatically update your active Proposal revision unless you pass `--proposal-id <id>`, and automatically compile-verify your Proposal via the running local CoLaTeX daemon on `127.0.0.1:47821` even if TeX is not on your shell PATH!)*',
+    '*(Automatically updates your active open Proposal; once a previous Proposal is merged/rejected, `propose --dir .` automatically rebases onto the latest `main` and opens a fresh Proposal containing only your new edits. Pass `--new` anytime to force a brand-new Proposal. Also auto-verifies LaTeX compilation via `127.0.0.1:47821` even without TeX on PATH!)*',
     '',
     '### 2. Compile-Verify Your Active Proposal Anytime via Local Daemon',
     '```bash',
@@ -458,10 +473,11 @@ function formatAgentsMarkdown(params: {
     '```',
     '*(Compiles your Proposal in isolation via the local companion daemon, prints any LaTeX/BibTeX diagnostics + page delta, and updates the UI `Compile: pass/warn/fail` badge automatically.)*',
     '',
-    '### 3. Refresh Sidecars From the Hub (Preserves Local Edits)',
+    '### 3. Pull Latest `main` & Refresh Sidecars (Safe Rebase, Never Clobbers Local Edits)',
     '```bash',
     `${params.cliCommand} workspace sync --dir .`,
     '```',
+    '*(Safely pulls & 3-way rebases onto the latest `main`, clears merged/terminal active proposals, refreshes all `.colatex/` sidecars, and records any overlapping conflicts in `.colatex/CONFLICTS.md` without overwriting your local edits.)*',
     '',
     '### 4. Generate & Upload Figures / Plots (`.png`, `.jpg`, `.svg`, `.eps`, Vector `.pdf`)',
     '- Save generated plots anywhere in the workspace (e.g. `figures/ablation.pdf` or `figures/loss.png`) and run `propose --dir . ...` — new/updated figure assets are automatically uploaded to content-addressed Hub storage and registered alongside your `.tex` proposal! (The compiled root output `' + compiledRootPdfPath(params.rootTex) + '` is automatically ignored.)',
@@ -503,7 +519,7 @@ function formatClaudeMarkdown(params: {
     '## Quick Workflow',
     '1. Inspect `.colatex/diagnostics.json`, `.colatex/comments.json`, and `.colatex/discussions.md` before editing.',
     '2. Edit `.tex` / `.bib` files directly in this isolated workspace.',
-    '3. Publish or update your isolated Proposal (uses `.colatex/token` and auto-verifies LaTeX compilation via the local daemon on `127.0.0.1:47821` even without TeX on PATH):',
+    '3. Publish or update your isolated Proposal (uses `.colatex/token`, auto-transitions to a fresh Proposal after a previous one is merged—or pass `--new`—and auto-verifies LaTeX compilation via the local daemon on `127.0.0.1:47821`):',
     '   ```bash',
     `   ${params.cliCommand} propose --dir . --title "Short title" --rationale "1-2 sentence rationale."`,
     '   ```',
@@ -511,7 +527,7 @@ function formatClaudeMarkdown(params: {
     '   ```bash',
     `   ${params.cliCommand} check --dir .`,
     '   ```',
-    '5. Refresh sidecars anytime without losing local edits:',
+    '5. Pull/rebase onto latest `main` and refresh sidecars anytime without clobbering local edits:',
     '   ```bash',
     `   ${params.cliCommand} workspace sync --dir .`,
     '   ```',
@@ -559,10 +575,33 @@ async function writeReadOnlySidecar(filePath: string, content: string): Promise<
   }
 }
 
+async function fetchMessagesForThreads(
+  hub: HubClient,
+  threads: DiscussionThread[],
+): Promise<Record<string, DiscussionMessage[]>> {
+  const messagesByThreadId: Record<string, DiscussionMessage[]> = {};
+  const targets = threads.filter((t) => t.status === 'open').slice(0, 50);
+  await Promise.all(
+    targets.map(async (thread) => {
+      try {
+        const msgs = await hub.getDiscussionMessages(thread.id);
+        messagesByThreadId[thread.id] = msgs;
+      } catch {
+        // Best-effort: skip threads whose messages endpoint is unavailable
+      }
+    }),
+  );
+  return messagesByThreadId;
+}
+
 /**
- * Format Discussion Board threads into a concise, agent-readable Markdown digest (`.colatex/discussions.md`).
+ * Format Discussion Board threads (and visible server-filtered messages) into a concise,
+ * agent-readable Markdown digest (`.colatex/discussions.md`).
  */
-export function formatDiscussionsMarkdown(threads: DiscussionThread[]): string {
+export function formatDiscussionsMarkdown(
+  threads: DiscussionThread[],
+  messagesByThreadId: Record<string, DiscussionMessage[]> = {},
+): string {
   const lines: string[] = [
     '# CoLaTeX Project Discussions Digest',
     '',
@@ -609,6 +648,33 @@ export function formatDiscussionsMarkdown(threads: DiscussionThread[]): string {
         }
       }
     }
+
+    const messages = messagesByThreadId[t.id] ?? [];
+    if (messages.length > 0) {
+      lines.push('');
+      lines.push('### Messages');
+      for (const m of messages) {
+        const endorsements = m.endorsements ?? [];
+        let endorseNote = '';
+        if (endorsements.length > 0) {
+          const counts = new Map<string, number>();
+          for (const e of endorsements) {
+            counts.set(e.kind, (counts.get(e.kind) ?? 0) + 1);
+          }
+          const summary = Array.from(counts.entries())
+            .map(([kind, count]) => `${count} ${kind}`)
+            .join(', ');
+          endorseNote = ` · endorsements: ${summary}`;
+        }
+        lines.push(
+          `- **[${m.message_type}]** \`${m.author_principal_id}\` (${m.created_at})${endorseNote}`,
+        );
+        for (const bodyLine of m.body_md.trim().split(/\r?\n/)) {
+          lines.push(`  > ${bodyLine}`);
+        }
+      }
+    }
+
     lines.push('');
   }
 
@@ -656,6 +722,310 @@ function formatConflictsMarkdown(proposal: Proposal): string {
   }
   lines.push('');
   return lines.join('\n');
+}
+
+interface LineEditSpan {
+  baseStart: number;
+  baseEnd: number;
+  replacement: string[];
+}
+
+export interface RebaseConflictChunk {
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  baseText: string;
+  mainText: string;
+  localText: string;
+}
+
+function computeRawLineSpans(baseLines: string[], targetLines: string[]): LineEditSpan[] {
+  let prefix = 0;
+  const minLen = Math.min(baseLines.length, targetLines.length);
+  while (prefix < minLen && baseLines[prefix] === targetLines[prefix]) {
+    prefix += 1;
+  }
+
+  let baseEnd = baseLines.length - 1;
+  let targetEnd = targetLines.length - 1;
+  while (baseEnd >= prefix && targetEnd >= prefix && baseLines[baseEnd] === targetLines[targetEnd]) {
+    baseEnd -= 1;
+    targetEnd -= 1;
+  }
+
+  const a = prefix <= baseEnd ? baseLines.slice(prefix, baseEnd + 1) : [];
+  const b = prefix <= targetEnd ? targetLines.slice(prefix, targetEnd + 1) : [];
+  const m = a.length;
+  const n = b.length;
+
+  if (m === 0 && n === 0) return [];
+
+  type Op = { kind: 'eq' | 'del' | 'add'; baseIdx: number; targetIdx: number };
+  const ops: Op[] = [];
+
+  if (m === 0) {
+    for (let j = 0; j < n; j++) ops.push({ kind: 'add', baseIdx: prefix, targetIdx: prefix + j });
+  } else if (n === 0) {
+    for (let i = 0; i < m; i++) ops.push({ kind: 'del', baseIdx: prefix + i, targetIdx: prefix });
+  } else if (m * n <= 2_000_000) {
+    const cols = n + 1;
+    const dp = new Int32Array((m + 1) * cols);
+    for (let i = m - 1; i >= 0; i--) {
+      const rowOffset = i * cols;
+      const nextRowOffset = (i + 1) * cols;
+      for (let j = n - 1; j >= 0; j--) {
+        if (a[i] === b[j]) {
+          dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
+        } else {
+          const down = dp[nextRowOffset + j];
+          const right = dp[rowOffset + j + 1];
+          dp[rowOffset + j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (a[i] === b[j]) {
+        ops.push({ kind: 'eq', baseIdx: prefix + i, targetIdx: prefix + j });
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+        ops.push({ kind: 'del', baseIdx: prefix + i, targetIdx: prefix + j });
+        i += 1;
+      } else {
+        ops.push({ kind: 'add', baseIdx: prefix + i, targetIdx: prefix + j });
+        j += 1;
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: 'del', baseIdx: prefix + i, targetIdx: prefix + j });
+      i += 1;
+    }
+    while (j < n) {
+      ops.push({ kind: 'add', baseIdx: prefix + i, targetIdx: prefix + j });
+      j += 1;
+    }
+  } else {
+    return [{ baseStart: prefix, baseEnd: baseEnd + 1, replacement: b }];
+  }
+
+  const spans: LineEditSpan[] = [];
+  let idx = 0;
+  while (idx < ops.length) {
+    if (ops[idx].kind === 'eq') {
+      idx += 1;
+      continue;
+    }
+    let bStart = Number.POSITIVE_INFINITY;
+    let bEnd = -1;
+    let tStart = Number.POSITIVE_INFINITY;
+    let tEnd = -1;
+    const insertBase = ops[idx].baseIdx;
+
+    while (idx < ops.length && ops[idx].kind !== 'eq') {
+      const op = ops[idx];
+      if (op.kind === 'del') {
+        if (op.baseIdx < bStart) bStart = op.baseIdx;
+        if (op.baseIdx + 1 > bEnd) bEnd = op.baseIdx + 1;
+      } else {
+        if (op.targetIdx < tStart) tStart = op.targetIdx;
+        if (op.targetIdx + 1 > tEnd) tEnd = op.targetIdx + 1;
+      }
+      idx += 1;
+    }
+
+    const start = bEnd > bStart ? bStart : insertBase;
+    const end = bEnd > bStart ? bEnd : insertBase;
+    const replacement = tEnd > tStart ? targetLines.slice(tStart, tEnd) : [];
+    spans.push({ baseStart: start, baseEnd: end, replacement });
+  }
+  return spans;
+}
+
+function spansOverlap(a: LineEditSpan, b: LineEditSpan): boolean {
+  const aPureAdd = a.baseStart === a.baseEnd;
+  const bPureAdd = b.baseStart === b.baseEnd;
+  if (aPureAdd && bPureAdd) {
+    return a.baseStart === b.baseStart;
+  }
+  if (aPureAdd) {
+    return a.baseStart >= b.baseStart && a.baseStart <= b.baseEnd;
+  }
+  if (bPureAdd) {
+    return b.baseStart >= a.baseStart && b.baseStart <= a.baseEnd;
+  }
+  return Math.max(a.baseStart, b.baseStart) < Math.min(a.baseEnd, b.baseEnd);
+}
+
+function stringArraysEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Clean line-level 3-way merge (`baseText`, `mainText`, `localText`) for safe workspace rebasing.
+ */
+export function threeWayMergeLines(
+  filePath: string,
+  baseText: string,
+  mainText: string,
+  localText: string,
+): { clean: true; merged: string } | { clean: false; conflicts: RebaseConflictChunk[] } {
+  const normBase = normalizeLineEndings(baseText);
+  const normMain = normalizeLineEndings(mainText);
+  const normLocal = normalizeLineEndings(localText);
+
+  if (normLocal === normBase) return { clean: true, merged: normMain };
+  if (normMain === normBase) return { clean: true, merged: normLocal };
+  if (normLocal === normMain) return { clean: true, merged: normMain };
+
+  const baseLines = normBase.split('\n');
+  const mainLines = normMain.split('\n');
+  const localLines = normLocal.split('\n');
+
+  const mainSpans = computeRawLineSpans(baseLines, mainLines);
+  const localSpans = computeRawLineSpans(baseLines, localLines);
+
+  const conflicts: RebaseConflictChunk[] = [];
+  const mergedSpans: LineEditSpan[] = [];
+
+  let i = 0;
+  let j = 0;
+  while (i < mainSpans.length && j < localSpans.length) {
+    const ms = mainSpans[i];
+    const ls = localSpans[j];
+
+    if (spansOverlap(ms, ls)) {
+      if (
+        ms.baseStart === ls.baseStart &&
+        ms.baseEnd === ls.baseEnd &&
+        stringArraysEqual(ms.replacement, ls.replacement)
+      ) {
+        mergedSpans.push(ms);
+        i += 1;
+        j += 1;
+        continue;
+      }
+
+      // Collect any chained overlaps into a single conflict chunk
+      let cStart = Math.min(ms.baseStart, ls.baseStart);
+      let cEnd = Math.max(ms.baseEnd, ls.baseEnd);
+      const mainCluster: LineEditSpan[] = [ms];
+      const localCluster: LineEditSpan[] = [ls];
+      i += 1;
+      j += 1;
+
+      let extended = true;
+      while (extended) {
+        extended = false;
+        while (i < mainSpans.length && mainSpans[i].baseStart <= cEnd) {
+          cEnd = Math.max(cEnd, mainSpans[i].baseEnd);
+          mainCluster.push(mainSpans[i]);
+          i += 1;
+          extended = true;
+        }
+        while (j < localSpans.length && localSpans[j].baseStart <= cEnd) {
+          cEnd = Math.max(cEnd, localSpans[j].baseEnd);
+          localCluster.push(localSpans[j]);
+          j += 1;
+          extended = true;
+        }
+      }
+
+      const applyCluster = (cluster: LineEditSpan[]): string => {
+        const out: string[] = [];
+        let cursor = cStart;
+        for (const sp of cluster) {
+          if (sp.baseStart > cursor) out.push(...baseLines.slice(cursor, sp.baseStart));
+          out.push(...sp.replacement);
+          cursor = sp.baseEnd;
+        }
+        if (cursor < cEnd) out.push(...baseLines.slice(cursor, cEnd));
+        return out.join('\n');
+      };
+
+      conflicts.push({
+        filePath,
+        startLine: cStart + 1,
+        endLine: Math.max(cStart + 1, cEnd),
+        baseText: baseLines.slice(cStart, cEnd).join('\n'),
+        mainText: applyCluster(mainCluster),
+        localText: applyCluster(localCluster),
+      });
+      continue;
+    }
+
+    if (ms.baseStart < ls.baseStart || (ms.baseStart === ls.baseStart && ms.baseEnd <= ls.baseEnd)) {
+      mergedSpans.push(ms);
+      i += 1;
+    } else {
+      mergedSpans.push(ls);
+      j += 1;
+    }
+  }
+
+  while (i < mainSpans.length) mergedSpans.push(mainSpans[i++]);
+  while (j < localSpans.length) mergedSpans.push(localSpans[j++]);
+
+  if (conflicts.length > 0) {
+    return { clean: false, conflicts };
+  }
+
+  const out: string[] = [];
+  let cursor = 0;
+  for (const sp of mergedSpans) {
+    if (sp.baseStart > cursor) {
+      out.push(...baseLines.slice(cursor, sp.baseStart));
+    }
+    out.push(...sp.replacement);
+    cursor = sp.baseEnd;
+  }
+  if (cursor < baseLines.length) {
+    out.push(...baseLines.slice(cursor));
+  }
+
+  return { clean: true, merged: out.join('\n') };
+}
+
+function formatRebaseConflictsMarkdown(conflicts: RebaseConflictChunk[]): string {
+  const lines: string[] = [
+    '# Local Workspace Rebase Conflicts',
+    '',
+    'Your local working file(s) were **NOT overwritten**. Reconcile the overlapping changes below against `main`, then re-run `colatex workspace sync --dir .` or `colatex propose --dir .`.',
+    '',
+  ];
+  for (const c of conflicts) {
+    lines.push(`## \`${c.filePath}\` (lines ${c.startLine}-${c.endLine})`);
+    lines.push('');
+    lines.push('### Base');
+    lines.push('```tex');
+    lines.push(c.baseText);
+    lines.push('```');
+    lines.push('### Canonical (`main`)');
+    lines.push('```tex');
+    lines.push(c.mainText);
+    lines.push('```');
+    lines.push('### Local Working Copy (Preserved)');
+    lines.push('```tex');
+    lines.push(c.localText);
+    lines.push('```');
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+function extractManifestLatestRevisionId(
+  manifest: { project: { head_revision_id?: string | null }; latest_revision_id?: string | null } | null,
+): string | null {
+  if (!manifest) return null;
+  if (typeof manifest.latest_revision_id === 'string' && manifest.latest_revision_id) {
+    return manifest.latest_revision_id;
+  }
+  return manifest.project.head_revision_id ?? null;
 }
 
 /**
@@ -970,6 +1340,7 @@ export async function openWorkspace(
     hub.getDiscussions().catch((): DiscussionThread[] => []),
     hub.listProposals().catch((): Proposal[] => []),
   ]);
+  const discussionMessages = await fetchMessagesForThreads(hub, discussions);
 
   const now = new Date().toISOString();
   const metadata: WorkspaceMetadata = {
@@ -1016,7 +1387,10 @@ export async function openWorkspace(
     ),
     writeReadOnlySidecar(diagnosticsPath, `${JSON.stringify(diagnostics, null, 2)}\n`),
     writeReadOnlySidecar(commentsPath, `${JSON.stringify(comments, null, 2)}\n`),
-    writeReadOnlySidecar(discussionsPath, formatDiscussionsMarkdown(discussions)),
+    writeReadOnlySidecar(
+      discussionsPath,
+      formatDiscussionsMarkdown(discussions, discussionMessages),
+    ),
     ...(options.token
       ? [writePrivateFile(path.join(sidecarDir, WORKSPACE_TOKEN_FILE), `${options.token.trim()}\n`)]
       : []),
@@ -1100,14 +1474,17 @@ export async function openWorkspace(
 }
 
 /**
- * Refresh `.colatex/` sidecars (`status.json`, `diagnostics.json`, `comments.json`,
- * `discussions.md`, `CONFLICTS.md`) from the Hub without clobbering uncommitted local edits.
+ * Safely rebase workspace onto the latest canonical `main` and refresh `.colatex/` sidecars
+ * (`status.json`, `proposals.json`, `diagnostics.json`, `comments.json`, `discussions.md`,
+ * `CONFLICTS.md`) without ever clobbering conflicting local edits.
  */
 export async function syncWorkspace(
   options: SyncWorkspaceOptions,
 ): Promise<SyncWorkspaceResult> {
   const resolvedDir = path.resolve(options.dir);
   const sidecarDir = path.join(resolvedDir, SIDECAR_DIR_NAME);
+  const baseDir = path.join(sidecarDir, BASE_SNAPSHOT_DIR_NAME);
+  const lastProposedDir = path.join(sidecarDir, LAST_PROPOSED_DIR_NAME);
   const metadata = await readWorkspaceMetadata(resolvedDir);
 
   const hubUrl = options.hubUrl ?? metadata.hub_url;
@@ -1125,9 +1502,9 @@ export async function syncWorkspace(
     fetchImpl: options.fetchImpl,
   });
 
-  const [manifest, diagnostics, comments, discussions, proposals, activeProposal] =
+  const [manifest, diagnostics, comments, discussions, proposals, activeProposalFetched] =
     await Promise.all([
-      hub.getManifest().catch(() => null),
+      hub.getManifest({ ensureSnapshot: true }).catch(() => null),
       hub.getLatestDiagnostics().catch((): CompileReport | null => null),
       hub.getComments().catch((): CommentThread[] => []),
       hub.getDiscussions().catch((): DiscussionThread[] => []),
@@ -1137,7 +1514,198 @@ export async function syncWorkspace(
         : Promise.resolve(null),
     ]);
 
+  const activeProposal =
+    activeProposalFetched ??
+    (metadata.active_proposal_id
+      ? proposals.find((p) => p.id === metadata.active_proposal_id) ?? null
+      : null);
+
+  let nextActiveProposalId: string | null = metadata.active_proposal_id;
+  let clearedTerminalProposalId: string | null = null;
+  let mergedProposalDetail =
+    activeProposal && activeProposal.status === 'merged' ? activeProposalFetched : null;
+
+  if (metadata.active_proposal_id) {
+    const isTerminal = activeProposal
+      ? TERMINAL_PROPOSAL_STATUSES.has(activeProposal.status)
+      : manifest !== null; // proposal missing on reachable Hub
+    if (isTerminal) {
+      clearedTerminalProposalId = metadata.active_proposal_id;
+      nextActiveProposalId = null;
+      if (activeProposal?.status === 'merged' && !mergedProposalDetail) {
+        mergedProposalDetail = activeProposal;
+      }
+    }
+  }
+
+  const updatedFiles: string[] = [];
+  const conflictedFiles: string[] = [];
+  const rebaseConflicts: RebaseConflictChunk[] = [];
+  let rootTex = metadata.root_tex;
+  const syncedTextPaths = new Set<string>(metadata.file_paths);
+
+  if (manifest) {
+    const activeTextFiles = manifest.files.filter((f) => !f.deleted_at && f.kind === 'text');
+    const activeBinaryFiles = manifest.files.filter((f) => !f.deleted_at && f.kind === 'binary');
+
+    for (const file of activeTextFiles) {
+      if (manifest.project.root_tex_file_id && file.id === manifest.project.root_tex_file_id) {
+        rootTex = file.path;
+      }
+      syncedTextPaths.add(file.path);
+
+      let newMainText: string;
+      try {
+        const fetched = await hub.getFile(file.path);
+        newMainText = normalizeLineEndings(fetched.content);
+      } catch {
+        continue;
+      }
+
+      const workPath = resolveSafeProjectPath(resolvedDir, file.path);
+      const basePath = resolveSafeProjectPath(baseDir, file.path);
+      const lastPropPath = resolveSafeProjectPath(lastProposedDir, file.path);
+
+      let oldBaseText: string | null = null;
+      try {
+        oldBaseText = normalizeLineEndings(await fs.readFile(basePath, 'utf8'));
+      } catch {
+        oldBaseText = null;
+      }
+
+      let localText: string | null = null;
+      try {
+        localText = normalizeLineEndings(await fs.readFile(workPath, 'utf8'));
+      } catch {
+        localText = null;
+      }
+
+      // If the active proposal was just merged, use its last-proposed content as effective base
+      // so round-2 edits made on top of the merged proposal rebase cleanly onto the new main!
+      let effectiveBaseText: string | null = oldBaseText;
+      if (mergedProposalDetail) {
+        let proposedText: string | null = null;
+        try {
+          proposedText = normalizeLineEndings(await fs.readFile(lastPropPath, 'utf8'));
+        } catch {
+          const entry = mergedProposalDetail.files?.[file.path];
+          if (typeof entry === 'string') {
+            proposedText = normalizeLineEndings(entry);
+          } else if (entry && typeof entry === 'object' && typeof entry.proposed === 'string') {
+            proposedText = normalizeLineEndings(entry.proposed);
+          }
+        }
+        if (proposedText !== null) {
+          effectiveBaseText = proposedText;
+        }
+      }
+
+      // Case 1: Brand-new canonical file on main not present locally
+      if (localText === null) {
+        await atomicWriteFile(workPath, newMainText);
+        await atomicWriteFile(basePath, newMainText);
+        updatedFiles.push(file.path);
+        continue;
+      }
+
+      // Case 2: Fast-forward (no local edits relative to effectiveBase OR local already matches main)
+      if (
+        (effectiveBaseText !== null && localText === effectiveBaseText) ||
+        localText === newMainText
+      ) {
+        if (oldBaseText !== newMainText) {
+          await atomicWriteFile(basePath, newMainText);
+        }
+        if (localText !== newMainText) {
+          await atomicWriteFile(workPath, newMainText);
+          updatedFiles.push(file.path);
+        }
+        continue;
+      }
+
+      // Case 3: Main unchanged relative to effectiveBase -> keep local edits intact, advance .base if needed
+      if (effectiveBaseText !== null && newMainText === effectiveBaseText) {
+        if (oldBaseText !== newMainText) {
+          await atomicWriteFile(basePath, newMainText);
+        }
+        continue;
+      }
+
+      // Case 4: Both local and main modified -> clean line-level 3-way merge
+      const mergeResult = threeWayMergeLines(
+        file.path,
+        effectiveBaseText ?? '',
+        newMainText,
+        localText,
+      );
+      if (mergeResult.clean) {
+        await atomicWriteFile(workPath, mergeResult.merged);
+        await atomicWriteFile(basePath, newMainText);
+        updatedFiles.push(file.path);
+      } else {
+        // NEVER overwrite local working file on conflict; keep .base untouched for this file
+        conflictedFiles.push(file.path);
+        rebaseConflicts.push(...mergeResult.conflicts);
+      }
+    }
+
+    // Sync newly added or updated canonical binary figures (when not locally modified)
+    const baseBlobs = await readBaseBlobsMap(sidecarDir);
+    let baseBlobsChanged = false;
+    for (const binFile of activeBinaryFiles) {
+      if (!binFile.blob_sha256) continue;
+      const remoteSha = binFile.blob_sha256.toLowerCase();
+      const baseSha = baseBlobs[binFile.path]?.toLowerCase();
+      const workPath = resolveSafeProjectPath(resolvedDir, binFile.path);
+
+      let localSha: string | null = null;
+      try {
+        const localBytes = await fs.readFile(workPath);
+        localSha = crypto.createHash('sha256').update(localBytes).digest('hex');
+      } catch {
+        localSha = null;
+      }
+
+      if (localSha === remoteSha) {
+        if (baseSha !== remoteSha) {
+          baseBlobs[binFile.path] = remoteSha;
+          baseBlobsChanged = true;
+        }
+        continue;
+      }
+
+      // Only pull remote binary if missing locally or unmodified relative to baseSha
+      if (localSha === null || (baseSha && localSha === baseSha)) {
+        try {
+          const bytes = await hub.getBlob(remoteSha);
+          await atomicWriteFile(workPath, bytes);
+          baseBlobs[binFile.path] = remoteSha;
+          baseBlobsChanged = true;
+          updatedFiles.push(binFile.path);
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+    if (baseBlobsChanged) {
+      await writeBaseBlobsMap(sidecarDir, baseBlobs);
+    }
+  }
+
+  if (clearedTerminalProposalId && conflictedFiles.length === 0) {
+    await fs.rm(lastProposedDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
   const now = new Date().toISOString();
+  const latestRevId = extractManifestLatestRevisionId(manifest);
+  const nextBaseRevisionId =
+    conflictedFiles.length === 0 && latestRevId ? latestRevId : metadata.base_revision_id;
+  const rebased =
+    conflictedFiles.length === 0 &&
+    (clearedTerminalProposalId !== null ||
+      nextBaseRevisionId !== metadata.base_revision_id ||
+      updatedFiles.length > 0);
+
   const statusPath = path.join(sidecarDir, 'status.json');
   let prevStatus: Partial<WorkspaceStatusSidecar> = {};
   try {
@@ -1146,20 +1714,23 @@ export async function syncWorkspace(
     // ignore
   }
 
+  const projectName = manifest?.project.name ?? prevStatus.project_name ?? projectId;
   const nextStatus: WorkspaceStatusSidecar = {
     project_id: projectId,
-    project_name: manifest?.project.name ?? prevStatus.project_name ?? projectId,
+    project_name: projectName,
     hub_url: hubUrl,
-    base_revision_id: metadata.base_revision_id,
-    active_proposal_id: metadata.active_proposal_id,
-    proposal_status: activeProposal?.status ?? prevStatus.proposal_status ?? null,
-    mergeability: activeProposal?.mergeability ?? prevStatus.mergeability ?? null,
-    tracked_files: metadata.file_paths.length,
+    base_revision_id: nextBaseRevisionId,
+    active_proposal_id: nextActiveProposalId,
+    proposal_status: nextActiveProposalId ? (activeProposal?.status ?? prevStatus.proposal_status ?? null) : null,
+    mergeability: nextActiveProposalId ? (activeProposal?.mergeability ?? prevStatus.mergeability ?? null) : null,
+    tracked_files: syncedTextPaths.size,
     synced_at: now,
     note:
       prevStatus.note ??
       'Isolated CoLaTeX workspace. Edit .tex/.bib files freely; run `colatex propose` to publish an isolated Proposal without touching main.',
   };
+
+  const discussionMessages = await fetchMessagesForThreads(hub, discussions);
 
   await Promise.all([
     writeReadOnlySidecar(statusPath, `${JSON.stringify(nextStatus, null, 2)}\n`),
@@ -1177,7 +1748,7 @@ export async function syncWorkspace(
     ),
     writeReadOnlySidecar(
       path.join(sidecarDir, 'discussions.md'),
-      formatDiscussionsMarkdown(discussions),
+      formatDiscussionsMarkdown(discussions, discussionMessages),
     ),
   ]);
 
@@ -1191,11 +1762,15 @@ export async function syncWorkspace(
 
   const conflictsPath = path.join(sidecarDir, 'CONFLICTS.md');
   let hasConflicts = false;
-  if (activeProposal && activeProposal.mergeability === 'conflicted') {
+  if (rebaseConflicts.length > 0) {
+    hasConflicts = true;
+    await writeReadOnlySidecar(conflictsPath, formatRebaseConflictsMarkdown(rebaseConflicts));
+    updatedSidecars.push(`${SIDECAR_DIR_NAME}/CONFLICTS.md`);
+  } else if (nextActiveProposalId && activeProposal && activeProposal.mergeability === 'conflicted') {
     hasConflicts = true;
     await writeReadOnlySidecar(conflictsPath, formatConflictsMarkdown(activeProposal));
     updatedSidecars.push(`${SIDECAR_DIR_NAME}/CONFLICTS.md`);
-  } else if (activeProposal) {
+  } else if (manifest || activeProposal || clearedTerminalProposalId) {
     try {
       await fs.chmod(conflictsPath, 0o644);
     } catch {
@@ -1206,6 +1781,10 @@ export async function syncWorkspace(
 
   const updatedMeta: WorkspaceMetadata = {
     ...metadata,
+    base_revision_id: nextBaseRevisionId,
+    active_proposal_id: nextActiveProposalId,
+    root_tex: rootTex,
+    file_paths: Array.from(syncedTextPaths).sort(),
     last_synced_at: now,
   };
   await atomicWriteFile(
@@ -1213,10 +1792,48 @@ export async function syncWorkspace(
     `${JSON.stringify(updatedMeta, null, 2)}\n`,
   );
 
+  // Refresh AGENTS.md & CLAUDE.md with latest base_revision_id when manifest is available
+  if (manifest) {
+    let hasMcpConfig = false;
+    try {
+      await fs.access(path.join(resolvedDir, '.mcp.json'));
+      hasMcpConfig = true;
+    } catch {
+      hasMcpConfig = false;
+    }
+    const cliCommand = resolveColatexCliCommand();
+    await Promise.all([
+      atomicWriteFile(
+        path.join(resolvedDir, 'AGENTS.md'),
+        formatAgentsMarkdown({
+          projectName,
+          projectId,
+          hubUrl,
+          rootTex,
+          baseRevisionId: nextBaseRevisionId,
+          cliCommand,
+          hasMcpConfig,
+        }),
+      ),
+      atomicWriteFile(
+        path.join(resolvedDir, 'CLAUDE.md'),
+        formatClaudeMarkdown({
+          projectName,
+          cliCommand,
+          hasMcpConfig,
+        }),
+      ),
+    ]);
+  }
+
   return {
     dir: resolvedDir,
     projectId,
     syncedAt: now,
+    rebased,
+    clearedTerminalProposalId,
+    updatedFiles,
+    conflictedFiles,
     updatedSidecars,
     hasConflicts,
   };
@@ -1384,7 +2001,8 @@ export async function proposeWorkspace(
 ): Promise<ProposeWorkspaceResult> {
   const resolvedDir = path.resolve(options.dir);
   const sidecarDir = path.join(resolvedDir, SIDECAR_DIR_NAME);
-  const metadata = await readWorkspaceMetadata(resolvedDir);
+  const lastProposedDir = path.join(sidecarDir, LAST_PROPOSED_DIR_NAME);
+  let metadata = await readWorkspaceMetadata(resolvedDir);
 
   const hubUrl = options.hubUrl ?? metadata.hub_url;
   const projectId = options.projectId ?? metadata.project_id;
@@ -1400,6 +2018,39 @@ export async function proposeWorkspace(
     token,
     fetchImpl: options.fetchImpl,
   });
+
+  // 0. If an active proposal exists (and neither --new nor explicit --proposal-id was passed),
+  //    check whether it reached a terminal state (merged/rejected/superseded/withdrawn).
+  //    If so, auto-rebase onto the newly merged main and create a fresh Proposal cleanly!
+  let targetProposalId: string | null = options.forceNew
+    ? null
+    : (options.proposalId ?? metadata.active_proposal_id);
+  let rebasedFromTerminalProposalId: string | null = null;
+
+  const autoRebaseFromTerminal = async (terminalId: string): Promise<void> => {
+    const syncRes = await syncWorkspace({
+      dir: resolvedDir,
+      hubUrl,
+      projectId,
+      token,
+      fetchImpl: options.fetchImpl,
+    });
+    if (syncRes.conflictedFiles.length > 0) {
+      throw new Error(
+        `Cannot auto-rebase onto latest main after proposal ${terminalId}: conflicts in ${syncRes.conflictedFiles.join(', ')}. See .colatex/CONFLICTS.md to reconcile your local copy.`,
+      );
+    }
+    metadata = await readWorkspaceMetadata(resolvedDir);
+    rebasedFromTerminalProposalId = syncRes.clearedTerminalProposalId ?? terminalId;
+    targetProposalId = null;
+  };
+
+  if (!options.forceNew && !options.proposalId && targetProposalId) {
+    const existing = await hub.getProposal(targetProposalId).catch(() => null);
+    if (existing && TERMINAL_PROPOSAL_STATUSES.has(existing.status)) {
+      await autoRebaseFromTerminal(targetProposalId);
+    }
+  }
 
   // 1. Detect and upload any newly added or modified binary figure assets (`.png`, `.svg`, vector `.pdf`, etc.)
   const baseBlobs = await readBaseBlobsMap(sidecarDir);
@@ -1425,28 +2076,17 @@ export async function proposeWorkspace(
   }
 
   // 2. Diff editable text files against `.colatex/.base/`
-  const diff = await diffWorkspace(resolvedDir);
+  let diff = await diffWorkspace(resolvedDir);
   if (diff.edits.length === 0) {
     return {
       skipped: uploadedAssets.length === 0,
       changedFiles: [],
       uploadedAssets,
+      ...(rebasedFromTerminalProposalId ? { rebasedFromTerminalProposalId } : {}),
     };
   }
 
-  const targetProposalId = options.proposalId ?? metadata.active_proposal_id;
-  let proposal: Proposal;
-  let action: 'created' | 'updated';
-
-  if (targetProposalId) {
-    proposal = await hub.updateProposal(targetProposalId, {
-      ...(options.title ? { title: options.title } : {}),
-      ...(options.rationale ? { rationale_append: options.rationale } : {}),
-      edits: diff.edits,
-      idempotency_key: crypto.randomUUID(),
-    });
-    action = 'updated';
-  } else {
+  const createFreshProposal = async (): Promise<Proposal> => {
     const title = (options.title ?? '').trim();
     const rationale = (options.rationale ?? '').trim();
     if (!title) {
@@ -1456,7 +2096,7 @@ export async function proposeWorkspace(
       throw new Error('Proposal --rationale is mandatory when creating a new proposal.');
     }
 
-    proposal = await hub.createProposal({
+    return hub.createProposal({
       title,
       rationale,
       description_md: '',
@@ -1465,7 +2105,53 @@ export async function proposeWorkspace(
       edits: diff.edits,
       idempotency_key: crypto.randomUUID(),
     });
+  };
+
+  let proposal: Proposal;
+  let action: 'created' | 'updated';
+
+  if (targetProposalId) {
+    try {
+      proposal = await hub.updateProposal(targetProposalId, {
+        ...(options.title ? { title: options.title } : {}),
+        ...(options.rationale ? { rationale_append: options.rationale } : {}),
+        edits: diff.edits,
+        idempotency_key: crypto.randomUUID(),
+      });
+      action = 'updated';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isNotEditable =
+        !options.proposalId &&
+        (/\b409\b/.test(msg) || /proposal_not_editable/i.test(msg) || /cannot update/i.test(msg));
+      if (!isNotEditable) {
+        throw err;
+      }
+      // Proposal became terminal concurrently -> auto-rebase & create fresh proposal cleanly
+      await autoRebaseFromTerminal(targetProposalId);
+      diff = await diffWorkspace(resolvedDir);
+      if (diff.edits.length === 0) {
+        return {
+          skipped: uploadedAssets.length === 0,
+          changedFiles: [],
+          uploadedAssets,
+          rebasedFromTerminalProposalId,
+        };
+      }
+      proposal = await createFreshProposal();
+      action = 'created';
+    }
+  } else {
+    proposal = await createFreshProposal();
     action = 'created';
+  }
+
+  // Snapshot proposed text files into `.colatex/.last-proposed/` so post-merge auto-rebases
+  // preserve both human edits and subsequent round-2 agent edits cleanly!
+  await fs.rm(lastProposedDir, { recursive: true, force: true }).catch(() => undefined);
+  for (const changed of diff.changedFiles) {
+    const snapPath = resolveSafeProjectPath(lastProposedDir, changed.path);
+    await atomicWriteFile(snapPath, normalizeLineEndings(changed.currentContent));
   }
 
   // Persist active proposal ID and refresh sidecars
@@ -1528,6 +2214,7 @@ export async function proposeWorkspace(
     uploadedAssets,
     proposal,
     action,
+    ...(rebasedFromTerminalProposalId ? { rebasedFromTerminalProposalId } : {}),
     ...(compileCheck ? { compileCheck } : {}),
   };
 }

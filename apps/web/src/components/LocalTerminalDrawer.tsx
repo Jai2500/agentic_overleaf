@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Terminal as XTerm, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { WebglAddon } from '@xterm/addon-webgl';
 import '@xterm/xterm/css/xterm.css';
 import {
   Terminal as TerminalIcon,
@@ -34,6 +35,9 @@ type TerminalServerMessage =
   | { type: 'ready'; pid: number; cwd: string; shell: string; pty: boolean }
   | { type: 'output'; data: string }
   | { type: 'exit'; exitCode: number | null; signal: string | null };
+
+const TERMINAL_FONT_FAMILY =
+  "'SF Mono', 'JetBrains Mono', Menlo, Monaco, 'Cascadia Mono', 'Fira Code', Consolas, 'DejaVu Sans Mono', monospace";
 
 const QUICK_LAUNCH_COMMANDS = [
   { label: 'claude', command: 'claude' },
@@ -107,33 +111,72 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
   const [readyMeta, setReadyMeta] = useState<TerminalReadyMeta | null>(null);
   const [exitInfo, setExitInfo] = useState<string | null>(null);
   const [sessionNonce, setSessionNonce] = useState(0);
+  const [hasActivated, setHasActivated] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const daemonConnected = daemon.status === 'connected' || daemon.status === 'compiling';
-  const canConnect = terminalDrawerOpen && daemonConnected && daemon.terminalEnabled;
+  const terminalAvailable = daemonConnected && daemon.terminalEnabled;
+  const sessionActive = hasActivated && terminalAvailable;
 
-  // Mount xterm.js & connect WS /ws/terminal when drawer is open and terminal is enabled
+  // Activate persistent session on first open while terminal is available; reset if daemon disconnects
+  useEffect(() => {
+    if (!terminalAvailable) {
+      setHasActivated(false);
+    } else if (terminalDrawerOpen && !hasActivated) {
+      setHasActivated(true);
+    }
+  }, [terminalDrawerOpen, terminalAvailable, hasActivated]);
+
+  // Mount xterm.js + WebGL renderer & connect WS /ws/terminal while sessionActive
   useEffect(() => {
     const container = containerRef.current;
-    if (!canConnect || !container) {
+    if (!sessionActive || !container) {
       return;
     }
 
     let disposed = false;
+    let webglAddon: WebglAddon | null = null;
     setConnStatus('connecting');
     setReadyMeta(null);
     setExitInfo(null);
 
     const term = new XTerm({
-      cursorBlink: true,
-      fontFamily: "var(--font-mono), 'JetBrains Mono', ui-monospace, monospace",
+      fontFamily: TERMINAL_FONT_FAMILY,
       fontSize: Math.max(11, Math.min(16, themeConfig.editorFontSize)),
+      fontWeight: '400',
+      fontWeightBold: '600',
+      lineHeight: 1.25,
+      letterSpacing: 0,
+      cursorStyle: 'bar',
+      cursorWidth: 2,
+      cursorBlink: true,
+      customGlyphs: true,
+      macOptionIsMeta: true,
       theme: buildXtermTheme(activeTheme),
       scrollback: 3000,
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(container);
+
+    // Load VS Code-grade WebGL GPU renderer with graceful fallback to DOM renderer
+    try {
+      const addon = new WebglAddon();
+      addon.onContextLoss(() => {
+        try {
+          addon.dispose();
+        } catch {
+          // ignore
+        }
+        if (webglAddon === addon) {
+          webglAddon = null;
+        }
+      });
+      term.loadAddon(addon);
+      webglAddon = addon;
+    } catch {
+      webglAddon = null;
+    }
 
     // Allow Ctrl+` inside xterm.js to toggle the terminal closed cleanly without sending bytes to bash
     term.attachCustomKeyEventHandler((ev) => {
@@ -148,11 +191,19 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
       return true;
     });
 
-    try {
-      fitAddon.fit();
-    } catch {
-      // ignore initial fit if zero-sized
-    }
+    const fitAndNotifyResize = (wsSocket: WebSocket | null) => {
+      if (disposed || container.clientWidth === 0 || container.clientHeight === 0) return;
+      try {
+        fitAddon.fit();
+        if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
+          wsSocket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        }
+      } catch {
+        // ignore resize errors
+      }
+    };
+
+    fitAndNotifyResize(null);
     requestAnimationFrame(() => term.focus());
 
     termRef.current = term;
@@ -164,6 +215,15 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
+    // Re-fit once web fonts finish loading so Canvas/WebGL glyph metrics are pixel-perfect
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!disposed) {
+          fitAndNotifyResize(ws);
+        }
+      });
+    }
+
     const dataDisposable = term.onData((data) => {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'input', data }));
@@ -173,12 +233,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
     ws.onopen = () => {
       if (disposed) return;
       setConnStatus('connected');
-      try {
-        fitAddon.fit();
-        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-      } catch {
-        // ignore
-      }
+      fitAndNotifyResize(ws);
       term.focus();
     };
 
@@ -217,15 +272,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
     };
 
     const resizeObserver = new ResizeObserver(() => {
-      if (disposed) return;
-      try {
-        fitAddon.fit();
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-        }
-      } catch {
-        // ignore resize errors
-      }
+      fitAndNotifyResize(ws);
     });
     resizeObserver.observe(container);
 
@@ -239,26 +286,58 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
         // ignore
       }
       wsRef.current = null;
+      try {
+        webglAddon?.dispose();
+      } catch {
+        // ignore
+      }
+      webglAddon = null;
       term.dispose();
       termRef.current = null;
       fitAddonRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canConnect, daemon.daemonUrl, daemon.pairingToken, sessionNonce]);
+  }, [sessionActive, daemon.daemonUrl, daemon.pairingToken, sessionNonce]);
+
+  // Refit and focus terminal immediately whenever drawer toggles back open
+  useEffect(() => {
+    if (!terminalDrawerOpen || !sessionActive) return;
+    const frame = requestAnimationFrame(() => {
+      const container = containerRef.current;
+      const term = termRef.current;
+      const fitAddon = fitAddonRef.current;
+      if (!container || !term || !fitAddon || container.clientWidth === 0 || container.clientHeight === 0) {
+        return;
+      }
+      try {
+        fitAddon.fit();
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        }
+      } catch {
+        // ignore
+      }
+      term.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [terminalDrawerOpen, sessionActive]);
 
   // Live-sync xterm theme & font size with active CoLaTeX theme without restarting the shell
   useEffect(() => {
     const term = termRef.current;
+    const container = containerRef.current;
     if (!term) return;
     term.options.theme = buildXtermTheme(activeTheme);
     term.options.fontSize = Math.max(11, Math.min(16, themeConfig.editorFontSize));
-    try {
-      fitAddonRef.current?.fit();
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+    if (container && container.clientWidth > 0 && container.clientHeight > 0) {
+      try {
+        fitAddonRef.current?.fit();
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
   }, [activeTheme, themeConfig.editorFontSize]);
 
@@ -280,7 +359,8 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
     }
   };
 
-  if (!terminalDrawerOpen) return null;
+  // Keep mounted via CSS `hidden` once activated so Ctrl+` hides without killing bash/Claude!
+  if (!terminalDrawerOpen && !sessionActive) return null;
 
   const enableCmd = buildDaemonTerminalLaunchCommand(projectId, undefined, daemon.pairingToken);
 
@@ -288,7 +368,11 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
     <section
       style={{ height: `${terminalDrawerHeight}px` }}
       aria-label="Local Agent Terminal Drawer"
-      className="flex flex-col border-t border-gray-200 bg-white shrink-0 relative z-10"
+      className={
+        terminalDrawerOpen
+          ? 'flex flex-col border-t border-gray-200 bg-white shrink-0 relative z-10'
+          : 'hidden'
+      }
     >
       {/* Top Horizontal Drag Handle */}
       <div
@@ -329,7 +413,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
           <kbd className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-white border border-gray-200 font-mono text-[10px] text-gray-500 shrink-0">
             Ctrl+`
           </kbd>
-          {canConnect && readyMeta && (
+          {sessionActive && readyMeta && (
             <>
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
                 {readyMeta.pty ? 'PTY' : 'PIPE'} · {readyMeta.shell.split('/').pop()}
@@ -351,7 +435,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
 
         <div className="flex items-center gap-1.5 shrink-0">
           {/* Quick-Launch Agent CLI Pills */}
-          {canConnect && connStatus === 'connected' && (
+          {sessionActive && connStatus === 'connected' && (
             <div className="hidden lg:flex items-center gap-1 pr-2 mr-1 border-r border-gray-200">
               {QUICK_LAUNCH_COMMANDS.map((item) => (
                 <button
@@ -368,7 +452,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
             </div>
           )}
 
-          {canConnect && (
+          {sessionActive && (
             <>
               <button
                 type="button"
@@ -402,7 +486,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
       </div>
 
       {/* Terminal Body or Opt-In Helper Card */}
-      {!canConnect ? (
+      {!sessionActive ? (
         <div className="flex-1 overflow-auto p-4 flex items-center justify-center bg-[#F8F9FA]">
           <div className="max-w-xl w-full bg-white rounded-xl border border-gray-200 p-4 space-y-2.5 shadow-2xs">
             <div className="flex items-start gap-2.5">
@@ -437,10 +521,11 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
         </div>
       ) : (
         <div
-          ref={containerRef}
-          className="flex-1 min-h-0 w-full overflow-hidden p-1.5"
+          className="flex-1 min-h-0 w-full overflow-hidden px-3 py-2"
           style={{ backgroundColor: activeTheme.colors.editorBg }}
-        />
+        >
+          <div ref={containerRef} className="w-full h-full" />
+        </div>
       )}
     </section>
   );

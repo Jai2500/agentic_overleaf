@@ -496,10 +496,19 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         return;
       }
 
-      out.write(`Synced CoLaTeX sidecars in ${result.dir}\n`);
-      out.write(`  Project:   ${result.projectId}\n`);
-      out.write(`  Updated:   ${result.updatedSidecars.join(', ')}\n`);
-      out.write(`  Conflicts: ${result.hasConflicts ? 'yes (see .colatex/CONFLICTS.md)' : 'none'}\n`);
+      out.write(`Synced CoLaTeX workspace in ${result.dir}\n`);
+      out.write(`  Project:        ${result.projectId}\n`);
+      out.write(`  Rebased:        ${result.rebased ? 'yes' : 'no'}\n`);
+      if (result.clearedTerminalProposalId) {
+        out.write(`  Cleared closed: ${result.clearedTerminalProposalId}\n`);
+      }
+      if (result.updatedFiles.length > 0) {
+        out.write(`  Updated files:  ${result.updatedFiles.join(', ')}\n`);
+      }
+      out.write(`  Sidecars:       ${result.updatedSidecars.join(', ')}\n`);
+      out.write(
+        `  Conflicts:      ${result.conflictedFiles.length > 0 ? `${result.conflictedFiles.join(', ')} (see .colatex/CONFLICTS.md)` : result.hasConflicts ? 'yes (see .colatex/CONFLICTS.md)' : 'none'}\n`,
+      );
     });
 
   // 4. `colatex propose`
@@ -512,6 +521,7 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
     .option('--title <title>', 'Proposal title (required when creating a new proposal)')
     .option('--rationale <rationale>', 'Mandatory rationale explaining why these edits are needed')
     .option('--proposal-id <id>', 'Existing proposal ID to update instead of creating a new one')
+    .option('--new', 'Force creating a brand-new proposal instead of updating the active proposal', false)
     .option('--hub <url>', 'Override Hub Server URL from .colatex/workspace.json')
     .option('--project <id>', 'Override project ID from .colatex/workspace.json')
     .option('--token <tok>', 'Scoped Bearer token')
@@ -526,6 +536,7 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         title: cmdOpts.title ? String(cmdOpts.title) : undefined,
         rationale: cmdOpts.rationale ? String(cmdOpts.rationale) : undefined,
         proposalId: cmdOpts.proposalId ? String(cmdOpts.proposalId) : undefined,
+        forceNew: Boolean(cmdOpts.new),
         hubUrl: cmdOpts.hub ? String(cmdOpts.hub) : undefined,
         projectId: cmdOpts.project ? String(cmdOpts.project) : undefined,
         token,
@@ -542,6 +553,12 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
       if (result.skipped) {
         out.write('No local file or figure changes detected relative to base snapshot. Nothing proposed.\n');
         return;
+      }
+
+      if (result.rebasedFromTerminalProposalId) {
+        out.write(
+          `Auto-rebased workspace onto latest main (cleared terminal proposal ${result.rebasedFromTerminalProposalId}).\n`,
+        );
       }
 
       if (result.proposal) {

@@ -201,6 +201,52 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
         return;
       }
 
+      if (
+        req.method === 'GET' &&
+        url.pathname === '/api/v1/projects/prj_self/discussions/dsc_sync/messages'
+      ) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            messages: [
+              {
+                id: 'msg_1',
+                thread_id: 'dsc_sync',
+                in_reply_to_id: null,
+                author_principal_id: 'agt_reviewer',
+                message_type: 'critique',
+                body_md: 'Please report std-dev across 5 random seeds in Table 2.',
+                blind_round_hidden: false,
+                endorsements: [
+                  {
+                    principal_id: 'usr_alice',
+                    kind: 'agree',
+                    created_at: '2026-12-14T00:11:00.000Z',
+                  },
+                ],
+                mentions: ['alice'],
+                referenced_hunk_ids: [],
+                created_at: '2026-12-14T00:10:30.000Z',
+              },
+              {
+                id: 'msg_2',
+                thread_id: 'dsc_sync',
+                in_reply_to_id: 'msg_1',
+                author_principal_id: 'usr_alice',
+                message_type: 'decision',
+                body_md: 'Agreed — add 5-seed error bars before camera-ready.',
+                blind_round_hidden: false,
+                endorsements: [],
+                mentions: [],
+                referenced_hunk_ids: [],
+                created_at: '2026-12-14T00:11:30.000Z',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/discussions') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -491,6 +537,12 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
 
       const refreshedDisc = await fs.readFile(path.join(wsDir, '.colatex/discussions.md'), 'utf8');
       expect(refreshedDisc).toContain('Synced Discussion Thread');
+      expect(refreshedDisc).toContain('### Messages');
+      expect(refreshedDisc).toContain('**[critique]** `agt_reviewer`');
+      expect(refreshedDisc).toContain('endorsements: 1 agree');
+      expect(refreshedDisc).toContain('Please report std-dev across 5 random seeds in Table 2.');
+      expect(refreshedDisc).toContain('**[decision]** `usr_alice`');
+      expect(refreshedDisc).toContain('Agreed — add 5-seed error bars before camera-ready.');
 
       const conflictsMd = await fs.readFile(path.join(wsDir, '.colatex/CONFLICTS.md'), 'utf8');
       expect(conflictsMd).toContain('Merge Conflicts for Proposal `prp_self_1`');
@@ -1082,5 +1134,276 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     expect(insertHunks[0].replacement_text).toBe('Line 3 content\n\\usepackage{graphicx}');
     expect(insertHunks[1].start_line).toBe(25);
     expect(insertHunks[1].replacement_text).toBe('Line 25 content\n\\begin{figure}\n\\end{figure}');
+  });
+
+  it('auto-rebases cleanly after a merged proposal and creates prp_2 with ONLY round-2 edits (plus preserves conflicting local edits on sync)', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-multiround-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    let currentRev = 'rev_1';
+    let mainTexOnHub = [
+      '\\documentclass{article}',
+      '\\section{Intro}',
+      'Original intro line.',
+      '\\section{Method}',
+      'Original method line.',
+      '\\section{Conclusion}',
+      'Original conclusion line.',
+      '',
+    ].join('\n');
+
+    let prp1Status: 'open' | 'merged' = 'open';
+    const createdProposals: Array<{
+      id: string;
+      base_revision_id?: string;
+      edits: Array<{ path: string; new_content?: string; hunks?: Array<{ start_line: number; expected_text: string; replacement_text: string }> }>;
+    }> = [];
+    let patchCalls = 0;
+
+    const mockHub = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_mr/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_mr',
+              name: 'Multi-Round Paper',
+              root_tex_file_id: 'fil_main',
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_mr.git',
+              head_revision_id: currentRev,
+              policy: {},
+              created_at: '2026-12-14T00:00:00.000Z',
+              updated_at: '2026-12-14T00:00:00.000Z',
+            },
+            latest_revision_id: currentRev,
+            files: [
+              {
+                id: 'fil_main',
+                project_id: 'prj_mr',
+                path: 'main.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_mr:file:fil_main',
+                blob_sha256: null,
+                size_bytes: mainTexOnHub.length,
+                deleted_at: null,
+                updated_at: '2026-12-14T00:00:00.000Z',
+              },
+            ],
+            principals: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_mr/files/main.tex') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ path: 'main.tex', content: mainTexOnHub }));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_mr/proposals') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          title: string;
+          rationale: string;
+          base_revision_id?: string;
+          edits: Array<{
+            path: string;
+            new_content?: string;
+            hunks?: Array<{ start_line: number; expected_text: string; replacement_text: string }>;
+          }>;
+        };
+        const id = `prp_${createdProposals.length + 1}`;
+        createdProposals.push({ id, base_revision_id: body.base_revision_id, edits: body.edits });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id,
+            project_id: 'prj_mr',
+            title: body.title,
+            rationale: body.rationale,
+            description_md: '',
+            git_ref: `refs/proposals/${id}`,
+            revision_number: 1,
+            base_revision_id: body.base_revision_id ?? currentRev,
+            base_commit_oid: '1111111aaaaaaa',
+            head_commit_oid: '2222222bbbbbbb',
+            author_principal_id: 'agt_claude',
+            owner_user_id: 'usr_alice',
+            visibility: 'team_visible',
+            status: 'open',
+            mergeability: 'clean',
+            verification_badges: {
+              compile_status: 'unchecked',
+              ref_integrity: 'unchecked',
+              novel_claim_flags: [],
+            },
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: body.edits.map((e) => e.path),
+            created_at: '2026-12-14T00:00:00.000Z',
+            updated_at: '2026-12-14T00:00:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'PATCH' && url.pathname.startsWith('/api/v1/projects/prj_mr/proposals/')) {
+        patchCalls += 1;
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'proposal_not_editable', message: 'Already merged' } }));
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_mr/proposals/prp_1') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_1',
+            project_id: 'prj_mr',
+            title: 'Round 1 method',
+            rationale: 'Refines method.',
+            description_md: '',
+            git_ref: 'refs/proposals/prp_1',
+            revision_number: 1,
+            base_revision_id: 'rev_1',
+            base_commit_oid: '1111111aaaaaaa',
+            head_commit_oid: '2222222bbbbbbb',
+            author_principal_id: 'agt_claude',
+            owner_user_id: 'usr_alice',
+            visibility: 'team_visible',
+            status: prp1Status,
+            mergeability: 'clean',
+            verification_badges: {
+              compile_status: 'pass',
+              ref_integrity: 'ok',
+              novel_claim_flags: [],
+            },
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: prp1Status === 'merged' ? 'rev_2' : null,
+            merged_by_principal_id: prp1Status === 'merged' ? 'usr_alice' : null,
+            files_touched: ['main.tex'],
+            created_at: '2026-12-14T00:00:00.000Z',
+            updated_at: '2026-12-14T00:01:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_mr/proposals') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ proposals: [] }));
+        return;
+      }
+
+      if (
+        req.method === 'GET' &&
+        (url.pathname.endsWith('/comments') || url.pathname.endsWith('/discussions'))
+      ) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('[]');
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const hubPort = (mockHub.address() as AddressInfo).port;
+    const wsDir = path.join(tmp, 'mr-ws');
+
+    // Step 1: Open workspace -> edit Method -> propose creates prp_1
+    await openWorkspace({
+      hubUrl: `http://127.0.0.1:${hubPort}`,
+      projectId: 'prj_mr',
+      token: 'colatex_agt_mr',
+      dir: wsDir,
+    });
+
+    const round1Local = mainTexOnHub.replace('Original method line.', 'Agent round-1 method.');
+    await fs.writeFile(path.join(wsDir, 'main.tex'), round1Local);
+
+    const p1 = await proposeWorkspace({
+      dir: wsDir,
+      title: 'Round 1 method',
+      rationale: 'Improves method description.',
+    });
+    expect(p1.action).toBe('created');
+    expect(p1.proposal?.id).toBe('prp_1');
+
+    // Step 2: Human merges prp_1 AND edits Intro on main!
+    prp1Status = 'merged';
+    currentRev = 'rev_2';
+    mainTexOnHub = round1Local.replace('Original intro line.', 'Human edited intro line.');
+
+    // Step 3: Agent makes a second local edit in Conclusion (without manually syncing first!)
+    const round2Local = round1Local.replace(
+      'Original conclusion line.',
+      'Agent round-2 conclusion.',
+    );
+    await fs.writeFile(path.join(wsDir, 'main.tex'), round2Local);
+
+    const p2 = await proposeWorkspace({
+      dir: wsDir,
+      title: 'Round 2 conclusion',
+      rationale: 'Summarizes findings in conclusion.',
+    });
+
+    // Zero PATCH attempts on merged prp_1; auto-rebased onto rev_2 & created fresh prp_2!
+    expect(patchCalls).toBe(0);
+    expect(p2.action).toBe('created');
+    expect(p2.proposal?.id).toBe('prp_2');
+    expect(p2.rebasedFromTerminalProposalId).toBe('prp_1');
+
+    // Local working file now preserves BOTH human's Intro edit AND agent's Round 2 Conclusion edit!
+    const finalLocal = await fs.readFile(path.join(wsDir, 'main.tex'), 'utf8');
+    expect(finalLocal).toContain('Human edited intro line.');
+    expect(finalLocal).toContain('Agent round-1 method.');
+    expect(finalLocal).toContain('Agent round-2 conclusion.');
+
+    // prp_2 contains ONLY the agent's round-2 Conclusion edit against rev_2!
+    expect(createdProposals[1].base_revision_id).toBe('rev_2');
+    expect(createdProposals[1].edits).toHaveLength(1);
+    expect(createdProposals[1].edits[0].hunks).toEqual([
+      {
+        start_line: 7,
+        end_line: 7,
+        expected_text: 'Original conclusion line.',
+        replacement_text: 'Agent round-2 conclusion.',
+      },
+    ]);
+
+    // Step 4: Conflicting workspace sync preserves local working copy untouched and writes CONFLICTS.md
+    currentRev = 'rev_3';
+    mainTexOnHub = mainTexOnHub.replace('Original conclusion line.', 'Human rewrote conclusion!');
+    const conflictingLocal = finalLocal.replace(
+      'Agent round-2 conclusion.',
+      'Agent conflicting conclusion.',
+    );
+    await fs.writeFile(path.join(wsDir, 'main.tex'), conflictingLocal);
+
+    const conflictSync = await syncWorkspace({ dir: wsDir });
+    expect(conflictSync.conflictedFiles).toEqual(['main.tex']);
+    expect(conflictSync.hasConflicts).toBe(true);
+    expect(conflictSync.updatedSidecars).toContain('.colatex/CONFLICTS.md');
+    // Local working file was NOT overwritten!
+    expect(await fs.readFile(path.join(wsDir, 'main.tex'), 'utf8')).toBe(conflictingLocal);
+
+    const conflictsMd = await fs.readFile(path.join(wsDir, '.colatex/CONFLICTS.md'), 'utf8');
+    expect(conflictsMd).toContain('Local Workspace Rebase Conflicts');
+    expect(conflictsMd).toContain('Human rewrote conclusion!');
+    expect(conflictsMd).toContain('Agent conflicting conclusion.');
   });
 });

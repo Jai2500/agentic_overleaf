@@ -7,6 +7,7 @@ import {
   type CommentThread,
   type CompileReport,
   type CreateProposalRequest,
+  type DiscussionMessage,
   type DiscussionThread,
   type DocumentFile,
   type ProjectManifestResponse,
@@ -326,6 +327,14 @@ export class HubClient {
     );
     if (Array.isArray(raw)) return raw;
     return raw.threads ?? raw.discussions ?? [];
+  }
+
+  async getDiscussionMessages(threadId: string): Promise<DiscussionMessage[]> {
+    const raw = await this.requestJson<DiscussionMessage[] | { messages?: DiscussionMessage[] }>(
+      `${this.projectApiBase}/discussions/${encodeURIComponent(threadId)}/messages`,
+    );
+    if (Array.isArray(raw)) return raw;
+    return raw.messages ?? [];
   }
 
   async getLatestDiagnostics(): Promise<CompileReport | null> {
