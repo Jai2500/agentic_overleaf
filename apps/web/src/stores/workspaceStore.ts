@@ -8,6 +8,13 @@ import {
   type SyncTeXForwardResult,
 } from '@colatex/shared';
 import type { DigestItem } from './calmness';
+import {
+  DEFAULT_THEME_CONFIG,
+  clampEditorFontSize,
+  type ThemeConfig,
+  type ThemeDefinition,
+  type ThemePreferenceId,
+} from './themes';
 
 export type ActivityTab = 'proposals' | 'comments' | 'discussions' | 'history' | 'agents';
 export type PdfViewMode = 'live' | 'proposal_preview';
@@ -80,6 +87,9 @@ export interface WorkspaceStoreState {
   // Local Daemon state
   daemon: LocalDaemonState;
 
+  // Configurable Frontend Theme state
+  theme: ThemeConfig;
+
   // Actions
   setActiveProjectId: (projectId: string | null) => void;
   openFile: (fileId: string) => void;
@@ -110,6 +120,13 @@ export interface WorkspaceStoreState {
 
   updateDaemon: (patch: Partial<LocalDaemonState>) => void;
   setProposalPreview: (proposalId: string | null, pageDelta?: number | null) => void;
+
+  setThemePreset: (preset: ThemePreferenceId) => void;
+  setCustomAccent: (accent: string | null) => void;
+  setEditorFontSize: (size: number) => void;
+  setInvertPdfInDark: (invert: boolean) => void;
+  setCustomTheme: (theme: ThemeDefinition) => void;
+  resetTheme: () => void;
 }
 
 const initialDaemonState: LocalDaemonState = {
@@ -124,7 +141,7 @@ const initialDaemonState: LocalDaemonState = {
   pageBudgetLimit: null,
   stageLabel: null,
   diagnostics: [],
-  autoCompile: true,
+  autoCompile: false,
   localOnlyBuild: false,
   pdfViewMode: 'live',
   previewingProposalId: null,
@@ -166,6 +183,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       synctexPdfHighlight: null,
 
       daemon: initialDaemonState,
+      theme: DEFAULT_THEME_CONFIG,
 
       setActiveProjectId: (projectId) =>
         set({
@@ -266,6 +284,36 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
             proposalPreviewPageDelta: pageDelta,
           },
         })),
+
+      setThemePreset: (preset) =>
+        set((state) => ({
+          theme: { ...state.theme, preset },
+        })),
+
+      setCustomAccent: (customAccent) =>
+        set((state) => ({
+          theme: { ...state.theme, customAccent },
+        })),
+
+      setEditorFontSize: (size) =>
+        set((state) => ({
+          theme: { ...state.theme, editorFontSize: clampEditorFontSize(size) },
+        })),
+
+      setInvertPdfInDark: (invertPdfInDark) =>
+        set((state) => ({
+          theme: { ...state.theme, invertPdfInDark },
+        })),
+
+      setCustomTheme: (customTheme) =>
+        set((state) => ({
+          theme: { ...state.theme, customTheme, preset: 'custom' },
+        })),
+
+      resetTheme: () =>
+        set({
+          theme: DEFAULT_THEME_CONFIG,
+        }),
     }),
     {
       name: 'colatex-workspace-v1',
@@ -276,6 +324,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         pdfPaneWidthPercent: state.pdfPaneWidthPercent,
         calmnessMode: state.calmnessMode,
         collapseAgentChatter: state.collapseAgentChatter,
+        theme: state.theme,
         daemon: {
           daemonUrl: state.daemon.daemonUrl,
           pairingToken: state.daemon.pairingToken,
@@ -289,6 +338,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         return {
           ...current,
           ...p,
+          theme: {
+            ...current.theme,
+            ...(p.theme ?? {}),
+          },
           daemon: {
             ...current.daemon,
             ...(p.daemon ?? {}),

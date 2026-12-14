@@ -44,9 +44,11 @@ function buildSampleSyncTeX(rootDir: string): string {
     ']',
     '}1',
     '{2',
-    // Page 2: sections/intro.tex line 42 at x=72..420, baseline y=150, H=11, D=3 -> top y=139, h=14
-    `v2,42:${ptToSp(72)},${ptToSp(150)}:${ptToSp(348)},${ptToSp(11)},${ptToSp(3)}`,
+    // Page 2: sections/intro.tex line 42 inside an hbox at x=72..420, baseline y=150, H=11, D=3 -> top y=139, h=14
+    `(2,42:${ptToSp(72)},${ptToSp(150)}:${ptToSp(348)},${ptToSp(11)},${ptToSp(3)}`,
+    `h2,42:${ptToSp(72)},${ptToSp(150)}:${ptToSp(80)},${ptToSp(11)},${ptToSp(3)}`,
     `g2,42:${ptToSp(150)},${ptToSp(150)}`,
+    ')',
     '}2',
     'Postamble:',
     'Count:12',
@@ -153,5 +155,62 @@ describe('SyncTeX parser & forward/inverse lookup', () => {
 
     // Non-existent page returns null
     expect(index.inverse(99, 100, 100)).toBeNull();
+  });
+
+  it('excludes giant vbox containers from forward() and merges leaf nodes inside an hbox into one tight line rect', () => {
+    const raw = [
+      'SyncTeX Version:1',
+      'Input:1:paper.tex',
+      'Magnification:1000',
+      'Unit:1',
+      'X Offset:0',
+      'Y Offset:0',
+      'Content:',
+      '{1',
+      // Giant page-sized vbox also tagged with line 30
+      `[1,30:${ptToSp(50)},${ptToSp(740)}:${ptToSp(512)},${ptToSp(690)},0`,
+      // Enclosing hbox for rendered line 1 of paragraph (line 30): x=72..472, baseline y=200, H=10, D=2 -> y=190, h=12
+      `(1,30:${ptToSp(72)},${ptToSp(200)}:${ptToSp(400)},${ptToSp(10)},${ptToSp(2)}`,
+      `x1,30:${ptToSp(90)},${ptToSp(200)}`,
+      `g1,30:${ptToSp(180)},${ptToSp(200)}`,
+      `k1,30:${ptToSp(250)},${ptToSp(200)}:${ptToSp(20)}`,
+      ')',
+      // Second rendered hbox line for wrapped paragraph (line 30): x=72..472, baseline y=214, H=10, D=2 -> y=204, h=12
+      `(1,30:${ptToSp(72)},${ptToSp(214)}:${ptToSp(400)},${ptToSp(10)},${ptToSp(2)}`,
+      `h1,30:${ptToSp(72)},${ptToSp(214)}:${ptToSp(140)},${ptToSp(9)},${ptToSp(2)}`,
+      `x1,30:${ptToSp(260)},${ptToSp(214)}`,
+      ')',
+      // Giant page vbox on line 28 (should be skipped on nearest-line fallback from line 29)
+      `[1,28:${ptToSp(50)},${ptToSp(740)}:${ptToSp(512)},${ptToSp(690)},0`,
+      ']',
+      ']',
+      '}1',
+      'Postamble:',
+    ].join('\n');
+
+    const index = parseSyncTeX(raw);
+    const fwd = index.forward('paper.tex', 30);
+    expect(fwd).not.toBeNull();
+    expect(fwd?.page).toBe(1);
+    // Exactly 2 tight line rects (one per rendered hbox line), NEVER the 690pt-tall vbox
+    expect(fwd?.rects).toHaveLength(2);
+    expect(fwd!.rects.every((r) => r.height < 25)).toBe(true);
+
+    // First line rect uses parent hbox's y=190 & height=12, spanning x=90..(250+20)=270 -> width=180
+    expect(fwd!.rects[0].x).toBeCloseTo(90, 0);
+    expect(fwd!.rects[0].y).toBeCloseTo(190, 0);
+    expect(fwd!.rects[0].width).toBeCloseTo(180, 0);
+    expect(fwd!.rects[0].height).toBeCloseTo(12, 0);
+
+    // Second line rect uses parent hbox's y=204 & height=12, spanning x=72..(260+6)=266 -> width=194
+    expect(fwd!.rects[1].x).toBeCloseTo(72, 0);
+    expect(fwd!.rects[1].y).toBeCloseTo(204, 0);
+    expect(fwd!.rects[1].width).toBeCloseTo(194, 0);
+    expect(fwd!.rects[1].height).toBeCloseTo(12, 0);
+
+    // Nearest-line fallback from line 29 snaps to non-vbox line 30 instead of giant vbox line 28
+    const nearest = index.forward('paper.tex', 29);
+    expect(nearest?.rects).toHaveLength(2);
+    expect(nearest!.rects[0].y).toBeCloseTo(190, 0);
   });
 });

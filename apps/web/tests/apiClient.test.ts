@@ -17,8 +17,10 @@ import {
   healthResponseToDaemonPatch,
   normalizeDaemonUrl,
   probeDaemonHealth,
+  setDaemonAutoCompile,
   triggerDaemonBuild,
 } from '../src/api/daemon';
+import { useWorkspaceStore } from '../src/stores/workspaceStore';
 import { extractBibKeys, extractLabels } from '../src/editor/latexLanguage';
 import { captureSelectionAnchor, resolveAnchorOffsets } from '../src/stores/yjsManager';
 
@@ -96,7 +98,7 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
       'http://127.0.0.1:47821/builds/proposal/prp_09/output.pdf',
     );
     expect(buildDaemonLaunchCommand('prj_abc', 'http://192.168.1.10:8443', '')).toContain(
-      'colatex daemon --hub http://192.168.1.10:8443 --project prj_abc --token <YOUR_TOKEN> --no-pairing',
+      'npm run colatex -- daemon --hub http://192.168.1.10:8443 --project prj_abc --token <YOUR_TOKEN> --no-pairing',
     );
     expect(buildDaemonLaunchCommand('prj_abc', 'http://192.168.1.10:8443', 'secret123')).toContain(
       '--pairing-token secret123',
@@ -118,6 +120,7 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
       {
         status: 'ok',
         engine: 'pdflatex',
+        auto_compile: true,
         latest_build_id: 'bld_99',
         latest_report: {
           build_id: 'bld_99',
@@ -151,6 +154,7 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
         lastCompileMs: null,
         pageCount: null,
         diagnostics: [],
+        autoCompile: false,
       },
     );
     expect(patch.activeBuildId).toBe('bld_99');
@@ -158,6 +162,21 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
     expect(patch.lastCompileMs).toBe(420);
     expect(patch.pageCount).toBe(8);
     expect(patch.diagnostics).toHaveLength(1);
+    expect(patch.autoCompile).toBe(true);
+
+    // Defaults to on-save (autoCompile = false) and supports POST /config toggle
+    expect(useWorkspaceStore.getState().daemon.autoCompile).toBe(false);
+    let postedConfigBody = '';
+    const configFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      postedConfigBody = String(init?.body ?? '');
+      return new Response(JSON.stringify({ auto_compile: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+    const cfgRes = await setDaemonAutoCompile('http://127.0.0.1:47821', true, undefined, configFetch);
+    expect(JSON.parse(postedConfigBody)).toEqual({ auto_compile: true });
+    expect(cfgRes.auto_compile).toBe(true);
 
     // Normalizes bare CompileReport from POST /builds/trigger (preserving failed status & diagnostics)
     const bareTriggerFetch = (async () =>

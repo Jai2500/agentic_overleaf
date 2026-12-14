@@ -20,15 +20,16 @@ import {
 } from 'lucide-react';
 import type { CompileDiagnostic, Principal } from '@colatex/shared';
 import { useWorkspaceStore } from '../stores/workspaceStore';
+import { useResolvedTheme } from '../stores/useResolvedTheme';
 import {
   buildDaemonLaunchCommand,
-  buildProposalPreview,
   daemonPdfUrl,
   daemonProposalPdfUrl,
   healthResponseToDaemonPatch,
   probeDaemonHealth,
+  setDaemonAutoCompile,
   synctexInverse,
-  triggerDaemonBuild,
+  triggerLocalCompileFromStore,
 } from '../api/daemon';
 import { apiClient } from '../api/client';
 
@@ -57,19 +58,29 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
   const synctexPdfHighlight = useWorkspaceStore((s) => s.synctexPdfHighlight);
   const setSyncTeXPdfHighlight = useWorkspaceStore((s) => s.setSyncTeXPdfHighlight);
+  const { activeTheme, config: themeConfig } = useResolvedTheme();
+  const shouldInvertPdf = activeTheme.appearance === 'dark' && themeConfig.invertPdfInDark;
 
   const visibleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
+  const firstHighlightRef = useRef<HTMLDivElement | null>(null);
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
+  const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
+  const textLayerTaskRef = useRef<pdfjsLib.TextLayer | null>(null);
 
   const [currentPage, setCurrentPage] = useState(1);
   const [numPages, setNumPages] = useState(0);
+  const [pdfVersion, setPdfVersion] = useState(0);
   const [scale, setScale] = useState(1.15);
   const [loadingPdf, setLoadingPdf] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [askingAgentId, setAskingAgentId] = useState<string | null>(null);
+  const [modKeyHeld, setModKeyHeld] = useState(false);
+
+  const daemonOffline = daemon.status === 'disconnected' || daemon.status === 'pna_blocked';
 
   const diagnostics = daemon.diagnostics.length > 0 ? daemon.diagnostics : serverDiagnostics;
   const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
@@ -109,7 +120,29 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       const bufCtx = buffer.getContext('2d');
       if (!bufCtx) return;
 
-      await page.render({ canvasContext: bufCtx, viewport }).promise;
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel();
+        } catch {
+          // ignore cancelled render task
+        }
+        renderTaskRef.current = null;
+      }
+
+      const task = page.render({ canvasContext: bufCtx, viewport });
+      renderTaskRef.current = task;
+      try {
+        await task.promise;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'RenderingCancelledException') {
+          return;
+        }
+        throw err;
+      } finally {
+        if (renderTaskRef.current === task) {
+          renderTaskRef.current = null;
+        }
+      }
 
       // Atomic swap to visible canvas (zero blank flash)
       visibleCanvas.width = buffer.width;
@@ -121,14 +154,54 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       if (visCtx) {
         visCtx.drawImage(buffer, 0, 0);
       }
+
+      // Render selectable PDF.js TextLayer aligned to CSS viewport (real I-beam cursor & copy/paste)
+      const textLayerEl = textLayerRef.current;
+      if (textLayerEl) {
+        if (textLayerTaskRef.current) {
+          try {
+            textLayerTaskRef.current.cancel();
+          } catch {
+            // ignore cancelled text layer
+          }
+          textLayerTaskRef.current = null;
+        }
+        textLayerEl.innerHTML = '';
+        const cssViewport = page.getViewport({ scale: zoom });
+        textLayerEl.style.width = `${Math.floor(cssViewport.width)}px`;
+        textLayerEl.style.height = `${Math.floor(cssViewport.height)}px`;
+        textLayerEl.style.setProperty('--scale-factor', String(zoom));
+
+        const textLayer = new pdfjsLib.TextLayer({
+          textContentSource: page.streamTextContent(),
+          container: textLayerEl,
+          viewport: cssViewport,
+        });
+        textLayerTaskRef.current = textLayer;
+        try {
+          await textLayer.render();
+        } catch (err) {
+          if (!(err instanceof Error && /cancel|abort/i.test(err.name + err.message))) {
+            // Non-fatal: canvas remains visible even if text layer fails
+          }
+        } finally {
+          if (textLayerTaskRef.current === textLayer) {
+            textLayerTaskRef.current = null;
+          }
+        }
+      }
     },
     [],
   );
 
-  // Load PDF document whenever activePdfUrl changes
+  // Load PDF bytes via fetch() -> Uint8Array whenever activePdfUrl changes (avoids XHR/Range CORS issues
+  // and keeps the previous PDF smoothly visible while daemon.status is 'compiling')
   useEffect(() => {
-    if (!activePdfUrl || daemon.status === 'disconnected') return;
+    if (!activePdfUrl || daemonOffline) return;
     let cancelled = false;
+    const controller = new AbortController();
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+
     setLoadingPdf(true);
     setPdfError(null);
 
@@ -137,9 +210,21 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       headers['X-Colatex-Pairing'] = daemon.pairingToken;
     }
 
-    const loadingTask = pdfjsLib.getDocument({ url: activePdfUrl, httpHeaders: headers });
-    loadingTask.promise
-      .then(async (doc) => {
+    (async () => {
+      try {
+        const res = await fetch(activePdfUrl, {
+          headers,
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          throw new Error(`Failed to fetch compiled PDF (HTTP ${res.status})`);
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (cancelled) return;
+
+        loadingTask = pdfjsLib.getDocument({ data: bytes });
+        const doc = await loadingTask.promise;
         if (cancelled) {
           void doc.destroy();
           return;
@@ -147,47 +232,78 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         const prev = pdfDocRef.current;
         pdfDocRef.current = doc;
         setNumPages(doc.numPages);
-        const targetPage = Math.min(currentPage, doc.numPages) || 1;
-        setCurrentPage(targetPage);
-        await renderPageDoubleBuffered(doc, targetPage, scale);
+        if (useWorkspaceStore.getState().daemon.pageCount === null && doc.numPages > 0) {
+          updateDaemon({ pageCount: doc.numPages });
+        }
+        setCurrentPage((prevPage) => Math.max(1, Math.min(prevPage, doc.numPages)));
+        setPdfVersion((v) => v + 1);
         if (prev && prev !== doc) {
           void prev.destroy();
         }
         setLoadingPdf(false);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setPdfError(err instanceof Error ? err.message : 'Unable to load compiled PDF');
-          setLoadingPdf(false);
+      } catch (err) {
+        if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
         }
-      });
+        setPdfError(err instanceof Error ? err.message : 'Unable to load compiled PDF');
+        setLoadingPdf(false);
+      }
+    })();
 
     return () => {
       cancelled = true;
-      void loadingTask.destroy();
+      controller.abort();
+      if (loadingTask) {
+        void loadingTask.destroy();
+      }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePdfUrl, daemon.status]);
+  }, [activePdfUrl, daemonOffline, daemon.pairingToken, updateDaemon]);
 
-  // Re-render current page on page/zoom change
+  // Re-render current page on document load, canvas mount, or page/zoom change
   useEffect(() => {
     const doc = pdfDocRef.current;
-    if (!doc) return;
-    void renderPageDoubleBuffered(doc, currentPage, scale);
-  }, [currentPage, scale, renderPageDoubleBuffered]);
+    if (!doc || daemonOffline || !activePdfUrl) return;
+    void renderPageDoubleBuffered(doc, currentPage, scale).catch((err) => {
+      setPdfError(err instanceof Error ? err.message : 'Unable to render PDF page');
+    });
+  }, [pdfVersion, currentPage, scale, daemonOffline, activePdfUrl, renderPageDoubleBuffered]);
 
-  // Jump page when SyncTeX forward highlight arrives
+  // Track Ctrl/Meta key state so the PDF shows pointer cursor only when Ctrl/Cmd+Click jump is armed
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey) setModKeyHeld(true);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!e.ctrlKey && !e.metaKey) setModKeyHeld(false);
+    };
+    const onBlur = () => setModKeyHeld(false);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  // Jump page & smoothly scroll first SyncTeX highlight rect into view
   useEffect(() => {
     if (!synctexPdfHighlight) return;
     if (synctexPdfHighlight.page !== currentPage && synctexPdfHighlight.page <= numPages) {
       setCurrentPage(synctexPdfHighlight.page);
     }
-    const timer = setTimeout(() => setSyncTeXPdfHighlight(null), 2200);
-    return () => clearTimeout(timer);
+    const scrollFrame = requestAnimationFrame(() => {
+      firstHighlightRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+    const timer = setTimeout(() => setSyncTeXPdfHighlight(null), 2400);
+    return () => {
+      cancelAnimationFrame(scrollFrame);
+      clearTimeout(timer);
+    };
   }, [synctexPdfHighlight, currentPage, numPages, setSyncTeXPdfHighlight]);
 
-  const handleCanvasClick = async (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!(e.ctrlKey || e.metaKey)) return;
+  const performInverseSyncAtEvent = async (e: React.MouseEvent<HTMLDivElement>) => {
     if (!daemon.activeBuildId || !visibleCanvasRef.current) return;
     const rect = visibleCanvasRef.current.getBoundingClientRect();
     const xPt = (e.clientX - rect.left) / scale;
@@ -206,43 +322,28 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
   };
 
+  const handlePageClick = async (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    await performInverseSyncAtEvent(e);
+  };
+
+  const handlePageDoubleClick = async (e: React.MouseEvent<HTMLDivElement>) => {
+    await performInverseSyncAtEvent(e);
+  };
+
   const handleRecompile = async () => {
-    updateDaemon({ status: 'compiling', lastCompileStatus: 'compiling', stageLabel: 'Building...' });
+    await triggerLocalCompileFromStore();
+  };
+
+  const handleToggleAutoCompile = async (next: boolean) => {
+    updateDaemon({ autoCompile: next });
+    if (daemonOffline) return;
     try {
-      if (daemon.pdfViewMode === 'proposal_preview' && daemon.previewingProposalId) {
-        const report = await buildProposalPreview(
-          daemon.daemonUrl,
-          daemon.previewingProposalId,
-          daemon.pairingToken,
-        );
-        updateDaemon({
-          status: 'connected',
-          lastCompileStatus: report.status,
-          lastCompileMs: report.duration_ms,
-          pageCount: report.page_count,
-          proposalPreviewPageDelta: report.page_count_delta ?? null,
-          diagnostics: report.diagnostics,
-          stageLabel: null,
-        });
-      } else {
-        const res = await triggerDaemonBuild(daemon.daemonUrl, daemon.pairingToken);
-        updateDaemon({
-          status: 'connected',
-          activeBuildId: res.build_id ?? res.report?.build_id ?? daemon.activeBuildId,
-          lastCompileStatus: res.report?.status ?? 'success',
-          lastCompileMs: res.report?.duration_ms ?? daemon.lastCompileMs,
-          pageCount: res.report?.page_count ?? daemon.pageCount,
-          diagnostics: res.report?.diagnostics ?? daemon.diagnostics,
-          stageLabel: null,
-        });
-      }
-    } catch (err) {
-      updateDaemon({
-        status: 'connected',
-        lastCompileStatus: 'failed',
-        stageLabel: null,
-        lastError: err instanceof Error ? err.message : 'Compile failed',
-      });
+      const updated = await setDaemonAutoCompile(daemon.daemonUrl, next, daemon.pairingToken);
+      updateDaemon({ autoCompile: updated.auto_compile });
+    } catch {
+      updateDaemon({ autoCompile: !next });
     }
   };
 
@@ -279,7 +380,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
   };
 
-  const daemonOffline = daemon.status === 'disconnected' || daemon.status === 'pna_blocked';
   const launchCmd = buildDaemonLaunchCommand(projectId, undefined, daemon.pairingToken);
 
   return (
@@ -292,17 +392,20 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             onClick={() => void handleRecompile()}
             disabled={daemonOffline || daemon.status === 'compiling'}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 font-medium transition-colors"
-            title="Trigger local TeX compile"
+            title="Recompile local TeX PDF (Ctrl+S / Cmd+S)"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${daemon.status === 'compiling' ? 'animate-spin' : ''}`} />
             Recompile
           </button>
 
-          <label className="hidden lg:inline-flex items-center gap-1 text-[11px] text-gray-600 cursor-pointer px-1.5">
+          <label
+            className="hidden lg:inline-flex items-center gap-1 text-[11px] text-gray-600 cursor-pointer px-1.5"
+            title="Auto-compile after typing pauses (off by default — press Ctrl+S / Cmd+S to recompile on save)"
+          >
             <input
               type="checkbox"
               checked={daemon.autoCompile}
-              onChange={(e) => updateDaemon({ autoCompile: e.target.checked })}
+              onChange={(e) => void handleToggleAutoCompile(e.target.checked)}
               className="rounded border-gray-300 text-indigo-600"
             />
             Auto
@@ -454,6 +557,15 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               </button>
             </div>
 
+            <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 leading-relaxed">
+              Running <code className="font-mono text-slate-800">colatex daemon</code> on a remote
+              server? Forward port 47821 via{' '}
+              <code className="font-mono text-slate-900">
+                ssh -L 47821:127.0.0.1:47821 user@host
+              </code>
+              .
+            </p>
+
             <div className="flex items-center justify-between pt-1">
               <span className="text-[11px] text-gray-500">
                 Editing & collaboration continue seamlessly while offline.
@@ -478,29 +590,38 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             </p>
           </div>
         ) : (
-          <div className="relative inline-block shadow-md bg-white border border-gray-200 rounded-xs">
+          <div
+            onClick={(e) => void handlePageClick(e)}
+            onDoubleClick={(e) => void handlePageDoubleClick(e)}
+            className={`relative inline-block shadow-md bg-white border border-gray-200 rounded-xs ${
+              modKeyHeld ? 'cursor-pointer' : 'cursor-default'
+            }`}
+          >
             <canvas
               ref={visibleCanvasRef}
-              onClick={(e) => void handleCanvasClick(e)}
-              className="block cursor-crosshair"
-              title="Ctrl+Click / Cmd+Click anywhere to SyncTeX jump to LaTeX source"
+              className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
+            />
+            <div
+              ref={textLayerRef}
+              className={`colatex-pdf-text-layer ${modKeyHeld ? 'synctex-mod-held' : ''}`}
             />
             {synctexPdfHighlight &&
               synctexPdfHighlight.page === currentPage &&
               synctexPdfHighlight.rects.map((rect, idx) => (
                 <div
                   key={idx}
-                  className="pointer-events-none absolute border-2 border-indigo-500 bg-indigo-400/20 rounded-xs animate-pulse"
+                  ref={idx === 0 ? firstHighlightRef : undefined}
+                  className="pointer-events-none absolute z-10 bg-amber-300/35 border border-amber-500/70 rounded-xs transition-opacity"
                   style={{
                     left: `${rect.x * scale}px`,
                     top: `${rect.y * scale}px`,
-                    width: `${Math.max(24, rect.width * scale)}px`,
-                    height: `${Math.max(14, rect.height * scale)}px`,
+                    width: `${Math.max(18, rect.width * scale)}px`,
+                    height: `${Math.max(12, rect.height * scale)}px`,
                   }}
                 />
               ))}
             {loadingPdf && (
-              <div className="absolute top-2 right-2 px-2 py-0.5 rounded bg-gray-900/75 text-white text-[10px]">
+              <div className="absolute top-2 right-2 z-20 px-2 py-0.5 rounded bg-gray-900/75 text-white text-[10px]">
                 Updating...
               </div>
             )}
@@ -513,10 +634,14 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         )}
 
         {activePdfUrl && !daemonOffline && (
-          <div className="mt-3 text-[11px] text-gray-500">
-            Hold <kbd className="px-1 py-0.5 bg-white border border-gray-300 rounded text-[10px]">Ctrl</kbd> /{' '}
-            <kbd className="px-1 py-0.5 bg-white border border-gray-300 rounded text-[10px]">Cmd</kbd> + Click
-            on the PDF for inverse SyncTeX jump
+          <div className="mt-3 text-[11px] text-gray-500 text-center">
+            Double-click or{' '}
+            <kbd className="px-1 py-0.5 bg-white border border-gray-300 rounded text-[10px]">Ctrl</kbd>/
+            <kbd className="px-1 py-0.5 bg-white border border-gray-300 rounded text-[10px]">Cmd</kbd>+Click
+            to jump to LaTeX source · Drag to select text ·{' '}
+            <kbd className="px-1 py-0.5 bg-white border border-gray-300 rounded text-[10px]">Ctrl</kbd>/
+            <kbd className="px-1 py-0.5 bg-white border border-gray-300 rounded text-[10px]">Cmd</kbd>+S
+            to recompile
           </div>
         )}
       </div>

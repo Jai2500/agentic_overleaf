@@ -4,8 +4,11 @@ import {
   syntaxHighlighting,
   type StringStream,
 } from '@codemirror/language';
+import { EditorView } from '@codemirror/view';
+import type { Extension } from '@codemirror/state';
 import { tags } from '@lezer/highlight';
 import type { Completion, CompletionContext, CompletionResult } from '@codemirror/autocomplete';
+import { THEME_PRESETS, clampEditorFontSize, type ThemeDefinition } from '../stores/themes';
 
 interface LatexParserState {
   inMath: boolean;
@@ -99,23 +102,81 @@ export const latexStreamLanguage = StreamLanguage.define<LatexParserState>({
   },
 });
 
+export function createLatexThemeExtensions(
+  theme: ThemeDefinition,
+  editorFontSize: number,
+): Extension {
+  const safeFont = clampEditorFontSize(editorFontSize);
+  const cmTheme = EditorView.theme(
+    {
+      '&': {
+        backgroundColor: theme.colors.editorBg,
+        color: theme.colors.editorFg,
+        fontSize: `${safeFont}px`,
+      },
+      '.cm-content': {
+        caretColor: theme.colors.accent,
+      },
+      '.cm-cursor, .cm-dropCursor': {
+        borderLeftColor: theme.colors.accent,
+      },
+      '.cm-gutters': {
+        backgroundColor: theme.colors.editorGutter,
+        color: theme.colors.textMuted,
+        borderRight: `1px solid ${theme.colors.border}`,
+      },
+      '.cm-activeLine': {
+        backgroundColor: theme.colors.editorActiveLine,
+      },
+      '.cm-activeLineGutter': {
+        backgroundColor: theme.colors.editorActiveLine,
+        color: theme.colors.accent,
+      },
+      '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': {
+        backgroundColor:
+          theme.appearance === 'dark'
+            ? 'rgba(129, 140, 248, 0.28)'
+            : 'rgba(79, 70, 229, 0.16)',
+      },
+      '.cm-tooltip': {
+        backgroundColor: theme.colors.surface,
+        color: theme.colors.text,
+        border: `1px solid ${theme.colors.borderStrong}`,
+      },
+    },
+    { dark: theme.appearance === 'dark' },
+  );
+
+  const highlight = HighlightStyle.define([
+    { tag: tags.keyword, color: theme.syntax.section, fontWeight: '600' },
+    { tag: tags.tagName, color: theme.syntax.command },
+    { tag: tags.link, color: theme.syntax.link, fontWeight: '500' },
+    { tag: tags.comment, color: theme.syntax.comment, fontStyle: 'italic' },
+    { tag: tags.string, color: theme.syntax.string },
+    { tag: tags.meta, color: theme.syntax.math, fontWeight: '600' },
+    { tag: tags.variableName, color: theme.syntax.math },
+    { tag: tags.bracket, color: theme.syntax.brace },
+    { tag: tags.number, color: theme.syntax.number },
+    { tag: tags.escape, color: theme.syntax.escape },
+  ]);
+
+  return [cmTheme, syntaxHighlighting(highlight)];
+}
+
 export const academicHighlightStyle = HighlightStyle.define([
-  { tag: tags.keyword, color: '#4338CA', fontWeight: '600' },
-  { tag: tags.tagName, color: '#0F766E' },
-  { tag: tags.link, color: '#B45309', fontWeight: '500' },
-  { tag: tags.comment, color: '#9CA3AF', fontStyle: 'italic' },
-  { tag: tags.string, color: '#7C3AED' },
-  { tag: tags.meta, color: '#6D28D9', fontWeight: '600' },
-  { tag: tags.variableName, color: '#6D28D9' },
-  { tag: tags.bracket, color: '#6B7280' },
-  { tag: tags.number, color: '#0369A1' },
-  { tag: tags.escape, color: '#DC2626' },
+  { tag: tags.keyword, color: THEME_PRESETS.light.syntax.section, fontWeight: '600' },
+  { tag: tags.tagName, color: THEME_PRESETS.light.syntax.command },
+  { tag: tags.link, color: THEME_PRESETS.light.syntax.link, fontWeight: '500' },
+  { tag: tags.comment, color: THEME_PRESETS.light.syntax.comment, fontStyle: 'italic' },
+  { tag: tags.string, color: THEME_PRESETS.light.syntax.string },
+  { tag: tags.meta, color: THEME_PRESETS.light.syntax.math, fontWeight: '600' },
+  { tag: tags.variableName, color: THEME_PRESETS.light.syntax.math },
+  { tag: tags.bracket, color: THEME_PRESETS.light.syntax.brace },
+  { tag: tags.number, color: THEME_PRESETS.light.syntax.number },
+  { tag: tags.escape, color: THEME_PRESETS.light.syntax.escape },
 ]);
 
-export const latexLanguageSupport = [
-  latexStreamLanguage,
-  syntaxHighlighting(academicHighlightStyle),
-];
+export const latexLanguageSupport = [latexStreamLanguage];
 
 export const COMMON_ENVIRONMENTS: readonly string[] = [
   'equation',

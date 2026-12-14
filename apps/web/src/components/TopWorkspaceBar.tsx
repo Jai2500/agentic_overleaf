@@ -23,6 +23,7 @@ import {
   summarizeDigestItems,
 } from '../stores/calmness';
 import { PrincipalAvatar } from './PrincipalBadge';
+import { ThemePicker } from './ThemePicker';
 
 interface TopWorkspaceBarProps {
   project: Project;
@@ -321,6 +322,8 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                     : `Local TeX${daemon.lastCompileMs ? ` · ${(daemon.lastCompileMs / 1000).toFixed(1)}s` : ''}${daemon.pageCount ? ` · ${daemon.pageCount}p` : ''}`}
           </span>
         </button>
+
+        <ThemePicker />
 
         <button
           type="button"

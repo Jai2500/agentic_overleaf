@@ -1,15 +1,23 @@
 @import "tailwindcss";
 
 :root {
-  --bg-canvas: #f8f9fa;
-  --bg-surface: #ffffff;
-  --bg-subtle: #f3f4f6;
-  --border-subtle: #e5e7eb;
-  --border-strong: #d1d5db;
-  --text-primary: #111827;
-  --text-secondary: #4b5563;
-  --text-muted: #6b7280;
-  --proposal-accent: #4f46e5;
+  --cx-bg: #f8f9fa;
+  --cx-surface: #ffffff;
+  --cx-surface-subtle: #f3f4f6;
+  --cx-border: #e5e7eb;
+  --cx-border-strong: #d1d5db;
+  --cx-text: #111827;
+  --cx-text-secondary: #4b5563;
+  --cx-text-muted: #6b7280;
+  --cx-accent: #4f46e5;
+  --cx-editor-bg: #ffffff;
+  --cx-editor-fg: #1f2937;
+  --cx-editor-gutter: #fbfcfd;
+  --cx-editor-active-line: rgba(79, 70, 229, 0.04);
+  --cx-pdf-backdrop: #f1f3f5;
+  --cx-editor-font-size: 13.5px;
+
+  --proposal-accent: var(--cx-accent);
   --clash-accent: #dc2626;
   --comment-accent: #d97706;
   --success-accent: #059669;
@@ -25,8 +33,8 @@ body,
   margin: 0;
   padding: 0;
   font-family: var(--font-sans);
-  background: var(--bg-canvas);
-  color: var(--text-primary);
+  background: var(--cx-bg);
+  color: var(--cx-text);
 }
 
 /* Custom subtle scrollbars */
@@ -38,21 +46,173 @@ body,
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #d1d5db;
+  background: var(--cx-border-strong);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #9ca3af;
+  background: var(--cx-text-muted);
 }
 
-/* CodeMirror 6 academic IDE styling */
+/* Theme-aware semantic surface mapping for non-light presets (Sepia, Dark, Midnight, Custom) */
+[data-theme]:not([data-theme='light']) .bg-white {
+  background-color: var(--cx-surface) !important;
+}
+[data-theme]:not([data-theme='light']) .bg-\[\#F8F9FA\],
+[data-theme]:not([data-theme='light']) .bg-\[\#FBFBFC\] {
+  background-color: var(--cx-bg) !important;
+}
+[data-theme]:not([data-theme='light']) .bg-\[\#F1F3F5\] {
+  background-color: var(--cx-pdf-backdrop) !important;
+}
+[data-theme]:not([data-theme='light']) .bg-gray-50,
+[data-theme]:not([data-theme='light']) .bg-gray-100,
+[data-theme]:not([data-theme='light']) .bg-slate-50,
+[data-theme]:not([data-theme='light']) .bg-slate-100 {
+  background-color: var(--cx-surface-subtle) !important;
+}
+[data-theme]:not([data-theme='light']) .border-gray-100,
+[data-theme]:not([data-theme='light']) .border-gray-200,
+[data-theme]:not([data-theme='light']) .border-gray-200\/80,
+[data-theme]:not([data-theme='light']) .border-gray-200\/70,
+[data-theme]:not([data-theme='light']) .border-slate-200 {
+  border-color: var(--cx-border) !important;
+}
+[data-theme]:not([data-theme='light']) .border-gray-300,
+[data-theme]:not([data-theme='light']) .border-slate-300 {
+  border-color: var(--cx-border-strong) !important;
+}
+[data-theme]:not([data-theme='light']) .divide-gray-100 > :not(:last-child),
+[data-theme]:not([data-theme='light']) .divide-gray-200 > :not(:last-child) {
+  border-color: var(--cx-border) !important;
+}
+[data-theme]:not([data-theme='light']) .text-gray-900,
+[data-theme]:not([data-theme='light']) .text-gray-800,
+[data-theme]:not([data-theme='light']) .text-slate-900,
+[data-theme]:not([data-theme='light']) .text-slate-800 {
+  color: var(--cx-text) !important;
+}
+[data-theme]:not([data-theme='light']) .text-gray-700,
+[data-theme]:not([data-theme='light']) .text-gray-600,
+[data-theme]:not([data-theme='light']) .text-slate-700,
+[data-theme]:not([data-theme='light']) .text-slate-600 {
+  color: var(--cx-text-secondary) !important;
+}
+[data-theme]:not([data-theme='light']) .text-gray-500,
+[data-theme]:not([data-theme='light']) .text-gray-400 {
+  color: var(--cx-text-muted) !important;
+}
+[data-theme]:not([data-theme='light']) .hover\:bg-gray-50:hover,
+[data-theme]:not([data-theme='light']) .hover\:bg-gray-100:hover,
+[data-theme]:not([data-theme='light']) .hover\:bg-gray-200\/70:hover,
+[data-theme]:not([data-theme='light']) .hover\:bg-slate-100:hover {
+  background-color: var(--cx-surface-subtle) !important;
+}
+
+/* Accent color binding across all themes (supports custom user accent!) */
+.bg-indigo-600 {
+  background-color: var(--cx-accent) !important;
+}
+.text-indigo-600,
+.text-indigo-700 {
+  color: var(--cx-accent) !important;
+}
+.border-indigo-600,
+.border-indigo-500 {
+  border-color: var(--cx-accent) !important;
+}
+
+/* Dark appearance high-contrast surface & badge adjustments */
+[data-appearance='dark'] .bg-indigo-50,
+[data-appearance='dark'] .bg-indigo-50\/70,
+[data-appearance='dark'] .bg-indigo-50\/60,
+[data-appearance='dark'] .bg-indigo-50\/50,
+[data-appearance='dark'] .bg-indigo-50\/40,
+[data-appearance='dark'] .bg-indigo-100 {
+  background-color: color-mix(in srgb, var(--cx-accent) 18%, var(--cx-surface)) !important;
+}
+[data-appearance='dark'] .text-indigo-900,
+[data-appearance='dark'] .text-indigo-800,
+[data-appearance='dark'] .text-indigo-950 {
+  color: var(--cx-text) !important;
+}
+[data-appearance='dark'] .border-indigo-200,
+[data-appearance='dark'] .border-indigo-100,
+[data-appearance='dark'] .border-indigo-300 {
+  border-color: color-mix(in srgb, var(--cx-accent) 42%, var(--cx-border)) !important;
+}
+[data-appearance='dark'] .bg-amber-50,
+[data-appearance='dark'] .bg-amber-50\/80,
+[data-appearance='dark'] .bg-amber-50\/60,
+[data-appearance='dark'] .bg-amber-100 {
+  background-color: rgba(217, 119, 6, 0.16) !important;
+}
+[data-appearance='dark'] .text-amber-900,
+[data-appearance='dark'] .text-amber-800 {
+  color: #fcd34d !important;
+}
+[data-appearance='dark'] .border-amber-200,
+[data-appearance='dark'] .border-amber-300 {
+  border-color: rgba(217, 119, 6, 0.4) !important;
+}
+[data-appearance='dark'] .bg-emerald-50,
+[data-appearance='dark'] .bg-emerald-50\/60,
+[data-appearance='dark'] .bg-emerald-50\/30,
+[data-appearance='dark'] .bg-emerald-100 {
+  background-color: rgba(16, 185, 129, 0.16) !important;
+}
+[data-appearance='dark'] .text-emerald-900,
+[data-appearance='dark'] .text-emerald-800,
+[data-appearance='dark'] .text-emerald-700 {
+  color: #6ee7b7 !important;
+}
+[data-appearance='dark'] .border-emerald-200,
+[data-appearance='dark'] .border-emerald-300 {
+  border-color: rgba(16, 185, 129, 0.38) !important;
+}
+[data-appearance='dark'] .bg-red-50,
+[data-appearance='dark'] .bg-red-50\/60,
+[data-appearance='dark'] .bg-red-100 {
+  background-color: rgba(239, 68, 68, 0.16) !important;
+}
+[data-appearance='dark'] .text-red-900,
+[data-appearance='dark'] .text-red-700,
+[data-appearance='dark'] .text-red-600 {
+  color: #fca5a5 !important;
+}
+[data-appearance='dark'] .border-red-200,
+[data-appearance='dark'] .border-red-300 {
+  border-color: rgba(239, 68, 68, 0.4) !important;
+}
+[data-appearance='dark'] .bg-violet-50,
+[data-appearance='dark'] .bg-violet-50\/60 {
+  background-color: rgba(139, 92, 246, 0.16) !important;
+}
+[data-appearance='dark'] .text-violet-900,
+[data-appearance='dark'] .text-violet-800 {
+  color: #ddd6fe !important;
+}
+[data-appearance='dark'] .border-violet-200 {
+  border-color: rgba(139, 92, 246, 0.4) !important;
+}
+[data-appearance='dark'] .bg-gray-900 {
+  background-color: var(--cx-accent) !important;
+}
+[data-appearance='dark'] input,
+[data-appearance='dark'] textarea,
+[data-appearance='dark'] select {
+  background-color: var(--cx-surface-subtle);
+  color: var(--cx-text);
+  border-color: var(--cx-border-strong);
+}
+
+/* CodeMirror 6 academic IDE styling (CSS-variable driven) */
 .cm-editor {
   height: 100%;
   font-family: var(--font-mono);
-  font-size: 13.5px;
+  font-size: var(--cx-editor-font-size);
   line-height: 1.65;
-  background-color: #ffffff;
-  color: #1f2937;
+  background-color: var(--cx-editor-bg);
+  color: var(--cx-editor-fg);
 }
 
 .cm-editor.cm-focused {
@@ -65,19 +225,19 @@ body,
 }
 
 .cm-gutters {
-  background-color: #fbfcfd !important;
-  border-right: 1px solid #eceef2 !important;
-  color: #9ca3af !important;
+  background-color: var(--cx-editor-gutter) !important;
+  border-right: 1px solid var(--cx-border) !important;
+  color: var(--cx-text-muted) !important;
   font-size: 12px;
 }
 
 .cm-activeLine {
-  background-color: rgba(79, 70, 229, 0.035) !important;
+  background-color: var(--cx-editor-active-line) !important;
 }
 
 .cm-activeLineGutter {
-  background-color: rgba(79, 70, 229, 0.06) !important;
-  color: #4f46e5 !important;
+  background-color: var(--cx-editor-active-line) !important;
+  color: var(--cx-accent) !important;
   font-weight: 500;
 }
 
@@ -103,31 +263,29 @@ body,
 }
 
 .cm-proposal-pill-calm {
-  background: #eef2ff;
-  color: #4338ca;
-  border: 1px solid #c7d2fe;
+  background: color-mix(in srgb, var(--cx-accent) 14%, var(--cx-surface));
+  color: var(--cx-accent);
+  border: 1px solid color-mix(in srgb, var(--cx-accent) 35%, var(--cx-border));
 }
 
 .cm-proposal-pill-calm:hover {
-  background: #e0e7ff;
   transform: scale(1.04);
 }
 
 .cm-proposal-pill-clash {
-  background: #fef2f2;
-  color: #b91c1c;
-  border: 1px solid #fecaca;
+  background: rgba(220, 38, 38, 0.14);
+  color: #dc2626;
+  border: 1px solid rgba(220, 38, 38, 0.35);
 }
 
 .cm-proposal-pill-clash:hover {
-  background: #fee2e2;
   transform: scale(1.04);
 }
 
 /* Non-destructive inline proposal diff decorations */
 .cm-proposal-del {
-  background-color: rgba(239, 68, 68, 0.14);
-  color: #991b1b;
+  background-color: rgba(239, 68, 68, 0.16);
+  color: #dc2626;
   text-decoration: line-through;
   border-radius: 2px;
   padding: 0 2px;
@@ -135,8 +293,8 @@ body,
 
 .cm-proposal-ins {
   display: inline;
-  background-color: rgba(16, 185, 129, 0.15);
-  color: #065f46;
+  background-color: rgba(16, 185, 129, 0.18);
+  color: #059669;
   border-bottom: 1.5px solid #10b981;
   border-radius: 2px;
   padding: 0 3px;
@@ -146,21 +304,21 @@ body,
 
 /* Anchored inline comment highlights */
 .cm-comment-mark {
-  background-color: rgba(245, 158, 11, 0.14);
+  background-color: rgba(245, 158, 11, 0.16);
   border-bottom: 1.5px dotted #d97706;
   border-radius: 2px;
   cursor: pointer;
 }
 
 .cm-comment-mark-active {
-  background-color: rgba(245, 158, 11, 0.28);
+  background-color: rgba(245, 158, 11, 0.3);
   border-bottom: 2px solid #b45309;
 }
 
 /* SyncTeX inverse-jump line pulse */
 @keyframes synctexPulse {
   0% {
-    background-color: rgba(79, 70, 229, 0.28);
+    background-color: rgba(79, 70, 229, 0.3);
   }
   100% {
     background-color: rgba(79, 70, 229, 0);
@@ -179,4 +337,49 @@ body,
   padding: 1px 5px !important;
   border-radius: 4px 4px 4px 0 !important;
   opacity: 0.95 !important;
+}
+
+/* Optional dark-mode PDF canvas inversion for late-night writing */
+.colatex-pdf-invert {
+  filter: invert(0.88) hue-rotate(180deg) contrast(0.95);
+}
+
+/* PDF.js selectable TextLayer overlay (I-beam text cursor + clean selection highlight) */
+.colatex-pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  text-align: initial;
+  -webkit-text-size-adjust: none;
+  -moz-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: transparent;
+  z-index: 2;
+}
+
+.colatex-pdf-text-layer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.colatex-pdf-text-layer span.markedContent {
+  top: 0;
+  height: 0;
+}
+
+.colatex-pdf-text-layer ::selection {
+  background: rgba(79, 70, 229, 0.24);
+  color: transparent;
+}
+
+.colatex-pdf-text-layer.synctex-mod-held,
+.colatex-pdf-text-layer.synctex-mod-held :is(span, br) {
+  cursor: pointer;
 }

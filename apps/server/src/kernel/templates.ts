@@ -3,11 +3,33 @@ export interface ProjectSeedFiles {
   refsBib: string;
 }
 
+const LATEX_ESCAPE_MAP: Record<string, string> = {
+  '\\': '\\textbackslash{}',
+  '{': '\\{',
+  '}': '\\}',
+  _: '\\_',
+  '&': '\\&',
+  '%': '\\%',
+  '#': '\\#',
+  $: '\\$',
+  '^': '\\textasciicircum{}',
+  '~': '\\textasciitilde{}',
+};
+
+/**
+ * Escape all TeX/LaTeX special characters so arbitrary user-supplied titles
+ * (e.g. `test_project.tex` or `A & B 100% #1 $x^2~y`) compile cleanly under
+ * Tectonic, XeLaTeX, LuaLaTeX, and pdfLaTeX.
+ */
+export function escapeLatexText(input: string): string {
+  return input.replace(/[\\{}_&%#$^~]/g, (ch) => LATEX_ESCAPE_MAP[ch] ?? ch);
+}
+
 export function getProjectTemplate(
   template: 'blank' | 'article' | 'neurips',
   projectName: string,
 ): ProjectSeedFiles {
-  const safeTitle = projectName.replace(/[{}\\]/g, '');
+  const safeTitle = escapeLatexText(projectName);
 
   const refsBib = `@inproceedings{vaswani2017attention,
   title     = {Attention Is All You Need},
@@ -20,7 +42,6 @@ export function getProjectTemplate(
   if (template === 'blank') {
     return {
       mainTex: `\\documentclass{article}
-\\usepackage[utf8]{inputenc}
 
 \\title{${safeTitle}}
 \\author{CoLaTeX Collaborators}
@@ -43,7 +64,6 @@ Start writing here.
   if (template === 'neurips') {
     return {
       mainTex: `\\documentclass{article}
-\\usepackage[utf8]{inputenc}
 \\usepackage{amsmath,amssymb}
 \\usepackage{graphicx}
 \\usepackage{hyperref}
@@ -91,7 +111,6 @@ Experimental evaluation and ablations will be reported here.
   // Default 'article' template
   return {
     mainTex: `\\documentclass[11pt]{article}
-\\usepackage[utf8]{inputenc}
 \\usepackage{amsmath,amssymb}
 \\usepackage{hyperref}
 

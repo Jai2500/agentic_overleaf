@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { ProjectEvent } from '@colatex/shared';
 import { buildSseUrl } from './client';
+import { triggerLocalCompileFromStore } from './daemon';
 import { queryKeys } from './queries';
 import { eventTypeToDigestKind, shouldDeferEventToDigest } from '../stores/calmness';
 import { useWorkspaceStore } from '../stores/workspaceStore';
@@ -24,6 +25,10 @@ export function handleProjectEvent(
     void queryClient.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
     if (type === 'proposal.merged') {
       void queryClient.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
+      // Auto-refresh PDF when a proposal is merged even when typing auto-compile is off
+      if (useWorkspaceStore.getState().daemon.status === 'connected') {
+        void triggerLocalCompileFromStore();
+      }
     }
   } else if (type.startsWith('comment.')) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.comments(projectId) });

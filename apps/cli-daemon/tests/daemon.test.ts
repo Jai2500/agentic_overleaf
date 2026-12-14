@@ -13,7 +13,7 @@ import {
   type CompilerRunInput,
   type CompilerRunOutput,
 } from '../src/compiler/runner.js';
-import { DaemonServer } from '../src/daemon/server.js';
+import { DaemonServer, isAllowedOrigin } from '../src/daemon/server.js';
 import { HubClient, ProjectMirror } from '../src/daemon/sync.js';
 
 function createPdf(pageCount: number): Buffer {
@@ -241,12 +241,16 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
     });
 
     const pairingToken = 'clp_secret_pair_123';
+    let observedAutoCompile = false;
     const daemon = new DaemonServer({
       host: '127.0.0.1',
       port: 0,
       projectId: 'prj_demo',
       compiler,
       pairingToken,
+      onAutoCompileChange: (enabled) => {
+        observedAutoCompile = enabled;
+      },
       materializeProposal: (proposalId, inlineFiles) =>
         mirror.materializeProposal(proposalId, inlineFiles),
     });
@@ -271,13 +275,18 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
     expect(preflight.headers.get('access-control-allow-origin')).toBe('https://papers.lab.org');
     expect(preflight.headers.get('access-control-allow-private-network')).toBe('true');
     expect(preflight.headers.get('access-control-allow-headers')).toContain('X-Colatex-Pairing');
+    expect(preflight.headers.get('access-control-allow-headers')).toContain('Range');
+    expect(preflight.headers.get('access-control-expose-headers')).toContain('Content-Length');
+    expect(preflight.headers.get('access-control-expose-headers')).toContain('Content-Range');
+    expect(preflight.headers.get('access-control-expose-headers')).toContain('Accept-Ranges');
 
-    // 2. /health reports pairing status; protected routes enforce pairing token
+    // 2. /health reports pairing status & default auto_compile=false; protected routes enforce pairing token
     const healthUnpaired = await fetch(`${started.url}/health`);
     expect(healthUnpaired.status).toBe(200);
     const healthJson = (await healthUnpaired.json()) as Record<string, unknown>;
     expect(healthJson.pairing_required).toBe(true);
     expect(healthJson.paired).toBe(false);
+    expect(healthJson.auto_compile).toBe(false);
 
     const unauthorized = await fetch(`${started.url}/builds/trigger`, { method: 'POST' });
     expect(unauthorized.status).toBe(401);
@@ -296,7 +305,41 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
       ws.close();
     });
     await new Promise((r) => setTimeout(r, 30));
-    expect(wsEvents.some((e) => e.type === 'connected')).toBe(true);
+    const connectedEvent = wsEvents.find((e) => e.type === 'connected');
+    expect(connectedEvent).toBeDefined();
+    expect(connectedEvent?.auto_compile).toBe(false);
+
+    // 3b. Toggle auto_compile live via POST /config and verify /health + callback + validation
+    const badConfigRes = await fetch(`${started.url}/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Colatex-Pairing': pairingToken,
+      },
+      body: JSON.stringify({ auto_compile: 'yes' }),
+    });
+    expect(badConfigRes.status).toBe(400);
+
+    const configRes = await fetch(`${started.url}/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Colatex-Pairing': pairingToken,
+      },
+      body: JSON.stringify({ auto_compile: true }),
+    });
+    expect(configRes.status).toBe(200);
+    expect(await configRes.json()).toEqual({
+      project_id: 'prj_demo',
+      auto_compile: true,
+    });
+    expect(observedAutoCompile).toBe(true);
+
+    const healthAfterConfig = (await (await fetch(`${started.url}/health`)).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(healthAfterConfig.auto_compile).toBe(true);
 
     // 4. Trigger canonical build
     const buildRes = await fetch(`${started.url}/builds/trigger`, {
@@ -325,6 +368,7 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
     });
     expect(pdfRes.status).toBe(200);
     expect(pdfRes.headers.get('content-type')).toBe('application/pdf');
+    expect(pdfRes.headers.get('accept-ranges')).toBe('none');
     const pdfBytes = Buffer.from(await pdfRes.arrayBuffer());
     expect(pdfBytes.toString('latin1').startsWith('%PDF-1.4')).toBe(true);
 
@@ -496,5 +540,28 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
 
     expect(mainText).toBe('% proposed main content\n');
     expect(newSecText).toBe('% direct string entry\n');
+  });
+
+  it('allows cluster/university HTTP hostnames matching --hub and explicit --allowed-origin entries', () => {
+    // Rejects arbitrary external HTTP hostnames by default
+    expect(isAllowedOrigin('http://node04.uni.edu:8443')).toBe(false);
+    // Allows HTTP origin whose hostname matches --hub automatically
+    expect(
+      isAllowedOrigin('http://node04.uni.edu:8443', {
+        allowedHostnames: ['node04.uni.edu'],
+      }),
+    ).toBe(true);
+    // Allows explicit --allowed-origin while keeping localhost & https permitted
+    expect(
+      isAllowedOrigin('http://cluster-login.lab.org:8443', {
+        allowedOrigins: ['http://cluster-login.lab.org:8443'],
+        allowedHostnames: ['node04.uni.edu'],
+      }),
+    ).toBe(true);
+    expect(
+      isAllowedOrigin('http://localhost:8443', {
+        allowedOrigins: ['http://cluster-login.lab.org:8443'],
+      }),
+    ).toBe(true);
   });
 });

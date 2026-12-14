@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import {
   COMPILE_DEBOUNCE_MS,
   type CompileDiagnostic,
@@ -95,32 +96,142 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
+function extractMaxPagesCount(text: string): number {
+  let maxCount = 0;
+  // Match `/Type /Pages ... /Count N` AND `/Count N ... /Type /Pages`
+  const forwardMatches = text.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,400}?\/Count\s+(\d+)/g);
+  for (const m of forwardMatches) {
+    const n = Number.parseInt(m[1], 10);
+    if (Number.isFinite(n) && n > maxCount) {
+      maxCount = n;
+    }
+  }
+  const reverseMatches = text.matchAll(/\/Count\s+(\d+)[\s\S]{0,400}?\/Type\s*\/Pages\b/g);
+  for (const m of reverseMatches) {
+    const n = Number.parseInt(m[1], 10);
+    if (Number.isFinite(n) && n > maxCount) {
+      maxCount = n;
+    }
+  }
+  return maxCount;
+}
+
+function countLeafPageObjects(text: string): number {
+  const pageMatches = text.match(/\/Type\s*\/Page\b(?!s)/g);
+  return pageMatches ? pageMatches.length : 0;
+}
+
+function inflateObjStmStreams(pdfBuffer: Buffer): string[] {
+  const inflatedTexts: string[] = [];
+  const streamToken = Buffer.from('stream');
+  const endstreamToken = Buffer.from('endstream');
+  let searchOffset = 0;
+
+  while (searchOffset < pdfBuffer.length) {
+    const streamIdx = pdfBuffer.indexOf(streamToken, searchOffset);
+    if (streamIdx === -1) break;
+
+    // Ensure `stream` is not part of `endstream` or another identifier
+    const prevByte = streamIdx > 0 ? pdfBuffer[streamIdx - 1] : 0x20;
+    const afterKeyword = streamIdx + streamToken.length;
+    const nextByte = afterKeyword < pdfBuffer.length ? pdfBuffer[afterKeyword] : -1;
+    const isLineBreakAfter =
+      nextByte === 0x0a || (nextByte === 0x0d && pdfBuffer[afterKeyword + 1] === 0x0a);
+
+    if (
+      !isLineBreakAfter ||
+      (prevByte !== 0x20 &&
+        prevByte !== 0x0a &&
+        prevByte !== 0x0d &&
+        prevByte !== 0x09 &&
+        prevByte !== 0x3e)
+    ) {
+      searchOffset = afterKeyword;
+      continue;
+    }
+
+    const dataStart = nextByte === 0x0d ? afterKeyword + 2 : afterKeyword + 1;
+    const endIdx = pdfBuffer.indexOf(endstreamToken, dataStart);
+    if (endIdx === -1) break;
+
+    // Check preceding dictionary (up to 512 bytes before `stream`) for `/ObjStm`
+    const dictStart = Math.max(0, streamIdx - 512);
+    const dictText = pdfBuffer.subarray(dictStart, streamIdx).toString('latin1');
+    if (/\/Type\s*\/ObjStm\b|\/ObjStm\b/.test(dictText)) {
+      // Trim trailing EOL right before `endstream`
+      let dataEnd = endIdx;
+      if (dataEnd > dataStart && pdfBuffer[dataEnd - 1] === 0x0a) dataEnd -= 1;
+      if (dataEnd > dataStart && pdfBuffer[dataEnd - 1] === 0x0d) dataEnd -= 1;
+
+      const rawSlice = pdfBuffer.subarray(dataStart, dataEnd);
+      try {
+        const inflated = zlib.inflateSync(rawSlice);
+        inflatedTexts.push(inflated.toString('latin1'));
+      } catch {
+        try {
+          const inflated = zlib.inflateRawSync(rawSlice);
+          inflatedTexts.push(inflated.toString('latin1'));
+        } catch {
+          // Non-zlib or unreadable stream; ignore cleanly
+        }
+      }
+    }
+
+    searchOffset = endIdx + endstreamToken.length;
+  }
+
+  return inflatedTexts;
+}
+
 /**
  * Count pages in a PDF buffer without external dependencies.
- * Checks `/Type /Pages ... /Count N` first, then falls back to counting `/Type /Page` leaf objects.
+ * Checks uncompressed `/Type /Pages ... /Count N` first, then inflates PDF 1.5
+ * FlateDecode `/ObjStm` streams (used by Tectonic/XeTeX/xdvipdfmx), and finally
+ * falls back to counting `/Type /Page` leaf objects.
  */
 export function countPdfPages(pdfBuffer: Buffer): number | null {
   if (!pdfBuffer || pdfBuffer.length < 8) return null;
   const text = pdfBuffer.toString('latin1');
   if (!text.startsWith('%PDF-')) return null;
 
-  // Look for /Type /Pages dictionary with /Count N (take maximum root page tree count)
-  const pagesMatches = text.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,400}?\/Count\s+(\d+)/g);
-  let maxCount = 0;
-  for (const m of pagesMatches) {
-    const n = Number.parseInt(m[1], 10);
-    if (Number.isFinite(n) && n > maxCount) {
-      maxCount = n;
+  // 1. Uncompressed `/Type /Pages ... /Count N`
+  let maxPagesCount = extractMaxPagesCount(text);
+  if (maxPagesCount > 0) return maxPagesCount;
+
+  // 2. Inflate PDF 1.5 compressed `/ObjStm` streams (Tectonic / xdvipdfmx)
+  const objStmTexts = inflateObjStmStreams(pdfBuffer);
+  let inflatedLeafPages = 0;
+  for (const stmText of objStmTexts) {
+    const count = extractMaxPagesCount(stmText);
+    if (count > maxPagesCount) maxPagesCount = count;
+    inflatedLeafPages += countLeafPageObjects(stmText);
+  }
+  if (maxPagesCount > 0) return maxPagesCount;
+
+  // 3. Fallback: count leaf `/Type /Page` objects across uncompressed + inflated streams
+  const totalLeafPages = countLeafPageObjects(text) + inflatedLeafPages;
+  return totalLeafPages > 0 ? totalLeafPages : null;
+}
+
+/**
+ * Fallback page-count extractor from TeX / Tectonic `.log` or `stdout`/`stderr`:
+ * matches e.g. `Output written on main.pdf (2 pages).` or `(1 page, 14320 bytes).`.
+ */
+export function parsePageCountFromTexOutput(
+  ...outputs: Array<string | undefined>
+): number | null {
+  let found: number | null = null;
+  const re = /Output written on [^\n(]+\((\d+)\s+pages?\b/gi;
+  for (const text of outputs) {
+    if (!text) continue;
+    for (const m of text.matchAll(re)) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isFinite(n) && n >= 0) {
+        found = n;
+      }
     }
   }
-  if (maxCount > 0) return maxCount;
-
-  // Fallback: count individual `/Type /Page` (not `/Pages`)
-  const pageMatches = text.match(/\/Type\s*\/Page\b(?!s)/g);
-  if (pageMatches && pageMatches.length > 0) {
-    return pageMatches.length;
-  }
-  return null;
+  return found;
 }
 
 /**
@@ -826,6 +937,7 @@ export class CompilerRunner extends EventEmitter {
     const fileIdMap = this.fileIdByPath();
 
     let diagnostics: CompileDiagnostic[] = [];
+    let texLog: string | undefined;
 
     if (runResult.engineMissing) {
       const msg =
@@ -848,10 +960,11 @@ export class CompilerRunner extends EventEmitter {
         },
       ];
     } else {
-      const [texLog, blgLog] = await Promise.all([
+      const [loadedTexLog, blgLog] = await Promise.all([
         runResult.logPath ? fs.readFile(runResult.logPath, 'utf8').catch(() => undefined) : Promise.resolve(undefined),
         runResult.blgPath ? fs.readFile(runResult.blgPath, 'utf8').catch(() => undefined) : Promise.resolve(undefined),
       ]);
+      texLog = loadedTexLog;
 
       diagnostics = parseCompileLogs({
         texLog,
@@ -894,13 +1007,16 @@ export class CompilerRunner extends EventEmitter {
       }
     }
 
-    // Count PDF pages if PDF produced
+    // Count PDF pages if PDF produced (falling back to TeX log/stdout summary line)
     let pageCount: number | null = null;
     if (runResult.pdfPath) {
       const pdfBuf = await fs.readFile(runResult.pdfPath).catch(() => null);
       if (pdfBuf) {
         pageCount = countPdfPages(pdfBuf);
       }
+    }
+    if (pageCount === null && runResult.pdfPath) {
+      pageCount = parsePageCountFromTexOutput(texLog, runResult.stdout, runResult.stderr);
     }
 
     // Index SyncTeX if generated

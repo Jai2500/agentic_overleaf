@@ -80,8 +80,26 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
       'Do not publish metadata-only CompileReport diagnostics back to Hub Server',
       false,
     )
+    .option(
+      '--auto-compile',
+      'Automatically recompile on live edits (disabled by default; recompile on Ctrl+S / Cmd+S or toggle in UI)',
+      false,
+    )
+    .option('--no-auto-compile', 'Disable automatic recompilation on live edits (default)')
     .option('--pairing-token <tok>', 'Optional X-Colatex-Pairing token (auto-generated if omitted)')
     .option('--no-pairing', 'Disable pairing token requirement on loopback requests')
+    .option(
+      '--allowed-origin <origin>',
+      'Additional allowed browser Origin (repeatable or comma-separated)',
+      (val: string, prev: string[]) => [
+        ...prev,
+        ...val
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ],
+      [] as string[],
+    )
     .option('--cache-dir <dir>', 'Override local project cache directory (default ~/.cache/colatex)')
     .option('--no-yjs', 'Disable live Yjs WebSocket mirroring (REST sync only)')
     .action(async (cmdOpts) => {
@@ -111,6 +129,7 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
       });
 
       let compiler: CompilerRunner;
+      let autoCompile = Boolean(cmdOpts.autoCompile);
 
       const mirror = new ProjectMirror({
         hub,
@@ -118,7 +137,9 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         localOnly: Boolean(cmdOpts.localOnly),
         connectYjs: cmdOpts.yjs !== false,
         onFileChanged: (relPath) => {
-          compiler.scheduleBuild(relPath);
+          if (autoCompile) {
+            compiler.scheduleBuild(relPath);
+          }
         },
         onSyncError: (err) => {
           errOut.write(`[colatex daemon] sync warning: ${err.message}\n`);
@@ -152,13 +173,30 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         );
       }
 
+      let hubHostname: string | undefined;
+      try {
+        hubHostname = new URL(hub.hubUrl).hostname;
+      } catch {
+        hubHostname = undefined;
+      }
+      const allowedOrigins =
+        Array.isArray(cmdOpts.allowedOrigin) && cmdOpts.allowedOrigin.length > 0
+          ? (cmdOpts.allowedOrigin as string[])
+          : undefined;
+
       const daemon = new DaemonServer({
         host: DEFAULT_DAEMON_HOST,
         port,
         projectId: hub.projectId,
         compiler,
         pairingToken,
+        allowedOrigins,
+        allowedHostnames: hubHostname ? [hubHostname] : undefined,
         localOnly: Boolean(cmdOpts.localOnly),
+        autoCompile,
+        onAutoCompileChange: (enabled) => {
+          autoCompile = enabled;
+        },
         environment: envStatus,
         materializeProposal: (proposalId, inlineFiles) =>
           mirror.materializeProposal(proposalId, inlineFiles),
@@ -169,6 +207,7 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
       out.write(`  Project:        ${hub.projectId}\n`);
       out.write(`  Root TeX:       ${compiler.rootTex}\n`);
       out.write(`  Engine:         ${engineChoice} (recommended: ${envStatus.recommendedEngine})\n`);
+      out.write(`  Auto-compile:   ${autoCompile ? 'enabled' : 'disabled (on-save / Ctrl+S)'}\n`);
       out.write(`  Shell escape:   ${compiler.shellEscape ? 'ENABLED (opt-in)' : 'disabled (-no-shell-escape)'}\n`);
       out.write(`  Local-only:     ${mirror.localOnly ? 'yes' : 'no'}\n`);
       out.write(`  Workspace dir:  ${mirror.paths.workDir}\n`);

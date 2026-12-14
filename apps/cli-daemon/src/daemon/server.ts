@@ -27,7 +27,10 @@ export interface DaemonServerOptions {
   compiler: CompilerRunner;
   pairingToken?: string;
   allowedOrigins?: string[];
+  allowedHostnames?: string[];
   localOnly?: boolean;
+  autoCompile?: boolean;
+  onAutoCompileChange?: (enabled: boolean) => void;
   environment?: EnvironmentStatus;
   version?: string;
   materializeProposal?: ProposalMaterializer;
@@ -48,19 +51,43 @@ export interface DaemonHealthResponse {
   pairing_required: boolean;
   paired: boolean;
   local_only: boolean;
+  auto_compile: boolean;
 }
 
-export function isAllowedOrigin(origin: string | undefined, allowlist?: string[]): boolean {
+export interface OriginPolicyOptions {
+  allowedOrigins?: string[];
+  allowedHostnames?: string[];
+}
+
+export function isAllowedOrigin(
+  origin: string | undefined,
+  allowlistOrOpts?: string[] | OriginPolicyOptions,
+): boolean {
   if (!origin) return false;
-  if (allowlist && allowlist.length > 0) {
-    return allowlist.includes('*') || allowlist.includes(origin);
+
+  const allowedOrigins = Array.isArray(allowlistOrOpts)
+    ? allowlistOrOpts
+    : allowlistOrOpts?.allowedOrigins;
+  const allowedHostnames = Array.isArray(allowlistOrOpts)
+    ? undefined
+    : allowlistOrOpts?.allowedHostnames;
+
+  if (allowedOrigins && allowedOrigins.length > 0) {
+    if (allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+      return true;
+    }
+    // Preserve strict explicit-list behavior when called with a bare string[] allowlist
+    if (Array.isArray(allowlistOrOpts)) {
+      return false;
+    }
   }
+
   try {
     const parsed = new URL(origin);
-    // Allow HTTPS origins (WAN) and HTTP loopback / private LAN origins
+    // Allow HTTPS origins (WAN) and HTTP loopback / private LAN / matched Hub hostnames
     if (parsed.protocol === 'https:') return true;
     if (parsed.protocol === 'http:') {
-      const host = parsed.hostname;
+      const host = parsed.hostname.toLowerCase();
       if (
         host === 'localhost' ||
         host === '127.0.0.1' ||
@@ -69,6 +96,12 @@ export function isAllowedOrigin(origin: string | undefined, allowlist?: string[]
         /^10\./.test(host) ||
         /^192\.168\./.test(host) ||
         /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+      ) {
+        return true;
+      }
+      if (
+        allowedHostnames &&
+        allowedHostnames.some((h) => h.trim().toLowerCase() === host)
       ) {
         return true;
       }
@@ -119,8 +152,11 @@ export class DaemonServer {
   readonly compiler: CompilerRunner;
   readonly pairingToken?: string;
   readonly allowedOrigins?: string[];
+  readonly allowedHostnames?: string[];
   readonly localOnly: boolean;
   readonly version: string;
+  private autoCompileEnabled: boolean;
+  private readonly onAutoCompileChange?: (enabled: boolean) => void;
   private environment?: EnvironmentStatus;
   private readonly materializeProposal?: ProposalMaterializer;
 
@@ -143,7 +179,10 @@ export class DaemonServer {
     this.compiler = options.compiler;
     this.pairingToken = options.pairingToken;
     this.allowedOrigins = options.allowedOrigins;
+    this.allowedHostnames = options.allowedHostnames;
     this.localOnly = options.localOnly ?? false;
+    this.autoCompileEnabled = options.autoCompile ?? false;
+    this.onAutoCompileChange = options.onAutoCompileChange;
     this.environment = options.environment;
     this.version = options.version ?? '0.1.0';
     this.materializeProposal = options.materializeProposal;
@@ -169,6 +208,15 @@ export class DaemonServer {
 
   get baseUrl(): string {
     return `http://${this.host}:${this.boundPort}`;
+  }
+
+  get autoCompile(): boolean {
+    return this.autoCompileEnabled;
+  }
+
+  setAutoCompile(enabled: boolean): void {
+    this.autoCompileEnabled = enabled;
+    this.onAutoCompileChange?.(enabled);
   }
 
   setEnvironment(env: EnvironmentStatus): void {
@@ -252,9 +300,16 @@ export class DaemonServer {
     return supplied === this.pairingToken;
   }
 
+  private isOriginPermitted(origin: string | undefined): boolean {
+    return isAllowedOrigin(origin, {
+      allowedOrigins: this.allowedOrigins,
+      allowedHostnames: this.allowedHostnames,
+    });
+  }
+
   private applyCorsAndPnaHeaders(req: IncomingMessage, res: ServerResponse): void {
     const origin = req.headers.origin;
-    if (origin && isAllowedOrigin(origin, this.allowedOrigins)) {
+    if (origin && this.isOriginPermitted(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin, Access-Control-Request-Private-Network');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -272,7 +327,11 @@ export class DaemonServer {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Colatex-Pairing',
+      'Content-Type, Authorization, X-Colatex-Pairing, Range',
+    );
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Accept-Ranges',
     );
     res.setHeader('Access-Control-Max-Age', '600');
   }
@@ -290,7 +349,7 @@ export class DaemonServer {
     }
 
     const origin = req.headers.origin;
-    if (origin && !isAllowedOrigin(origin, this.allowedOrigins)) {
+    if (origin && !this.isOriginPermitted(origin)) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return;
@@ -311,6 +370,7 @@ export class DaemonServer {
           project_id: this.projectId,
           latest_build_id: latest?.buildId ?? null,
           latest_report: latest?.report ?? null,
+          auto_compile: this.autoCompileEnabled,
           timestamp: new Date().toISOString(),
         }),
       );
@@ -380,6 +440,7 @@ export class DaemonServer {
           pairing_required: Boolean(this.pairingToken),
           paired: this.isPaired(req, url),
           local_only: this.localOnly,
+          auto_compile: this.autoCompileEnabled,
         };
         sendJson(res, 200, health);
         return;
@@ -392,6 +453,39 @@ export class DaemonServer {
             code: 'invalid_pairing_token',
             message: 'Missing or invalid X-Colatex-Pairing token.',
           },
+        });
+        return;
+      }
+
+      // 1b. POST /config (live toggleable daemon config, e.g. auto_compile)
+      if (method === 'POST' && pathname === '/config') {
+        const body = await readJsonBody(req);
+        if (body.auto_compile !== undefined) {
+          if (typeof body.auto_compile !== 'boolean') {
+            sendJson(res, 400, {
+              error: {
+                code: 'invalid_config',
+                message: 'Field "auto_compile" must be a boolean.',
+              },
+            });
+            return;
+          }
+          this.setAutoCompile(body.auto_compile);
+          const payload = JSON.stringify({
+            type: 'config.updated',
+            project_id: this.projectId,
+            auto_compile: this.autoCompileEnabled,
+            timestamp: new Date().toISOString(),
+          });
+          for (const client of this.wss.clients) {
+            if (client.readyState === WebSocket.OPEN) {
+              client.send(payload);
+            }
+          }
+        }
+        sendJson(res, 200, {
+          project_id: this.projectId,
+          auto_compile: this.autoCompileEnabled,
         });
         return;
       }
@@ -589,6 +683,7 @@ export class DaemonServer {
       res.writeHead(200, {
         'Content-Type': 'application/pdf',
         'Content-Length': pdfBytes.length,
+        'Accept-Ranges': 'none',
         'Cache-Control': 'no-store',
       });
       res.end(pdfBytes);

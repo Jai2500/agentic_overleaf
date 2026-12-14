@@ -13,13 +13,14 @@ import {
   useRevisions,
 } from './api/queries';
 import { useProjectEventsSse } from './api/sse';
-import { useLocalDaemonConnection } from './api/daemon';
+import { triggerLocalCompileFromStore, useLocalDaemonConnection } from './api/daemon';
 import {
   ProjectYjsManager,
   type AwarenessPresenceUser,
   type SyncConnectionState,
 } from './stores/yjsManager';
 import { useWorkspaceStore } from './stores/workspaceStore';
+import { useResolvedTheme } from './stores/useResolvedTheme';
 import { nextCalmnessMode } from './stores/calmness';
 import { AuthOnboarding } from './components/AuthOnboarding';
 import { TopWorkspaceBar } from './components/TopWorkspaceBar';
@@ -92,10 +93,13 @@ const ProjectWorkspace: React.FC<{
     };
   }, [projectId, currentPrincipal]);
 
-  // Keyboard shortcuts for Calmness Modes (Cmd/Ctrl+Shift+M cycle, Cmd/Ctrl+Shift+F Focus toggle)
+  // Keyboard shortcuts: Ctrl/Cmd+S recompile on save, Calmness Mode cycle & Focus toggle
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void triggerLocalCompileFromStore();
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
         setCalmnessMode(nextCalmnessMode(useWorkspaceStore.getState().calmnessMode));
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
@@ -285,6 +289,7 @@ const ProjectWorkspace: React.FC<{
 };
 
 const AppRoot: React.FC = () => {
+  useResolvedTheme();
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
   const setActiveProjectId = useWorkspaceStore((s) => s.setActiveProjectId);
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import pako from 'pako';
 import { afterEach, describe, expect, it } from 'vitest';
 import { checkEnvironment, formatEnvironmentReport } from '../src/compiler/env.js';
@@ -10,6 +11,7 @@ import {
   countPdfPages,
   NativeTexDriver,
   parseFlsDependencies,
+  parsePageCountFromTexOutput,
   type CompilerDriver,
   type CompilerRunInput,
   type CompilerRunOutput,
@@ -111,9 +113,31 @@ describe('Environment detection & TeX command builder', () => {
     }
   });
 
-  it('counts PDF pages and parses .fls INPUT dependencies accurately', () => {
+  it('counts PDF pages (including PDF 1.5 FlateDecode /ObjStm) and parses .fls INPUT dependencies accurately', () => {
     expect(countPdfPages(createMinimalPdf(3))).toBe(3);
     expect(countPdfPages(Buffer.from('not a pdf'))).toBeNull();
+
+    // PDF 1.5 compressed /ObjStm stream (as emitted by Tectonic / xdvipdfmx)
+    const objStmPayload =
+      '1 0 2 45 << /Type /Catalog /Pages 2 0 R >> << /Count 6 /Kids [3 0 R] /Type /Pages >>';
+    const deflated = zlib.deflateSync(Buffer.from(objStmPayload, 'latin1'));
+    const compressedPdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.5\n10 0 obj\n<< /Type /ObjStm /N 2 /First 10 /Filter /FlateDecode /Length ${deflated.length} >>\nstream\n`,
+        'latin1',
+      ),
+      deflated,
+      Buffer.from('\nendstream\nendobj\n%%EOF\n', 'latin1'),
+    ]);
+    expect(countPdfPages(compressedPdf)).toBe(6);
+
+    // Tectonic / TeX log summary fallback parser
+    expect(parsePageCountFromTexOutput('Output written on main.pdf (2 pages).')).toBe(2);
+    expect(
+      parsePageCountFromTexOutput(
+        'Output written on build/canonical/main.pdf (1 page, 18432 bytes).',
+      ),
+    ).toBe(1);
 
     const fls = [
       'PWD /work/paper',
@@ -128,6 +152,55 @@ describe('Environment detection & TeX command builder', () => {
     expect(deps.has('sections/intro.tex')).toBe(true);
     expect(deps.has('refs.bib')).toBe(true);
     expect(deps.has('notes.txt')).toBe(false);
+  });
+
+  it('falls back to TeX log / stdout page count when PDF page tree is opaque', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-tectonic-pages-'));
+    try {
+      const workDir = path.join(tmp, 'work');
+      const outDir = path.join(tmp, 'out');
+      await fs.mkdir(workDir, { recursive: true });
+
+      const opaquePdfDriver: CompilerDriver = {
+        async run(input: CompilerRunInput): Promise<CompilerRunOutput> {
+          await fs.mkdir(input.outDir, { recursive: true });
+          const pdfPath = path.join(input.outDir, 'main.pdf');
+          const logPath = path.join(input.outDir, 'main.log');
+          await fs.writeFile(pdfPath, Buffer.from('%PDF-1.5\n% opaque binary payload\n%%EOF', 'latin1'));
+          await fs.writeFile(logPath, 'Running tectonic...\nOutput written on main.pdf (2 pages).\n');
+          return {
+            exitCode: 0,
+            cancelled: false,
+            resolvedEngine: 'tectonic',
+            command: 'tectonic',
+            args: ['-X', 'compile', 'main.tex'],
+            stdout: 'Output written on main.pdf (2 pages).\n',
+            stderr: '',
+            pdfPath,
+            logPath,
+            blgPath: null,
+            synctexPath: null,
+            flsPath: null,
+          };
+        },
+      };
+
+      const runner = new CompilerRunner({
+        projectId: 'prj_tectonic',
+        workDir,
+        canonicalOutDir: outDir,
+        engine: 'tectonic',
+        driver: opaquePdfDriver,
+      });
+
+      const report = await runner.triggerCanonicalBuild();
+      expect(report.status).toBe('success');
+      expect(report.engine).toBe('tectonic');
+      expect(report.page_count).toBe(2);
+      runner.dispose();
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
   });
 });
 

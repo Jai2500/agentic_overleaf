@@ -9,6 +9,14 @@ import type {
 
 export type SyncTeXRecordKind = 'vbox' | 'hbox' | 'void_vbox' | 'void_hbox' | 'current' | 'kern' | 'glue' | 'math';
 
+export interface SyncTeXParentBox {
+  id: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface SyncTeXRecord {
   kind: SyncTeXRecordKind;
   page: number;
@@ -25,6 +33,8 @@ export interface SyncTeXRecord {
   height: number;
   /** True for leaf/inline elements (prefer over large enclosing boxes in inverse lookup). */
   isLeaf: boolean;
+  /** Enclosing `(` hbox bounds at parse time, if any. */
+  parentBox?: SyncTeXParentBox;
 }
 
 export interface SyncTeXParseOptions {
@@ -164,6 +174,9 @@ export class SyncTeXIndex {
 
   /**
    * Forward search: map source `(file, line, col?)` to PDF `{ page, rects[] }` in PDF points.
+   * Prefers inline leaf records (`x`, `g`, `k`, `$`, `h`) merged per rendered line, falls back
+   * to `hbox` (`(`) records, and strictly excludes `vbox` (`[`, `v`) containers unless zero
+   * leaf/hbox records exist for that line.
    */
   forward(file: string, line: number, col?: number): SyncTeXForwardResult | null {
     if (!Number.isFinite(line) || line < 1) return null;
@@ -177,12 +190,23 @@ export class SyncTeXIndex {
     }
     if (candidates.length === 0) return null;
 
-    // Prefer exact line match; otherwise choose closest line
+    const isVbox = (r: SyncTeXRecord): boolean => r.kind === 'vbox' || r.kind === 'void_vbox';
+    const isInlineLeaf = (r: SyncTeXRecord): boolean =>
+      r.kind === 'current' ||
+      r.kind === 'glue' ||
+      r.kind === 'kern' ||
+      r.kind === 'math' ||
+      r.kind === 'void_hbox';
+
+    const nonVboxCandidates = candidates.filter((r) => !isVbox(r));
+
+    // Prefer exact line match (searching non-vbox records first, then all records)
     let matched = candidates.filter((r) => r.line === line);
     if (matched.length === 0) {
+      const searchPool = nonVboxCandidates.length > 0 ? nonVboxCandidates : candidates;
       let bestDist = Number.POSITIVE_INFINITY;
       let nearestLine = -1;
-      for (const r of candidates) {
+      for (const r of searchPool) {
         const dist = Math.abs(r.line - line);
         if (dist < bestDist) {
           bestDist = dist;
@@ -190,15 +214,29 @@ export class SyncTeXIndex {
         }
       }
       if (nearestLine < 0) return null;
-      matched = candidates.filter((r) => r.line === nearestLine);
+      matched = searchPool.filter((r) => r.line === nearestLine);
     }
 
-    // Prefer records that carry explicit non-zero box dimensions (hbox/vbox/void_hbox/void_vbox)
-    // over point markers if both exist on the matched line.
-    const sized = matched.filter((r) => r.width > 0.5 && r.height > 0.5);
-    let working = sized.length > 0 ? sized : matched;
+    // Tiered selection:
+    // 1) Inline leaf records (x, g, k, $, h)
+    // 2) Container hbox (`(`) records
+    // 3) Vbox (`[`, `v`) containers ONLY as absolute last resort when zero leaf/hbox exist
+    const leaves = matched.filter(isInlineLeaf);
+    const hboxes = matched.filter((r) => r.kind === 'hbox');
+    let tier: 'leaf' | 'hbox' | 'vbox';
+    let working: SyncTeXRecord[];
+    if (leaves.length > 0) {
+      tier = 'leaf';
+      working = leaves;
+    } else if (hboxes.length > 0) {
+      tier = 'hbox';
+      working = hboxes;
+    } else {
+      tier = 'vbox';
+      working = matched;
+    }
 
-    // If a column was specified and multiple records have column metadata, bias toward nearest column
+    // If a column was specified and multiple records have column metadata, bias toward exact column
     if (col !== undefined && Number.isFinite(col) && col > 0) {
       const withExactCol = working.filter((r) => r.column === col);
       if (withExactCol.length > 0) {
@@ -221,16 +259,23 @@ export class SyncTeXIndex {
     }
 
     const pageRecords = working.filter((r) => r.page === bestPage);
-    const rects: SyncTeXRect[] = pageRecords.map((r) => ({
-      x: roundPt(r.x),
-      y: roundPt(r.y),
-      width: roundPt(Math.max(r.width, 6)),
-      height: roundPt(Math.max(r.height, 10)),
-    }));
+    const rects =
+      tier === 'leaf'
+        ? mergeLeafLineRects(pageRecords)
+        : tier === 'hbox'
+          ? mergeBoxLineRects(pageRecords)
+          : deduplicateRects(
+              pageRecords.map((r) => ({
+                x: roundPt(r.x),
+                y: roundPt(r.y),
+                width: roundPt(Math.max(r.width, 6)),
+                height: roundPt(Math.max(r.height, 10)),
+              })),
+            );
 
     return {
       page: bestPage,
-      rects: deduplicateRects(rects),
+      rects,
     };
   }
 
@@ -296,7 +341,139 @@ function deduplicateRects(rects: SyncTeXRect[]): SyncTeXRect[] {
       result.push(r);
     }
   }
+  result.sort((a, b) => a.y - b.y || a.x - b.x);
   return result;
+}
+
+/**
+ * Group inline leaf records by rendered line (same parent `hbox` or baseline `y` within 4pt)
+ * and merge each rendered line into one tight horizontal bounding rect.
+ */
+function mergeLeafLineRects(leaves: SyncTeXRecord[]): SyncTeXRect[] {
+  const byParent = new Map<number, { parent: SyncTeXParentBox; records: SyncTeXRecord[] }>();
+  const unparentedGroups: Array<{ refY: number; records: SyncTeXRecord[] }> = [];
+
+  for (const leaf of leaves) {
+    if (leaf.parentBox) {
+      let group = byParent.get(leaf.parentBox.id);
+      if (!group) {
+        group = { parent: leaf.parentBox, records: [] };
+        byParent.set(leaf.parentBox.id, group);
+      }
+      group.records.push(leaf);
+    } else {
+      const leafBaselineY = leaf.y + leaf.height;
+      let matchedGroup = unparentedGroups.find((g) => Math.abs(g.refY - leafBaselineY) <= 4);
+      if (!matchedGroup) {
+        matchedGroup = { refY: leafBaselineY, records: [] };
+        unparentedGroups.push(matchedGroup);
+      }
+      matchedGroup.records.push(leaf);
+    }
+  }
+
+  const merged: SyncTeXRect[] = [];
+
+  for (const { parent, records } of byParent.values()) {
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    for (const r of records) {
+      const rw = Math.max(r.width, 6);
+      if (r.x < minX) minX = r.x;
+      if (r.x + rw > maxX) maxX = r.x + rw;
+    }
+
+    const parentRight = parent.x + parent.width;
+    const useParentBounds = parent.width > 0.5 && parent.height > 0.5;
+
+    if (useParentBounds) {
+      const clampedMinX = Math.max(parent.x, Math.min(minX, parentRight));
+      const clampedMaxX = Math.min(parentRight, Math.max(maxX, clampedMinX));
+      const width = Math.max(clampedMaxX - clampedMinX, Math.min(parent.width, 6));
+      merged.push({
+        x: roundPt(clampedMinX),
+        y: roundPt(parent.y),
+        width: roundPt(width),
+        height: roundPt(Math.max(parent.height, 10)),
+      });
+    } else {
+      let minY = Number.POSITIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      for (const r of records) {
+        if (r.y < minY) minY = r.y;
+        if (r.y + Math.max(r.height, 10) > maxY) maxY = r.y + Math.max(r.height, 10);
+      }
+      merged.push({
+        x: roundPt(minX),
+        y: roundPt(minY),
+        width: roundPt(Math.max(maxX - minX, 6)),
+        height: roundPt(Math.max(maxY - minY, 10)),
+      });
+    }
+  }
+
+  for (const group of unparentedGroups) {
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const r of group.records) {
+      const rw = Math.max(r.width, 6);
+      const rh = Math.max(r.height, 10);
+      if (r.x < minX) minX = r.x;
+      if (r.x + rw > maxX) maxX = r.x + rw;
+      if (r.y < minY) minY = r.y;
+      if (r.y + rh > maxY) maxY = r.y + rh;
+    }
+    merged.push({
+      x: roundPt(minX),
+      y: roundPt(minY),
+      width: roundPt(Math.max(maxX - minX, 6)),
+      height: roundPt(Math.max(maxY - minY, 10)),
+    });
+  }
+
+  return deduplicateRects(merged);
+}
+
+/**
+ * Group `hbox` container records by vertical position (within 4pt) and merge per rendered line.
+ */
+function mergeBoxLineRects(boxes: SyncTeXRecord[]): SyncTeXRect[] {
+  const groups: Array<{ refY: number; records: SyncTeXRecord[] }> = [];
+  for (const box of boxes) {
+    const refY = box.y + box.height;
+    let group = groups.find((g) => Math.abs(g.refY - refY) <= 4);
+    if (!group) {
+      group = { refY, records: [] };
+      groups.push(group);
+    }
+    group.records.push(box);
+  }
+
+  const merged: SyncTeXRect[] = [];
+  for (const group of groups) {
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const r of group.records) {
+      const rw = Math.max(r.width, 6);
+      const rh = Math.max(r.height, 10);
+      if (r.x < minX) minX = r.x;
+      if (r.x + rw > maxX) maxX = r.x + rw;
+      if (r.y < minY) minY = r.y;
+      if (r.y + rh > maxY) maxY = r.y + rh;
+    }
+    merged.push({
+      x: roundPt(minX),
+      y: roundPt(minY),
+      width: roundPt(Math.max(maxX - minX, 6)),
+      height: roundPt(Math.max(maxY - minY, 10)),
+    });
+  }
+
+  return deduplicateRects(merged);
 }
 
 /**
@@ -321,6 +498,8 @@ export function parseSyncTeX(rawText: string, options: SyncTeXParseOptions = {})
   let prevW = 0;
   let prevHeight = 0;
   let prevDepth = 0;
+  const hboxStack: SyncTeXParentBox[] = [];
+  let nextHboxId = 1;
 
   // Compute scale lazily once Content: starts
   let scale = (unit * (magnification / 1000) * 72) / (72.27 * 65536);
@@ -389,12 +568,14 @@ export function parseSyncTeX(rawText: string, options: SyncTeXParseOptions = {})
       if (Number.isFinite(p) && p >= 1) {
         currentPage = p;
       }
+      hboxStack.length = 0;
       continue;
     }
 
     // Page end: }<pageNumber>
     if (ch === '}') {
       currentPage = 0;
+      hboxStack.length = 0;
       continue;
     }
 
@@ -414,8 +595,16 @@ export function parseSyncTeX(rawText: string, options: SyncTeXParseOptions = {})
 
     if (currentPage < 1) continue;
 
-    // Closing box delimiters or comments/anchors we skip
-    if (ch === ']' || ch === ')' || ch === '!' || ch === 'f') {
+    // Closing hbox delimiter pops the active hbox stack
+    if (ch === ')') {
+      if (hboxStack.length > 0) {
+        hboxStack.pop();
+      }
+      continue;
+    }
+
+    // Closing vbox delimiter or comments/anchors we skip
+    if (ch === ']' || ch === '!' || ch === 'f') {
       continue;
     }
 
@@ -452,6 +641,18 @@ export function parseSyncTeX(rawText: string, options: SyncTeXParseOptions = {})
       const height = Math.max(0, (H + D) * scale);
       const topY = baselineY - H * scale;
 
+      const currentParentBox = hboxStack.length > 0 ? hboxStack[hboxStack.length - 1] : undefined;
+
+      if (ch === '(') {
+        hboxStack.push({
+          id: nextHboxId++,
+          x,
+          y: topY,
+          width,
+          height,
+        });
+      }
+
       records.push({
         kind,
         page: currentPage,
@@ -463,6 +664,7 @@ export function parseSyncTeX(rawText: string, options: SyncTeXParseOptions = {})
         width,
         height,
         isLeaf: ch === 'h' || ch === 'v',
+        ...(ch === 'h' && currentParentBox ? { parentBox: currentParentBox } : {}),
       });
       continue;
     }
@@ -487,6 +689,7 @@ export function parseSyncTeX(rawText: string, options: SyncTeXParseOptions = {})
       const baselineY = (v + yOffset) * scale;
       const width = Math.abs(W * scale);
       const height = 10;
+      const currentParentBox = hboxStack.length > 0 ? hboxStack[hboxStack.length - 1] : undefined;
 
       records.push({
         kind: 'kern',
@@ -499,6 +702,7 @@ export function parseSyncTeX(rawText: string, options: SyncTeXParseOptions = {})
         width,
         height,
         isLeaf: true,
+        ...(currentParentBox ? { parentBox: currentParentBox } : {}),
       });
       continue;
     }
@@ -521,6 +725,7 @@ export function parseSyncTeX(rawText: string, options: SyncTeXParseOptions = {})
       const x = (h + xOffset) * scale;
       const baselineY = (v + yOffset) * scale;
       const kind: SyncTeXRecordKind = ch === 'x' ? 'current' : ch === 'g' ? 'glue' : 'math';
+      const currentParentBox = hboxStack.length > 0 ? hboxStack[hboxStack.length - 1] : undefined;
 
       records.push({
         kind,
@@ -533,6 +738,7 @@ export function parseSyncTeX(rawText: string, options: SyncTeXParseOptions = {})
         width: 6,
         height: 12,
         isLeaf: true,
+        ...(currentParentBox ? { parentBox: currentParentBox } : {}),
       });
     }
   }

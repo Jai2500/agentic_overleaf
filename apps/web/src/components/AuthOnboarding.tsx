@@ -13,6 +13,7 @@ import type { Principal } from '@colatex/shared';
 import { apiClient, type ProjectSummary } from '../api/client';
 import { useCreateProject, useProjects } from '../api/queries';
 import { PrincipalAvatar } from './PrincipalBadge';
+import { ThemePicker } from './ThemePicker';
 
 interface AuthOnboardingProps {
   principal: Principal | null;
@@ -217,6 +218,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
         </div>
 
         <div className="flex items-center gap-3">
+          <ThemePicker />
           <div className="flex items-center gap-2 text-xs text-gray-700">
             <PrincipalAvatar
               kind="human"

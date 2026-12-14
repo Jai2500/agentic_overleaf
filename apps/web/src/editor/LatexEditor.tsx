@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { EditorState } from '@codemirror/state';
+import { Compartment, EditorState } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { basicSetup } from 'codemirror';
 import { autocompletion } from '@codemirror/autocomplete';
@@ -25,10 +25,15 @@ import {
   type ProjectYjsManager,
 } from '../stores/yjsManager';
 import { useWorkspaceStore } from '../stores/workspaceStore';
+import { useResolvedTheme } from '../stores/useResolvedTheme';
 import { getCalmnessCapabilities, isTypingShieldActive } from '../stores/calmness';
 import { useCreateComment, useCreateProposal } from '../api/queries';
-import { synctexForward } from '../api/daemon';
-import { createLatexCompletionSource, latexLanguageSupport } from './latexLanguage';
+import { synctexForward, triggerLocalCompileFromStore } from '../api/daemon';
+import {
+  createLatexCompletionSource,
+  createLatexThemeExtensions,
+  latexLanguageSupport,
+} from './latexLanguage';
 import {
   buildCalmnessExtensions,
   calmnessCompartment,
@@ -63,6 +68,8 @@ interface SelectionDraft {
   exact: string;
 }
 
+const editorThemeCompartment = new Compartment();
+
 export const LatexEditor: React.FC<LatexEditorProps> = ({
   projectId,
   files,
@@ -90,6 +97,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const clearEditorJump = useWorkspaceStore((s) => s.clearEditorJump);
   const setSyncTeXPdfHighlight = useWorkspaceStore((s) => s.setSyncTeXPdfHighlight);
   const daemon = useWorkspaceStore((s) => s.daemon);
+  const { activeTheme, config: themeConfig } = useResolvedTheme();
 
   const createComment = useCreateComment(projectId);
   const createProposal = useCreateProposal(projectId);
@@ -168,7 +176,14 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       }
     };
 
-    const forwardSyncKeymap = keymap.of([
+    const editorKeymap = keymap.of([
+      {
+        key: 'Mod-s',
+        run: () => {
+          void triggerLocalCompileFromStore();
+          return true;
+        },
+      },
       {
         key: 'Mod-Shift-j',
         run: (view) => {
@@ -197,6 +212,9 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       extensions: [
         basicSetup,
         latexLanguageSupport,
+        editorThemeCompartment.of(
+          createLatexThemeExtensions(activeTheme, themeConfig.editorFontSize),
+        ),
         autocompletion({ override: [completionSource] }),
         yCollab(managed.ytext, managed.provider.awareness, {
           undoManager: managed.undoManager,
@@ -206,7 +224,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         calmnessCompartment.of(buildCalmnessExtensions(useWorkspaceStore.getState().calmnessMode, handleGutterClick)),
         createCompileDiagnosticsLinter(() => activeFileDiagnosticsRef.current),
         createActiveTypingShieldExtension(() => recordKeystroke()),
-        forwardSyncKeymap,
+        editorKeymap,
         EditorView.lineWrapping,
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
@@ -256,6 +274,17 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFile?.id, yjsManager]);
+
+  // Reconfigure CodeMirror 6 theme & font size reactively without remounting
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: editorThemeCompartment.reconfigure(
+        createLatexThemeExtensions(activeTheme, themeConfig.editorFontSize),
+      ),
+    });
+  }, [activeTheme, themeConfig.editorFontSize]);
 
   // Reconfigure calmness compartment without remounting CM6
   useEffect(() => {

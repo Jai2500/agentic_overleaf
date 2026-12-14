@@ -17,12 +17,14 @@ export interface DaemonHealthResponse {
   latest_build_id?: string | null;
   latest_report?: CompileReport | null;
   page_count?: number | null;
+  auto_compile?: boolean;
   pairing_required?: boolean;
 }
 
 export interface DaemonEventMessage {
   type:
     | 'connected'
+    | 'config.updated'
     | 'build.status'
     | 'compile.report'
     | 'build.started'
@@ -34,6 +36,7 @@ export interface DaemonEventMessage {
   build_id?: string | null;
   latest_build_id?: string | null;
   latest_report?: CompileReport | null;
+  auto_compile?: boolean;
   stage?: string;
   report?: CompileReport | null;
   error?: string;
@@ -67,14 +70,14 @@ export function buildDaemonLaunchCommand(
   const pairingFlag = effectivePairing.trim()
     ? `--pairing-token ${effectivePairing.trim()}`
     : '--no-pairing';
-  return `colatex daemon --hub ${hubOrigin} --project ${projectId} --token ${token} ${pairingFlag}`;
+  return `npm run colatex -- daemon --hub ${hubOrigin} --project ${projectId} --token ${token} ${pairingFlag}`;
 }
 
 export function healthResponseToDaemonPatch(
   health: DaemonHealthResponse | undefined,
   current: Pick<
     LocalDaemonState,
-    'activeBuildId' | 'lastCompileStatus' | 'lastCompileMs' | 'pageCount' | 'diagnostics'
+    'activeBuildId' | 'lastCompileStatus' | 'lastCompileMs' | 'pageCount' | 'diagnostics' | 'autoCompile'
   >,
 ): Partial<LocalDaemonState> {
   const latestReport = health?.latest_report ?? null;
@@ -90,8 +93,86 @@ export function healthResponseToDaemonPatch(
     lastCompileMs: latestReport?.duration_ms ?? current.lastCompileMs,
     pageCount: health?.page_count ?? latestReport?.page_count ?? current.pageCount,
     diagnostics: latestReport?.diagnostics ?? current.diagnostics,
+    autoCompile:
+      typeof health?.auto_compile === 'boolean' ? health.auto_compile : current.autoCompile,
     lastError: null,
   };
+}
+
+export async function setDaemonAutoCompile(
+  daemonUrl: string,
+  autoCompile: boolean,
+  pairingToken?: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ auto_compile: boolean }> {
+  const base = normalizeDaemonUrl(daemonUrl);
+  const res = await fetchImpl(`${base}/config`, {
+    method: 'POST',
+    headers: {
+      ...buildDaemonHeaders(pairingToken),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ auto_compile: autoCompile }),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to update daemon auto-compile (${res.status})`);
+  }
+  const data = (await res.json()) as { auto_compile?: boolean };
+  return { auto_compile: typeof data.auto_compile === 'boolean' ? data.auto_compile : autoCompile };
+}
+
+/**
+ * Triggers a local compile using current Zustand daemon state when connected.
+ * Used by Ctrl+S / Cmd+S, the Recompile button, and SSE `proposal.merged` events.
+ */
+export async function triggerLocalCompileFromStore(): Promise<void> {
+  const store = useWorkspaceStore.getState();
+  const { daemon, updateDaemon } = store;
+  if (daemon.status === 'disconnected' || daemon.status === 'pna_blocked') {
+    return;
+  }
+  updateDaemon({
+    status: 'compiling',
+    lastCompileStatus: 'compiling',
+    stageLabel: 'Building...',
+  });
+  try {
+    if (daemon.pdfViewMode === 'proposal_preview' && daemon.previewingProposalId) {
+      const report = await buildProposalPreview(
+        daemon.daemonUrl,
+        daemon.previewingProposalId,
+        daemon.pairingToken,
+      );
+      updateDaemon({
+        status: 'connected',
+        lastCompileStatus: report.status,
+        lastCompileMs: report.duration_ms,
+        pageCount: report.page_count,
+        proposalPreviewPageDelta: report.page_count_delta ?? null,
+        diagnostics: report.diagnostics,
+        stageLabel: null,
+      });
+    } else {
+      const res = await triggerDaemonBuild(daemon.daemonUrl, daemon.pairingToken);
+      const latest = useWorkspaceStore.getState().daemon;
+      updateDaemon({
+        status: 'connected',
+        activeBuildId: res.build_id ?? res.report?.build_id ?? latest.activeBuildId,
+        lastCompileStatus: res.report?.status ?? 'success',
+        lastCompileMs: res.report?.duration_ms ?? latest.lastCompileMs,
+        pageCount: res.report?.page_count ?? latest.pageCount,
+        diagnostics: res.report?.diagnostics ?? latest.diagnostics,
+        stageLabel: null,
+      });
+    }
+  } catch (err) {
+    updateDaemon({
+      status: 'connected',
+      lastCompileStatus: 'failed',
+      stageLabel: null,
+      lastError: err instanceof Error ? err.message : 'Compile failed',
+    });
+  }
 }
 
 function buildDaemonHeaders(pairingToken?: string): Record<string, string> {
@@ -272,18 +353,25 @@ export function useLocalDaemonConnection(projectId: string | null): void {
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(String(ev.data)) as DaemonEventMessage;
-            if (msg.type === 'connected') {
+            if (msg.type === 'config.updated' && typeof msg.auto_compile === 'boolean') {
+              updateDaemon({ autoCompile: msg.auto_compile });
+            } else if (msg.type === 'connected') {
               const rpt = msg.latest_report ?? null;
+              const currentDaemon = useWorkspaceStore.getState().daemon;
               updateDaemon({
                 status: 'connected',
                 activeBuildId:
                   msg.latest_build_id ??
                   rpt?.build_id ??
-                  useWorkspaceStore.getState().daemon.activeBuildId,
-                lastCompileStatus: rpt?.status ?? useWorkspaceStore.getState().daemon.lastCompileStatus,
-                lastCompileMs: rpt?.duration_ms ?? useWorkspaceStore.getState().daemon.lastCompileMs,
-                pageCount: rpt?.page_count ?? useWorkspaceStore.getState().daemon.pageCount,
-                diagnostics: rpt?.diagnostics ?? useWorkspaceStore.getState().daemon.diagnostics,
+                  currentDaemon.activeBuildId,
+                lastCompileStatus: rpt?.status ?? currentDaemon.lastCompileStatus,
+                lastCompileMs: rpt?.duration_ms ?? currentDaemon.lastCompileMs,
+                pageCount: rpt?.page_count ?? currentDaemon.pageCount,
+                diagnostics: rpt?.diagnostics ?? currentDaemon.diagnostics,
+                autoCompile:
+                  typeof msg.auto_compile === 'boolean'
+                    ? msg.auto_compile
+                    : currentDaemon.autoCompile,
               });
             } else if (
               msg.type === 'build.started' ||
