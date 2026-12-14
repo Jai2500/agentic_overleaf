@@ -11,6 +11,11 @@ import { RealtimeEventBus } from './adapters/eventBus.js';
 import { BareGitStore } from './adapters/git.js';
 import { SqliteStore } from './adapters/sqlite.js';
 import { registerApiRoutes } from './api/routes.js';
+import {
+  ServerCompiler,
+  type ServerCompileMode,
+  type ServerCompileRunner,
+} from './compiler/serverCompiler.js';
 import { CrdtManager } from './crdt/hocuspocus.js';
 import { isAppError } from './errors.js';
 import { DomainKernel } from './kernel/domainKernel.js';
@@ -26,6 +31,11 @@ export interface ServerConfig {
   staticWebDir?: string;
   diagnosticStormDelayMs?: number;
   autoSnapshotIdleMs?: number;
+  serverCompile?: ServerCompileMode;
+  texBinDir?: string;
+  maxConcurrentCompiles?: number;
+  compileTimeoutMs?: number;
+  compileRunner?: ServerCompileRunner;
   logger?: boolean;
 }
 
@@ -40,6 +50,7 @@ export interface ColatexServerInstance {
   crdt: CrdtManager;
   mergeEngine: MergeEngine;
   kernel: DomainKernel;
+  serverCompiler: ServerCompiler;
   start: () => Promise<{ url: string; port: number; host: string }>;
   stop: () => Promise<void>;
 }
@@ -94,6 +105,15 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     mergeEngine,
     diagnosticStormDelayMs: config.diagnosticStormDelayMs,
   });
+  const serverCompiler = new ServerCompiler(kernel, {
+    dataDir,
+    mode: config.serverCompile,
+    texBinDir: config.texBinDir,
+    maxConcurrentCompiles: config.maxConcurrentCompiles,
+    compileTimeoutMs: config.compileTimeoutMs,
+    compileRunner: config.compileRunner,
+  });
+  await serverCompiler.init();
 
   const app = Fastify({
     logger: config.logger ?? false,
@@ -153,10 +173,10 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   });
 
   // Register REST + SSE + WS routes under `/api/v1` and `/health`
-  registerApiRoutes(app, kernel);
+  registerApiRoutes(app, kernel, serverCompiler);
 
   // Register Streamable HTTP MCP Gateway at `/mcp`
-  registerMcpGateway(app, kernel);
+  registerMcpGateway(app, kernel, serverCompiler);
 
   // Optional static Web SPA hosting
   if (config.staticWebDir && existsSync(config.staticWebDir)) {
@@ -228,6 +248,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     crdt,
     mergeEngine,
     kernel,
+    serverCompiler,
     start,
     stop,
   };

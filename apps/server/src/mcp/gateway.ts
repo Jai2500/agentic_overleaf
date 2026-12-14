@@ -1,11 +1,106 @@
+import path from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { MCP_ENDPOINT_PATH } from '@colatex/shared';
+import { MCP_ENDPOINT_PATH, type ProposalAsset } from '@colatex/shared';
+import type { ServerCompiler } from '../compiler/serverCompiler.js';
 import { AppError, isAppError } from '../errors.js';
 import type { DomainKernel } from '../kernel/domainKernel.js';
 import type { AuthContext } from '../middleware/auth.js';
+
+const MAX_ASSET_BYTES = 25 * 1024 * 1024;
+
+function inferMimeTypeFromPath(filePath: string): string {
+  const ext = path.posix.extname(filePath.toLowerCase());
+  switch (ext) {
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.gif':
+      return 'image/gif';
+    case '.webp':
+      return 'image/webp';
+    case '.svg':
+      return 'image/svg+xml';
+    case '.pdf':
+      return 'application/pdf';
+    case '.eps':
+    case '.ps':
+      return 'application/postscript';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+function validateSafeRelativeAssetPath(rawPath: string): string {
+  if (!rawPath || rawPath.includes('\0')) {
+    throw new AppError(400, 'invalid_path', 'Invalid asset path');
+  }
+  const normalized = rawPath.replace(/\\/g, '/').trim();
+  if (
+    normalized.startsWith('/') ||
+    /^[a-zA-Z]:/.test(normalized) ||
+    normalized.split('/').some((seg) => seg === '..')
+  ) {
+    throw new AppError(400, 'invalid_path', `Unsafe asset path '${rawPath}'`);
+  }
+  const clean = normalized.replace(/^\.\/+/, '').replace(/\/+/g, '/').replace(/\/+$/, '');
+  if (!clean || clean === '.') {
+    throw new AppError(400, 'invalid_path', `Invalid empty asset path '${rawPath}'`);
+  }
+  return clean;
+}
+
+const McpProposedAssetInputSchema = z.object({
+  path: z.string().min(1),
+  blob_sha256: z.string().regex(/^[a-f0-9]{64}$/i),
+  mime_type: z.string().min(1).optional(),
+  size_bytes: z.number().int().nonnegative().optional(),
+  action: z.enum(['upsert', 'delete']).default('upsert'),
+});
+
+async function resolveMcpProposedAssets(
+  kernel: DomainKernel,
+  assetsInput?: Array<z.infer<typeof McpProposedAssetInputSchema>>,
+  proposedAssetsInput?: Array<z.infer<typeof McpProposedAssetInputSchema>>,
+): Promise<ProposalAsset[] | undefined> {
+  const combined = [...(assetsInput ?? []), ...(proposedAssetsInput ?? [])];
+  if (combined.length === 0) return undefined;
+
+  const resolved: ProposalAsset[] = [];
+  for (const item of combined) {
+    const cleanPath = validateSafeRelativeAssetPath(item.path);
+    const action = item.action ?? 'upsert';
+    const sha = item.blob_sha256.toLowerCase();
+    let sizeBytes = item.size_bytes;
+    if (sizeBytes === undefined) {
+      if (action === 'delete') {
+        sizeBytes = 0;
+      } else {
+        const buf = await kernel.blobs.get(sha);
+        if (!buf) {
+          throw new AppError(
+            404,
+            'blob_not_found',
+            `Blob ${sha} for proposed asset '${cleanPath}' not found`,
+          );
+        }
+        sizeBytes = buf.length;
+      }
+    }
+    resolved.push({
+      path: cleanPath,
+      blob_sha256: sha,
+      mime_type: item.mime_type?.trim() || inferMimeTypeFromPath(cleanPath),
+      size_bytes: sizeBytes,
+      action,
+    });
+  }
+  return resolved;
+}
 
 function jsonToolResult(payload: unknown) {
   return {
@@ -66,6 +161,7 @@ export function createBoundMcpServer(
   kernel: DomainKernel,
   ctx: AuthContext,
   defaultProjectId?: string,
+  serverCompiler?: ServerCompiler,
 ): McpServer {
   const server = new McpServer(
     {
@@ -201,22 +297,18 @@ export function createBoundMcpServer(
           }),
         )
         .default([]),
-      assets: z
-        .array(
-          z.object({
-            path: z.string().min(1),
-            blob_sha256: z.string().regex(/^[a-f0-9]{64}$/i),
-            mime_type: z.string().min(1),
-            size_bytes: z.number().int().nonnegative(),
-            action: z.enum(['upsert', 'delete']).default('upsert'),
-          }),
-        )
-        .optional(),
+      assets: z.array(McpProposedAssetInputSchema).optional(),
+      proposed_assets: z.array(McpProposedAssetInputSchema).optional(),
       idempotency_key: z.string().optional(),
     },
     async (args) => {
       try {
         const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const resolvedAssets = await resolveMcpProposedAssets(
+          kernel,
+          args.assets,
+          args.proposed_assets,
+        );
         const proposal = await kernel.createProposal(ctx, pid, {
           title: args.title,
           rationale: args.rationale,
@@ -227,7 +319,7 @@ export function createBoundMcpServer(
           linked_comment_id: args.linked_comment_id,
           supersedes_proposal_ids: args.supersedes_proposal_ids ?? [],
           edits: args.edits ?? [],
-          assets: args.assets,
+          assets: resolvedAssets,
           idempotency_key: args.idempotency_key,
         });
         return jsonToolResult({
@@ -275,29 +367,25 @@ export function createBoundMcpServer(
           }),
         )
         .optional(),
-      assets: z
-        .array(
-          z.object({
-            path: z.string().min(1),
-            blob_sha256: z.string().regex(/^[a-f0-9]{64}$/i),
-            mime_type: z.string().min(1),
-            size_bytes: z.number().int().nonnegative(),
-            action: z.enum(['upsert', 'delete']).default('upsert'),
-          }),
-        )
-        .optional(),
+      assets: z.array(McpProposedAssetInputSchema).optional(),
+      proposed_assets: z.array(McpProposedAssetInputSchema).optional(),
       idempotency_key: z.string().optional(),
     },
     async (args) => {
       try {
         const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const resolvedAssets = await resolveMcpProposedAssets(
+          kernel,
+          args.assets,
+          args.proposed_assets,
+        );
         const proposal = await kernel.updateProposal(ctx, pid, args.proposal_id, {
           title: args.title,
           rationale_append: args.rationale_append,
           rebase_to_latest: args.rebase_to_latest,
           status: args.status,
           edits: args.edits,
-          assets: args.assets,
+          assets: resolvedAssets,
           idempotency_key: args.idempotency_key,
         });
         return jsonToolResult({
@@ -661,13 +749,98 @@ export function createBoundMcpServer(
     },
   );
 
+  // 18. upload_proposed_asset
+  server.tool(
+    'upload_proposed_asset',
+    'Upload a binary asset (e.g., figure PNG/PDF/SVG) into content-addressed blob storage for attachment via create_proposal / update_proposal `proposed_assets` without mutating canonical document_files.',
+    {
+      project_id: z.string().optional(),
+      path: z.string().min(1),
+      content_base64: z.string().min(1),
+      mime_type: z.string().min(1).optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const cleanPath = validateSafeRelativeAssetPath(args.path);
+        const stripped = args.content_base64.replace(/\s+/g, '');
+        const estimatedBytes = Math.floor((stripped.length * 3) / 4);
+        if (estimatedBytes > MAX_ASSET_BYTES) {
+          throw new AppError(
+            413,
+            'blob_too_large',
+            `Decoded asset exceeds maximum allowed ${MAX_ASSET_BYTES} bytes (25 MB)`,
+          );
+        }
+        const buffer = Buffer.from(stripped, 'base64');
+        if (buffer.length > MAX_ASSET_BYTES) {
+          throw new AppError(
+            413,
+            'blob_too_large',
+            `Asset size ${buffer.length} bytes exceeds maximum allowed ${MAX_ASSET_BYTES} bytes (25 MB)`,
+          );
+        }
+        const mimeType = args.mime_type?.trim() || inferMimeTypeFromPath(cleanPath);
+        const uploaded = await kernel.uploadBlob(ctx, pid, buffer, mimeType);
+        return jsonToolResult({
+          path: cleanPath,
+          blob_sha256: uploaded.sha256,
+          mime_type: uploaded.mime_type,
+          size_bytes: uploaded.size_bytes,
+          action: 'upsert' as const,
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 19. compile_proposal
+  server.tool(
+    'compile_proposal',
+    'Compile a Proposal on the Hub server in an isolated workspace, updating its verification_badges and returning structured LaTeX diagnostics, page count delta, and PDF URL.',
+    {
+      project_id: z.string().optional(),
+      proposal_id: z.string().min(1),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        if (!serverCompiler) {
+          throw new AppError(
+            503,
+            'server_compile_unavailable',
+            'Hub server-side compilation is disabled or unavailable.',
+          );
+        }
+        const res = await serverCompiler.compileProposal(ctx, pid, args.proposal_id);
+        return jsonToolResult({
+          build_id: res.build_id,
+          status: res.report.status,
+          engine: res.report.engine,
+          duration_ms: res.report.duration_ms,
+          page_count: res.report.page_count,
+          page_count_delta: res.report.page_count_delta ?? null,
+          diagnostics: res.report.diagnostics,
+          pdf_url: res.pdf_url,
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
   return server;
 }
 
 /**
  * Mount Streamable HTTP MCP endpoint at `/mcp` (`POST /mcp?project=:projectId`).
  */
-export function registerMcpGateway(app: FastifyInstance, kernel: DomainKernel): void {
+export function registerMcpGateway(
+  app: FastifyInstance,
+  kernel: DomainKernel,
+  serverCompiler?: ServerCompiler,
+): void {
   const handleMcp = async (
     req: FastifyRequest<{ Querystring: { project?: string; token?: string } }>,
     reply: FastifyReply,
@@ -693,7 +866,7 @@ export function registerMcpGateway(app: FastifyInstance, kernel: DomainKernel): 
       });
     }
 
-    const mcpServer = createBoundMcpServer(kernel, ctx, defaultProjectId);
+    const mcpServer = createBoundMcpServer(kernel, ctx, defaultProjectId, serverCompiler);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

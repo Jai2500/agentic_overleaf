@@ -342,6 +342,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
               line.number,
               head - line.from + 1,
               stateDaemon.pairingToken,
+              projectId,
             ).then((res) => {
               if (res) setSyncTeXPdfHighlight(res);
             });
@@ -739,6 +740,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       line.number,
       head - line.from + 1,
       daemon.pairingToken,
+      projectId,
     );
     if (res) {
       setSyncTeXPdfHighlight(res);

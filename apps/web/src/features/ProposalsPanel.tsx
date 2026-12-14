@@ -472,7 +472,12 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     }
     setPreviewLoadingId(proposalId);
     try {
-      const report = await buildProposalPreview(daemon.daemonUrl, proposalId, daemon.pairingToken);
+      const report = await buildProposalPreview(
+        daemon.daemonUrl,
+        proposalId,
+        daemon.pairingToken,
+        projectId,
+      );
       setProposalPreview(proposalId, report.page_count_delta ?? null, report.build_id, mode);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'PDF preview build failed');

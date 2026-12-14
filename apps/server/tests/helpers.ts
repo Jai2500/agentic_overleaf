@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { ServerCompileMode, ServerCompileRunner } from '../src/compiler/serverCompiler.js';
 import { createServer, type ColatexServerInstance } from '../src/server.js';
 
 export interface TestHarness {
@@ -15,6 +16,10 @@ export async function startTestServer(opts?: {
   autoSnapshotIdleMs?: number;
   dataDir?: string;
   staticWebDir?: string;
+  serverCompile?: ServerCompileMode;
+  maxConcurrentCompiles?: number;
+  compileTimeoutMs?: number;
+  compileRunner?: ServerCompileRunner;
   keepDataDirOnCleanup?: boolean;
 }): Promise<TestHarness> {
   const dataDir = opts?.dataDir ?? mkdtempSync(path.join(os.tmpdir(), 'colatex-server-test-'));
@@ -25,6 +30,10 @@ export async function startTestServer(opts?: {
     staticWebDir: opts?.staticWebDir,
     diagnosticStormDelayMs: opts?.diagnosticStormDelayMs ?? 120,
     autoSnapshotIdleMs: opts?.autoSnapshotIdleMs,
+    serverCompile: opts?.serverCompile ?? (opts?.compileRunner ? 'auto' : 'off'),
+    maxConcurrentCompiles: opts?.maxConcurrentCompiles,
+    compileTimeoutMs: opts?.compileTimeoutMs,
+    compileRunner: opts?.compileRunner,
     logger: false,
   });
   const info = await server.start();

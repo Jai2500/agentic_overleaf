@@ -406,7 +406,11 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                   ? 'border-amber-200 bg-amber-50 text-amber-800'
                   : 'border-emerald-200 bg-emerald-50 text-emerald-800'
           }`}
-          title="Local compiler status (colatex daemon @ 127.0.0.1:47821)"
+          title={
+            daemon.compileBackend === 'hub_server'
+              ? 'Compiling on Hub server (zero local install). Start colatex daemon anytime for local compiling.'
+              : 'Local compiler status (colatex daemon @ 127.0.0.1:47821)'
+          }
         >
           <Circle
             className={`w-2 h-2 fill-current ${
@@ -416,19 +420,21 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                   ? 'text-red-500'
                   : daemon.status === 'compiling'
                     ? 'text-amber-500 animate-pulse'
-                    : 'text-emerald-500'
+                    : daemon.compileBackend === 'hub_server'
+                      ? 'text-indigo-500'
+                      : 'text-emerald-500'
             }`}
           />
           <span className="hidden md:inline">
             {daemon.status === 'disconnected'
-              ? 'Daemon Offline'
+              ? 'Compiler Offline'
               : daemon.status === 'pna_blocked'
                 ? 'Daemon Blocked'
                 : daemon.status === 'compiling'
                   ? daemon.stageLabel ?? 'Compiling...'
                   : errorCount > 0
                     ? `${errorCount} Error${errorCount === 1 ? '' : 's'}`
-                    : `Local TeX${daemon.lastCompileMs ? ` · ${(daemon.lastCompileMs / 1000).toFixed(1)}s` : ''}${daemon.pageCount ? ` · ${daemon.pageCount}p` : ''}`}
+                    : `${daemon.compileBackend === 'hub_server' ? 'Hub' : 'Local'} · ${daemon.engineName}${daemon.lastCompileMs ? ` · ${(daemon.lastCompileMs / 1000).toFixed(1)}s` : ''}${daemon.pageCount ? ` · ${daemon.pageCount}p` : ''}`}
           </span>
         </button>
 

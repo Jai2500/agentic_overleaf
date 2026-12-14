@@ -1454,6 +1454,19 @@ export class DomainKernel {
     throw new AppError(404, 'proposal_not_found', `Proposal ${proposal.id} not found`);
   }
 
+  getVisibleProposal(
+    ctx: AuthContext,
+    projectId: string,
+    proposalId: string,
+  ): ProposalInternal {
+    const proposal = this.sqlite.getProposalById(projectId, proposalId);
+    if (!proposal) {
+      throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
+    }
+    this.assertProposalVisibleTo(ctx, proposal);
+    return proposal;
+  }
+
   listProposals(
     ctx: AuthContext,
     projectId: string,
@@ -3217,15 +3230,24 @@ export class DomainKernel {
     ctx: AuthContext,
     projectId: string,
     req: PublishCompileReportRequest,
-    opts?: { autoNotifyAgents?: boolean },
+    opts?: { autoNotifyAgents?: boolean; internalServerCompile?: boolean },
   ): CompileReport {
-    this.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'reviewer',
-      isWrite: true,
-      action: 'diagnostics.publish',
-      targetType: 'compile_report',
-      targetId: req.build_id,
-    });
+    if (opts?.internalServerCompile) {
+      this.middleware.authorize(ctx, projectId, {
+        requiredCapability: 'observer',
+        action: 'diagnostics.server_publish',
+        targetType: 'compile_report',
+        targetId: req.build_id,
+      });
+    } else {
+      this.middleware.authorize(ctx, projectId, {
+        requiredCapability: 'reviewer',
+        isWrite: true,
+        action: 'diagnostics.publish',
+        targetType: 'compile_report',
+        targetId: req.build_id,
+      });
+    }
 
     const report: CompileReport = {
       ...req,

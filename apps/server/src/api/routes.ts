@@ -1,3 +1,4 @@
+import { createReadStream } from 'node:fs';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
@@ -26,6 +27,7 @@ import {
   UpdateProposalVisibilityRequestSchema,
   WS_KEEPALIVE_INTERVAL_MS,
 } from '@colatex/shared';
+import type { ServerCompiler } from '../compiler/serverCompiler.js';
 import { AppError } from '../errors.js';
 import type { DomainKernel } from '../kernel/domainKernel.js';
 import { SESSION_COOKIE_NAME, type AuthContext } from '../middleware/auth.js';
@@ -123,7 +125,11 @@ function getRequestOrigin(req: FastifyRequest): string {
   return `${proto}://${host}`;
 }
 
-export function registerApiRoutes(app: FastifyInstance, kernel: DomainKernel): void {
+export function registerApiRoutes(
+  app: FastifyInstance,
+  kernel: DomainKernel,
+  serverCompiler?: ServerCompiler,
+): void {
   const authenticate = (req: FastifyRequest, queryToken?: string): AuthContext => {
     const rawToken = kernel.auth.extractTokenFromRequest(
       {
@@ -760,6 +766,157 @@ export function registerApiRoutes(app: FastifyInstance, kernel: DomainKernel): v
       const ctx = authenticate(req);
       const reports = kernel.listCompileReports(ctx, req.params.projectId);
       return { reports };
+    },
+  );
+
+  // ---- Hub Server-Side Fallback Compiler ----
+  const requireServerCompiler = (): ServerCompiler => {
+    if (!serverCompiler) {
+      throw new AppError(
+        503,
+        'server_compile_unavailable',
+        'Hub server-side compilation is disabled or unavailable.',
+      );
+    }
+    return serverCompiler;
+  };
+
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/compile/status`,
+    async (req) => {
+      const ctx = authenticate(req);
+      if (!serverCompiler) {
+        kernel.middleware.authorize(ctx, req.params.projectId, {
+          requiredCapability: 'observer',
+          action: 'compile.status',
+        });
+        return {
+          enabled: false,
+          available: false,
+          engine: null,
+          active_build_id: null,
+          latest_report: null,
+          active_jobs: 0,
+        };
+      }
+      return serverCompiler.getStatus(ctx, req.params.projectId);
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/compile`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return requireServerCompiler().compileCanonical(ctx, req.params.projectId);
+    },
+  );
+
+  app.post<{ Params: { projectId: string; proposalId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId/compile`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return requireServerCompiler().compileProposal(
+        ctx,
+        req.params.projectId,
+        req.params.proposalId,
+      );
+    },
+  );
+
+  app.get<{
+    Params: { projectId: string; buildId: string };
+    Querystring: { token?: string };
+  }>(
+    `${API_BASE_PATH}/projects/:projectId/compile/builds/:buildId/output.pdf`,
+    async (req, reply) => {
+      const ctx = authenticate(req, req.query.token);
+      const { filePath, size } = await requireServerCompiler().getBuildPdfFile(
+        ctx,
+        req.params.projectId,
+        req.params.buildId,
+      );
+
+      reply.header('Content-Type', 'application/pdf');
+      reply.header('Accept-Ranges', 'bytes');
+      reply.header('Cache-Control', 'public, max-age=3600, immutable');
+
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+        const [startRaw, endRaw] = rangeHeader.slice('bytes='.length).split('-');
+        const start = startRaw ? Number.parseInt(startRaw, 10) : 0;
+        const end = endRaw ? Math.min(size - 1, Number.parseInt(endRaw, 10)) : size - 1;
+        if (
+          Number.isFinite(start) &&
+          Number.isFinite(end) &&
+          start >= 0 &&
+          start <= end &&
+          end < size
+        ) {
+          reply.code(206);
+          reply.header('Content-Range', `bytes ${start}-${end}/${size}`);
+          reply.header('Content-Length', String(end - start + 1));
+          return reply.send(createReadStream(filePath, { start, end }));
+        }
+      }
+
+      reply.header('Content-Length', String(size));
+      return reply.send(createReadStream(filePath));
+    },
+  );
+
+  app.get<{
+    Params: { projectId: string; buildId: string };
+    Querystring: { file?: string; line?: string; col?: string };
+  }>(
+    `${API_BASE_PATH}/projects/:projectId/compile/builds/:buildId/synctex/forward`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const file = req.query.file?.trim();
+      const line = Number.parseInt(req.query.line ?? '', 10);
+      const col = req.query.col ? Number.parseInt(req.query.col, 10) : undefined;
+      if (!file || !Number.isFinite(line) || line < 1) {
+        throw new AppError(
+          400,
+          'invalid_synctex_query',
+          'Query parameters `file` and positive integer `line` are required',
+        );
+      }
+      return requireServerCompiler().synctexForward(
+        ctx,
+        req.params.projectId,
+        req.params.buildId,
+        file,
+        line,
+        Number.isFinite(col) ? col : undefined,
+      );
+    },
+  );
+
+  app.get<{
+    Params: { projectId: string; buildId: string };
+    Querystring: { page?: string; x?: string; y?: string };
+  }>(
+    `${API_BASE_PATH}/projects/:projectId/compile/builds/:buildId/synctex/inverse`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const page = Number.parseInt(req.query.page ?? '', 10);
+      const x = Number.parseFloat(req.query.x ?? '');
+      const y = Number.parseFloat(req.query.y ?? '');
+      if (!Number.isFinite(page) || page < 1 || !Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new AppError(
+          400,
+          'invalid_synctex_query',
+          'Query parameters `page` (>=1), `x`, and `y` are required',
+        );
+      }
+      return requireServerCompiler().synctexInverse(
+        ctx,
+        req.params.projectId,
+        req.params.buildId,
+        page,
+        x,
+        y,
+      );
     },
   );
 

@@ -144,6 +144,7 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
         daemon.daemonUrl,
         tab.proposalId,
         daemon.pairingToken,
+        projectId,
       );
       setProposalPreview(tab.proposalId, report.page_count_delta ?? null, report.build_id, mode);
     } catch (err) {

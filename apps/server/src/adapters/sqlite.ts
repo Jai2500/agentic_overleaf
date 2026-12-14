@@ -1675,13 +1675,15 @@ export class SqliteStore {
 
   getLatestCompileReport(
     projectId: string,
-    opts?: { proposalId?: string; principalId?: string },
+    opts?: { proposalId?: string; canonicalOnly?: boolean; principalId?: string },
   ): CompileReport | null {
     const conditions = ['project_id = ?'];
     const params: unknown[] = [projectId];
     if (opts?.proposalId) {
       conditions.push(`target_kind = 'proposal' AND target_ref = ?`);
       params.push(opts.proposalId);
+    } else if (opts?.canonicalOnly) {
+      conditions.push(`target_kind = 'canonical'`);
     }
     if (opts?.principalId) {
       conditions.push(`compiled_by_principal_id = ?`);

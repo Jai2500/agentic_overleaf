@@ -118,6 +118,7 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
         'check_conflicts',
         'comment_on_range',
         'compare_proposals',
+        'compile_proposal',
         'create_proposal',
         'endorse_message',
         'list_comments',
@@ -132,6 +133,7 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
         'read_document',
         'read_proposal_files',
         'update_proposal',
+        'upload_proposed_asset',
       ].sort(),
     );
 

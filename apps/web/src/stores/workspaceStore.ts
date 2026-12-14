@@ -26,6 +26,7 @@ export type WorkspaceViewMode = 'split' | 'editor_only' | 'pdf_only';
 export type TerminalDockMode = 'left' | 'bottom' | 'right' | 'float';
 export type EditingMode = 'editing' | 'suggesting';
 export type ReviewAlignmentMode = 'aligned' | 'list_all';
+export type CompileBackend = 'none' | 'local_daemon' | 'hub_server';
 
 export interface TerminalFloatRect {
   x: number;
@@ -154,6 +155,9 @@ export interface LocalDaemonState {
   daemonUrl: string;
   pairingToken: string;
   status: DaemonStatus;
+  compileBackend: CompileBackend;
+  hubCompileAvailable: boolean;
+  hubCompileEngine: string | null;
   engineName: string;
   activeBuildId: string | null;
   lastCompileStatus: 'idle' | 'compiling' | 'success' | 'warnings' | 'failed';
@@ -310,6 +314,9 @@ const initialDaemonState: LocalDaemonState = {
   daemonUrl: DEFAULT_DAEMON_URL,
   pairingToken: '',
   status: 'disconnected',
+  compileBackend: 'none',
+  hubCompileAvailable: false,
+  hubCompileEngine: null,
   engineName: 'latexmk',
   activeBuildId: null,
   lastCompileStatus: 'idle',

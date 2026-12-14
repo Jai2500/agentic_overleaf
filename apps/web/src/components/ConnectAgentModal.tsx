@@ -500,6 +500,14 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
 
             {activeTab === 'mcp' && (
               <div className="space-y-3">
+                <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-[11px] text-emerald-900 leading-relaxed">
+                  <strong>Zero-Install Full Parity (No local CLI or daemon required):</strong>{' '}
+                  Streamable HTTP MCP agents can read manuscripts, submit isolated Proposals, upload
+                  isolated figures via <code className="font-mono font-semibold">upload_proposed_asset</code>,
+                  compile &amp; verify proposals directly on the Hub via{' '}
+                  <code className="font-mono font-semibold">compile_proposal</code>, and participate in
+                  Discussions from anywhere.
+                </div>
                 <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3 font-mono text-[11px]">
                   <div className="flex items-center justify-between mb-1 text-[10px] text-slate-400 font-sans">
                     <span>Claude Code 1-Line CLI Setup</span>

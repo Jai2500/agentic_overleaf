@@ -26,10 +26,11 @@ import { useWorkspaceStore } from '../stores/workspaceStore';
 import { useResolvedTheme } from '../stores/useResolvedTheme';
 import {
   buildDaemonLaunchCommand,
-  daemonPdfUrl,
-  daemonProposalPdfUrl,
   healthResponseToDaemonPatch,
+  hubStatusToDaemonPatch,
   probeDaemonHealth,
+  resolveActivePdfRequest,
+  resolveCompileBackend,
   setDaemonAutoCompile,
   synctexInverse,
   triggerLocalCompileFromStore,
@@ -646,22 +647,35 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     (a) => a.status === 'active' && (a.capability === 'proposer' || a.capability === 'co-editor'),
   );
 
-  const proposalPdfUrl = daemon.previewingProposalId
-    ? daemonProposalPdfUrl(
-        daemon.daemonUrl,
-        daemon.previewingProposalId,
-        daemon.proposalPreviewBuildId,
-      )
-    : null;
-  const livePdfUrl = daemon.activeBuildId
-    ? daemonPdfUrl(daemon.daemonUrl, daemon.activeBuildId)
-    : null;
+  const activePdfReq = useMemo(
+    () => resolveActivePdfRequest(projectId, daemon, 'active'),
+    [
+      projectId,
+      daemon.compileBackend,
+      daemon.daemonUrl,
+      daemon.pairingToken,
+      daemon.activeBuildId,
+      daemon.pdfViewMode,
+      daemon.previewingProposalId,
+      daemon.proposalPreviewBuildId,
+    ],
+  );
+  const livePdfReq = useMemo(
+    () => resolveActivePdfRequest(projectId, daemon, 'live'),
+    [
+      projectId,
+      daemon.compileBackend,
+      daemon.daemonUrl,
+      daemon.pairingToken,
+      daemon.activeBuildId,
+      daemon.pdfViewMode,
+      daemon.previewingProposalId,
+      daemon.proposalPreviewBuildId,
+    ],
+  );
 
-  const activePdfUrl =
-    (daemon.pdfViewMode === 'proposal_preview' || daemon.pdfViewMode === 'visual_diff') &&
-    proposalPdfUrl
-      ? proposalPdfUrl
-      : livePdfUrl;
+  const activePdfUrl = activePdfReq.url;
+  const livePdfUrl = livePdfReq.url;
 
   const registerPageEl = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
     if (el) {
@@ -700,14 +714,14 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setPdfError(null);
     setDiffMetricsByPage({});
 
-    const headers: Record<string, string> = {};
-    if (daemon.pairingToken) {
-      headers['X-Colatex-Pairing'] = daemon.pairingToken;
-    }
-
-    const fetchPdfDoc = async (url: string): Promise<pdfjsLib.PDFDocumentProxy> => {
-      const res = await fetch(url, {
-        headers,
+    const fetchPdfDoc = async (req: {
+      url: string;
+      headers: Record<string, string>;
+      credentials?: RequestCredentials;
+    }): Promise<pdfjsLib.PDFDocumentProxy> => {
+      const res = await fetch(req.url, {
+        headers: req.headers,
+        credentials: req.credentials,
         cache: 'no-store',
         signal: controller.signal,
       });
@@ -723,9 +737,17 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     (async () => {
       try {
         const [primaryDoc, maybeBaseDoc] = await Promise.all([
-          fetchPdfDoc(activePdfUrl),
+          fetchPdfDoc({
+            url: activePdfUrl,
+            headers: activePdfReq.headers,
+            credentials: activePdfReq.credentials,
+          }),
           isVisualDiff && livePdfUrl
-            ? fetchPdfDoc(livePdfUrl).catch(() => null)
+            ? fetchPdfDoc({
+                url: livePdfUrl,
+                headers: livePdfReq.headers,
+                credentials: livePdfReq.credentials,
+              }).catch(() => null)
             : Promise.resolve(null),
         ]);
 
@@ -874,12 +896,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         xPt,
         yPt,
         stateDaemon.pairingToken,
+        projectId,
       );
       if (result) {
         jumpToEditorLine(result.path, result.line, result.column || 1);
       }
     },
-    [jumpToEditorLine],
+    [jumpToEditorLine, projectId],
   );
 
   const handleRecompile = async () => {
@@ -899,15 +922,32 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
   const handleReconnect = async () => {
     setReconnecting(true);
-    const probe = await probeDaemonHealth(daemon.daemonUrl, daemon.pairingToken);
-    if (probe.reachable) {
+    const [probe, hubStatus] = await Promise.all([
+      probeDaemonHealth(daemon.daemonUrl, daemon.pairingToken),
+      apiClient.getHubCompileStatus(projectId).catch(() => null),
+    ]);
+    const hubAvailable = Boolean(hubStatus?.enabled && hubStatus?.available);
+    const resolved = resolveCompileBackend({
+      localReachable: probe.reachable,
+      pnaBlocked: probe.pnaBlocked,
+      hubAvailable,
+    });
+    if (resolved.compileBackend === 'local_daemon') {
       updateDaemon({
+        compileBackend: 'local_daemon',
+        hubCompileAvailable: hubAvailable,
+        hubCompileEngine: hubStatus?.engine ?? null,
         ...(probe.resolvedUrl ? { daemonUrl: probe.resolvedUrl } : {}),
         ...healthResponseToDaemonPatch(probe.health, useWorkspaceStore.getState().daemon),
       });
+    } else if (resolved.compileBackend === 'hub_server' && hubStatus) {
+      updateDaemon(hubStatusToDaemonPatch(hubStatus, useWorkspaceStore.getState().daemon));
     } else {
       updateDaemon({
-        status: probe.pnaBlocked ? 'pna_blocked' : 'disconnected',
+        compileBackend: 'none',
+        hubCompileAvailable: false,
+        hubCompileEngine: hubStatus?.engine ?? null,
+        status: resolved.status,
         lastError: probe.error ?? null,
       });
     }
@@ -954,18 +994,27 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             Recompile
           </button>
 
-          <label
-            className="hidden xl:inline-flex items-center gap-1 text-[11px] text-gray-600 cursor-pointer px-1"
-            title="Auto-compile after typing pauses (off by default — press Ctrl+S / Cmd+S to recompile on save)"
-          >
-            <input
-              type="checkbox"
-              checked={daemon.autoCompile}
-              onChange={(e) => void handleToggleAutoCompile(e.target.checked)}
-              className="rounded border-gray-300 text-indigo-600"
-            />
-            Auto
-          </label>
+          {daemon.compileBackend === 'hub_server' ? (
+            <span
+              className="hidden xl:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-medium text-indigo-800"
+              title="Compiling on Hub server (zero local install). Start colatex daemon anytime for local compiling."
+            >
+              Hub · {daemon.engineName}
+            </span>
+          ) : (
+            <label
+              className="hidden xl:inline-flex items-center gap-1 text-[11px] text-gray-600 cursor-pointer px-1"
+              title="Auto-compile after typing pauses (off by default — press Ctrl+S / Cmd+S to recompile on save)"
+            >
+              <input
+                type="checkbox"
+                checked={daemon.autoCompile}
+                onChange={(e) => void handleToggleAutoCompile(e.target.checked)}
+                className="rounded border-gray-300 text-indigo-600"
+              />
+              Auto
+            </label>
+          )}
 
           {/* 3-Way PDF Preview Switcher: Live | Proposal | Visual Diff */}
           {daemon.previewingProposalId && (
@@ -1261,7 +1310,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         ) : !activePdfUrl ? (
           <div className="max-w-sm mt-12 text-center space-y-2">
             <FileWarning className="w-8 h-8 text-gray-400 mx-auto" />
-            <p className="text-sm font-medium text-gray-800">Local daemon connected ({daemon.engineName})</p>
+            <p className="text-sm font-medium text-gray-800">
+              {daemon.compileBackend === 'hub_server'
+                ? `Hub compiler ready (${daemon.engineName})`
+                : `Local daemon connected (${daemon.engineName})`}
+            </p>
             <p className="text-xs text-gray-500">
               Click <strong>Recompile</strong> (or press Ctrl+S / Cmd+S) to generate the initial PDF preview with SyncTeX.
             </p>

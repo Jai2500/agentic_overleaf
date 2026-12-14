@@ -5,8 +5,18 @@ import {
   type SyncTeXForwardResult,
   type SyncTeXInverseResult,
 } from '@colatex/shared';
-import { getAuthToken } from './client';
-import { useWorkspaceStore, type LocalDaemonState } from '../stores/workspaceStore';
+import {
+  apiClient,
+  buildHubBuildPdfUrl,
+  getAuthToken,
+  type HubCompileStatusResponse,
+} from './client';
+import {
+  useWorkspaceStore,
+  type CompileBackend,
+  type DaemonStatus,
+  type LocalDaemonState,
+} from '../stores/workspaceStore';
 
 export interface DaemonHealthResponse {
   ok?: boolean;
@@ -124,6 +134,124 @@ export function getLoopbackFallbackUrl(daemonUrl: string): string | null {
   return null;
 }
 
+/**
+ * Pure backend resolution rule:
+ * 1. Local daemon always wins if reachable.
+ * 2. Otherwise seamlessly fall back to Hub server compiler when available (even if browser blocked PNA).
+ * 3. Otherwise report `pna_blocked` or `disconnected`.
+ */
+export function resolveCompileBackend(input: {
+  localReachable: boolean;
+  pnaBlocked: boolean;
+  hubAvailable: boolean;
+}): { compileBackend: CompileBackend; status: DaemonStatus } {
+  if (input.localReachable) {
+    return { compileBackend: 'local_daemon', status: 'connected' };
+  }
+  if (input.hubAvailable) {
+    return { compileBackend: 'hub_server', status: 'connected' };
+  }
+  if (input.pnaBlocked) {
+    return { compileBackend: 'none', status: 'pna_blocked' };
+  }
+  return { compileBackend: 'none', status: 'disconnected' };
+}
+
+export interface ActivePdfRequest {
+  url: string | null;
+  headers: Record<string, string>;
+  credentials?: RequestCredentials;
+}
+
+/**
+ * Resolves the exact PDF URL + fetch headers/credentials for either the active PDF view
+ * (`live` | `proposal_preview` | `visual_diff`) or the canonical Base PDF (`kind: 'live'`),
+ * transparently supporting both `local_daemon` and `hub_server` compile backends.
+ */
+export function resolveActivePdfRequest(
+  projectId: string,
+  daemon: Pick<
+    LocalDaemonState,
+    | 'compileBackend'
+    | 'daemonUrl'
+    | 'pairingToken'
+    | 'activeBuildId'
+    | 'pdfViewMode'
+    | 'previewingProposalId'
+    | 'proposalPreviewBuildId'
+  >,
+  kind: 'active' | 'live' = 'active',
+  authToken?: string | null,
+): ActivePdfRequest {
+  const wantProposal =
+    kind === 'active' &&
+    (daemon.pdfViewMode === 'proposal_preview' || daemon.pdfViewMode === 'visual_diff') &&
+    Boolean(daemon.previewingProposalId);
+
+  if (daemon.compileBackend === 'hub_server') {
+    const targetBuildId = wantProposal ? daemon.proposalPreviewBuildId : daemon.activeBuildId;
+    const headers: Record<string, string> = {};
+    const token = authToken !== undefined ? authToken : getAuthToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    return {
+      url: targetBuildId ? buildHubBuildPdfUrl(projectId, targetBuildId) : null,
+      headers,
+      credentials: 'include',
+    };
+  }
+
+  const headers: Record<string, string> = {};
+  if (daemon.pairingToken) {
+    headers['X-Colatex-Pairing'] = daemon.pairingToken;
+  }
+  const url =
+    wantProposal && daemon.previewingProposalId
+      ? daemonProposalPdfUrl(
+          daemon.daemonUrl,
+          daemon.previewingProposalId,
+          daemon.proposalPreviewBuildId,
+        )
+      : daemon.activeBuildId
+        ? daemonPdfUrl(daemon.daemonUrl, daemon.activeBuildId)
+        : null;
+
+  return { url, headers };
+}
+
+export function hubStatusToDaemonPatch(
+  hubStatus: HubCompileStatusResponse,
+  current: Pick<
+    LocalDaemonState,
+    | 'activeBuildId'
+    | 'lastCompileStatus'
+    | 'lastCompileMs'
+    | 'pageCount'
+    | 'diagnostics'
+  >,
+): Partial<LocalDaemonState> {
+  const latestReport = hubStatus.latest_report ?? null;
+  return {
+    status: 'connected',
+    compileBackend: 'hub_server',
+    hubCompileAvailable: true,
+    hubCompileEngine: hubStatus.engine ?? 'tectonic',
+    engineName: hubStatus.engine ?? 'tectonic',
+    activeBuildId:
+      hubStatus.active_build_id ??
+      latestReport?.build_id ??
+      current.activeBuildId,
+    lastCompileStatus: latestReport?.status ?? current.lastCompileStatus,
+    lastCompileMs: latestReport?.duration_ms ?? current.lastCompileMs,
+    pageCount: latestReport?.page_count ?? current.pageCount,
+    diagnostics: latestReport?.diagnostics ?? current.diagnostics,
+    terminalEnabled: false,
+    terminalCwd: null,
+    lastError: null,
+  };
+}
+
 export function healthResponseToDaemonPatch(
   health: DaemonHealthResponse | undefined,
   current: Pick<
@@ -186,19 +314,20 @@ export async function setDaemonAutoCompile(
 }
 
 /**
- * Triggers a local compile using current Zustand daemon state when connected.
+ * Triggers a compile using current Zustand compiler state (`local_daemon` OR `hub_server`).
  * Used by Ctrl+S / Cmd+S, the Recompile button, and SSE `proposal.merged` events.
  */
 export async function triggerLocalCompileFromStore(): Promise<void> {
   const store = useWorkspaceStore.getState();
-  const { daemon, updateDaemon } = store;
+  const { daemon, updateDaemon, activeProjectId } = store;
   if (daemon.status === 'disconnected' || daemon.status === 'pna_blocked') {
     return;
   }
+  const isHub = daemon.compileBackend === 'hub_server';
   updateDaemon({
     status: 'compiling',
     lastCompileStatus: 'compiling',
-    stageLabel: 'Building...',
+    stageLabel: isHub ? 'Hub compiling...' : 'Building...',
   });
   try {
     if (
@@ -209,6 +338,7 @@ export async function triggerLocalCompileFromStore(): Promise<void> {
         daemon.daemonUrl,
         daemon.previewingProposalId,
         daemon.pairingToken,
+        activeProjectId ?? undefined,
       );
       updateDaemon({
         status: 'connected',
@@ -219,18 +349,38 @@ export async function triggerLocalCompileFromStore(): Promise<void> {
         proposalPreviewPageDelta: report.page_count_delta ?? null,
         diagnostics: report.diagnostics,
         stageLabel: null,
+        lastError: null,
+      });
+    } else if (isHub) {
+      if (!activeProjectId) {
+        throw new Error('No active project selected');
+      }
+      const res = await apiClient.triggerHubCompile(activeProjectId);
+      const latest = useWorkspaceStore.getState().daemon;
+      updateDaemon({
+        status: 'connected',
+        compileBackend: 'hub_server',
+        activeBuildId: res.build_id || res.report?.build_id || latest.activeBuildId,
+        lastCompileStatus: res.report?.status ?? 'success',
+        lastCompileMs: res.report?.duration_ms ?? latest.lastCompileMs,
+        pageCount: res.report?.page_count ?? latest.pageCount,
+        diagnostics: res.report?.diagnostics ?? latest.diagnostics,
+        stageLabel: null,
+        lastError: null,
       });
     } else {
       const res = await triggerDaemonBuild(daemon.daemonUrl, daemon.pairingToken);
       const latest = useWorkspaceStore.getState().daemon;
       updateDaemon({
         status: 'connected',
+        compileBackend: 'local_daemon',
         activeBuildId: res.build_id ?? res.report?.build_id ?? latest.activeBuildId,
         lastCompileStatus: res.report?.status ?? 'success',
         lastCompileMs: res.report?.duration_ms ?? latest.lastCompileMs,
         pageCount: res.report?.page_count ?? latest.pageCount,
         diagnostics: res.report?.diagnostics ?? latest.diagnostics,
         stageLabel: null,
+        lastError: null,
       });
     }
   } catch (err) {
@@ -385,7 +535,21 @@ export async function buildProposalPreview(
   daemonUrl: string,
   proposalId: string,
   pairingToken?: string,
+  projectId?: string,
 ): Promise<CompileReport> {
+  const state = useWorkspaceStore.getState();
+  if (state.daemon.compileBackend === 'hub_server') {
+    const pid = projectId ?? state.activeProjectId;
+    if (!pid) {
+      throw new Error('No active project for Hub proposal preview compile');
+    }
+    const res = await apiClient.triggerHubProposalCompile(pid, proposalId);
+    return {
+      ...res.report,
+      build_id: res.build_id || res.report.build_id,
+    };
+  }
+
   const base = normalizeDaemonUrl(daemonUrl);
   const res = await fetch(`${base}/builds/proposal/${encodeURIComponent(proposalId)}`, {
     method: 'POST',
@@ -409,7 +573,15 @@ export async function synctexForward(
   line: number,
   col = 1,
   pairingToken?: string,
+  projectId?: string,
 ): Promise<SyncTeXForwardResult | null> {
+  const state = useWorkspaceStore.getState();
+  if (state.daemon.compileBackend === 'hub_server') {
+    const pid = projectId ?? state.activeProjectId;
+    if (!pid) return null;
+    return apiClient.hubSynctexForward(pid, buildId, file, line, col);
+  }
+
   const base = normalizeDaemonUrl(daemonUrl);
   const qs = new URLSearchParams({
     file,
@@ -431,7 +603,15 @@ export async function synctexInverse(
   x: number,
   y: number,
   pairingToken?: string,
+  projectId?: string,
 ): Promise<SyncTeXInverseResult | null> {
+  const state = useWorkspaceStore.getState();
+  if (state.daemon.compileBackend === 'hub_server') {
+    const pid = projectId ?? state.activeProjectId;
+    if (!pid) return null;
+    return apiClient.hubSynctexInverse(pid, buildId, page, x, y);
+  }
+
   const base = normalizeDaemonUrl(daemonUrl);
   const qs = new URLSearchParams({
     page: String(page),
@@ -534,6 +714,7 @@ export function useLocalDaemonConnection(projectId: string | null): void {
     let eventSource: EventSource | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let initialHubCompileTriggered = false;
 
     const cleanupTransport = () => {
       if (retryTimer) {
@@ -554,6 +735,24 @@ export function useLocalDaemonConnection(projectId: string | null): void {
       }
     };
 
+    const startLocalPromotionWatch = () => {
+      if (cancelled || pollTimer) return;
+      pollTimer = setInterval(() => {
+        if (cancelled) return;
+        void probeDaemonHealth(daemonUrl, pairingToken).then((localProbe) => {
+          if (cancelled) return;
+          if (localProbe.reachable) {
+            // Local daemon came online! Automatically promote from hub_server -> local_daemon.
+            if (pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            }
+            void connect();
+          }
+        });
+      }, 8000);
+    };
+
     const startHealthPolling = (effectiveUrl: string) => {
       if (cancelled || pollTimer) return;
       pollTimer = setInterval(() => {
@@ -561,20 +760,16 @@ export function useLocalDaemonConnection(projectId: string | null): void {
         void probeDaemonHealth(effectiveUrl, pairingToken).then((probe) => {
           if (cancelled) return;
           if (probe.reachable) {
-            updateDaemon(
-              healthResponseToDaemonPatch(probe.health, useWorkspaceStore.getState().daemon),
-            );
+            updateDaemon({
+              compileBackend: 'local_daemon',
+              ...healthResponseToDaemonPatch(probe.health, useWorkspaceStore.getState().daemon),
+            });
           } else {
             if (pollTimer) {
               clearInterval(pollTimer);
               pollTimer = null;
             }
-            updateDaemon({
-              status: probe.pnaBlocked ? 'pna_blocked' : 'disconnected',
-              stageLabel: null,
-              lastError: probe.error ?? null,
-            });
-            retryTimer = setTimeout(connect, 5000);
+            retryTimer = setTimeout(connect, 500);
           }
         });
       }, 4000);
@@ -613,8 +808,6 @@ export function useLocalDaemonConnection(projectId: string | null): void {
           }
           if (cancelled) return;
           if (!sseOpened) {
-            // SSE blocked or unavailable on older daemon — fall back to 4s /health polling
-            // without dropping `connected` status
             startHealthPolling(effectiveUrl);
           } else {
             retryTimer = setTimeout(connect, 3500);
@@ -629,12 +822,26 @@ export function useLocalDaemonConnection(projectId: string | null): void {
       if (cancelled) return;
       cleanupTransport();
 
-      const probe = await probeDaemonHealth(daemonUrl, pairingToken);
+      // Probe BOTH local daemon and Hub fallback compiler in parallel
+      const [probe, hubStatus] = await Promise.all([
+        probeDaemonHealth(daemonUrl, pairingToken),
+        apiClient.getHubCompileStatus(projectId).catch(() => null),
+      ]);
       if (cancelled) return;
 
-      if (!probe.reachable) {
+      const hubAvailable = Boolean(hubStatus?.enabled && hubStatus?.available);
+      const resolved = resolveCompileBackend({
+        localReachable: probe.reachable,
+        pnaBlocked: probe.pnaBlocked,
+        hubAvailable,
+      });
+
+      if (resolved.compileBackend === 'none') {
         updateDaemon({
-          status: probe.pnaBlocked ? 'pna_blocked' : 'disconnected',
+          compileBackend: 'none',
+          hubCompileAvailable: false,
+          hubCompileEngine: hubStatus?.engine ?? null,
+          status: resolved.status,
           stageLabel: null,
           lastError: probe.error ?? null,
         });
@@ -642,8 +849,24 @@ export function useLocalDaemonConnection(projectId: string | null): void {
         return;
       }
 
+      if (resolved.compileBackend === 'hub_server' && hubStatus) {
+        updateDaemon(hubStatusToDaemonPatch(hubStatus, useWorkspaceStore.getState().daemon));
+        if (!hubStatus.active_build_id && !hubStatus.latest_report && !initialHubCompileTriggered) {
+          initialHubCompileTriggered = true;
+          void triggerLocalCompileFromStore();
+        }
+        startLocalPromotionWatch();
+        return;
+      }
+
+      // Local daemon is reachable (always preferred over Hub fallback)
       const effectiveUrl = probe.resolvedUrl ?? normalizeDaemonUrl(daemonUrl);
-      const patch = healthResponseToDaemonPatch(probe.health, useWorkspaceStore.getState().daemon);
+      const patch: Partial<LocalDaemonState> = {
+        compileBackend: 'local_daemon',
+        hubCompileAvailable: hubAvailable,
+        hubCompileEngine: hubStatus?.engine ?? null,
+        ...healthResponseToDaemonPatch(probe.health, useWorkspaceStore.getState().daemon),
+      };
       if (effectiveUrl !== normalizeDaemonUrl(daemonUrl)) {
         updateDaemon({ daemonUrl: effectiveUrl, ...patch });
         return;
@@ -681,11 +904,10 @@ export function useLocalDaemonConnection(projectId: string | null): void {
           }
           if (cancelled) return;
           if (!wsOpened) {
-            // Browser blocked ws:// from https:// (Mixed Content) — keep connected & use SSE!
             connectSseFallback(effectiveUrl);
           } else {
-            updateDaemon({ status: 'disconnected', stageLabel: null });
-            retryTimer = setTimeout(connect, 4000);
+            // Re-run connect immediately so if Hub compile fallback is available, we fail over seamlessly
+            retryTimer = setTimeout(connect, 1500);
           }
         };
 
@@ -693,7 +915,6 @@ export function useLocalDaemonConnection(projectId: string | null): void {
           socket.close();
         };
       } catch {
-        // Synchronous SecurityError (e.g. Safari/Firefox blocking ws:// under https://)
         connectSseFallback(effectiveUrl);
       }
     };

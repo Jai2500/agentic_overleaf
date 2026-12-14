@@ -29,6 +29,8 @@ import {
   type RejectProposalRequest,
   type RenameFileRequest,
   type Revision,
+  type SyncTeXForwardResult,
+  type SyncTeXInverseResult,
   type UpdateAgentRequest,
   type UpdateCommentStatusRequest,
   type UpdateDiscussionStageRequest,
@@ -55,6 +57,21 @@ export class ApiClientError extends Error {
 
 export interface ProjectSummary extends Project {
   invite_code?: string;
+}
+
+export interface HubCompileStatusResponse {
+  enabled: boolean;
+  available: boolean;
+  engine: string | null;
+  active_build_id: string | null;
+  latest_report: CompileReport | null;
+  active_jobs: number;
+}
+
+export interface HubCompileResultResponse {
+  build_id: string;
+  report: CompileReport;
+  pdf_url: string;
 }
 
 export interface ProposalConflictReport {
@@ -286,6 +303,10 @@ export function buildSseUrl(projectId: string, afterSeq?: number): string {
 
 export function buildBlobUrl(projectId: string, sha256: string): string {
   return buildProjectUrl(projectId, `/blobs/${encodeURIComponent(sha256)}`);
+}
+
+export function buildHubBuildPdfUrl(projectId: string, buildId: string): string {
+  return buildProjectUrl(projectId, `/compile/builds/${encodeURIComponent(buildId)}/output.pdf`);
 }
 
 /**
@@ -770,6 +791,98 @@ export const apiClient = {
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 404) return null;
       throw err;
+    }
+  },
+
+  // Hub-Side Fallback Compiler
+  async getHubCompileStatus(
+    projectId: string,
+    fetchImpl?: typeof fetch,
+  ): Promise<HubCompileStatusResponse> {
+    return apiRequest<HubCompileStatusResponse>(
+      buildProjectUrl(projectId, '/compile/status'),
+      { fetchImpl },
+    );
+  },
+
+  async triggerHubCompile(
+    projectId: string,
+    fetchImpl?: typeof fetch,
+  ): Promise<HubCompileResultResponse> {
+    return apiRequest<HubCompileResultResponse>(
+      buildProjectUrl(projectId, '/compile'),
+      {
+        method: 'POST',
+        body: {},
+        fetchImpl,
+      },
+    );
+  },
+
+  async triggerHubProposalCompile(
+    projectId: string,
+    proposalId: string,
+    fetchImpl?: typeof fetch,
+  ): Promise<HubCompileResultResponse> {
+    return apiRequest<HubCompileResultResponse>(
+      buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}/compile`),
+      {
+        method: 'POST',
+        body: {},
+        fetchImpl,
+      },
+    );
+  },
+
+  async hubSynctexForward(
+    projectId: string,
+    buildId: string,
+    file: string,
+    line: number,
+    col = 1,
+    fetchImpl?: typeof fetch,
+  ): Promise<SyncTeXForwardResult | null> {
+    const qs = new URLSearchParams({
+      file,
+      line: String(line),
+      col: String(col),
+    });
+    try {
+      return await apiRequest<SyncTeXForwardResult>(
+        buildProjectUrl(
+          projectId,
+          `/compile/builds/${encodeURIComponent(buildId)}/synctex/forward?${qs.toString()}`,
+        ),
+        { fetchImpl },
+      );
+    } catch {
+      return null;
+    }
+  },
+
+  async hubSynctexInverse(
+    projectId: string,
+    buildId: string,
+    page: number,
+    x: number,
+    y: number,
+    fetchImpl?: typeof fetch,
+  ): Promise<SyncTeXInverseResult | null> {
+    const qs = new URLSearchParams({
+      page: String(page),
+      x: String(Math.round(x * 100) / 100),
+      y: String(Math.round(y * 100) / 100),
+    });
+    try {
+      return await apiRequest<SyncTeXInverseResult>(
+        buildProjectUrl(
+          projectId,
+          `/compile/builds/${encodeURIComponent(buildId)}/synctex/inverse?${qs.toString()}`,
+        ),
+        { fetchImpl },
+      );
+    } catch {
+      return null;
     }
   },
 
