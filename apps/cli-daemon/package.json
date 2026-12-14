@@ -1,0 +1,33 @@
+{
+  "name": "@colatex/cli-daemon",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "colatex": "./dist/index.js"
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@colatex/shared": "0.1.0",
+    "@colatex/tex-log-parser": "0.1.0",
+    "@hocuspocus/provider": "^2.15.2",
+    "chokidar": "^4.0.3",
+    "commander": "^13.1.0",
+    "pako": "^2.1.0",
+    "ws": "^8.18.1",
+    "yjs": "^13.6.24",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/pako": "^2.0.3",
+    "@types/ws": "^8.18.0",
+    "tsx": "^4.19.3",
+    "vitest": "^3.0.7"
+  }
+}

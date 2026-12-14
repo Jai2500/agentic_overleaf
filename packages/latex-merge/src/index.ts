@@ -1,0 +1,35 @@
+export {
+  computeMinimalTextOps,
+  applyTextOps,
+  type TextOp,
+} from './minimalTextOps.js';
+
+export {
+  checkLatexSyntax,
+  type LatexSyntaxIssue,
+  type LatexSyntaxCheckResult,
+} from './syntaxCheck.js';
+
+export {
+  checkRefIntegrity,
+  type SymbolOccurrence,
+  type RefIntegrityResult,
+  type RefIntegrityFilesInput,
+} from './refIntegrity.js';
+
+export {
+  parseLatexOutline,
+  buildOutlineTree,
+  SECTION_LEVEL,
+  type SectionCommand,
+  type LatexSection,
+  type LatexOutlineNode,
+} from './outline.js';
+
+export {
+  threeWayTextMerge,
+  threeWayBibMerge,
+  tokenizeLatexSemantic,
+  type ThreeWayMergeOptions,
+  type ThreeWayMergeResult,
+} from './threeWayMerge.js';

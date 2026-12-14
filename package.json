@@ -1,0 +1,30 @@
+{
+  "name": "colatex",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CoLaTeX — Real-time collaborative, locally compiled, harness-agnostic agentic LaTeX platform",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:packages": "npm run build -w @colatex/shared && npm run build -w @colatex/tex-log-parser && npm run build -w @colatex/latex-merge",
+    "build": "npm run build:packages && npm run build --workspaces --if-present",
+    "typecheck": "npm run build:packages && npm run typecheck --workspaces --if-present",
+    "test": "npm run build:packages && npm run test --workspaces --if-present",
+    "dev:server": "npm run dev -w @colatex/server",
+    "dev:web": "npm run dev -w @colatex/web",
+    "dev:daemon": "npm run dev -w @colatex/cli-daemon"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}
