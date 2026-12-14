@@ -399,6 +399,7 @@ const ProjectWorkspace: React.FC<{
             principals={principals}
             principalsById={principalsById}
             files={files}
+            yjsManager={yjsManager}
             proposals={proposals}
             comments={comments}
             discussions={discussions}

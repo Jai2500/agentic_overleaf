@@ -1,0 +1,518 @@
+import * as Y from 'yjs';
+
+export const TRACK_CHANGES_MAP_NAME = 'trackChanges';
+
+export interface TrackedChangeRecord {
+  id: string;
+  kind: 'insert' | 'delete' | 'replace';
+  fileId: string;
+  filePath: string;
+  fromRelPosJson: string;
+  toRelPosJson: string;
+  deletedText: string;
+  insertedText: string;
+  authorPrincipalId: string;
+  authorName: string;
+  authorColor: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TrackedChangeAuthor {
+  principalId: string;
+  name: string;
+  color: string;
+}
+
+export interface TrackedChangeFileMeta {
+  fileId: string;
+  filePath: string;
+}
+
+export interface ResolvedTrackedChangePosition {
+  from: number;
+  to: number;
+  line: number;
+}
+
+export interface ResolvedTrackedChange extends TrackedChangeRecord {
+  from: number;
+  to: number;
+  line: number;
+}
+
+function generateChangeId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `tc_${crypto.randomUUID().slice(0, 12)}`;
+  }
+  return `tc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function clampOffset(offset: number, length: number): number {
+  if (!Number.isFinite(offset)) return 0;
+  return Math.max(0, Math.min(length, Math.floor(offset)));
+}
+
+function encodeRelPos(ytext: Y.Text, offset: number): string {
+  const clamped = clampOffset(offset, ytext.length);
+  const rel = Y.createRelativePositionFromTypeIndex(ytext, clamped);
+  return JSON.stringify(Y.relativePositionToJSON(rel));
+}
+
+function decodeRelPos(ydoc: Y.Doc, relPosJson: string): number | null {
+  if (!relPosJson) return null;
+  try {
+    const parsed = JSON.parse(relPosJson);
+    const rel = Y.createRelativePositionFromJSON(parsed);
+    const abs = Y.createAbsolutePositionFromRelativePosition(rel, ydoc);
+    return abs ? abs.index : null;
+  } catch {
+    return null;
+  }
+}
+
+export function offsetToLineNumber(text: string, offset: number): number {
+  const clamped = clampOffset(offset, text.length);
+  let line = 1;
+  for (let i = 0; i < clamped; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      line += 1;
+    }
+  }
+  return line;
+}
+
+export function getTrackChangesMap(ydoc: Y.Doc): Y.Map<TrackedChangeRecord> {
+  return ydoc.getMap<TrackedChangeRecord>(TRACK_CHANGES_MAP_NAME);
+}
+
+export function resolveTrackedChangePositions(
+  ydoc: Y.Doc,
+  ytext: Y.Text,
+  change: TrackedChangeRecord,
+): ResolvedTrackedChangePosition | null {
+  const rawFrom = decodeRelPos(ydoc, change.fromRelPosJson);
+  const rawTo = decodeRelPos(ydoc, change.toRelPosJson);
+  if (rawFrom === null || rawTo === null) return null;
+
+  const docLen = ytext.length;
+  const from = clampOffset(Math.min(rawFrom, rawTo), docLen);
+  const to = clampOffset(Math.max(rawFrom, rawTo), docLen);
+  const line = offsetToLineNumber(ytext.toString(), from);
+
+  return { from, to, line };
+}
+
+export function listResolvedTrackedChanges(
+  ydoc: Y.Doc,
+  ytext: Y.Text,
+): ResolvedTrackedChange[] {
+  const map = getTrackChangesMap(ydoc);
+  const text = ytext.toString();
+  const docLen = text.length;
+  const resolved: ResolvedTrackedChange[] = [];
+
+  map.forEach((change) => {
+    if (!change || typeof change.id !== 'string') return;
+    const rawFrom = decodeRelPos(ydoc, change.fromRelPosJson);
+    const rawTo = decodeRelPos(ydoc, change.toRelPosJson);
+    if (rawFrom === null || rawTo === null) return;
+    const from = clampOffset(Math.min(rawFrom, rawTo), docLen);
+    const to = clampOffset(Math.max(rawFrom, rawTo), docLen);
+    const line = offsetToLineNumber(text, from);
+    resolved.push({
+      ...change,
+      from,
+      to,
+      line,
+    });
+  });
+
+  resolved.sort((a, b) => {
+    if (a.from !== b.from) return a.from - b.from;
+    if (a.to !== b.to) return a.to - b.to;
+    return a.createdAt.localeCompare(b.createdAt);
+  });
+
+  return resolved;
+}
+
+/**
+ * Records a tracked insertion at `pos` without mutating `ytext`.
+ * Coalesces seamlessly into an existing open `'insert'` or `'replace'` by the same author
+ * anchored at the exact same `to` offset so continuous typing produces 1 clean change.
+ */
+export function recordTrackedInsertion(
+  ydoc: Y.Doc,
+  ytext: Y.Text,
+  pos: number,
+  text: string,
+  author: TrackedChangeAuthor,
+  fileMeta: TrackedChangeFileMeta,
+): TrackedChangeRecord | null {
+  if (!text) return null;
+  const targetPos = clampOffset(pos, ytext.length);
+  const map = getTrackChangesMap(ydoc);
+  const now = new Date().toISOString();
+  let result: TrackedChangeRecord | null = null;
+
+  ydoc.transact(() => {
+    const existing = listResolvedTrackedChanges(ydoc, ytext).find(
+      (item) =>
+        item.authorPrincipalId === author.principalId &&
+        (item.kind === 'insert' || item.kind === 'replace') &&
+        item.to === targetPos,
+    );
+
+    if (existing) {
+      const updated: TrackedChangeRecord = {
+        id: existing.id,
+        kind: existing.kind,
+        fileId: existing.fileId,
+        filePath: existing.filePath,
+        fromRelPosJson: existing.fromRelPosJson,
+        toRelPosJson: existing.toRelPosJson,
+        deletedText: existing.deletedText,
+        insertedText: existing.insertedText + text,
+        authorPrincipalId: existing.authorPrincipalId,
+        authorName: author.name,
+        authorColor: author.color,
+        createdAt: existing.createdAt,
+        updatedAt: now,
+      };
+      map.set(updated.id, updated);
+      result = updated;
+      return;
+    }
+
+    const relPosJson = encodeRelPos(ytext, targetPos);
+    const created: TrackedChangeRecord = {
+      id: generateChangeId(),
+      kind: 'insert',
+      fileId: fileMeta.fileId,
+      filePath: fileMeta.filePath,
+      fromRelPosJson: relPosJson,
+      toRelPosJson: relPosJson,
+      deletedText: '',
+      insertedText: text,
+      authorPrincipalId: author.principalId,
+      authorName: author.name,
+      authorColor: author.color,
+      createdAt: now,
+      updatedAt: now,
+    };
+    map.set(created.id, created);
+    result = created;
+  }, 'track-changes-record');
+
+  return result;
+}
+
+export interface TrackedDeletionOutcome {
+  record: TrackedChangeRecord | null;
+  trimmedOwnInsertion: boolean;
+}
+
+/**
+ * Records a tracked deletion over `[from, to]` without mutating `ytext`.
+ * - If backspacing right at `to` of the same author's open `'insert'` / `'replace'` with non-empty
+ *   `insertedText`, trims `insertedText` (deleting the record if both deletedText & insertedText become empty).
+ * - Otherwise creates or coalesces adjacent/overlapping `'delete'` entries by the same author.
+ */
+export function recordTrackedDeletion(
+  ydoc: Y.Doc,
+  ytext: Y.Text,
+  from: number,
+  to: number,
+  author: TrackedChangeAuthor,
+  fileMeta: TrackedChangeFileMeta,
+): TrackedDeletionOutcome {
+  const docText = ytext.toString();
+  const start = clampOffset(Math.min(from, to), docText.length);
+  const end = clampOffset(Math.max(from, to), docText.length);
+  const map = getTrackChangesMap(ydoc);
+  const now = new Date().toISOString();
+
+  let outcome: TrackedDeletionOutcome = { record: null, trimmedOwnInsertion: false };
+
+  ydoc.transact(() => {
+    const resolved = listResolvedTrackedChanges(ydoc, ytext);
+
+    // 1. Check if user is backspacing inside their own open insertion/replacement at `end`
+    if (end - start <= 1) {
+      const ownInsert = resolved.find(
+        (item) =>
+          item.authorPrincipalId === author.principalId &&
+          (item.kind === 'insert' || item.kind === 'replace') &&
+          item.insertedText.length > 0 &&
+          item.to === end,
+      );
+
+      if (ownInsert) {
+        const nextInserted = ownInsert.insertedText.slice(0, -1);
+        if (!nextInserted && !ownInsert.deletedText) {
+          map.delete(ownInsert.id);
+          outcome = { record: null, trimmedOwnInsertion: true };
+          return;
+        }
+        const updated: TrackedChangeRecord = {
+          id: ownInsert.id,
+          kind: nextInserted
+            ? ownInsert.deletedText
+              ? 'replace'
+              : 'insert'
+            : 'delete',
+          fileId: ownInsert.fileId,
+          filePath: ownInsert.filePath,
+          fromRelPosJson: ownInsert.fromRelPosJson,
+          toRelPosJson: ownInsert.toRelPosJson,
+          deletedText: ownInsert.deletedText,
+          insertedText: nextInserted,
+          authorPrincipalId: ownInsert.authorPrincipalId,
+          authorName: author.name,
+          authorColor: author.color,
+          createdAt: ownInsert.createdAt,
+          updatedAt: now,
+        };
+        map.set(updated.id, updated);
+        outcome = { record: updated, trimmedOwnInsertion: true };
+        return;
+      }
+    }
+
+    if (end <= start) return;
+
+    // 2. Coalesce adjacent or overlapping delete by same author
+    const adjacentDelete = resolved.find(
+      (item) =>
+        item.authorPrincipalId === author.principalId &&
+        item.kind === 'delete' &&
+        start <= item.to &&
+        end >= item.from,
+    );
+
+    if (adjacentDelete) {
+      const mergedFrom = Math.min(start, adjacentDelete.from);
+      const mergedTo = Math.max(end, adjacentDelete.to);
+      const updated: TrackedChangeRecord = {
+        id: adjacentDelete.id,
+        kind: 'delete',
+        fileId: adjacentDelete.fileId,
+        filePath: adjacentDelete.filePath,
+        fromRelPosJson: encodeRelPos(ytext, mergedFrom),
+        toRelPosJson: encodeRelPos(ytext, mergedTo),
+        deletedText: docText.slice(mergedFrom, mergedTo),
+        insertedText: '',
+        authorPrincipalId: adjacentDelete.authorPrincipalId,
+        authorName: author.name,
+        authorColor: author.color,
+        createdAt: adjacentDelete.createdAt,
+        updatedAt: now,
+      };
+      map.set(updated.id, updated);
+      outcome = { record: updated, trimmedOwnInsertion: false };
+      return;
+    }
+
+    // 3. Create new delete record
+    const created: TrackedChangeRecord = {
+      id: generateChangeId(),
+      kind: 'delete',
+      fileId: fileMeta.fileId,
+      filePath: fileMeta.filePath,
+      fromRelPosJson: encodeRelPos(ytext, start),
+      toRelPosJson: encodeRelPos(ytext, end),
+      deletedText: docText.slice(start, end),
+      insertedText: '',
+      authorPrincipalId: author.principalId,
+      authorName: author.name,
+      authorColor: author.color,
+      createdAt: now,
+      updatedAt: now,
+    };
+    map.set(created.id, created);
+    outcome = { record: created, trimmedOwnInsertion: false };
+  }, 'track-changes-record');
+
+  return outcome;
+}
+
+/**
+ * Records or coalesces a tracked replacement (`deletedText` + `insertedText`) over `[from, to]`.
+ */
+export function recordTrackedReplacement(
+  ydoc: Y.Doc,
+  ytext: Y.Text,
+  from: number,
+  to: number,
+  insertedText: string,
+  author: TrackedChangeAuthor,
+  fileMeta: TrackedChangeFileMeta,
+): TrackedChangeRecord | null {
+  const docText = ytext.toString();
+  const start = clampOffset(Math.min(from, to), docText.length);
+  const end = clampOffset(Math.max(from, to), docText.length);
+
+  if (start === end) {
+    return recordTrackedInsertion(ydoc, ytext, start, insertedText, author, fileMeta);
+  }
+  if (!insertedText) {
+    return recordTrackedDeletion(ydoc, ytext, start, end, author, fileMeta).record;
+  }
+
+  const map = getTrackChangesMap(ydoc);
+  const now = new Date().toISOString();
+  let result: TrackedChangeRecord | null = null;
+
+  ydoc.transact(() => {
+    const existing = listResolvedTrackedChanges(ydoc, ytext).find(
+      (item) =>
+        item.authorPrincipalId === author.principalId &&
+        item.from === start &&
+        item.to === end,
+    );
+
+    if (existing) {
+      const updated: TrackedChangeRecord = {
+        id: existing.id,
+        kind: 'replace',
+        fileId: existing.fileId,
+        filePath: existing.filePath,
+        fromRelPosJson: existing.fromRelPosJson,
+        toRelPosJson: existing.toRelPosJson,
+        deletedText: docText.slice(start, end),
+        insertedText,
+        authorPrincipalId: existing.authorPrincipalId,
+        authorName: author.name,
+        authorColor: author.color,
+        createdAt: existing.createdAt,
+        updatedAt: now,
+      };
+      map.set(updated.id, updated);
+      result = updated;
+      return;
+    }
+
+    const created: TrackedChangeRecord = {
+      id: generateChangeId(),
+      kind: 'replace',
+      fileId: fileMeta.fileId,
+      filePath: fileMeta.filePath,
+      fromRelPosJson: encodeRelPos(ytext, start),
+      toRelPosJson: encodeRelPos(ytext, end),
+      deletedText: docText.slice(start, end),
+      insertedText,
+      authorPrincipalId: author.principalId,
+      authorName: author.name,
+      authorColor: author.color,
+      createdAt: now,
+      updatedAt: now,
+    };
+    map.set(created.id, created);
+    result = created;
+  }, 'track-changes-record');
+
+  return result;
+}
+
+/**
+ * Atomically applies a single tracked change directly into `Y.Text('content')`
+ * and removes it from `Y.Map('trackChanges')`.
+ */
+export function acceptTrackedChange(
+  ydoc: Y.Doc,
+  ytext: Y.Text,
+  changeId: string,
+): boolean {
+  const map = getTrackChangesMap(ydoc);
+  if (!map.has(changeId)) return false;
+
+  let applied = false;
+  ydoc.transact(() => {
+    const change = map.get(changeId);
+    if (!change) return;
+    const pos = resolveTrackedChangePositions(ydoc, ytext, change);
+    if (pos) {
+      const delLen = Math.max(0, pos.to - pos.from);
+      if (delLen > 0) {
+        ytext.delete(pos.from, delLen);
+      }
+      if (change.insertedText.length > 0) {
+        ytext.insert(pos.from, change.insertedText);
+      }
+    }
+    map.delete(changeId);
+    applied = true;
+  }, 'track-changes-accept');
+
+  return applied;
+}
+
+/**
+ * Rejects a single tracked change by removing it from `Y.Map('trackChanges')`,
+ * leaving `Y.Text('content')` untouched.
+ */
+export function rejectTrackedChange(ydoc: Y.Doc, changeId: string): boolean {
+  const map = getTrackChangesMap(ydoc);
+  if (!map.has(changeId)) return false;
+  ydoc.transact(() => {
+    map.delete(changeId);
+  }, 'track-changes-reject');
+  return true;
+}
+
+/**
+ * Atomically accepts all tracked changes in descending document offset order
+ * so earlier offsets never shift while later edits are applied.
+ */
+export function acceptAllTrackedChanges(ydoc: Y.Doc, ytext: Y.Text): number {
+  const map = getTrackChangesMap(ydoc);
+  let count = 0;
+
+  ydoc.transact(() => {
+    const resolved = listResolvedTrackedChanges(ydoc, ytext).sort((a, b) => {
+      if (b.from !== a.from) return b.from - a.from;
+      return b.to - a.to;
+    });
+
+    for (const item of resolved) {
+      const currentPos = resolveTrackedChangePositions(ydoc, ytext, item);
+      if (currentPos) {
+        const delLen = Math.max(0, currentPos.to - currentPos.from);
+        if (delLen > 0) {
+          ytext.delete(currentPos.from, delLen);
+        }
+        if (item.insertedText.length > 0) {
+          ytext.insert(currentPos.from, item.insertedText);
+        }
+      }
+      map.delete(item.id);
+      count += 1;
+    }
+
+    // Clean any unresolvable orphaned records if present
+    const remainingKeys = Array.from(map.keys());
+    for (const key of remainingKeys) {
+      map.delete(key);
+    }
+  }, 'track-changes-accept-all');
+
+  return count;
+}
+
+/**
+ * Rejects all tracked changes in `Y.Map('trackChanges')`, leaving `Y.Text('content')` untouched.
+ */
+export function rejectAllTrackedChanges(ydoc: Y.Doc): number {
+  const map = getTrackChangesMap(ydoc);
+  const keys = Array.from(map.keys());
+  if (keys.length === 0) return 0;
+
+  ydoc.transact(() => {
+    for (const key of keys) {
+      map.delete(key);
+    }
+  }, 'track-changes-reject-all');
+
+  return keys.length;
+}

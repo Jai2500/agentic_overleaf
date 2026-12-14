@@ -9,6 +9,7 @@ import {
   type SyncTeXForwardResult,
 } from '@colatex/shared';
 import type { DigestItem } from './calmness';
+import type { ResolvedTrackedChange } from '../editor/trackChanges';
 import {
   DEFAULT_THEME_CONFIG,
   clampEditorFontSize,
@@ -23,6 +24,8 @@ export type DaemonStatus = 'disconnected' | 'connected' | 'compiling' | 'pna_blo
 export type AutocompleteAcceptKey = 'tab_and_enter' | 'tab' | 'enter';
 export type WorkspaceViewMode = 'split' | 'editor_only' | 'pdf_only';
 export type TerminalDockMode = 'left' | 'bottom' | 'right' | 'float';
+export type EditingMode = 'editing' | 'suggesting';
+export type ReviewAlignmentMode = 'aligned' | 'list_all';
 
 export interface TerminalFloatRect {
   x: number;
@@ -211,7 +214,13 @@ export interface WorkspaceStoreState {
   connectAgentModalOpen: boolean;
   provenanceModalOpen: boolean;
 
-  // Editor cursor / navigation telemetry
+  // Editor cursor / navigation telemetry & Track Changes + Aligned Margin state
+  editingMode: EditingMode;
+  reviewAlignmentMode: ReviewAlignmentMode;
+  activeTrackedChangeId: string | null;
+  activeFileTrackedChanges: ResolvedTrackedChange[];
+  editorLineOffsets: Record<number, number>;
+  editorViewportHeight: number;
   cursorLine: number;
   cursorCol: number;
   pendingEditorJump: SyncTeXEditorTarget | null;
@@ -266,6 +275,11 @@ export interface WorkspaceStoreState {
   setProvenanceModalOpen: (open: boolean) => void;
 
   setCursorPosition: (line: number, col: number) => void;
+  setEditingMode: (mode: EditingMode) => void;
+  setReviewAlignmentMode: (mode: ReviewAlignmentMode) => void;
+  setActiveTrackedChangeId: (id: string | null) => void;
+  setActiveFileTrackedChanges: (items: ResolvedTrackedChange[]) => void;
+  setEditorLineMetrics: (offsets: Record<number, number>, viewportHeight: number) => void;
   jumpToEditorLine: (filePath: string, line: number, column?: number) => void;
   clearEditorJump: () => void;
   setSyncTeXPdfHighlight: (result: SyncTeXForwardResult | null) => void;
@@ -364,6 +378,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       connectAgentModalOpen: false,
       provenanceModalOpen: false,
 
+      editingMode: 'editing',
+      reviewAlignmentMode: 'aligned',
+      activeTrackedChangeId: null,
+      activeFileTrackedChanges: [],
+      editorLineOffsets: {},
+      editorViewportHeight: 600,
       cursorLine: 1,
       cursorCol: 1,
       pendingEditorJump: null,
@@ -543,6 +563,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       setProvenanceModalOpen: (open) => set({ provenanceModalOpen: open }),
 
       setCursorPosition: (line, col) => set({ cursorLine: line, cursorCol: col }),
+      setEditingMode: (editingMode) => set({ editingMode }),
+      setReviewAlignmentMode: (reviewAlignmentMode) => set({ reviewAlignmentMode }),
+      setActiveTrackedChangeId: (activeTrackedChangeId) => set({ activeTrackedChangeId }),
+      setActiveFileTrackedChanges: (activeFileTrackedChanges) => set({ activeFileTrackedChanges }),
+      setEditorLineMetrics: (editorLineOffsets, editorViewportHeight) =>
+        set({ editorLineOffsets, editorViewportHeight }),
       jumpToEditorLine: (filePath, line, column = 1) =>
         set((state) => ({
           pendingEditorJump: { filePath, line, column, nonce: Date.now() + Math.random() },
@@ -632,6 +658,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         terminalFloatRect: state.terminalFloatRect,
         terminalFontSize: state.terminalFontSize,
         calmnessMode: state.calmnessMode,
+        editingMode: state.editingMode,
+        reviewAlignmentMode: state.reviewAlignmentMode,
         collapseAgentChatter: state.collapseAgentChatter,
         theme: state.theme,
         autocompleteAcceptKey: state.autocompleteAcceptKey,
@@ -658,10 +686,20 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           p.terminalDock === 'float'
             ? p.terminalDock
             : current.terminalDock;
+        const editingMode: EditingMode =
+          p.editingMode === 'editing' || p.editingMode === 'suggesting'
+            ? p.editingMode
+            : current.editingMode;
+        const reviewAlignmentMode: ReviewAlignmentMode =
+          p.reviewAlignmentMode === 'aligned' || p.reviewAlignmentMode === 'list_all'
+            ? p.reviewAlignmentMode
+            : current.reviewAlignmentMode;
         return {
           ...current,
           ...p,
           viewMode,
+          editingMode,
+          reviewAlignmentMode,
           pdfPaneOpen: viewMode !== 'editor_only',
           leftPaneWidth: clampLeftPaneWidth(p.leftPaneWidth ?? current.leftPaneWidth),
           pdfSplitPercent: clampPdfSplitPercent(p.pdfSplitPercent ?? current.pdfSplitPercent),

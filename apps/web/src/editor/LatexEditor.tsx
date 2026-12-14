@@ -20,6 +20,9 @@ import {
   Eye,
   Crosshair,
   ShieldCheck,
+  Pencil,
+  FileDiff,
+  Check,
 } from 'lucide-react';
 import type {
   CommentThread,
@@ -63,6 +66,18 @@ import {
   synctexFlashField,
   type ProposalOverlayHunk,
 } from './extensions';
+import {
+  acceptAllTrackedChanges,
+  getTrackChangesMap,
+  listResolvedTrackedChanges,
+  rejectAllTrackedChanges,
+} from './trackChanges';
+import {
+  createSuggestingTransactionFilter,
+  setActiveTrackedChangeEffect,
+  setTrackedChangesEffect,
+  trackedChangesField,
+} from './trackChangesExtension';
 
 interface LatexEditorProps {
   projectId: string;
@@ -142,6 +157,13 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const setActiveCommentThreadId = useWorkspaceStore((s) => s.setActiveCommentThreadId);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
   const setCursorPosition = useWorkspaceStore((s) => s.setCursorPosition);
+  const editingMode = useWorkspaceStore((s) => s.editingMode);
+  const setEditingMode = useWorkspaceStore((s) => s.setEditingMode);
+  const activeTrackedChangeId = useWorkspaceStore((s) => s.activeTrackedChangeId);
+  const setActiveTrackedChangeId = useWorkspaceStore((s) => s.setActiveTrackedChangeId);
+  const activeFileTrackedChanges = useWorkspaceStore((s) => s.activeFileTrackedChanges);
+  const setActiveFileTrackedChanges = useWorkspaceStore((s) => s.setActiveFileTrackedChanges);
+  const setEditorLineMetrics = useWorkspaceStore((s) => s.setEditorLineMetrics);
   const pendingEditorJump = useWorkspaceStore((s) => s.pendingEditorJump);
   const clearEditorJump = useWorkspaceStore((s) => s.clearEditorJump);
   const setSyncTeXPdfHighlight = useWorkspaceStore((s) => s.setSyncTeXPdfHighlight);
@@ -216,12 +238,49 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       viewRef.current?.destroy();
       viewRef.current = null;
       managedDocRef.current = null;
+      setActiveFileTrackedChanges([]);
+      setEditorLineMetrics({}, 600);
       return;
     }
 
     const managed = yjsManager.getOrOpenFileDoc(activeFile.id);
     managedDocRef.current = managed;
     yjsManager.updateLocalAwareness({ activeFileId: activeFile.id });
+
+    const activeFilePath = activeFile.path;
+    let metricsRafId: number | null = null;
+    const publishLineMetrics = (editorView: EditorView) => {
+      if (metricsRafId !== null) return;
+      metricsRafId = requestAnimationFrame(() => {
+        metricsRafId = null;
+        if (viewRef.current !== editorView) return;
+        const scrollTop = editorView.scrollDOM.scrollTop;
+        const viewportHeight = editorView.scrollDOM.clientHeight || 600;
+        const offsets: Record<number, number> = {};
+        const doc = editorView.state.doc;
+
+        for (const range of editorView.visibleRanges) {
+          let lineNum = doc.lineAt(range.from).number;
+          const endLine = doc.lineAt(range.to).number;
+          while (lineNum <= endLine) {
+            const lineObj = doc.line(lineNum);
+            const block = editorView.lineBlockAt(lineObj.from);
+            offsets[lineNum] = Math.round(block.top - scrollTop);
+            lineNum += 1;
+          }
+        }
+        if (doc.lines >= 1 && offsets[1] === undefined) {
+          offsets[1] = Math.round(editorView.lineBlockAt(doc.line(1).from).top - scrollTop);
+        }
+        if (doc.lines >= 1 && offsets[doc.lines] === undefined) {
+          offsets[doc.lines] = Math.round(
+            editorView.lineBlockAt(doc.line(doc.lines).from).top - scrollTop,
+          );
+        }
+
+        setEditorLineMetrics(offsets, viewportHeight);
+      });
+    };
 
     const completionSource = createLatexCompletionSource({
       getBibTexts: () =>
@@ -299,6 +358,22 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         }),
         proposalMarkersField,
         synctexFlashField,
+        trackedChangesField,
+        createSuggestingTransactionFilter(() => ({
+          enabled: useWorkspaceStore.getState().editingMode === 'suggesting',
+          managed: managedDocRef.current,
+          filePath: activeFilePath,
+          author: {
+            principalId: yjsManager.principal.id,
+            name: yjsManager.principal.display_name,
+            color: yjsManager.principal.avatar_color || '#4F46E5',
+          },
+          onRecorded: (changeId) => {
+            if (changeId) {
+              setActiveTrackedChangeId(changeId);
+            }
+          },
+        })),
         calmnessCompartment.of(buildCalmnessExtensions(useWorkspaceStore.getState().calmnessMode, handleGutterClick)),
         createCompileDiagnosticsLinter(() => activeFileDiagnosticsRef.current),
         createActiveTypingShieldExtension(() => recordKeystroke()),
@@ -307,6 +382,9 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             onActiveTextChange(update.state.doc.toString());
+          }
+          if (update.docChanged || update.viewportChanged || update.geometryChanged) {
+            publishLineMetrics(update.view);
           }
           if (update.selectionSet || update.docChanged) {
             const main = update.state.selection.main;
@@ -329,8 +407,24 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
           }
         }),
         EditorView.domEventHandlers({
+          scroll: (_event, view) => {
+            publishLineMetrics(view);
+            return false;
+          },
           click: (event) => {
             const target = event.target as HTMLElement | null;
+            const tcId = target?.closest('[data-tc-id]')?.getAttribute('data-tc-id');
+            if (tcId) {
+              setActiveTrackedChangeId(tcId);
+              const store = useWorkspaceStore.getState();
+              if (
+                !store.drawerOpen ||
+                (store.activeDrawerTab !== 'comments' && store.activeDrawerTab !== 'proposals')
+              ) {
+                openDrawerTab('comments');
+              }
+              return false;
+            }
             const threadId = target?.closest('[data-comment-thread]')?.getAttribute('data-comment-thread');
             if (threadId) {
               setActiveCommentThreadId(threadId);
@@ -345,13 +439,50 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     const view = new EditorView({ state, parent: container });
     viewRef.current = view;
     onActiveTextChange(managed.ytext.toString());
+    publishLineMetrics(view);
+
+    // Live CRDT Track Changes observer (`Y.Map('trackChanges')` + `Y.Text('content')`)
+    const trackMap = getTrackChangesMap(managed.ydoc);
+    let tcRafId: number | null = null;
+    const syncTrackedChanges = () => {
+      if (tcRafId !== null) return;
+      tcRafId = requestAnimationFrame(() => {
+        tcRafId = null;
+        if (viewRef.current !== view) return;
+        const resolved = listResolvedTrackedChanges(managed.ydoc, managed.ytext);
+        setActiveFileTrackedChanges(resolved);
+        view.dispatch({ effects: setTrackedChangesEffect.of(resolved) });
+      });
+    };
+    trackMap.observe(syncTrackedChanges);
+    managed.ytext.observe(syncTrackedChanges);
+
+    const initialTracked = listResolvedTrackedChanges(managed.ydoc, managed.ytext);
+    setActiveFileTrackedChanges(initialTracked);
+    view.dispatch({
+      effects: [
+        setTrackedChangesEffect.of(initialTracked),
+        setActiveTrackedChangeEffect.of(useWorkspaceStore.getState().activeTrackedChangeId),
+      ],
+    });
 
     return () => {
+      trackMap.unobserve(syncTrackedChanges);
+      managed.ytext.unobserve(syncTrackedChanges);
+      if (tcRafId !== null) cancelAnimationFrame(tcRafId);
+      if (metricsRafId !== null) cancelAnimationFrame(metricsRafId);
       view.destroy();
       viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFile?.id, yjsManager]);
+
+  // Keep active tracked change highlight in sync with Review Margin clicks
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({ effects: setActiveTrackedChangeEffect.of(activeTrackedChangeId) });
+  }, [activeTrackedChangeId]);
 
   // Reconfigure CodeMirror 6 theme & font size reactively without remounting
   useEffect(() => {
@@ -628,7 +759,96 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
           })}
         </div>
 
-        <div className="flex items-center gap-2 pl-2 shrink-0">
+        <div className="flex items-center gap-1.5 pl-2 shrink-0">
+          {/* Editing | Suggesting (Track Changes) Mode Switcher */}
+          {activeFile?.kind === 'text' && !activeProposalTab && (
+            <div className="inline-flex items-center gap-1.5">
+              <div
+                style={{
+                  backgroundColor: 'var(--cx-surface-subtle)',
+                  borderColor: 'var(--cx-border-strong)',
+                }}
+                className="inline-flex items-center rounded-md border p-0.5 text-[11px]"
+                role="group"
+                aria-label="Editor mode"
+              >
+                <button
+                  type="button"
+                  onClick={() => setEditingMode('editing')}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-medium transition-colors ${
+                    editingMode === 'editing'
+                      ? 'bg-white text-gray-900 shadow-2xs'
+                      : 'text-gray-500 hover:text-gray-800'
+                  }`}
+                  title="Direct collaborative editing"
+                >
+                  <Pencil className="w-3 h-3" />
+                  <span className="hidden md:inline">Editing</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingMode('suggesting')}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-medium transition-colors ${
+                    editingMode === 'suggesting'
+                      ? 'bg-emerald-600 text-white shadow-2xs'
+                      : 'text-gray-500 hover:text-emerald-700'
+                  }`}
+                  title="Track Changes (Suggesting Mode): records live CRDT suggestions without modifying canonical LaTeX"
+                >
+                  <FileDiff className="w-3 h-3" />
+                  <span className="hidden md:inline">Suggesting</span>
+                </button>
+              </div>
+
+              {activeFileTrackedChanges.length > 0 && (
+                <div className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10.5px]">
+                  <button
+                    type="button"
+                    onClick={() => openDrawerTab('comments')}
+                    className="font-semibold text-emerald-800 hover:underline px-0.5"
+                    title="Review tracked changes in margin"
+                  >
+                    {activeFileTrackedChanges.length}
+                    <span className="hidden xl:inline">
+                      {' '}
+                      change{activeFileTrackedChanges.length === 1 ? '' : 's'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const managed = managedDocRef.current;
+                      if (managed) {
+                        acceptAllTrackedChanges(managed.ydoc, managed.ytext);
+                        setActiveTrackedChangeId(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 font-medium"
+                    title="Accept all tracked changes in this file"
+                  >
+                    <Check className="w-2.5 h-2.5" />
+                    <span className="hidden lg:inline">Accept All</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const managed = managedDocRef.current;
+                      if (managed) {
+                        rejectAllTrackedChanges(managed.ydoc);
+                        setActiveTrackedChangeId(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-red-200 bg-white text-red-700 hover:bg-red-50 font-medium"
+                    title="Reject all tracked changes in this file"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                    <span className="hidden lg:inline">Reject All</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {shieldActive && (
             <span
               className="hidden sm:inline-flex items-center gap-1 text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full"

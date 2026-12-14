@@ -18,8 +18,12 @@ import {
   ExternalLink,
   ChevronDown,
   ChevronUp,
+  AlignLeft,
+  List,
+  MapPin,
 } from 'lucide-react';
 import type { DocumentFile, Principal, Proposal, VerificationBadges } from '@colatex/shared';
+import type { ProjectYjsManager } from '../stores/yjsManager';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import {
   useMergeProposal,
@@ -28,6 +32,13 @@ import {
 } from '../api/queries';
 import { buildProposalPreview } from '../api/daemon';
 import { PrincipalBadge } from '../components/PrincipalBadge';
+import {
+  acceptTrackedChange,
+  rejectTrackedChange,
+  type ResolvedTrackedChange,
+} from '../editor/trackChanges';
+import { computeAlignedCardPositions } from './alignedLayout';
+import { TrackedChangeCard } from './TrackedChangeCard';
 import {
   buildSideBySideRows,
   classifyProposalFileChanges,
@@ -40,6 +51,7 @@ interface ProposalsPanelProps {
   currentPrincipal: Principal;
   principalsById: Map<string, Principal>;
   files: DocumentFile[];
+  yjsManager?: ProjectYjsManager | null;
   proposals: Proposal[];
 }
 
@@ -123,14 +135,24 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   currentPrincipal,
   principalsById,
   files,
+  yjsManager = null,
   proposals,
 }) => {
+  const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const inspectedProposalId = useWorkspaceStore((s) => s.inspectedProposalId);
   const setInspectedProposalId = useWorkspaceStore((s) => s.setInspectedProposalId);
   const setClashResolverProposalId = useWorkspaceStore((s) => s.setClashResolverProposalId);
   const setProposalPreview = useWorkspaceStore((s) => s.setProposalPreview);
   const openProposalFileTab = useWorkspaceStore((s) => s.openProposalFileTab);
   const closeProposalTabsForProposal = useWorkspaceStore((s) => s.closeProposalTabsForProposal);
+  const reviewAlignmentMode = useWorkspaceStore((s) => s.reviewAlignmentMode);
+  const setReviewAlignmentMode = useWorkspaceStore((s) => s.setReviewAlignmentMode);
+  const activeTrackedChangeId = useWorkspaceStore((s) => s.activeTrackedChangeId);
+  const setActiveTrackedChangeId = useWorkspaceStore((s) => s.setActiveTrackedChangeId);
+  const activeFileTrackedChanges = useWorkspaceStore((s) => s.activeFileTrackedChanges);
+  const editorLineOffsets = useWorkspaceStore((s) => s.editorLineOffsets);
+  const editorViewportHeight = useWorkspaceStore((s) => s.editorViewportHeight);
+  const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
   const daemon = useWorkspaceStore((s) => s.daemon);
 
   const updateVisibility = useUpdateProposalVisibility(projectId);
@@ -149,6 +171,10 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
     [files],
   );
+  const activeFile = useMemo(
+    () => (activeFileId ? files.find((f) => f.id === activeFileId) ?? null : null),
+    [files, activeFileId],
+  );
 
   const filtered = useMemo(() => {
     return proposals.filter((p) => {
@@ -165,6 +191,84 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
       return p.status === 'open' || p.status === 'draft';
     });
   }, [proposals, filter, currentPrincipal.id]);
+
+  const getProposalAnchorLineInActiveFile = (proposal: Proposal): number | null => {
+    if (!activeFile) return proposal.hunks?.[0]?.start_line ?? 1;
+    const matchingHunks = (proposal.hunks ?? []).filter(
+      (h) => h.file_id === activeFile.id || h.file_path === activeFile.path,
+    );
+    if (matchingHunks.length > 0) {
+      const minLine = Math.min(
+        ...matchingHunks.map((h) => Math.max(1, h.start_line ?? 1)),
+      );
+      return minLine;
+    }
+    if (proposal.files_touched.includes(activeFile.path)) {
+      return 1;
+    }
+    return null;
+  };
+
+  const activeFileProposals = useMemo(
+    () =>
+      filtered
+        .map((proposal) => ({
+          proposal,
+          anchorLine: getProposalAnchorLineInActiveFile(proposal),
+        }))
+        .filter((item): item is { proposal: Proposal; anchorLine: number } => item.anchorLine !== null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [filtered, activeFile?.id, activeFile?.path],
+  );
+  const otherFileProposalCount = filtered.length - activeFileProposals.length;
+  const visibleTrackedChanges = filter === 'open' ? activeFileTrackedChanges : [];
+
+  const alignedLayout = useMemo(() => {
+    if (reviewAlignmentMode !== 'aligned') return null;
+    const layoutItems: Array<{ id: string; line: number; estimatedHeight: number }> = [];
+    for (const tc of visibleTrackedChanges) {
+      layoutItems.push({
+        id: `tc:${tc.id}`,
+        line: tc.line,
+        estimatedHeight: 124,
+      });
+    }
+    for (const item of activeFileProposals) {
+      const expandedExtra = expandedDiffId === item.proposal.id ? 220 : 0;
+      layoutItems.push({
+        id: `prp:${item.proposal.id}`,
+        line: item.anchorLine,
+        estimatedHeight: 230 + expandedExtra,
+      });
+    }
+    return computeAlignedCardPositions(
+      layoutItems,
+      editorLineOffsets,
+      10,
+      editorViewportHeight,
+    );
+  }, [
+    reviewAlignmentMode,
+    visibleTrackedChanges,
+    activeFileProposals,
+    expandedDiffId,
+    editorLineOffsets,
+    editorViewportHeight,
+  ]);
+
+  const handleAcceptTracked = (change: ResolvedTrackedChange) => {
+    if (!yjsManager || !activeFileId) return;
+    const managed = yjsManager.getOrOpenFileDoc(activeFileId);
+    acceptTrackedChange(managed.ydoc, managed.ytext, change.id);
+    if (activeTrackedChangeId === change.id) setActiveTrackedChangeId(null);
+  };
+
+  const handleRejectTracked = (change: ResolvedTrackedChange) => {
+    if (!yjsManager || !activeFileId) return;
+    const managed = yjsManager.getOrOpenFileDoc(activeFileId);
+    rejectTrackedChange(managed.ydoc, change.id);
+    if (activeTrackedChangeId === change.id) setActiveTrackedChangeId(null);
+  };
 
   const stagedCount = proposals.filter(
     (p) =>
@@ -259,103 +363,59 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     }
   };
 
-  return (
-    <div className="flex flex-col h-full">
-      {/* Filter Header */}
-      <div className="px-3 py-2 border-b border-gray-200 flex items-center justify-between gap-2 shrink-0">
-        <div className="inline-flex rounded-lg bg-gray-100 p-0.5 text-[11px]">
-          <button
-            type="button"
-            onClick={() => setFilter('open')}
-            className={`px-2 py-1 rounded-md font-medium ${
-              filter === 'open' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
-            }`}
-          >
-            Open
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilter('staged')}
-            className={`px-2 py-1 rounded-md font-medium inline-flex items-center gap-1 ${
-              filter === 'staged' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
-            }`}
-          >
-            <Lock className="w-3 h-3" />
-            Staged {stagedCount > 0 ? `(${stagedCount})` : ''}
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilter('history')}
-            className={`px-2 py-1 rounded-md font-medium ${
-              filter === 'history' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
-            }`}
-          >
-            Closed
-          </button>
-        </div>
+  const renderProposalCard = (
+    proposal: Proposal,
+    anchorLine: number | null,
+    showConnector: boolean,
+  ) => {
+    const author = principalsById.get(proposal.author_principal_id);
+    const isStaged = proposal.visibility === 'owner_staged';
+    const isConflicted = proposal.mergeability === 'conflicted';
+    const isInspecting = inspectedProposalId === proposal.id;
+    const isDiffExpanded = expandedDiffId === proposal.id;
+    const isOpen = proposal.status === 'open' || proposal.status === 'draft';
+    const isRevising = revisingProposalId === proposal.id;
+    const revisionNotes = parseRevisionRequests(proposal.description_md);
+    const fileChanges = classifyProposalFileChanges(proposal, existingFilePaths);
+    const fileChangeByPath = new Map(fileChanges.map((fc) => [fc.path, fc]));
 
-        <button
-          type="button"
-          onClick={() => setDiffLayout((l) => (l === 'inline' ? 'side-by-side' : 'inline'))}
-          className="text-[11px] text-gray-500 hover:text-gray-800 px-1.5 py-0.5 rounded hover:bg-gray-100"
-          title="Toggle diff layout"
-        >
-          {diffLayout === 'inline' ? 'Inline' : 'Split'}
-        </button>
-      </div>
-
-      {actionError && (
-        <div className="mx-3 mt-2 px-2.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-[11px] text-red-700 flex items-center justify-between gap-2">
-          <span>{actionError}</span>
-          <button type="button" onClick={() => setActionError(null)}>
-            <X className="w-3 h-3" />
-          </button>
-        </div>
-      )}
-
-      {/* Proposal Cards */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-3">
-        {filtered.length === 0 ? (
-          <div className="text-center py-10 text-xs text-gray-500 space-y-1.5">
-            <GitPullRequest className="w-7 h-7 text-gray-300 mx-auto" />
-            <p className="font-medium text-gray-700">No proposals in this view</p>
-            <p className="text-[11px] text-gray-400">
-              Select text in the editor to suggest an edit, or let a connected agent submit isolated proposals.
-            </p>
-          </div>
-        ) : (
-          filtered.map((proposal) => {
-            const author = principalsById.get(proposal.author_principal_id);
-            const isStaged = proposal.visibility === 'owner_staged';
-            const isConflicted = proposal.mergeability === 'conflicted';
-            const isInspecting = inspectedProposalId === proposal.id;
-            const isDiffExpanded = expandedDiffId === proposal.id;
-            const isOpen = proposal.status === 'open' || proposal.status === 'draft';
-            const isRevising = revisingProposalId === proposal.id;
-            const revisionNotes = parseRevisionRequests(proposal.description_md);
-            const fileChanges = classifyProposalFileChanges(proposal, existingFilePaths);
-            const fileChangeByPath = new Map(fileChanges.map((fc) => [fc.path, fc]));
-
-            return (
-              <article
-                key={proposal.id}
-                className={`rounded-xl border p-3 space-y-2.5 transition-colors bg-white ${
-                  isConflicted
-                    ? 'border-red-300 ring-1 ring-red-100'
-                    : isStaged
-                      ? 'border-dashed border-slate-300 bg-slate-50/40'
-                      : isInspecting
-                        ? 'border-indigo-400 ring-1 ring-indigo-100'
-                        : 'border-gray-200'
-                }`}
-              >
-                {/* Top metadata row */}
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
-                        v{proposal.revision_number}
-                      </span>
+    return (
+      <article
+        key={proposal.id}
+        className={`relative rounded-xl border p-3 space-y-2.5 transition-colors bg-white ${
+          isConflicted
+            ? 'border-red-300 ring-1 ring-red-100'
+            : isStaged
+              ? 'border-dashed border-slate-300 bg-slate-50/40'
+              : isInspecting
+                ? 'border-indigo-400 ring-1 ring-indigo-100'
+                : 'border-gray-200'
+        }`}
+      >
+        {showConnector && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute -left-3 top-4 w-2.5 h-0.5 rounded-full bg-indigo-500/75"
+          />
+        )}
+        {/* Top metadata row */}
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                v{proposal.revision_number}
+              </span>
+              {anchorLine !== null && activeFile && (
+                <button
+                  type="button"
+                  onClick={() => jumpToEditorLine(activeFile.path, anchorLine, 1)}
+                  className="inline-flex items-center gap-0.5 font-mono text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 hover:underline"
+                  title={`Jump to ${activeFile.path}:${anchorLine}`}
+                >
+                  <MapPin className="w-2.5 h-2.5" />
+                  Ln {anchorLine}
+                </button>
+              )}
                       {isStaged && (
                         <span className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300">
                           <Lock className="w-2.5 h-2.5" />
@@ -879,11 +939,214 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                     </div>
                   </form>
                 )}
-              </article>
-            );
-          })
-        )}
+      </article>
+    );
+  };
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* Filter Header */}
+      <div className="px-3 py-2 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="inline-flex rounded-lg bg-gray-100 p-0.5 text-[11px]">
+          <button
+            type="button"
+            onClick={() => setFilter('open')}
+            className={`px-2 py-1 rounded-md font-medium ${
+              filter === 'open' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            Open
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilter('staged')}
+            className={`px-2 py-1 rounded-md font-medium inline-flex items-center gap-1 ${
+              filter === 'staged' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            <Lock className="w-3 h-3" />
+            Staged {stagedCount > 0 ? `(${stagedCount})` : ''}
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilter('history')}
+            className={`px-2 py-1 rounded-md font-medium ${
+              filter === 'history' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            Closed
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <div
+            className="inline-flex rounded-lg bg-gray-100 p-0.5 text-[10.5px]"
+            role="group"
+            aria-label="Proposal alignment mode"
+          >
+            <button
+              type="button"
+              onClick={() => setReviewAlignmentMode('aligned')}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md font-medium transition-colors ${
+                reviewAlignmentMode === 'aligned'
+                  ? 'bg-white text-gray-900 shadow-xs'
+                  : 'text-gray-500 hover:text-gray-800'
+              }`}
+              title="Align proposals and tracked changes to active editor lines"
+            >
+              <AlignLeft className="w-3 h-3" />
+              Aligned
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewAlignmentMode('list_all')}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md font-medium transition-colors ${
+                reviewAlignmentMode === 'list_all'
+                  ? 'bg-white text-gray-900 shadow-xs'
+                  : 'text-gray-500 hover:text-gray-800'
+              }`}
+              title="List all proposals across every project file"
+            >
+              <List className="w-3 h-3" />
+              List All
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setDiffLayout((l) => (l === 'inline' ? 'side-by-side' : 'inline'))}
+            className="text-[11px] text-gray-500 hover:text-gray-800 px-1.5 py-0.5 rounded hover:bg-gray-100"
+            title="Toggle diff layout"
+          >
+            {diffLayout === 'inline' ? 'Inline' : 'Split'}
+          </button>
+        </div>
       </div>
+
+      {reviewAlignmentMode === 'aligned' &&
+        (otherFileProposalCount > 0 ||
+          (alignedLayout && (alignedLayout.aboveCount > 0 || alignedLayout.belowCount > 0))) && (
+          <div className="px-3 py-1.5 bg-gray-50 border-b border-gray-200 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-gray-600 shrink-0">
+            {alignedLayout && (alignedLayout.aboveCount > 0 || alignedLayout.belowCount > 0) && (
+              <span className="font-mono">
+                {alignedLayout.aboveCount > 0 ? `↑ ${alignedLayout.aboveCount} above` : ''}
+                {alignedLayout.aboveCount > 0 && alignedLayout.belowCount > 0 ? ' · ' : ''}
+                {alignedLayout.belowCount > 0 ? `↓ ${alignedLayout.belowCount} below` : ''}
+              </span>
+            )}
+            {otherFileProposalCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setReviewAlignmentMode('list_all')}
+                className="text-indigo-700 hover:underline font-medium ml-auto"
+              >
+                {otherFileProposalCount} proposal{otherFileProposalCount === 1 ? '' : 's'} in other files — switch to List All
+              </button>
+            )}
+          </div>
+        )}
+
+      {actionError && (
+        <div className="mx-3 mt-2 px-2.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-[11px] text-red-700 flex items-center justify-between gap-2">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError(null)}>
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {/* Proposal Cards (Aligned Margin vs List All) */}
+      {reviewAlignmentMode === 'aligned' ? (
+        <div className="flex-1 overflow-y-auto relative">
+          {visibleTrackedChanges.length === 0 && activeFileProposals.length === 0 ? (
+            <div className="text-center py-10 px-4 text-xs text-gray-500 space-y-1.5">
+              <GitPullRequest className="w-7 h-7 text-gray-300 mx-auto" />
+              <p className="font-medium text-gray-700">
+                No proposals or tracked changes in {activeFile?.path ?? 'this file'}
+              </p>
+              <p className="text-[11px] text-gray-400">
+                Switch to <strong>Suggesting</strong> mode for live Track Changes, or let an agent submit an isolated proposal.
+              </p>
+            </div>
+          ) : (
+            <div
+              className="relative w-full"
+              style={{ minHeight: `${alignedLayout?.totalHeight ?? 600}px` }}
+            >
+              {visibleTrackedChanges.map((tc) => {
+                const pos = alignedLayout?.byId[`tc:${tc.id}`];
+                if (!pos) return null;
+                return (
+                  <div
+                    key={`tc:${tc.id}`}
+                    style={{ top: `${pos.top}px` }}
+                    className="absolute left-3 right-3 transition-[top] duration-100 ease-out"
+                  >
+                    <TrackedChangeCard
+                      change={tc}
+                      isActive={activeTrackedChangeId === tc.id}
+                      showConnectorLine
+                      onSelect={() => setActiveTrackedChangeId(tc.id)}
+                      onJumpToLine={() => jumpToEditorLine(tc.filePath, tc.line, 1)}
+                      onAccept={() => handleAcceptTracked(tc)}
+                      onReject={() => handleRejectTracked(tc)}
+                    />
+                  </div>
+                );
+              })}
+
+              {activeFileProposals.map(({ proposal, anchorLine }) => {
+                const pos = alignedLayout?.byId[`prp:${proposal.id}`];
+                if (!pos) return null;
+                return (
+                  <div
+                    key={`prp:${proposal.id}`}
+                    style={{ top: `${pos.top}px` }}
+                    className="absolute left-3 right-3 transition-[top] duration-100 ease-out"
+                  >
+                    {renderProposalCard(proposal, anchorLine, true)}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="flex-1 overflow-y-auto p-3 space-y-3">
+          {visibleTrackedChanges.length > 0 && (
+            <div className="space-y-2 pb-2 border-b border-gray-200">
+              <span className="text-[10.5px] font-semibold uppercase tracking-wider text-emerald-700 block">
+                Tracked Changes in {activeFile?.path ?? 'Active File'} ({visibleTrackedChanges.length})
+              </span>
+              {visibleTrackedChanges.map((tc) => (
+                <TrackedChangeCard
+                  key={tc.id}
+                  change={tc}
+                  isActive={activeTrackedChangeId === tc.id}
+                  onSelect={() => setActiveTrackedChangeId(tc.id)}
+                  onJumpToLine={() => jumpToEditorLine(tc.filePath, tc.line, 1)}
+                  onAccept={() => handleAcceptTracked(tc)}
+                  onReject={() => handleRejectTracked(tc)}
+                />
+              ))}
+            </div>
+          )}
+
+          {filtered.length === 0 && visibleTrackedChanges.length === 0 ? (
+            <div className="text-center py-10 text-xs text-gray-500 space-y-1.5">
+              <GitPullRequest className="w-7 h-7 text-gray-300 mx-auto" />
+              <p className="font-medium text-gray-700">No proposals in this view</p>
+              <p className="text-[11px] text-gray-400">
+                Select text in the editor to suggest an edit, or let a connected agent submit isolated proposals.
+              </p>
+            </div>
+          ) : (
+            filtered.map((proposal) =>
+              renderProposalCard(proposal, getProposalAnchorLineInActiveFile(proposal), false),
+            )
+          )}
+        </div>
+      )}
     </div>
   );
 };

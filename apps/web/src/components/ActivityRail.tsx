@@ -22,6 +22,7 @@ import {
   type ActivityTab,
 } from '../stores/workspaceStore';
 import { getCalmnessCapabilities } from '../stores/calmness';
+import type { ProjectYjsManager } from '../stores/yjsManager';
 import { ResizeHandle } from './ResizeHandle';
 import { ProposalsPanel } from '../features/ProposalsPanel';
 import { CommentsPanel } from '../features/CommentsPanel';
@@ -35,6 +36,7 @@ interface ActivityRailProps {
   principals: Principal[];
   principalsById: Map<string, Principal>;
   files: DocumentFile[];
+  yjsManager: ProjectYjsManager | null;
   proposals: Proposal[];
   comments: CommentThread[];
   discussions: DiscussionThread[];
@@ -48,6 +50,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
   principals,
   principalsById,
   files,
+  yjsManager,
   proposals,
   comments,
   discussions,
@@ -61,6 +64,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
   const activeDrawerTab = useWorkspaceStore((s) => s.activeDrawerTab);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
   const closeDrawer = useWorkspaceStore((s) => s.closeDrawer);
+  const trackedChangesCount = useWorkspaceStore((s) => s.activeFileTrackedChanges.length);
 
   const caps = getCalmnessCapabilities(calmnessMode);
   if (!caps.showActivityRail) {
@@ -69,7 +73,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
 
   const agents = principals.filter((p) => p.kind === 'agent' && p.status !== 'revoked');
   const openProposalCount = proposals.filter((p) => p.status === 'open' || p.status === 'draft').length;
-  const openCommentCount = comments.filter((c) => c.status !== 'resolved').length;
+  const openCommentCount = comments.filter((c) => c.status !== 'resolved').length + trackedChangesCount;
   const openDiscussionCount = discussions.filter((d) => d.status === 'open').length;
 
   const railItems: Array<{
@@ -131,6 +135,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                 currentPrincipal={currentPrincipal}
                 principalsById={principalsById}
                 files={files}
+                yjsManager={yjsManager}
                 proposals={proposals}
               />
             )}
@@ -138,6 +143,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
               <CommentsPanel
                 projectId={project.id}
                 files={files}
+                yjsManager={yjsManager}
                 principalsById={principalsById}
                 comments={comments}
               />

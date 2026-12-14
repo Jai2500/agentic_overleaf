@@ -330,6 +330,46 @@ body,
   border-bottom: 2px solid #b45309;
 }
 
+/* Continuous Human Track Changes (Suggesting Mode) inline decorations */
+.cm-tc-del {
+  background-color: rgba(239, 68, 68, 0.16);
+  color: #b91c1c;
+  text-decoration: line-through;
+  text-decoration-color: #ef4444;
+  border-radius: 2px;
+  padding: 0 1px;
+  cursor: pointer;
+}
+
+.cm-tc-ins {
+  display: inline;
+  background-color: rgba(16, 185, 129, 0.16);
+  color: #047857;
+  border-bottom: 1.5px solid #10b981;
+  border-radius: 2px;
+  padding: 0 3px;
+  margin: 0 1px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.cm-tc-active {
+  outline: 1.5px solid #10b981;
+  outline-offset: 1px;
+}
+
+[data-appearance='dark'] .cm-tc-del {
+  background-color: rgba(239, 68, 68, 0.24);
+  color: #fca5a5;
+  text-decoration-color: #f87171;
+}
+
+[data-appearance='dark'] .cm-tc-ins {
+  background-color: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+  border-bottom-color: #34d399;
+}
+
 /* SyncTeX inverse-jump line pulse */
 @keyframes synctexPulse {
   0% {
