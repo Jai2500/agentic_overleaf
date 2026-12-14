@@ -26,7 +26,7 @@ import type { ProjectYjsManager } from '../stores/yjsManager';
 import { ResizeHandle } from './ResizeHandle';
 import { ProposalsPanel } from '../features/ProposalsPanel';
 import { CommentsPanel } from '../features/CommentsPanel';
-import { DiscussionsPanel } from '../features/DiscussionsPanel';
+import { DiscussionsPanel, isDiscussionClosed } from '../features/DiscussionsPanel';
 import { HistoryPanel } from '../features/HistoryPanel';
 import { AgentsPanel } from '../features/AgentsPanel';
 
@@ -82,7 +82,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
   const agents = principals.filter((p) => p.kind === 'agent' && p.status !== 'revoked');
   const openProposalCount = proposals.filter((p) => p.status === 'open' || p.status === 'draft').length;
   const openCommentCount = comments.filter((c) => c.status !== 'resolved').length + trackedChangesCount;
-  const openDiscussionCount = discussions.filter((d) => d.status === 'open').length;
+  const openDiscussionCount = discussions.filter((d) => !isDiscussionClosed(d)).length;
 
   const railItems: Array<{
     id: ActivityTab;
@@ -164,6 +164,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
             {activeDrawerTab === 'discussions' && (
               <DiscussionsPanel
                 project={project}
+                currentPrincipal={currentPrincipal}
                 files={files}
                 principalsById={principalsById}
                 discussions={discussions}

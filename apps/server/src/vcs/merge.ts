@@ -406,6 +406,55 @@ function applyResolutionsToMergedText(
   return result;
 }
 
+export function autoCloseProposalDiscussions(params: {
+  sqlite: SqliteStore;
+  eventBus: RealtimeEventBus;
+  projectId: string;
+  proposal: { id: string; linked_discussion_id?: string | null };
+  actorPrincipalId: string;
+  reason: 'proposal_merged' | 'proposal_rejected';
+  now?: string;
+}): string[] {
+  const { sqlite, eventBus, projectId, proposal, actorPrincipalId, reason } = params;
+  const now = params.now ?? new Date().toISOString();
+  const threads = sqlite.listDiscussionThreads(projectId);
+  const closedIds: string[] = [];
+
+  for (const thread of threads) {
+    if (thread.scope_type !== 'proposal') continue;
+    if (thread.stage === 'closed' && thread.status !== 'open') continue;
+    const isLinked =
+      thread.id === proposal.linked_discussion_id || thread.scope_ref === proposal.id;
+    if (!isLinked) continue;
+
+    if (thread.stage === 'blind_propose') {
+      sqlite.revealBlindMessages(thread.id);
+    }
+
+    sqlite.updateDiscussionThread(projectId, thread.id, {
+      status: 'resolved',
+      stage: 'closed',
+      updated_at: now,
+    });
+    eventBus.cancelThreadWakeups(thread.id);
+    eventBus.publish({
+      projectId,
+      type: 'discussion.stage_changed',
+      actorPrincipalId,
+      payload: {
+        thread_id: thread.id,
+        stage: 'closed',
+        status: 'resolved',
+        reason,
+        proposal_id: proposal.id,
+      },
+    });
+    closedIds.push(thread.id);
+  }
+
+  return closedIds;
+}
+
 export class MergeEngine {
   private readonly sqlite: SqliteStore;
   private readonly git: BareGitStore;
@@ -986,6 +1035,17 @@ export class MergeEngine {
           git_commit_oid: mergeRevision.git_commit_oid,
           author_principal_id: proposal.author_principal_id,
         },
+      });
+
+      // Auto-close open proposal-scoped discussions linked to this merged proposal
+      autoCloseProposalDiscussions({
+        sqlite: this.sqlite,
+        eventBus: this.eventBus,
+        projectId,
+        proposal,
+        actorPrincipalId: ctx.principal.id,
+        reason: 'proposal_merged',
+        now,
       });
 
       // Re-evaluate remaining open proposals lazily/best-effort

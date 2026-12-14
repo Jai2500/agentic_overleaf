@@ -14,6 +14,8 @@ import {
   Eye,
   Copy,
   Check,
+  CheckCircle2,
+  RotateCcw,
 } from 'lucide-react';
 import type {
   DiscussionMessage,
@@ -40,10 +42,17 @@ import { MentionTextarea } from '../components/MentionTextarea';
 
 interface DiscussionsPanelProps {
   project: Project;
+  currentPrincipal?: Principal;
   files: DocumentFile[];
   principalsById: Map<string, Principal>;
   discussions: DiscussionThread[];
   proposals?: Proposal[];
+}
+
+export function isDiscussionClosed(
+  thread: Pick<DiscussionThread, 'status' | 'stage'>,
+): boolean {
+  return thread.stage === 'closed' || thread.status !== 'open';
 }
 
 export function resolveDiscussionLinkedProposalId(thread: DiscussionThread): string | null {
@@ -92,6 +101,7 @@ const MESSAGE_TYPES: readonly DiscussionMessageType[] = [
 
 const ThreadDetailView: React.FC<{
   project: Project;
+  isHuman: boolean;
   files: DocumentFile[];
   thread: DiscussionThread;
   linkedProposal: Proposal | null;
@@ -100,6 +110,7 @@ const ThreadDetailView: React.FC<{
   onBack: () => void;
 }> = ({
   project,
+  isHuman,
   files,
   thread,
   linkedProposal,
@@ -129,7 +140,10 @@ const ThreadDetailView: React.FC<{
   const [spawnReplacement, setSpawnReplacement] = useState('');
 
   const messages = messagesQuery.data ?? [];
-  const stageMeta = STAGE_STYLES[thread.stage] ?? STAGE_STYLES.open_qa;
+  const closed = isDiscussionClosed(thread);
+  const stageMeta = closed
+    ? STAGE_STYLES.closed
+    : (STAGE_STYLES[thread.stage] ?? STAGE_STYLES.open_qa);
   const agentsPaused = project.policy.agents_paused;
   const budgetPct = Math.min(
     100,
@@ -214,6 +228,34 @@ const ThreadDetailView: React.FC<{
             All Topics
           </button>
           <div className="flex items-center gap-1.5">
+            {isHuman && (
+              <button
+                type="button"
+                disabled={updateStage.isPending}
+                onClick={() =>
+                  void updateStage.mutateAsync({ stage: closed ? 'open_qa' : 'closed' })
+                }
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors disabled:opacity-50"
+                style={{
+                  backgroundColor: 'var(--cx-surface-subtle)',
+                  borderColor: 'var(--cx-border-strong)',
+                  color: 'var(--cx-text)',
+                }}
+                title={closed ? 'Reopen this discussion' : 'Close this discussion'}
+              >
+                {closed ? (
+                  <>
+                    <RotateCcw className="w-3 h-3" />
+                    Reopen
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-3 h-3" />
+                    Close
+                  </>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void handleCopyAgentPrompt()}
@@ -543,59 +585,92 @@ const ThreadDetailView: React.FC<{
         )}
       </div>
 
-      {/* Typed Post Composer */}
-      <form
-        onSubmit={(e) => void handleSend(e)}
-        className="p-2.5 border-t border-gray-200 bg-white space-y-2 shrink-0"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <select
-            value={msgType}
-            onChange={(e) => setMsgType(e.target.value as DiscussionMessageType)}
-            className="rounded-md border border-gray-200 bg-gray-50 px-2 py-1 text-[11px] font-medium text-gray-700"
-          >
-            {MESSAGE_TYPES.map((t) => (
-              <option key={t} value={t}>
-                Act: {t}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={() => setSpawnOpen((v) => !v)}
-            className="inline-flex items-center gap-1 text-[11px] text-indigo-700 hover:underline font-medium"
-          >
-            <GitPullRequest className="w-3 h-3" />
-            Spawn Proposal
-          </button>
+      {/* Typed Post Composer or Closed Archive Banner */}
+      {closed ? (
+        <div
+          className="px-3 py-2.5 border-t flex items-center justify-between gap-2 shrink-0"
+          style={{
+            backgroundColor: 'var(--cx-surface-subtle)',
+            borderColor: 'var(--cx-border)',
+            color: 'var(--cx-text-secondary)',
+          }}
+        >
+          <span className="inline-flex items-center gap-1.5 text-xs">
+            <Lock className="w-3.5 h-3.5 opacity-75 shrink-0" />
+            This discussion is closed.
+          </span>
+          {isHuman && (
+            <button
+              type="button"
+              disabled={updateStage.isPending}
+              onClick={() => void updateStage.mutateAsync({ stage: 'open_qa' })}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-50 shrink-0"
+              style={{
+                backgroundColor: 'var(--cx-surface)',
+                borderColor: 'var(--cx-border-strong)',
+                color: 'var(--cx-text)',
+              }}
+            >
+              <RotateCcw className="w-3 h-3" />
+              Reopen Discussion
+            </button>
+          )}
         </div>
+      ) : (
+        <form
+          onSubmit={(e) => void handleSend(e)}
+          className="p-2.5 border-t border-gray-200 bg-white space-y-2 shrink-0"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <select
+              value={msgType}
+              onChange={(e) => setMsgType(e.target.value as DiscussionMessageType)}
+              className="rounded-md border border-gray-200 bg-gray-50 px-2 py-1 text-[11px] font-medium text-gray-700"
+            >
+              {MESSAGE_TYPES.map((t) => (
+                <option key={t} value={t}>
+                  Act: {t}
+                </option>
+              ))}
+            </select>
 
-        <div className="flex items-end gap-1.5">
-          <MentionTextarea
-            value={body}
-            onChange={setBody}
-            principalsById={principalsById}
-            popupPlacement="top"
-            rows={2}
-            placeholder="Write a reply (@handle to mention; human reply intercepts queued agent turns)..."
-            className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          />
-          <button
-            type="submit"
-            disabled={!body.trim() || postMessage.isPending}
-            className="p-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40"
-          >
-            <Send className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </form>
+            <button
+              type="button"
+              onClick={() => setSpawnOpen((v) => !v)}
+              className="inline-flex items-center gap-1 text-[11px] text-indigo-700 hover:underline font-medium"
+            >
+              <GitPullRequest className="w-3 h-3" />
+              Spawn Proposal
+            </button>
+          </div>
+
+          <div className="flex items-end gap-1.5">
+            <MentionTextarea
+              value={body}
+              onChange={setBody}
+              principalsById={principalsById}
+              popupPlacement="top"
+              rows={2}
+              placeholder="Write a reply (@handle to mention; human reply intercepts queued agent turns)..."
+              className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            <button
+              type="submit"
+              disabled={!body.trim() || postMessage.isPending}
+              className="p-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40"
+            >
+              <Send className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </form>
+      )}
     </div>
   );
 };
 
 export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
   project,
+  currentPrincipal,
   files,
   principalsById,
   discussions,
@@ -605,15 +680,28 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
   const selectedDiscussionId = useWorkspaceStore((s) => s.selectedDiscussionId);
   const setSelectedDiscussionId = useWorkspaceStore((s) => s.setSelectedDiscussionId);
   const openProposalInDrawer = useWorkspaceStore((s) => s.openProposalInDrawer);
+  const [statusFilter, setStatusFilter] = useState<'open' | 'closed'>('open');
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newStage, setNewStage] = useState<DiscussionStage>('open_qa');
   const [newBody, setNewBody] = useState('');
 
+  const isHuman = !currentPrincipal || currentPrincipal.kind === 'human';
+
   const proposalsById = useMemo(
     () => new Map(proposals.map((p) => [p.id, p])),
     [proposals],
   );
+
+  const openDiscussions = useMemo(
+    () => discussions.filter((d) => !isDiscussionClosed(d)),
+    [discussions],
+  );
+  const closedDiscussions = useMemo(
+    () => discussions.filter((d) => isDiscussionClosed(d)),
+    [discussions],
+  );
+  const visibleDiscussions = statusFilter === 'open' ? openDiscussions : closedDiscussions;
 
   const selectedThread = discussions.find((d) => d.id === selectedDiscussionId) ?? null;
 
@@ -623,6 +711,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
     return (
       <ThreadDetailView
         project={project}
+        isHuman={isHuman}
         files={files}
         thread={selectedThread}
         linkedProposal={linkedProposal}
@@ -659,8 +748,35 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
 
   return (
     <div className="flex flex-col h-full">
-      <div className="px-3 py-2 border-b border-gray-200 flex items-center justify-between shrink-0">
-        <span className="text-xs font-semibold text-gray-800">Discussion Board</span>
+      <div className="px-3 py-2 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2 shrink-0 bg-white">
+        <div
+          className="inline-flex rounded-lg bg-gray-100 p-0.5 text-[11px]"
+          role="group"
+          aria-label="Filter discussions by status"
+        >
+          <button
+            type="button"
+            onClick={() => setStatusFilter('open')}
+            className={`px-2 py-1 rounded-md font-medium transition-colors ${
+              statusFilter === 'open'
+                ? 'bg-white text-gray-900 shadow-xs'
+                : 'text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            Open ({openDiscussions.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('closed')}
+            className={`px-2 py-1 rounded-md font-medium transition-colors ${
+              statusFilter === 'closed'
+                ? 'bg-white text-gray-900 shadow-xs'
+                : 'text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            Closed ({closedDiscussions.length})
+          </button>
+        </div>
         <button
           type="button"
           onClick={() => setCreating((v) => !v)}
@@ -722,17 +838,35 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
       )}
 
       <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
-        {discussions.length === 0 ? (
+        {visibleDiscussions.length === 0 ? (
           <div className="text-center py-10 text-xs text-gray-500 space-y-1.5">
             <MessagesSquare className="w-7 h-7 text-gray-300 mx-auto" />
-            <p className="font-medium text-gray-700">No paper-level discussions yet</p>
-            <p className="text-[11px] text-gray-400">
-              Start a structured topic for manuscript framing, reviewer responses, or Blind Round-1 multi-agent critiques.
+            <p className="font-medium text-gray-700">
+              {statusFilter === 'open'
+                ? 'No open discussions'
+                : 'No closed discussions yet'}
             </p>
+            <p className="text-[11px] text-gray-400">
+              {statusFilter === 'open'
+                ? 'Start a structured topic for manuscript framing, reviewer responses, or Blind Round-1 multi-agent critiques.'
+                : 'Closed topics and discussions for merged or rejected proposals will appear here.'}
+            </p>
+            {statusFilter === 'open' && closedDiscussions.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setStatusFilter('closed')}
+                className="mt-1 inline-flex items-center px-2.5 py-1 rounded-md border border-gray-200 bg-white text-[11px] font-medium text-indigo-700 hover:bg-gray-50"
+              >
+                View {closedDiscussions.length} closed discussion
+                {closedDiscussions.length === 1 ? '' : 's'}
+              </button>
+            )}
           </div>
         ) : (
-          discussions.map((thread) => {
-            const stageMeta = STAGE_STYLES[thread.stage] ?? STAGE_STYLES.open_qa;
+          visibleDiscussions.map((thread) => {
+            const stageMeta = isDiscussionClosed(thread)
+              ? STAGE_STYLES.closed
+              : (STAGE_STYLES[thread.stage] ?? STAGE_STYLES.open_qa);
             const linkedProposalId = resolveDiscussionLinkedProposalId(thread);
             const linkedProposal = linkedProposalId
               ? proposalsById.get(linkedProposalId) ?? null

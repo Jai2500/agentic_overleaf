@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { DiscussionThread, Proposal } from '@colatex/shared';
 import {
   buildDiscussionAgentPrompt,
+  isDiscussionClosed,
   resolveDiscussionLinkedProposalId,
 } from '../src/features/DiscussionsPanel';
 import { useWorkspaceStore } from '../src/stores/workspaceStore';
@@ -138,5 +139,14 @@ describe('Proposal ↔ Discussion Linkage & Agent Prompt Builder', () => {
     store.setActiveProjectId('prj_other');
     expect(useWorkspaceStore.getState().selectedDiscussionId).toBeNull();
     expect(useWorkspaceStore.getState().inspectedProposalId).toBeNull();
+  });
+
+  it('classifies open vs closed discussions consistently via isDiscussionClosed', () => {
+    expect(isDiscussionClosed({ status: 'open', stage: 'open_qa' })).toBe(false);
+    expect(isDiscussionClosed({ status: 'open', stage: 'framing' })).toBe(false);
+    expect(isDiscussionClosed({ status: 'open', stage: 'awaiting_human' })).toBe(false);
+    expect(isDiscussionClosed({ status: 'open', stage: 'closed' })).toBe(true);
+    expect(isDiscussionClosed({ status: 'resolved', stage: 'open_qa' })).toBe(true);
+    expect(isDiscussionClosed({ status: 'resolved', stage: 'closed' })).toBe(true);
   });
 });

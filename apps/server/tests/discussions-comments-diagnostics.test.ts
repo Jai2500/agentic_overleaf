@@ -839,4 +839,215 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
     );
     expect(afterDisconnect.status).toBe(201);
   });
+
+  it('auto-closes proposal-scoped discussions on merge/reject (not on request_revision or project-scoped threads) and supports reopening', async () => {
+    const { pid, aliceToken, agentA } = await setupDeliberationEnv();
+
+    // 1. Create a project-scoped discussion that spawns Proposal 1
+    const projDiscRes = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          title: 'Overall Paper Structure',
+          scope_type: 'project',
+          stage: 'open_qa',
+        },
+      },
+    );
+    expect(projDiscRes.status).toBe(201);
+    const projectThreadId = projDiscRes.data.discussion.id;
+
+    const prop1Res = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Mergeable intro refinement',
+          rationale: 'Polish opening sentence.',
+          linked_discussion_id: projectThreadId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content:
+                '\\documentclass{article}\n\\begin{document}\n\\section{Introduction}\nPolished opening.\n\\end{document}\n',
+            },
+          ],
+        },
+      },
+    );
+    expect(prop1Res.status).toBe(201);
+    const prop1Id = prop1Res.data.proposal.id;
+
+    // Also attach a proposal-scoped discussion on Proposal 1
+    const prop1DiscRes = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          title: 'Proposal: Mergeable intro refinement',
+          scope_type: 'proposal',
+          scope_ref: prop1Id,
+          stage: 'open_qa',
+        },
+      },
+    );
+    expect(prop1DiscRes.status).toBe(201);
+    const prop1ThreadId = prop1DiscRes.data.discussion.id;
+
+    // Subscribe to capture discussion.stage_changed events
+    const stageEvents: Array<Record<string, unknown>> = [];
+    const unsubscribe = harness.server.eventBus.subscribe(pid, (ev) => {
+      if (ev.type === 'discussion.stage_changed') {
+        stageEvents.push(ev.payload);
+      }
+    });
+
+    try {
+      // Merge Proposal 1 -> proposal-scoped thread auto-closes, project-scoped thread stays open!
+      const mergeRes = await apiJson(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/proposals/${prop1Id}/merge`,
+        {
+          method: 'POST',
+          token: aliceToken,
+          body: {},
+        },
+      );
+      expect(mergeRes.status).toBe(200);
+
+      const discAfterMerge = await apiJson<{
+        discussions: Array<{ id: string; stage: string; status: string }>;
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+      const prop1Thread = discAfterMerge.data.discussions.find((d) => d.id === prop1ThreadId)!;
+      const projThread = discAfterMerge.data.discussions.find((d) => d.id === projectThreadId)!;
+      expect(prop1Thread.stage).toBe('closed');
+      expect(prop1Thread.status).toBe('resolved');
+      expect(projThread.stage).toBe('open_qa');
+      expect(projThread.status).toBe('open');
+
+      expect(
+        stageEvents.some(
+          (e) =>
+            e.thread_id === prop1ThreadId &&
+            e.stage === 'closed' &&
+            e.status === 'resolved' &&
+            e.reason === 'proposal_merged' &&
+            e.proposal_id === prop1Id,
+        ),
+      ).toBe(true);
+
+      // Reopen the closed thread via stage: 'open_qa' -> restores status: 'open'
+      const reopenRes = await apiJson<{
+        discussion: { id: string; stage: string; status: string; agent_turns_since_human: number };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${prop1ThreadId}/stage`, {
+        method: 'PATCH',
+        token: aliceToken,
+        body: { stage: 'open_qa' },
+      });
+      expect(reopenRes.status).toBe(200);
+      expect(reopenRes.data.discussion.stage).toBe('open_qa');
+      expect(reopenRes.data.discussion.status).toBe('open');
+      expect(reopenRes.data.discussion.agent_turns_since_human).toBe(0);
+
+      // 2. Create Proposal 2 + proposal-scoped discussion -> test request_revision vs full reject
+      const prop2Res = await apiJson<{ proposal: { id: string } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/proposals`,
+        {
+          method: 'POST',
+          token: agentA.token,
+          body: {
+            title: 'Speculative appendix claim',
+            rationale: 'Add preliminary claim.',
+            edits: [
+              {
+                path: 'main.tex',
+                new_content:
+                  '\\documentclass{article}\n\\begin{document}\n\\section{Introduction}\nSpeculative claim.\n\\end{document}\n',
+              },
+            ],
+          },
+        },
+      );
+      expect(prop2Res.status).toBe(201);
+      const prop2Id = prop2Res.data.proposal.id;
+
+      const prop2DiscRes = await apiJson<{ discussion: { id: string } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/discussions`,
+        {
+          method: 'POST',
+          token: aliceToken,
+          body: {
+            title: 'Proposal: Speculative appendix claim',
+            scope_type: 'proposal',
+            scope_ref: prop2Id,
+            stage: 'open_qa',
+          },
+        },
+      );
+      expect(prop2DiscRes.status).toBe(201);
+      const prop2ThreadId = prop2DiscRes.data.discussion.id;
+
+      // Reject with request_revision: true -> discussion STAYS OPEN!
+      const reqRevRes = await apiJson(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/proposals/${prop2Id}/reject`,
+        {
+          method: 'POST',
+          token: aliceToken,
+          body: { reason: 'Please add ablation evidence', request_revision: true },
+        },
+      );
+      expect(reqRevRes.status).toBe(200);
+
+      const discAfterReqRev = await apiJson<{
+        discussions: Array<{ id: string; stage: string; status: string }>;
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+      const prop2ThreadOpen = discAfterReqRev.data.discussions.find((d) => d.id === prop2ThreadId)!;
+      expect(prop2ThreadOpen.stage).toBe('open_qa');
+      expect(prop2ThreadOpen.status).toBe('open');
+
+      // Full reject (request_revision: false) -> discussion AUTO-CLOSES!
+      const fullRejectRes = await apiJson(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/proposals/${prop2Id}/reject`,
+        {
+          method: 'POST',
+          token: aliceToken,
+          body: { reason: 'Out of scope', request_revision: false },
+        },
+      );
+      expect(fullRejectRes.status).toBe(200);
+
+      const discAfterReject = await apiJson<{
+        discussions: Array<{ id: string; stage: string; status: string }>;
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+      const prop2ThreadClosed = discAfterReject.data.discussions.find(
+        (d) => d.id === prop2ThreadId,
+      )!;
+      expect(prop2ThreadClosed.stage).toBe('closed');
+      expect(prop2ThreadClosed.status).toBe('resolved');
+
+      expect(
+        stageEvents.some(
+          (e) =>
+            e.thread_id === prop2ThreadId &&
+            e.stage === 'closed' &&
+            e.status === 'resolved' &&
+            e.reason === 'proposal_rejected' &&
+            e.proposal_id === prop2Id,
+        ),
+      ).toBe(true);
+    } finally {
+      unsubscribe();
+    }
+  });
 });

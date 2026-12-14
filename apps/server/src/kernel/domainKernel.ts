@@ -88,6 +88,7 @@ import {
 } from '../middleware/guardrails.js';
 import {
   MergeEngine,
+  autoCloseProposalDiscussions,
   computeSimpleFileHunks,
   computeVerificationBadges,
   type MergeProposalInput,
@@ -2372,6 +2373,17 @@ export class DomainKernel {
       },
       mentions: [proposal.author_principal_id],
     });
+
+    if (!req.request_revision) {
+      autoCloseProposalDiscussions({
+        sqlite: this.sqlite,
+        eventBus: this.eventBus,
+        projectId,
+        proposal: updated,
+        actorPrincipalId: ctx.principal.id,
+        reason: 'proposal_rejected',
+      });
+    }
     return updated;
   }
 
@@ -3417,6 +3429,10 @@ export class DomainKernel {
       impasse_detected: false,
     })!;
 
+    if (req.stage === 'closed') {
+      this.eventBus.cancelThreadWakeups(threadId);
+    }
+
     this.eventBus.publish({
       projectId,
       type: 'discussion.stage_changed',
@@ -3424,6 +3440,7 @@ export class DomainKernel {
       payload: {
         thread_id: threadId,
         stage: updated.stage,
+        status: updated.status,
         synthesis_card: updated.synthesis_card,
       },
     });
