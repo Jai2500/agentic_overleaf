@@ -474,9 +474,13 @@ export class DomainKernel {
     req: CreateFileRequest,
   ): Promise<DocumentFile> {
     const cleanPath = normalizeRelativePath(req.path);
+    const isBinary = req.kind === 'binary';
+
+    // Binary figure/asset registration is permitted for `proposer+` (strictly path-scoped);
+    // text file creation remains human-only (`co-editor`) so agents never mutate text outside Proposals.
     this.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'co-editor',
-      humanOnly: true,
+      requiredCapability: isBinary ? 'proposer' : 'co-editor',
+      humanOnly: !isBinary,
       isWrite: true,
       paths: [cleanPath],
       action: 'file.create',
@@ -484,14 +488,43 @@ export class DomainKernel {
       targetId: cleanPath,
     });
 
+    const now = new Date().toISOString();
     const existing = this.sqlite.getActiveDocumentFileByPath(projectId, cleanPath);
     if (existing) {
+      // Allow smooth re-upload/update of an existing binary figure (e.g. re-running a plotting script),
+      // while never allowing a binary upload to clobber a text file.
+      if (isBinary && existing.kind === 'binary') {
+        const updated = this.sqlite.updateDocumentFile(projectId, existing.id, {
+          mime_type: req.mime_type,
+          blob_sha256: req.blob_sha256 ?? existing.blob_sha256,
+          size_bytes: req.size_bytes ?? existing.size_bytes,
+          updated_at: now,
+        })!;
+        this.crdt.syncManifestDoc(projectId);
+
+        this.middleware.logAudit(ctx, projectId, 'file.update_binary', 'file', existing.id, {
+          path: cleanPath,
+          blob_sha256: updated.blob_sha256,
+          size_bytes: updated.size_bytes,
+        });
+        this.eventBus.publish({
+          projectId,
+          type: 'file.created',
+          actorPrincipalId: ctx.principal.id,
+          payload: {
+            file_id: existing.id,
+            path: cleanPath,
+            kind: 'binary',
+            blob_sha256: updated.blob_sha256,
+            updated: true,
+          },
+        });
+        return updated;
+      }
       throw new AppError(409, 'file_already_exists', `File '${cleanPath}' already exists`);
     }
 
     const fileId = createPrefixedId('fil');
-    const now = new Date().toISOString();
-    const isBinary = req.kind === 'binary';
     const initialContent = req.initial_content ?? '';
 
     const docFile: DocumentFile = {
@@ -697,13 +730,22 @@ export class DomainKernel {
     data: Buffer,
     mimeType: string,
   ): Promise<{ sha256: string; size_bytes: number; mime_type: string; url: string }> {
+    const MAX_BLOB_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB cap
     this.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'co-editor',
-      humanOnly: true,
+      requiredCapability: 'proposer',
       isWrite: true,
       action: 'blob.upload',
       targetType: 'blob',
     });
+
+    if (data.length > MAX_BLOB_SIZE_BYTES) {
+      throw new AppError(
+        413,
+        'blob_too_large',
+        `Blob size ${data.length} bytes exceeds maximum allowed ${MAX_BLOB_SIZE_BYTES} bytes (25 MB)`,
+        { size_bytes: data.length, max_bytes: MAX_BLOB_SIZE_BYTES },
+      );
+    }
 
     const stored = await this.blobs.put(data);
     this.middleware.logAudit(ctx, projectId, 'blob.upload', 'blob', stored.sha256, {

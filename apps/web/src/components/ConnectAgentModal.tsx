@@ -49,9 +49,10 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   const tokenDisplay = minted?.agent_token ?? 'colatex_agt_<MINT_TOKEN_ABOVE>';
 
   const mcpJson = JSON.stringify(
-    minted?.mcp_config ?? {
+    {
       mcpServers: {
         colatex: {
+          type: 'http',
           url: `${origin}/mcp?project=${projectId}`,
           headers: {
             Authorization: `Bearer ${tokenDisplay}`,
@@ -63,11 +64,11 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
     2,
   );
 
-  const mcpStdioCmd = `colatex mcp-stdio --hub ${origin} --project ${projectId} --token ${tokenDisplay}`;
+  const claudeCodeCliCmd = `claude mcp add --transport http colatex "${origin}/mcp?project=${projectId}" --header "Authorization: Bearer ${tokenDisplay}"`;
 
-  const cliWorktreeCmd =
-    minted?.cli_command ||
-    `colatex workspace open --hub ${origin} --project ${projectId} --token ${tokenDisplay}\n# Edit files freely inside the isolated worktree, then publish:\ncolatex propose --dir ./colatex-workspace --title "Polish §3" --rationale "Tighten equations and citations"`;
+  const mcpStdioCmd = `npm run colatex -- mcp-stdio --hub ${origin} --project ${projectId} --token ${tokenDisplay}`;
+
+  const cliWorktreeCmd = `npm run colatex -- workspace open --hub ${origin} --project ${projectId} --token ${tokenDisplay} --dir ./colatex-work\ncd ./colatex-work\n# Launch any agent (claude, codex, opencode, aider) — AGENTS.md, CLAUDE.md, and .mcp.json are ready!`;
 
   const restSnippet = `# Subscribe to live events (SSE)\ncurl -N -H "Authorization: Bearer ${tokenDisplay}" \\\n  "${origin}/api/v1/projects/${projectId}/events/sse"\n\n# Submit an isolated Proposal (REST)\ncurl -X POST -H "Authorization: Bearer ${tokenDisplay}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"title":"Clarify Eq. 1","rationale":"Define variable N explicitly","edits":[{"path":"main.tex","hunks":[{"start_line":10,"end_line":10,"expected_text":"...","replacement_text":"..."}]}]}' \\\n  "${origin}/api/v1/projects/${projectId}/proposals"`;
 
@@ -337,9 +338,24 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
 
             {activeTab === 'mcp' && (
               <div className="space-y-3">
+                <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3 font-mono text-[11px]">
+                  <div className="flex items-center justify-between mb-1 text-[10px] text-slate-400 font-sans">
+                    <span>Claude Code 1-Line CLI Setup</span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText('claude-cli', claudeCodeCliCmd)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
+                    >
+                      {copiedKey === 'claude-cli' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      {copiedKey === 'claude-cli' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <div className="break-all leading-relaxed">{claudeCodeCliCmd}</div>
+                </div>
+
                 <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3.5 font-mono text-[11px]">
                   <div className="flex items-center justify-between mb-1.5 text-[10px] text-slate-400 font-sans">
-                    <span>Claude Code / Antigravity / Cursor / Codex / OpenCode MCP Config</span>
+                    <span>.mcp.json — Claude Code / Antigravity / Cursor / Codex / OpenCode</span>
                     <button
                       type="button"
                       onClick={() => void copyText('mcp-json', mcpJson)}
@@ -370,21 +386,33 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
             )}
 
             {activeTab === 'cli' && (
-              <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3.5 font-mono text-[11px]">
-                <div className="flex items-center justify-between mb-1.5 text-[10px] text-slate-400 font-sans">
-                  <span>Adapter B: Isolated Git Worktree + .colatex/ Sidecars (Aider, Shell Agents)</span>
-                  <button
-                    type="button"
-                    onClick={() => void copyText('cli', cliWorktreeCmd)}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
-                  >
-                    {copiedKey === 'cli' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                    {copiedKey === 'cli' ? 'Copied' : 'Copy'}
-                  </button>
+              <div className="space-y-2.5">
+                <div className="rounded-lg bg-indigo-50/70 border border-indigo-200 px-3 py-2 text-[11px] text-indigo-900 leading-relaxed">
+                  Auto-generates <code className="font-mono font-semibold">AGENTS.md</code>,{' '}
+                  <code className="font-mono font-semibold">CLAUDE.md</code>, and{' '}
+                  <code className="font-mono font-semibold">.mcp.json</code> inside{' '}
+                  <code className="font-mono">./colatex-work</code> — simply{' '}
+                  <code className="font-mono">cd ./colatex-work</code> and launch{' '}
+                  <code className="font-mono">claude</code>, <code className="font-mono">codex</code>,{' '}
+                  <code className="font-mono">opencode</code>, or <code className="font-mono">aider</code>.
+                  The agent can inspect diagnostics/comments and publish isolated proposals completely by itself.
                 </div>
-                <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed">
-                  {cliWorktreeCmd}
-                </pre>
+                <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3.5 font-mono text-[11px]">
+                  <div className="flex items-center justify-between mb-1.5 text-[10px] text-slate-400 font-sans">
+                    <span>Adapter B: Self-Driving Isolated Worktree + .colatex/ Sidecars</span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText('cli', cliWorktreeCmd)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
+                    >
+                      {copiedKey === 'cli' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      {copiedKey === 'cli' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed">
+                    {cliWorktreeCmd}
+                  </pre>
+                </div>
               </div>
             )}
 

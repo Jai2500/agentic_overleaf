@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Compartment, EditorState, Prec, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
+import { indentWithTab } from '@codemirror/commands';
 import { basicSetup } from 'codemirror';
 import {
   acceptCompletion,
@@ -218,6 +219,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     };
 
     const editorKeymap = keymap.of([
+      indentWithTab,
       {
         key: 'Mod-s',
         run: () => {

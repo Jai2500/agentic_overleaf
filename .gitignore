@@ -12,6 +12,8 @@ coverage/
 
 # Runtime data & local caches
 colatex-data/
+colatex-work/
+claude-work/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

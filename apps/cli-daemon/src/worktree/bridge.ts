@@ -1,14 +1,18 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type {
-  CommentThread,
-  CompileReport,
-  DiscussionThread,
-  Proposal,
-  ProposalEditHunkInput,
-  ProposalFileEditInput,
+import { fileURLToPath } from 'node:url';
+import {
+  MCP_ENDPOINT_PATH,
+  type CommentThread,
+  type CompileReport,
+  type DiscussionThread,
+  type DocumentFile,
+  type Proposal,
+  type ProposalEditHunkInput,
+  type ProposalFileEditInput,
 } from '@colatex/shared';
 import chokidar, { type FSWatcher } from 'chokidar';
 import {
@@ -21,8 +25,25 @@ import {
 const SIDECAR_DIR_NAME = '.colatex';
 const BASE_SNAPSHOT_DIR_NAME = '.base';
 const WORKSPACE_META_FILE = 'workspace.json';
+const WORKSPACE_TOKEN_FILE = 'token';
+const BASE_BLOBS_FILE = '.base-blobs.json';
 
-/** TeX build artifacts & VCS internals ignored when diffing/watching workspaces. */
+/** Root-level agent harness files that must NEVER be proposed into the LaTeX paper. */
+const IGNORED_ROOT_HARNESS_FILES = new Set(['agents.md', 'claude.md', '.mcp.json']);
+
+/** First-class binary figure/plot asset extensions synced & uploaded via Hub blob storage. */
+export const BINARY_ASSET_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.svg',
+  '.eps',
+  '.pdf',
+]);
+
+/** TeX build artifacts & VCS internals ignored when diffing/watching workspaces (root `.pdf` handled dynamically). */
 export const IGNORED_WORKSPACE_EXTENSIONS = new Set([
   '.aux',
   '.log',
@@ -30,7 +51,6 @@ export const IGNORED_WORKSPACE_EXTENSIONS = new Set([
   '.fdb_latexmk',
   '.synctex',
   '.gz',
-  '.pdf',
   '.out',
   '.toc',
   '.lof',
@@ -81,6 +101,8 @@ export interface OpenWorkspaceOptions {
   defaultTitle?: string;
   defaultRationale?: string;
   proposalId?: string;
+  writeMcpConfig?: boolean;
+  cliCommand?: string;
   fetchImpl?: FetchLike;
   onAutoProposed?: (proposal: Proposal) => void;
   onWatchError?: (error: Error) => void;
@@ -91,7 +113,24 @@ export interface OpenWorkspaceResult {
   metadata: WorkspaceMetadata;
   syncedFiles: string[];
   sidecarFiles: string[];
+  harnessFiles: string[];
   watcher?: WorkspaceWatcherHandle;
+}
+
+export interface SyncWorkspaceOptions {
+  dir: string;
+  hubUrl?: string;
+  projectId?: string;
+  token?: string;
+  fetchImpl?: FetchLike;
+}
+
+export interface SyncWorkspaceResult {
+  dir: string;
+  projectId: string;
+  syncedAt: string;
+  updatedSidecars: string[];
+  hasConflicts: boolean;
 }
 
 export interface WorkspaceWatcherHandle {
@@ -125,15 +164,82 @@ export interface ProposeWorkspaceOptions {
 export interface ProposeWorkspaceResult {
   skipped: boolean;
   changedFiles: string[];
+  uploadedAssets: string[];
   proposal?: Proposal;
   action?: 'created' | 'updated';
 }
 
-export function isIgnoredWorkspacePath(relativePath: string): boolean {
+export interface UploadWorkspaceAssetOptions {
+  dir: string;
+  localFile: string;
+  asPath?: string;
+  hubUrl?: string;
+  projectId?: string;
+  token?: string;
+  fetchImpl?: FetchLike;
+}
+
+export interface UploadWorkspaceAssetResult {
+  path: string;
+  sha256: string;
+  mimeType: string;
+  sizeBytes: number;
+  file: DocumentFile;
+}
+
+export function inferAssetMimeType(filePath: string): string {
+  const ext = path.posix.extname(filePath.replace(/\\/g, '/')).toLowerCase();
+  switch (ext) {
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.gif':
+      return 'image/gif';
+    case '.webp':
+      return 'image/webp';
+    case '.svg':
+      return 'image/svg+xml';
+    case '.eps':
+      return 'application/postscript';
+    case '.pdf':
+      return 'application/pdf';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+function compiledRootPdfPath(rootTex = 'main.tex'): string {
+  const normRoot = rootTex.replace(/\\/g, '/').replace(/^\.\//, '');
+  const parsed = path.posix.parse(normRoot);
+  const pdfName = `${parsed.name || 'main'}.pdf`;
+  return parsed.dir ? `${parsed.dir}/${pdfName}` : pdfName;
+}
+
+export function isCompiledRootPdf(relativePath: string, rootTex = 'main.tex'): boolean {
+  const norm = relativePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  return norm === compiledRootPdfPath(rootTex);
+}
+
+export function isBinaryAssetPath(relativePath: string, rootTex = 'main.tex'): boolean {
+  if (isIgnoredWorkspacePath(relativePath, rootTex)) return false;
+  const norm = relativePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const ext = path.posix.extname(norm).toLowerCase();
+  return BINARY_ASSET_EXTENSIONS.has(ext);
+}
+
+export function isIgnoredWorkspacePath(relativePath: string, rootTex = 'main.tex'): boolean {
   const norm = relativePath.replace(/\\/g, '/').replace(/^\.\//, '');
   if (!norm) return true;
   const parts = norm.split('/');
   if (parts.some((p) => p === SIDECAR_DIR_NAME || p === '.git' || p === 'node_modules')) {
+    return true;
+  }
+  if (parts.length === 1 && IGNORED_ROOT_HARNESS_FILES.has(parts[0].toLowerCase())) {
+    return true;
+  }
+  if (isCompiledRootPdf(norm, rootTex)) {
     return true;
   }
   const baseName = parts[parts.length - 1];
@@ -145,6 +251,213 @@ export function isIgnoredWorkspacePath(relativePath: string): boolean {
   }
   const ext = path.posix.extname(baseName).toLowerCase();
   return IGNORED_WORKSPACE_EXTENSIONS.has(ext);
+}
+
+async function readBaseBlobsMap(sidecarDir: string): Promise<Record<string, string>> {
+  try {
+    const raw = await fs.readFile(path.join(sidecarDir, BASE_BLOBS_FILE), 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, string>;
+    }
+  } catch {
+    // file does not exist yet
+  }
+  return {};
+}
+
+async function writeBaseBlobsMap(
+  sidecarDir: string,
+  map: Record<string, string>,
+): Promise<void> {
+  await atomicWriteFile(
+    path.join(sidecarDir, BASE_BLOBS_FILE),
+    `${JSON.stringify(map, null, 2)}\n`,
+  );
+}
+
+/**
+ * Write a sensitive file (`.colatex/token`, `.mcp.json`) with restrictive `0o600` permissions.
+ */
+async function writePrivateFile(filePath: string, content: string): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  try {
+    await fs.chmod(filePath, 0o600);
+  } catch {
+    // file does not exist yet
+  }
+  await atomicWriteFile(filePath, content);
+  try {
+    await fs.chmod(filePath, 0o600);
+  } catch {
+    // ignore chmod restrictions on exotic FS
+  }
+}
+
+/**
+ * Read the saved scoped token from `.colatex/token`, if present.
+ */
+export async function readWorkspaceToken(dir: string): Promise<string | undefined> {
+  const tokenPath = path.join(path.resolve(dir), SIDECAR_DIR_NAME, WORKSPACE_TOKEN_FILE);
+  try {
+    const raw = (await fs.readFile(tokenPath, 'utf8')).trim();
+    return raw.length > 0 ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function quoteShellArgIfNeeded(value: string): string {
+  return /[\s"'$`\\]/.test(value) ? JSON.stringify(value) : value;
+}
+
+/**
+ * Resolve the executable CLI command string for self-service instructions in AGENTS.md / CLAUDE.md.
+ */
+export function resolveColatexCliCommand(explicit?: string): string {
+  if (explicit && explicit.trim()) return explicit.trim();
+  try {
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const builtDistEntry = path.resolve(thisDir, '..', 'index.js');
+    if (fsSync.existsSync(builtDistEntry)) {
+      return `node ${quoteShellArgIfNeeded(builtDistEntry)}`;
+    }
+    const distSibling = path.resolve(thisDir, '..', '..', 'dist', 'index.js');
+    if (fsSync.existsSync(distSibling)) {
+      return `node ${quoteShellArgIfNeeded(distSibling)}`;
+    }
+  } catch {
+    // fallback to PATH binary
+  }
+  return 'colatex';
+}
+
+function formatAgentsMarkdown(params: {
+  projectName: string;
+  projectId: string;
+  hubUrl: string;
+  rootTex: string;
+  baseRevisionId: string | null;
+  cliCommand: string;
+  hasMcpConfig: boolean;
+}): string {
+  const lines = [
+    `# CoLaTeX Agent Workspace — ${params.projectName}`,
+    '',
+    'You are working inside an **isolated CoLaTeX LaTeX workspace**. Editing files here **never** overwrites canonical `main` directly—submit your changes as a reviewable **Proposal** so human authors can inspect diffs, preview compiled PDFs, and merge safely.',
+    '',
+    '## Project Metadata',
+    '',
+    `- **Project Name:** ${params.projectName}`,
+    `- **Project ID:** \`${params.projectId}\``,
+    `- **Hub URL:** \`${params.hubUrl}\``,
+    `- **Root TeX Entrypoint:** \`${params.rootTex}\``,
+    `- **Base Revision:** \`${params.baseRevisionId ?? 'latest'}\``,
+    '',
+    '## Read-Only `.colatex/` Sidecars (Read These First!)',
+    '',
+    '- `.colatex/status.json` — Workspace base revision, active proposal ID, mergeability, and sync timestamp.',
+    '- `.colatex/diagnostics.json` — Latest structured LaTeX/BibTeX compile errors & warnings from the author’s local compiler.',
+    '- `.colatex/comments.json` — Open inline review comments anchored to source line ranges.',
+    '- `.colatex/discussions.md` — Paper-level Discussion Board threads, SOP stages, and pinned Synthesis Cards.',
+    '- `.colatex/CONFLICTS.md` — Present if your active Proposal clashes with recent edits on `main`.',
+    '',
+    '## Collaboration Rules (Server-Enforced)',
+    '',
+    '1. **Non-Destructive Proposals:** Edit `.tex` / `.bib` files directly in this folder, then publish a Proposal. Never attempt to force-overwrite canonical `main`.',
+    '2. **Mandatory Rationale:** Every Proposal requires a clear, concise 1–2 sentence `--rationale` explaining *why* the edit improves the paper.',
+    '3. **Verify Before Proposing:** Check `.colatex/diagnostics.json`, `.colatex/comments.json`, and `.colatex/discussions.md` first; keep LaTeX braces, math delimiters, and `\\cite`/`\\ref` keys balanced.',
+    '4. **No `@all` Broadcasts:** Agents are forbidden from mentioning `@all` (`403 Forbidden`). Address specific handles when replying.',
+    '5. **Respect Deliberation Budgets & Human Authority:** Use endorsements instead of empty "+1" replies; final merge and `decision` acts belong strictly to human authors.',
+    '6. **Ignore Harness Files:** `.colatex/`, `AGENTS.md`, `CLAUDE.md`, and `.mcp.json` are automatically ignored when diffing/proposing—do not reference them inside `.tex` files.',
+    '',
+    '## Self-Service CLI Commands',
+    '',
+    'Authentication is pre-configured via `.colatex/token` (no `--token` flag needed):',
+    '',
+    '### 1. Publish or Update Your Isolated Proposal',
+    '```bash',
+    `${params.cliCommand} propose --dir . --title "Concise summary of your change" --rationale "1-2 sentence explanation of why this edit is needed."`,
+    '```',
+    '*(Subsequent runs automatically update your active Proposal revision unless you pass `--proposal-id <id>`.)*',
+    '',
+    '### 2. Refresh Sidecars From the Hub (Preserves Local Edits)',
+    '```bash',
+    `${params.cliCommand} workspace sync --dir .`,
+    '```',
+    '',
+    '### 3. Generate & Upload Figures / Plots (`.png`, `.jpg`, `.svg`, `.eps`, Vector `.pdf`)',
+    '- Save generated plots anywhere in the workspace (e.g. `figures/ablation.pdf` or `figures/loss.png`) and run `propose --dir . ...` — new/updated figure assets are automatically uploaded to content-addressed Hub storage and registered alongside your `.tex` proposal! (The compiled root output `' + compiledRootPdfPath(params.rootTex) + '` is automatically ignored.)',
+    '- Or upload a plot directly from outside this directory:',
+    '```bash',
+    `${params.cliCommand} upload --dir . /path/to/plot.pdf --as figures/plot.pdf`,
+    '```',
+    '',
+  ];
+
+  if (params.hasMcpConfig) {
+    lines.push(
+      '## Active MCP Tools (`.mcp.json`)',
+      '',
+      'This directory includes `.mcp.json` pointing to the CoLaTeX Hub Streamable HTTP `/mcp` gateway. Harnesses with MCP support (Claude Code, Antigravity, Cursor, OpenCode, Codex) automatically gain access to:',
+      '',
+      '- **Inspect:** `read_document`, `list_files`, `list_sections`, `read_compile_diagnostics`, `read_proposal_files`',
+      '- **Proposals & Clashes:** `list_proposals`, `create_proposal`, `update_proposal`, `compare_proposals`, `check_conflicts`',
+      '- **Comments & Discussions:** `comment_on_range`, `list_discussions`, `post_discussion`, `endorse_message`, `promote_comment_to_discussion`',
+      '',
+    );
+  }
+
+  return lines.join('\n');
+}
+
+function formatClaudeMarkdown(params: {
+  projectName: string;
+  cliCommand: string;
+  hasMcpConfig: boolean;
+}): string {
+  return [
+    '@AGENTS.md',
+    '',
+    `# Claude Code Quick Reference — ${params.projectName}`,
+    '',
+    'Full project metadata, sidecar documentation, and collaboration rules are imported from `AGENTS.md` above.',
+    '',
+    '## Quick Workflow',
+    '1. Inspect `.colatex/diagnostics.json`, `.colatex/comments.json`, and `.colatex/discussions.md` before editing.',
+    '2. Edit `.tex` / `.bib` files directly in this isolated workspace.',
+    '3. Publish or update your isolated Proposal (uses `.colatex/token` automatically):',
+    '   ```bash',
+    `   ${params.cliCommand} propose --dir . --title "Short title" --rationale "1-2 sentence rationale."`,
+    '   ```',
+    '4. Refresh sidecars anytime without losing local edits:',
+    '   ```bash',
+    `   ${params.cliCommand} workspace sync --dir .`,
+    '   ```',
+    ...(params.hasMcpConfig
+      ? [
+          '5. CoLaTeX MCP tools are pre-configured in `.mcp.json` for comments, discussions, conflict checks, and proposal inspection.',
+        ]
+      : []),
+    '',
+  ].join('\n');
+}
+
+function buildMcpConfigJson(hubUrl: string, projectId: string, token?: string): string {
+  const url = new URL(`${hubUrl.replace(/\/+$/, '')}${MCP_ENDPOINT_PATH}`);
+  url.searchParams.set('project', projectId);
+
+  const serverConfig: Record<string, unknown> = {
+    type: 'http',
+    url: url.toString(),
+  };
+  if (token) {
+    serverConfig.headers = {
+      Authorization: `Bearer ${token}`,
+    };
+  }
+
+  return `${JSON.stringify({ mcpServers: { colatex: serverConfig } }, null, 2)}\n`;
 }
 
 /**
@@ -306,7 +619,7 @@ export function computeSingleSpanHunk(
   ];
 }
 
-async function listWorkspaceTextFiles(rootDir: string): Promise<string[]> {
+async function listWorkspaceTextFiles(rootDir: string, rootTex = 'main.tex'): Promise<string[]> {
   const results: string[] = [];
   const walk = async (dir: string, prefix: string): Promise<void> => {
     let entries;
@@ -317,11 +630,41 @@ async function listWorkspaceTextFiles(rootDir: string): Promise<string[]> {
     }
     for (const entry of entries) {
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (isIgnoredWorkspacePath(rel)) continue;
+      if (isIgnoredWorkspacePath(rel, rootTex)) continue;
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(abs, rel);
       } else if (entry.isFile()) {
+        if (!isBinaryAssetPath(rel, rootTex)) {
+          results.push(rel);
+        }
+      }
+    }
+  };
+  await walk(rootDir, '');
+  results.sort();
+  return results;
+}
+
+async function listWorkspaceBinaryAssets(
+  rootDir: string,
+  rootTex = 'main.tex',
+): Promise<string[]> {
+  const results: string[] = [];
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (isIgnoredWorkspacePath(rel, rootTex)) continue;
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(abs, rel);
+      } else if (entry.isFile() && isBinaryAssetPath(rel, rootTex)) {
         results.push(rel);
       }
     }
@@ -380,17 +723,20 @@ export async function openWorkspace(
     syncedFiles.push(file.path);
   }
 
-  // Also fetch binary blobs into the working directory (non-diffed assets for local previewing)
+  // Also fetch binary blobs into the working directory & record SHA-256 base map in `.colatex/.base-blobs.json`
+  const baseBlobs: Record<string, string> = {};
   for (const binFile of activeBinaryFiles) {
     if (!binFile.blob_sha256) continue;
     try {
       const bytes = await hub.getBlob(binFile.blob_sha256);
       const workPath = resolveSafeProjectPath(workspaceDir, binFile.path);
       await atomicWriteFile(workPath, bytes);
+      baseBlobs[binFile.path] = binFile.blob_sha256.toLowerCase();
     } catch {
       // Non-fatal if a figure blob is unavailable
     }
   }
+  await writeBaseBlobsMap(sidecarDir, baseBlobs);
 
   // Fetch read-only sidecar data (best-effort so missing/optional Hub endpoints never break open)
   const [diagnostics, comments, discussions] = await Promise.all([
@@ -440,6 +786,9 @@ export async function openWorkspace(
     writeReadOnlySidecar(diagnosticsPath, `${JSON.stringify(diagnostics, null, 2)}\n`),
     writeReadOnlySidecar(commentsPath, `${JSON.stringify(comments, null, 2)}\n`),
     writeReadOnlySidecar(discussionsPath, formatDiscussionsMarkdown(discussions)),
+    ...(options.token
+      ? [writePrivateFile(path.join(sidecarDir, WORKSPACE_TOKEN_FILE), `${options.token.trim()}\n`)]
+      : []),
   ]);
 
   const sidecarFiles = [
@@ -449,12 +798,53 @@ export async function openWorkspace(
     `${SIDECAR_DIR_NAME}/discussions.md`,
   ];
 
+  // Auto-generate harness instruction & MCP config files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`)
+  const writeMcp = options.writeMcpConfig !== false;
+  const cliCommand = resolveColatexCliCommand(options.cliCommand);
+  const harnessFiles: string[] = ['AGENTS.md', 'CLAUDE.md'];
+
+  await Promise.all([
+    atomicWriteFile(
+      path.join(workspaceDir, 'AGENTS.md'),
+      formatAgentsMarkdown({
+        projectName: manifest.project.name,
+        projectId: manifest.project.id,
+        hubUrl: hub.hubUrl,
+        rootTex,
+        baseRevisionId: metadata.base_revision_id,
+        cliCommand,
+        hasMcpConfig: writeMcp,
+      }),
+    ),
+    atomicWriteFile(
+      path.join(workspaceDir, 'CLAUDE.md'),
+      formatClaudeMarkdown({
+        projectName: manifest.project.name,
+        cliCommand,
+        hasMcpConfig: writeMcp,
+      }),
+    ),
+    ...(writeMcp
+      ? [
+          writePrivateFile(
+            path.join(workspaceDir, '.mcp.json'),
+            buildMcpConfigJson(hub.hubUrl, hub.projectId, options.token),
+          ),
+        ]
+      : []),
+  ]);
+
+  if (writeMcp) {
+    harnessFiles.push('.mcp.json');
+  }
+
   let watcherHandle: WorkspaceWatcherHandle | undefined;
   if (options.watch) {
     watcherHandle = startWorkspaceWatcher({
       dir: workspaceDir,
       hubUrl: hub.hubUrl,
       projectId: hub.projectId,
+      rootTex,
       token: options.token,
       debounceMs: options.watchDebounceMs ?? 2000,
       defaultTitle: options.defaultTitle ?? 'Local workspace edits',
@@ -472,7 +862,124 @@ export async function openWorkspace(
     metadata,
     syncedFiles,
     sidecarFiles,
+    harnessFiles,
     watcher: watcherHandle,
+  };
+}
+
+/**
+ * Refresh `.colatex/` sidecars (`status.json`, `diagnostics.json`, `comments.json`,
+ * `discussions.md`, `CONFLICTS.md`) from the Hub without clobbering uncommitted local edits.
+ */
+export async function syncWorkspace(
+  options: SyncWorkspaceOptions,
+): Promise<SyncWorkspaceResult> {
+  const resolvedDir = path.resolve(options.dir);
+  const sidecarDir = path.join(resolvedDir, SIDECAR_DIR_NAME);
+  const metadata = await readWorkspaceMetadata(resolvedDir);
+
+  const hubUrl = options.hubUrl ?? metadata.hub_url;
+  const projectId = options.projectId ?? metadata.project_id;
+  const token =
+    options.token ??
+    process.env.COLATEX_AGENT_TOKEN ??
+    process.env.COLATEX_TOKEN ??
+    (await readWorkspaceToken(resolvedDir));
+
+  const hub = new HubClient({
+    hubUrl,
+    projectId,
+    token,
+    fetchImpl: options.fetchImpl,
+  });
+
+  const [manifest, diagnostics, comments, discussions, activeProposal] = await Promise.all([
+    hub.getManifest().catch(() => null),
+    hub.getLatestDiagnostics().catch((): CompileReport | null => null),
+    hub.getComments().catch((): CommentThread[] => []),
+    hub.getDiscussions().catch((): DiscussionThread[] => []),
+    metadata.active_proposal_id
+      ? hub.getProposal(metadata.active_proposal_id).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  const now = new Date().toISOString();
+  const statusPath = path.join(sidecarDir, 'status.json');
+  let prevStatus: Partial<WorkspaceStatusSidecar> = {};
+  try {
+    prevStatus = JSON.parse(await fs.readFile(statusPath, 'utf8')) as Partial<WorkspaceStatusSidecar>;
+  } catch {
+    // ignore
+  }
+
+  const nextStatus: WorkspaceStatusSidecar = {
+    project_id: projectId,
+    project_name: manifest?.project.name ?? prevStatus.project_name ?? projectId,
+    hub_url: hubUrl,
+    base_revision_id: metadata.base_revision_id,
+    active_proposal_id: metadata.active_proposal_id,
+    proposal_status: activeProposal?.status ?? prevStatus.proposal_status ?? null,
+    mergeability: activeProposal?.mergeability ?? prevStatus.mergeability ?? null,
+    tracked_files: metadata.file_paths.length,
+    synced_at: now,
+    note:
+      prevStatus.note ??
+      'Isolated CoLaTeX workspace. Edit .tex/.bib files freely; run `colatex propose` to publish an isolated Proposal without touching main.',
+  };
+
+  await Promise.all([
+    writeReadOnlySidecar(statusPath, `${JSON.stringify(nextStatus, null, 2)}\n`),
+    writeReadOnlySidecar(
+      path.join(sidecarDir, 'diagnostics.json'),
+      `${JSON.stringify(diagnostics, null, 2)}\n`,
+    ),
+    writeReadOnlySidecar(
+      path.join(sidecarDir, 'comments.json'),
+      `${JSON.stringify(comments, null, 2)}\n`,
+    ),
+    writeReadOnlySidecar(
+      path.join(sidecarDir, 'discussions.md'),
+      formatDiscussionsMarkdown(discussions),
+    ),
+  ]);
+
+  const updatedSidecars = [
+    `${SIDECAR_DIR_NAME}/status.json`,
+    `${SIDECAR_DIR_NAME}/diagnostics.json`,
+    `${SIDECAR_DIR_NAME}/comments.json`,
+    `${SIDECAR_DIR_NAME}/discussions.md`,
+  ];
+
+  const conflictsPath = path.join(sidecarDir, 'CONFLICTS.md');
+  let hasConflicts = false;
+  if (activeProposal && activeProposal.mergeability === 'conflicted') {
+    hasConflicts = true;
+    await writeReadOnlySidecar(conflictsPath, formatConflictsMarkdown(activeProposal));
+    updatedSidecars.push(`${SIDECAR_DIR_NAME}/CONFLICTS.md`);
+  } else if (activeProposal) {
+    try {
+      await fs.chmod(conflictsPath, 0o644);
+    } catch {
+      // ignore
+    }
+    await fs.rm(conflictsPath, { force: true });
+  }
+
+  const updatedMeta: WorkspaceMetadata = {
+    ...metadata,
+    last_synced_at: now,
+  };
+  await atomicWriteFile(
+    path.join(sidecarDir, WORKSPACE_META_FILE),
+    `${JSON.stringify(updatedMeta, null, 2)}\n`,
+  );
+
+  return {
+    dir: resolvedDir,
+    projectId,
+    syncedAt: now,
+    updatedSidecars,
+    hasConflicts,
   };
 }
 
@@ -480,6 +987,7 @@ function startWorkspaceWatcher(params: {
   dir: string;
   hubUrl: string;
   projectId: string;
+  rootTex: string;
   token?: string;
   debounceMs: number;
   defaultTitle: string;
@@ -535,7 +1043,7 @@ function startWorkspaceWatcher(params: {
     ignored: (filePath) => {
       const rel = path.relative(params.dir, filePath).replace(/\\/g, '/');
       if (!rel || rel === '.') return false;
-      return isIgnoredWorkspacePath(rel);
+      return isIgnoredWorkspacePath(rel, params.rootTex);
     },
   });
 
@@ -572,7 +1080,14 @@ export async function readWorkspaceMetadata(dir: string): Promise<WorkspaceMetad
 export async function diffWorkspace(dir: string): Promise<WorkspaceDiffResult> {
   const resolvedDir = path.resolve(dir);
   const baseDir = path.join(resolvedDir, SIDECAR_DIR_NAME, BASE_SNAPSHOT_DIR_NAME);
-  const currentPaths = await listWorkspaceTextFiles(resolvedDir);
+  let rootTex = 'main.tex';
+  try {
+    const meta = await readWorkspaceMetadata(resolvedDir);
+    rootTex = meta.root_tex || 'main.tex';
+  } catch {
+    // fallback if called on standalone dir
+  }
+  const currentPaths = await listWorkspaceTextFiles(resolvedDir, rootTex);
 
   const changedFiles: WorkspaceFileDiff[] = [];
 
@@ -631,15 +1146,11 @@ export async function proposeWorkspace(
 
   const hubUrl = options.hubUrl ?? metadata.hub_url;
   const projectId = options.projectId ?? metadata.project_id;
-  const token = options.token ?? process.env.COLATEX_AGENT_TOKEN ?? process.env.COLATEX_TOKEN;
-
-  const diff = await diffWorkspace(resolvedDir);
-  if (diff.edits.length === 0) {
-    return {
-      skipped: true,
-      changedFiles: [],
-    };
-  }
+  const token =
+    options.token ??
+    process.env.COLATEX_AGENT_TOKEN ??
+    process.env.COLATEX_TOKEN ??
+    (await readWorkspaceToken(resolvedDir));
 
   const hub = new HubClient({
     hubUrl,
@@ -647,6 +1158,39 @@ export async function proposeWorkspace(
     token,
     fetchImpl: options.fetchImpl,
   });
+
+  // 1. Detect and upload any newly added or modified binary figure assets (`.png`, `.svg`, vector `.pdf`, etc.)
+  const baseBlobs = await readBaseBlobsMap(sidecarDir);
+  const assetPaths = await listWorkspaceBinaryAssets(resolvedDir, metadata.root_tex);
+  const uploadedAssets: string[] = [];
+
+  for (const relPath of assetPaths) {
+    const absPath = resolveSafeProjectPath(resolvedDir, relPath);
+    const bytes = await fs.readFile(absPath);
+    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (baseBlobs[relPath]?.toLowerCase() === sha256) {
+      continue;
+    }
+    const mimeType = inferAssetMimeType(relPath);
+    const uploaded = await hub.uploadBlob(bytes, mimeType);
+    await hub.registerBinaryFile(relPath, uploaded.sha256, uploaded.mime_type, uploaded.size_bytes);
+    baseBlobs[relPath] = uploaded.sha256.toLowerCase();
+    uploadedAssets.push(relPath);
+  }
+
+  if (uploadedAssets.length > 0) {
+    await writeBaseBlobsMap(sidecarDir, baseBlobs);
+  }
+
+  // 2. Diff editable text files against `.colatex/.base/`
+  const diff = await diffWorkspace(resolvedDir);
+  if (diff.edits.length === 0) {
+    return {
+      skipped: uploadedAssets.length === 0,
+      changedFiles: [],
+      uploadedAssets,
+    };
+  }
 
   const targetProposalId = options.proposalId ?? metadata.active_proposal_id;
   let proposal: Proposal;
@@ -727,7 +1271,81 @@ export async function proposeWorkspace(
   return {
     skipped: false,
     changedFiles: diff.changedFiles.map((f) => f.path),
+    uploadedAssets,
     proposal,
     action,
+  };
+}
+
+/**
+ * Upload a local figure/plot binary asset (`.png`, `.jpg`, `.svg`, `.eps`, vector `.pdf`, etc.)
+ * directly to the Hub Server, mirror it into the workspace, and record its SHA-256 in `.colatex/.base-blobs.json`.
+ */
+export async function uploadWorkspaceAsset(
+  options: UploadWorkspaceAssetOptions,
+): Promise<UploadWorkspaceAssetResult> {
+  const resolvedDir = path.resolve(options.dir);
+  const sidecarDir = path.join(resolvedDir, SIDECAR_DIR_NAME);
+  const metadata = await readWorkspaceMetadata(resolvedDir);
+
+  const hubUrl = options.hubUrl ?? metadata.hub_url;
+  const projectId = options.projectId ?? metadata.project_id;
+  const token =
+    options.token ??
+    process.env.COLATEX_AGENT_TOKEN ??
+    process.env.COLATEX_TOKEN ??
+    (await readWorkspaceToken(resolvedDir));
+
+  const resolvedLocal = path.resolve(options.localFile);
+  const bytes = await fs.readFile(resolvedLocal);
+
+  let targetRelPath: string;
+  if (options.asPath && options.asPath.trim()) {
+    targetRelPath = options.asPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  } else if (
+    resolvedLocal.startsWith(`${resolvedDir}${path.sep}`) &&
+    !isIgnoredWorkspacePath(
+      path.relative(resolvedDir, resolvedLocal).replace(/\\/g, '/'),
+      metadata.root_tex,
+    )
+  ) {
+    targetRelPath = path.relative(resolvedDir, resolvedLocal).replace(/\\/g, '/');
+  } else {
+    targetRelPath = `figures/${path.basename(resolvedLocal)}`;
+  }
+
+  // Validate against path traversal
+  const workspaceDest = resolveSafeProjectPath(resolvedDir, targetRelPath);
+  const mimeType = inferAssetMimeType(targetRelPath || resolvedLocal);
+
+  const hub = new HubClient({
+    hubUrl,
+    projectId,
+    token,
+    fetchImpl: options.fetchImpl,
+  });
+
+  const uploaded = await hub.uploadBlob(bytes, mimeType);
+  const file = await hub.registerBinaryFile(
+    targetRelPath,
+    uploaded.sha256,
+    uploaded.mime_type,
+    uploaded.size_bytes,
+  );
+
+  // Mirror into local workspace so local compiles & future diffs stay in sync
+  if (workspaceDest !== resolvedLocal) {
+    await atomicWriteFile(workspaceDest, bytes);
+  }
+  const baseBlobs = await readBaseBlobsMap(sidecarDir);
+  baseBlobs[targetRelPath] = uploaded.sha256.toLowerCase();
+  await writeBaseBlobsMap(sidecarDir, baseBlobs);
+
+  return {
+    path: targetRelPath,
+    sha256: uploaded.sha256,
+    mimeType: uploaded.mime_type,
+    sizeBytes: uploaded.size_bytes,
+    file,
   };
 }

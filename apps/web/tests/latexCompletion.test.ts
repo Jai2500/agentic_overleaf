@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { EditorState, type TransactionSpec } from '@codemirror/state';
-import { CompletionContext, type Completion } from '@codemirror/autocomplete';
+import { indentWithTab } from '@codemirror/commands';
+import {
+  CompletionContext,
+  acceptCompletion,
+  type Completion,
+} from '@codemirror/autocomplete';
 import type { EditorView } from '@codemirror/view';
 import {
   COMMON_COMMANDS,
@@ -153,5 +158,33 @@ describe('LaTeX Autocomplete Ergonomics & Accept-Key Setting', () => {
 
     store.setAutocompleteAcceptKey('tab_and_enter');
     expect(useWorkspaceStore.getState().autocompleteAcceptKey).toBe('tab_and_enter');
+  });
+
+  it('indents on Tab and unindents on Shift-Tab when no autocomplete popup is active', () => {
+    let state = EditorState.create({
+      doc: '\\item First bullet',
+      selection: { anchor: 0 },
+    });
+
+    const fakeView = {
+      get state() {
+        return state;
+      },
+      dispatch(...specs: TransactionSpec[]) {
+        const tr = state.update(...specs);
+        state = tr.state;
+      },
+    } as unknown as EditorView;
+
+    // With no active completion popup, acceptCompletion returns false so Tab falls through to indentWithTab
+    expect(acceptCompletion(fakeView)).toBe(false);
+    const indented = indentWithTab.run?.(fakeView);
+    expect(indented).toBe(true);
+    expect(state.doc.toString()).toBe('  \\item First bullet');
+
+    // Shift-Tab unindents cleanly
+    const unindented = indentWithTab.shift?.(fakeView);
+    expect(unindented).toBe(true);
+    expect(state.doc.toString()).toBe('\\item First bullet');
   });
 });

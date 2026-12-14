@@ -360,4 +360,183 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     expect(provRes.data.summary.total_revisions).toBeGreaterThanOrEqual(1);
     expect(provRes.data.disclosure_latex).toContain('\\paragraph{AI Assistance Disclosure.}');
   });
+
+  it('allows proposer agents to upload binary figure blobs and upsert binary files while still blocking direct text file creation/mutation', async () => {
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice', display_name: 'Alice' } },
+    );
+    const proj = await apiJson<{ project: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'Figures Paper' } },
+    );
+    const pid = proj.data.project.id;
+
+    const plotAgent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          handle: 'plot-bot',
+          display_name: 'Plot Bot',
+          capability: 'proposer',
+          scope: { allow_paths: ['**'], deny_paths: ['secret/**'] },
+        },
+      },
+    );
+    const revAgent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          handle: 'rev-bot',
+          display_name: 'Reviewer Bot',
+          capability: 'reviewer',
+        },
+      },
+    );
+
+    // 1. Reviewer agent cannot upload blobs (403)
+    const revUpload = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/blobs`,
+      {
+        method: 'POST',
+        token: revAgent.data.agent_token,
+        body: Buffer.from('%PDF-1.4\nplot v1\n'),
+        headers: { 'Content-Type': 'application/pdf' },
+      },
+    );
+    expect(revUpload.status).toBe(403);
+    expect(revUpload.data.error.code).toBe('insufficient_capability');
+
+    // 2. Proposer agent uploads PDF plot v1 and registers figures/plot.pdf
+    const pdfV1 = Buffer.from('%PDF-1.4\nplot v1\n');
+    const up1 = await apiJson<{ sha256: string; size_bytes: number }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/blobs`,
+      {
+        method: 'POST',
+        token: plotAgent.data.agent_token,
+        body: pdfV1,
+        headers: { 'Content-Type': 'application/pdf' },
+      },
+    );
+    expect(up1.status).toBe(201);
+    expect(up1.data.sha256).toMatch(/^[0-9a-f]{64}$/);
+
+    const reg1 = await apiJson<{ file: { id: string; path: string; blob_sha256: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: plotAgent.data.agent_token,
+        body: {
+          path: 'figures/plot.pdf',
+          kind: 'binary',
+          mime_type: 'application/pdf',
+          blob_sha256: up1.data.sha256,
+          size_bytes: up1.data.size_bytes,
+        },
+      },
+    );
+    expect(reg1.status).toBe(201);
+    expect(reg1.data.file.path).toBe('figures/plot.pdf');
+    expect(reg1.data.file.blob_sha256).toBe(up1.data.sha256);
+
+    // 3. Re-running plot script updates figures/plot.pdf smoothly (same file id, new blob_sha256, no 409!)
+    const pdfV2 = Buffer.from('%PDF-1.4\nplot v2 regenerated\n');
+    const up2 = await apiJson<{ sha256: string; size_bytes: number }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/blobs`,
+      {
+        method: 'POST',
+        token: plotAgent.data.agent_token,
+        body: pdfV2,
+        headers: { 'Content-Type': 'application/pdf' },
+      },
+    );
+    expect(up2.status).toBe(201);
+
+    const reg2 = await apiJson<{ file: { id: string; blob_sha256: string; size_bytes: number } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: plotAgent.data.agent_token,
+        body: {
+          path: 'figures/plot.pdf',
+          kind: 'binary',
+          mime_type: 'application/pdf',
+          blob_sha256: up2.data.sha256,
+          size_bytes: up2.data.size_bytes,
+        },
+      },
+    );
+    expect(reg2.status).toBe(201);
+    expect(reg2.data.file.id).toBe(reg1.data.file.id);
+    expect(reg2.data.file.blob_sha256).toBe(up2.data.sha256);
+    expect(reg2.data.file.size_bytes).toBe(pdfV2.length);
+
+    // 4. Denied path scope is still enforced for binary uploads (`403 path_scope_denied`)
+    const deniedFig = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: plotAgent.data.agent_token,
+        body: {
+          path: 'secret/plot.pdf',
+          kind: 'binary',
+          mime_type: 'application/pdf',
+          blob_sha256: up2.data.sha256,
+          size_bytes: up2.data.size_bytes,
+        },
+      },
+    );
+    expect(deniedFig.status).toBe(403);
+    expect(deniedFig.data.error.code).toBe('path_scope_denied');
+
+    // 5. Proposer agent is STILL rejected (403 human_only_action) from creating text files directly
+    const directTex = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: plotAgent.data.agent_token,
+        body: {
+          path: 'sections/direct.tex',
+          kind: 'text',
+          initial_content: 'Should never bypass proposals',
+        },
+      },
+    );
+    expect(directTex.status).toBe(403);
+    expect(directTex.data.error.code).toBe('human_only_action');
+
+    // 6. Proposer agent CANNOT overwrite existing text file `main.tex` as kind='binary' (409)
+    const clobberMain = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: plotAgent.data.agent_token,
+        body: {
+          path: 'main.tex',
+          kind: 'binary',
+          mime_type: 'application/octet-stream',
+          blob_sha256: up2.data.sha256,
+          size_bytes: up2.data.size_bytes,
+        },
+      },
+    );
+    expect(clobberMain.status).toBe(409);
+    expect(clobberMain.data.error.code).toBe('file_already_exists');
+  });
 });

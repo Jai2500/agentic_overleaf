@@ -747,6 +747,7 @@ export class SqliteStore {
     fileId: string,
     patch: {
       path?: string;
+      mime_type?: string;
       blob_sha256?: string | null;
       size_bytes?: number;
       deleted_at?: string | null;
@@ -757,10 +758,11 @@ export class SqliteStore {
     if (!existing) return null;
     this.db
       .prepare(
-        `UPDATE document_files SET path = ?, blob_sha256 = ?, size_bytes = ?, deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?`,
+        `UPDATE document_files SET path = ?, mime_type = ?, blob_sha256 = ?, size_bytes = ?, deleted_at = ?, updated_at = ? WHERE project_id = ? AND id = ?`,
       )
       .run(
         patch.path ?? existing.path,
+        patch.mime_type ?? existing.mime_type,
         patch.blob_sha256 !== undefined ? patch.blob_sha256 : existing.blob_sha256,
         patch.size_bytes !== undefined ? patch.size_bytes : existing.size_bytes,
         patch.deleted_at !== undefined ? patch.deleted_at : existing.deleted_at,

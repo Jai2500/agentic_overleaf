@@ -207,6 +207,62 @@ export class HubClient {
     return Buffer.from(arr);
   }
 
+  async uploadBlob(
+    data: Buffer | Uint8Array,
+    mimeType = 'application/octet-stream',
+  ): Promise<{ sha256: string; size_bytes: number; mime_type: string }> {
+    const url = `${this.projectApiBase}/blobs`;
+    const bodyBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const res = await this.fetchImpl(url, {
+      method: 'POST',
+      headers: this.buildHeaders({ 'Content-Type': mimeType }),
+      body: bodyBytes,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Hub API POST blob failed (${res.status}): ${text}`);
+    }
+    const json = (await res.json()) as Partial<{
+      sha256: string;
+      size_bytes: number;
+      mime_type: string;
+    }>;
+    const sha256 =
+      typeof json.sha256 === 'string' && json.sha256.length === 64
+        ? json.sha256.toLowerCase()
+        : crypto.createHash('sha256').update(data).digest('hex');
+    return {
+      sha256,
+      size_bytes: typeof json.size_bytes === 'number' ? json.size_bytes : data.byteLength,
+      mime_type: typeof json.mime_type === 'string' ? json.mime_type : mimeType,
+    };
+  }
+
+  async registerBinaryFile(
+    relativePath: string,
+    sha256: string,
+    mimeType: string,
+    sizeBytes: number,
+  ): Promise<DocumentFile> {
+    const raw = await this.requestJson<DocumentFile | { file: DocumentFile }>(
+      `${this.projectApiBase}/files`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: relativePath.replace(/\\/g, '/').replace(/^\/+/, ''),
+          kind: 'binary',
+          blob_sha256: sha256.toLowerCase(),
+          mime_type: mimeType,
+          size_bytes: sizeBytes,
+        }),
+      },
+    );
+    return raw && typeof raw === 'object' && 'file' in raw && raw.file
+      ? raw.file
+      : (raw as DocumentFile);
+  }
+
   async getProposal(proposalId: string): Promise<HubProposalDetail> {
     const raw = await this.requestJson<HubProposalDetail | { proposal: HubProposalDetail }>(
       `${this.projectApiBase}/proposals/${encodeURIComponent(proposalId)}`,

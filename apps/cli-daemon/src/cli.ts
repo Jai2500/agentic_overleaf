@@ -16,7 +16,12 @@ import {
 import { DaemonServer, type DaemonHealthResponse } from './daemon/server.js';
 import { HubClient, ProjectMirror } from './daemon/sync.js';
 import { McpStdioBridge } from './mcp-bridge/stdio.js';
-import { openWorkspace, proposeWorkspace } from './worktree/bridge.js';
+import {
+  openWorkspace,
+  proposeWorkspace,
+  syncWorkspace,
+  uploadWorkspaceAsset,
+} from './worktree/bridge.js';
 
 const VALID_ENGINES = new Set<LocalEngineChoice>([
   'auto',
@@ -264,7 +269,7 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
   workspaceCmd
     .command('open')
     .description(
-      'Sync canonical project files into an isolated local workspace with read-only .colatex/ sidecars',
+      'Sync canonical project files into an isolated local workspace with read-only .colatex/ sidecars, AGENTS.md, CLAUDE.md, and .mcp.json',
     )
     .requiredOption('--hub <url>', 'CoLaTeX Hub Server base URL')
     .requiredOption('--project <id>', 'CoLaTeX project ID')
@@ -274,6 +279,7 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
     .option('--title <title>', 'Default proposal title when using --watch')
     .option('--rationale <rationale>', 'Default proposal rationale when using --watch')
     .option('--proposal-id <id>', 'Bind workspace to an existing proposal ID')
+    .option('--no-mcp-config', 'Skip writing .mcp.json in the workspace directory')
     .option('--json', 'Output structured JSON', false)
     .action(async (cmdOpts) => {
       const token = resolveToken(cmdOpts.token);
@@ -286,6 +292,7 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         defaultTitle: cmdOpts.title ? String(cmdOpts.title) : undefined,
         defaultRationale: cmdOpts.rationale ? String(cmdOpts.rationale) : undefined,
         proposalId: cmdOpts.proposalId ? String(cmdOpts.proposalId) : undefined,
+        writeMcpConfig: cmdOpts.mcpConfig !== false,
         onAutoProposed: (proposal) => {
           out.write(
             `[colatex workspace] auto-published proposal ${proposal.id} (rev ${proposal.revision_number}, status=${proposal.status})\n`,
@@ -298,7 +305,7 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
 
       if (cmdOpts.json) {
         out.write(
-          `${JSON.stringify({ dir: result.dir, metadata: result.metadata, syncedFiles: result.syncedFiles, sidecarFiles: result.sidecarFiles }, null, 2)}\n`,
+          `${JSON.stringify({ dir: result.dir, metadata: result.metadata, syncedFiles: result.syncedFiles, sidecarFiles: result.sidecarFiles, harnessFiles: result.harnessFiles }, null, 2)}\n`,
         );
       } else {
         out.write(`Opened isolated CoLaTeX workspace at: ${result.dir}\n`);
@@ -306,6 +313,7 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         out.write(`  Base revision: ${result.metadata.base_revision_id ?? 'none'}\n`);
         out.write(`  Synced files:  ${result.syncedFiles.length}\n`);
         out.write(`  Sidecars:      ${result.sidecarFiles.join(', ')}\n`);
+        out.write(`  Harness files: ${result.harnessFiles.join(', ')}\n`);
         if (result.watcher) {
           out.write('Watching for edits (Ctrl+C to stop)...\n');
           await new Promise<void>((resolve) => {
@@ -318,10 +326,40 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
           });
         } else {
           out.write(
-            `Next: edit files in "${result.dir}" and run:\n  colatex propose --dir "${result.dir}" --title "..." --rationale "..."\n`,
+            `Next: cd "${result.dir}" and launch any agent (claude / codex / opencode / aider), or publish manually:\n  colatex propose --dir "${result.dir}" --title "..." --rationale "..."\n`,
           );
         }
       }
+    });
+
+  workspaceCmd
+    .command('sync')
+    .description(
+      'Refresh .colatex/ sidecars (status.json, diagnostics.json, comments.json, discussions.md, CONFLICTS.md) without clobbering local edits',
+    )
+    .requiredOption('--dir <path>', 'Path to local workspace created by `colatex workspace open`')
+    .option('--hub <url>', 'Override Hub Server URL from .colatex/workspace.json')
+    .option('--project <id>', 'Override project ID from .colatex/workspace.json')
+    .option('--token <tok>', 'Scoped Bearer token (falls back to .colatex/token)')
+    .option('--json', 'Output structured JSON', false)
+    .action(async (cmdOpts) => {
+      const token = resolveToken(cmdOpts.token);
+      const result = await syncWorkspace({
+        dir: String(cmdOpts.dir),
+        hubUrl: cmdOpts.hub ? String(cmdOpts.hub) : undefined,
+        projectId: cmdOpts.project ? String(cmdOpts.project) : undefined,
+        token,
+      });
+
+      if (cmdOpts.json) {
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return;
+      }
+
+      out.write(`Synced CoLaTeX sidecars in ${result.dir}\n`);
+      out.write(`  Project:   ${result.projectId}\n`);
+      out.write(`  Updated:   ${result.updatedSidecars.join(', ')}\n`);
+      out.write(`  Conflicts: ${result.hasConflicts ? 'yes (see .colatex/CONFLICTS.md)' : 'none'}\n`);
     });
 
   // 4. `colatex propose`
@@ -356,15 +394,54 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
       }
 
       if (result.skipped) {
-        out.write('No local file changes detected relative to base snapshot. Nothing proposed.\n');
+        out.write('No local file or figure changes detected relative to base snapshot. Nothing proposed.\n');
         return;
       }
 
-      out.write(
-        `Proposal ${result.action}: ${result.proposal?.id} (${result.proposal?.git_ref})\n`,
-      );
-      out.write(`  Status:        ${result.proposal?.status} / mergeability=${result.proposal?.mergeability}\n`);
-      out.write(`  Changed files: ${result.changedFiles.join(', ')}\n`);
+      if (result.proposal) {
+        out.write(
+          `Proposal ${result.action}: ${result.proposal.id} (${result.proposal.git_ref})\n`,
+        );
+        out.write(`  Status:        ${result.proposal.status} / mergeability=${result.proposal.mergeability}\n`);
+        out.write(`  Changed files: ${result.changedFiles.join(', ')}\n`);
+      }
+      if (result.uploadedAssets.length > 0) {
+        out.write(`  Uploaded figs: ${result.uploadedAssets.join(', ')}\n`);
+      }
+    });
+
+  // 4b. `colatex upload`
+  program
+    .command('upload')
+    .description(
+      'Upload a local figure/plot asset (.png, .jpg, .svg, .eps, vector .pdf) to Hub blob storage and register it in the project',
+    )
+    .argument('<localFile>', 'Path to local figure/plot file')
+    .requiredOption('--dir <path>', 'Path to local workspace created by `colatex workspace open`')
+    .option('--as <projectPath>', 'Target path in project (e.g. figures/plot.pdf)')
+    .option('--hub <url>', 'Override Hub Server URL from .colatex/workspace.json')
+    .option('--project <id>', 'Override project ID from .colatex/workspace.json')
+    .option('--token <tok>', 'Scoped Bearer token (falls back to .colatex/token)')
+    .option('--json', 'Output structured JSON', false)
+    .action(async (localFile: string, cmdOpts) => {
+      const token = resolveToken(cmdOpts.token);
+      const result = await uploadWorkspaceAsset({
+        dir: String(cmdOpts.dir),
+        localFile,
+        asPath: cmdOpts.as ? String(cmdOpts.as) : undefined,
+        hubUrl: cmdOpts.hub ? String(cmdOpts.hub) : undefined,
+        projectId: cmdOpts.project ? String(cmdOpts.project) : undefined,
+        token,
+      });
+
+      if (cmdOpts.json) {
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return;
+      }
+
+      out.write(`Uploaded binary asset: ${result.path}\n`);
+      out.write(`  SHA-256:   ${result.sha256}\n`);
+      out.write(`  MIME type: ${result.mimeType} (${result.sizeBytes} bytes)\n`);
     });
 
   // 5. `colatex check-env`

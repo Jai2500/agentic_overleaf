@@ -1,0 +1,706 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createCliProgram } from '../src/cli.js';
+import {
+  diffWorkspace,
+  isBinaryAssetPath,
+  isIgnoredWorkspacePath,
+  openWorkspace,
+  proposeWorkspace,
+  syncWorkspace,
+} from '../src/worktree/bridge.js';
+
+describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colatex/token & workspace sync)', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!();
+    }
+  });
+
+  it('generates AGENTS.md, CLAUDE.md, .mcp.json, and .colatex/token, auto-authenticates propose/sync, and strictly ignores harness files', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-selfdrive-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const secretToken = 'colatex_agt_super_secret_token_987654';
+    let diagnosticsVersion = 1;
+    let proposalConflicted = false;
+    const authHeadersByRoute: Array<{ method: string; path: string; auth: string }> = [];
+    const submittedEdits: Array<Array<{ path: string }>> = [];
+
+    const mockHub = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      authHeadersByRoute.push({
+        method: req.method ?? 'GET',
+        path: url.pathname,
+        auth: String(req.headers.authorization ?? ''),
+      });
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_self',
+              name: 'ICML 2026 Paper',
+              root_tex_file_id: 'fil_main',
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_self.git',
+              head_revision_id: 'rev_base_1',
+              policy: {},
+              created_at: '2026-12-14T00:00:00.000Z',
+              updated_at: '2026-12-14T00:00:00.000Z',
+            },
+            files: [
+              {
+                id: 'fil_main',
+                project_id: 'prj_self',
+                path: 'main.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_self:file:fil_main',
+                blob_sha256: null,
+                size_bytes: 80,
+                deleted_at: null,
+                updated_at: '2026-12-14T00:00:00.000Z',
+              },
+            ],
+            principals: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/files/main.tex') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            path: 'main.tex',
+            content: '\\documentclass{article}\n\\begin{document}\nHello world.\n\\end{document}\n',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/diagnostics/latest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            build_id: `bld_${diagnosticsVersion}`,
+            project_id: 'prj_self',
+            target: { kind: 'canonical' },
+            engine: 'pdflatex',
+            status: diagnosticsVersion === 1 ? 'warnings' : 'failed',
+            duration_ms: 210,
+            page_count: 2,
+            diagnostics:
+              diagnosticsVersion === 1
+                ? []
+                : [
+                    {
+                      id: 'dig_new',
+                      severity: 'error',
+                      source: 'tex',
+                      file_id: 'fil_main',
+                      path: 'main.tex',
+                      line: 3,
+                      column: null,
+                      message: 'Missing $ inserted',
+                      raw_excerpt: 'l.3 Hello_world',
+                      anchor_relpos: null,
+                    },
+                  ],
+            compiled_by_principal_id: 'usr_alice',
+            created_at: '2026-12-14T00:10:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/comments') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([]));
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/discussions') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify(
+            diagnosticsVersion === 1
+              ? []
+              : [
+                  {
+                    id: 'dsc_sync',
+                    project_id: 'prj_self',
+                    scope_type: 'project',
+                    scope_ref: null,
+                    title: 'Synced Discussion Thread',
+                    topics: ['#experiments'],
+                    status: 'open',
+                    stage: 'open_qa',
+                    blind_round_deadline: null,
+                    synthesis_card: null,
+                    promoted_from_comment_thread_id: null,
+                    max_agent_turns_without_human: 6,
+                    max_turns_per_agent_per_round: 2,
+                    agent_turns_since_human: 0,
+                    linked_proposal_ids: [],
+                    created_by_principal_id: 'usr_alice',
+                    created_at: '2026-12-14T00:10:00.000Z',
+                    updated_at: '2026-12-14T00:10:00.000Z',
+                  },
+                ],
+          ),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_self/proposals') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          title: string;
+          rationale: string;
+          edits: Array<{ path: string }>;
+        };
+        submittedEdits.push(body.edits);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_self_1',
+            project_id: 'prj_self',
+            title: body.title,
+            rationale: body.rationale,
+            description_md: '',
+            git_ref: 'refs/proposals/prp_self_1',
+            revision_number: 1,
+            base_revision_id: 'rev_base_1',
+            base_commit_oid: '1111111aaaaaaa',
+            head_commit_oid: '2222222bbbbbbb',
+            author_principal_id: 'agt_claude',
+            owner_user_id: 'usr_alice',
+            visibility: 'team_visible',
+            status: 'open',
+            mergeability: 'clean',
+            verification_badges: {
+              compile_status: 'unchecked',
+              ref_integrity: 'unchecked',
+              novel_claim_flags: [],
+            },
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_proposal_id: null,
+            merged_by_principal_id: null,
+            files_touched: body.edits.map((e) => e.path),
+            created_at: '2026-12-14T00:11:00.000Z',
+            updated_at: '2026-12-14T00:11:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/proposals/prp_self_1') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_self_1',
+            project_id: 'prj_self',
+            title: 'Polish intro',
+            rationale: 'Improves clarity.',
+            description_md: '',
+            git_ref: 'refs/proposals/prp_self_1',
+            revision_number: 1,
+            base_revision_id: 'rev_base_1',
+            base_commit_oid: '1111111aaaaaaa',
+            head_commit_oid: '2222222bbbbbbb',
+            author_principal_id: 'agt_claude',
+            owner_user_id: 'usr_alice',
+            visibility: 'team_visible',
+            status: 'open',
+            mergeability: proposalConflicted ? 'conflicted' : 'clean',
+            verification_badges: {
+              compile_status: 'unchecked',
+              ref_integrity: 'unchecked',
+              novel_claim_flags: [],
+            },
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: ['main.tex'],
+            hunks: proposalConflicted
+              ? [
+                  {
+                    id: 'hnk_c1',
+                    proposal_id: 'prp_self_1',
+                    file_id: 'fil_main',
+                    file_path: 'main.tex',
+                    section_path: null,
+                    unit_kind: 'sentence',
+                    base_start_relpos: null,
+                    base_end_relpos: null,
+                    start_line: 3,
+                    end_line: 3,
+                    base_text: 'Hello world.',
+                    canonical_text_at_eval: 'Hello CoLaTeX!',
+                    proposed_text: 'Hello academic world.',
+                    status: 'conflicted',
+                    syntax_risk: 'none',
+                  },
+                ]
+              : [],
+            created_at: '2026-12-14T00:11:00.000Z',
+            updated_at: '2026-12-14T00:12:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const hubPort = (mockHub.address() as AddressInfo).port;
+    const hubUrl = `http://127.0.0.1:${hubPort}`;
+    const wsDir = path.join(tmp, 'self-ws');
+
+    // 1. Open workspace and check generated harness & token files
+    const opened = await openWorkspace({
+      hubUrl,
+      projectId: 'prj_self',
+      token: secretToken,
+      dir: wsDir,
+    });
+
+    expect(opened.harnessFiles).toEqual(['AGENTS.md', 'CLAUDE.md', '.mcp.json']);
+
+    const agentsMd = await fs.readFile(path.join(wsDir, 'AGENTS.md'), 'utf8');
+    const claudeMd = await fs.readFile(path.join(wsDir, 'CLAUDE.md'), 'utf8');
+    const mcpJsonRaw = await fs.readFile(path.join(wsDir, '.mcp.json'), 'utf8');
+    const savedToken = (await fs.readFile(path.join(wsDir, '.colatex/token'), 'utf8')).trim();
+
+    expect(savedToken).toBe(secretToken);
+    // Token file & .mcp.json have restrictive permissions on POSIX
+    if (process.platform !== 'win32') {
+      const tokenStat = await fs.stat(path.join(wsDir, '.colatex/token'));
+      const mcpStat = await fs.stat(path.join(wsDir, '.mcp.json'));
+      expect(tokenStat.mode & 0o777).toBe(0o600);
+      expect(mcpStat.mode & 0o777).toBe(0o600);
+    }
+
+    // AGENTS.md & CLAUDE.md must never leak raw token, and must include self-service commands
+    expect(agentsMd).toContain('ICML 2026 Paper');
+    expect(agentsMd).toContain('prj_self');
+    expect(agentsMd).toContain('propose --dir .');
+    expect(agentsMd).toContain('workspace sync --dir .');
+    expect(agentsMd).toContain('@all');
+    expect(agentsMd).not.toContain(secretToken);
+
+    expect(claudeMd.startsWith('@AGENTS.md')).toBe(true);
+    expect(claudeMd).toContain('propose --dir .');
+    expect(claudeMd).not.toContain(secretToken);
+
+    const mcpConfig = JSON.parse(mcpJsonRaw) as {
+      mcpServers: {
+        colatex: { type: string; url: string; headers: { Authorization: string } };
+      };
+    };
+    expect(mcpConfig.mcpServers.colatex).toEqual({
+      type: 'http',
+      url: `${hubUrl}/mcp?project=prj_self`,
+      headers: { Authorization: `Bearer ${secretToken}` },
+    });
+
+    // 2. Verify ignore guard strictly excludes harness files even when modified
+    expect(isIgnoredWorkspacePath('AGENTS.md')).toBe(true);
+    expect(isIgnoredWorkspacePath('agents.md')).toBe(true);
+    expect(isIgnoredWorkspacePath('CLAUDE.md')).toBe(true);
+    expect(isIgnoredWorkspacePath('.mcp.json')).toBe(true);
+    expect(isIgnoredWorkspacePath('.colatex/token')).toBe(true);
+    expect(isIgnoredWorkspacePath('main.tex')).toBe(false);
+
+    await fs.appendFile(path.join(wsDir, 'AGENTS.md'), '\n# Agent scratch note\n');
+    await fs.appendFile(path.join(wsDir, 'CLAUDE.md'), '\n# Claude note\n');
+    await fs.writeFile(path.join(wsDir, '.mcp.json'), '{"modified":true}\n');
+
+    // Only harness files modified -> diff must be empty!
+    expect((await diffWorkspace(wsDir)).changedFiles).toHaveLength(0);
+
+    // 3. Edit main.tex and call proposeWorkspace WITHOUT passing --token (uses .colatex/token!)
+    const editedMain =
+      '\\documentclass{article}\n\\begin{document}\nHello academic world.\n\\end{document}\n';
+    await fs.writeFile(path.join(wsDir, 'main.tex'), editedMain);
+
+    const prevEnvAgt = process.env.COLATEX_AGENT_TOKEN;
+    const prevEnvTok = process.env.COLATEX_TOKEN;
+    delete process.env.COLATEX_AGENT_TOKEN;
+    delete process.env.COLATEX_TOKEN;
+
+    try {
+      const propRes = await proposeWorkspace({
+        dir: wsDir,
+        title: 'Polish intro',
+        rationale: 'Improves clarity in opening sentence.',
+      });
+
+      expect(propRes.skipped).toBe(false);
+      expect(propRes.action).toBe('created');
+      expect(propRes.changedFiles).toEqual(['main.tex']);
+      expect(submittedEdits).toHaveLength(1);
+      expect(submittedEdits[0].map((e) => e.path)).toEqual(['main.tex']);
+
+      const postCall = authHeadersByRoute.find(
+        (r) => r.method === 'POST' && r.path.endsWith('/proposals'),
+      );
+      expect(postCall?.auth).toBe(`Bearer ${secretToken}`);
+
+      // 4. Advance Hub diagnostics/discussions + conflict state, then call syncWorkspace() WITHOUT --token
+      diagnosticsVersion = 2;
+      proposalConflicted = true;
+      const localUncommitted = `${editedMain}% local uncommitted comment\n`;
+      await fs.writeFile(path.join(wsDir, 'main.tex'), localUncommitted);
+
+      const syncRes = await syncWorkspace({ dir: wsDir });
+      expect(syncRes.projectId).toBe('prj_self');
+      expect(syncRes.hasConflicts).toBe(true);
+      expect(syncRes.updatedSidecars).toContain('.colatex/CONFLICTS.md');
+
+      // Local uncommitted edit was NOT clobbered
+      expect(await fs.readFile(path.join(wsDir, 'main.tex'), 'utf8')).toBe(localUncommitted);
+
+      // Sidecars were refreshed cleanly using .colatex/token
+      const refreshedDiag = JSON.parse(
+        await fs.readFile(path.join(wsDir, '.colatex/diagnostics.json'), 'utf8'),
+      ) as { build_id: string; diagnostics: Array<{ message: string }> };
+      expect(refreshedDiag.build_id).toBe('bld_2');
+      expect(refreshedDiag.diagnostics[0].message).toBe('Missing $ inserted');
+
+      const refreshedDisc = await fs.readFile(path.join(wsDir, '.colatex/discussions.md'), 'utf8');
+      expect(refreshedDisc).toContain('Synced Discussion Thread');
+
+      const conflictsMd = await fs.readFile(path.join(wsDir, '.colatex/CONFLICTS.md'), 'utf8');
+      expect(conflictsMd).toContain('Merge Conflicts for Proposal `prp_self_1`');
+      expect(conflictsMd).toContain('Hello CoLaTeX!');
+    } finally {
+      if (prevEnvAgt !== undefined) process.env.COLATEX_AGENT_TOKEN = prevEnvAgt;
+      if (prevEnvTok !== undefined) process.env.COLATEX_TOKEN = prevEnvTok;
+    }
+  });
+
+  it('respects writeMcpConfig: false by omitting .mcp.json', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-nomcp-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const wsDir = path.join(tmp, 'ws');
+    const opened = await openWorkspace({
+      hubUrl: 'http://127.0.0.1:1',
+      projectId: 'prj_nomcp',
+      dir: wsDir,
+      writeMcpConfig: false,
+      fetchImpl: (async (input: string | URL | Request) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (u.endsWith('/manifest')) {
+          return new Response(
+            JSON.stringify({
+              project: {
+                id: 'prj_nomcp',
+                name: 'No MCP Paper',
+                root_tex_file_id: null,
+                default_engine: 'pdflatex',
+                git_repo_path: 'repos/prj_nomcp.git',
+                head_revision_id: 'rev_1',
+                policy: {},
+                created_at: '2026-12-14T00:00:00.000Z',
+                updated_at: '2026-12-14T00:00:00.000Z',
+              },
+              files: [],
+              principals: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch,
+    });
+
+    expect(opened.harnessFiles).toEqual(['AGENTS.md', 'CLAUDE.md']);
+    await expect(fs.access(path.join(wsDir, '.mcp.json'))).rejects.toThrow();
+  });
+
+  it('ignores root main.pdf while detecting and uploading figure PDFs/PNGs on propose and via `colatex upload`', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-figs-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const secretToken = 'colatex_agt_fig_token_42';
+    const existingFigBytes = Buffer.from('EXISTING_PNG_BYTES');
+    const existingFigSha = crypto.createHash('sha256').update(existingFigBytes).digest('hex');
+
+    const uploadedBlobs: Array<{ sha256: string; mimeType: string; size: number }> = [];
+    const registeredFiles: Array<Record<string, unknown>> = [];
+    const proposalEdits: Array<Array<{ path: string }>> = [];
+
+    const mockHub = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_figs/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_figs',
+              name: 'Figures Paper',
+              root_tex_file_id: 'fil_main',
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_figs.git',
+              head_revision_id: 'rev_fig_1',
+              policy: {},
+              created_at: '2026-12-14T00:00:00.000Z',
+              updated_at: '2026-12-14T00:00:00.000Z',
+            },
+            files: [
+              {
+                id: 'fil_main',
+                project_id: 'prj_figs',
+                path: 'main.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_figs:file:fil_main',
+                blob_sha256: null,
+                size_bytes: 64,
+                deleted_at: null,
+                updated_at: '2026-12-14T00:00:00.000Z',
+              },
+              {
+                id: 'fil_existing_fig',
+                project_id: 'prj_figs',
+                path: 'figures/existing.png',
+                kind: 'binary',
+                mime_type: 'image/png',
+                yjs_doc_key: null,
+                blob_sha256: existingFigSha,
+                size_bytes: existingFigBytes.length,
+                deleted_at: null,
+                updated_at: '2026-12-14T00:00:00.000Z',
+              },
+            ],
+            principals: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_figs/files/main.tex') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            path: 'main.tex',
+            content: '\\documentclass{article}\n\\begin{document}\nBase.\n\\end{document}\n',
+          }),
+        );
+        return;
+      }
+
+      if (
+        req.method === 'GET' &&
+        url.pathname === `/api/v1/projects/prj_figs/blobs/${existingFigSha}`
+      ) {
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        res.end(existingFigBytes);
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_figs/blobs') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const buf = Buffer.concat(chunks);
+        const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+        const mimeType = String(req.headers['content-type'] ?? 'application/octet-stream');
+        uploadedBlobs.push({ sha256, mimeType, size: buf.length });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ sha256, size_bytes: buf.length, mime_type: mimeType }));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_figs/files') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        registeredFiles.push(body);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            file: {
+              id: `fil_${registeredFiles.length}`,
+              project_id: 'prj_figs',
+              path: body.path,
+              kind: 'binary',
+              mime_type: body.mime_type,
+              yjs_doc_key: null,
+              blob_sha256: body.blob_sha256,
+              size_bytes: body.size_bytes,
+              deleted_at: null,
+              updated_at: '2026-12-14T00:15:00.000Z',
+            },
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_figs/proposals') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          title: string;
+          rationale: string;
+          edits: Array<{ path: string }>;
+        };
+        proposalEdits.push(body.edits);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_fig_1',
+            project_id: 'prj_figs',
+            title: body.title,
+            rationale: body.rationale,
+            description_md: '',
+            git_ref: 'refs/proposals/prp_fig_1',
+            revision_number: 1,
+            base_revision_id: 'rev_fig_1',
+            base_commit_oid: '1111111aaaaaaa',
+            head_commit_oid: '2222222bbbbbbb',
+            author_principal_id: 'agt_plot',
+            owner_user_id: 'usr_alice',
+            visibility: 'team_visible',
+            status: 'open',
+            mergeability: 'clean',
+            verification_badges: {
+              compile_status: 'unchecked',
+              ref_integrity: 'unchecked',
+              novel_claim_flags: [],
+            },
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: body.edits.map((e) => e.path),
+            created_at: '2026-12-14T00:15:00.000Z',
+            updated_at: '2026-12-14T00:15:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (
+        req.method === 'GET' &&
+        (url.pathname.endsWith('/comments') || url.pathname.endsWith('/discussions'))
+      ) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('[]');
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const hubPort = (mockHub.address() as AddressInfo).port;
+    const wsDir = path.join(tmp, 'fig-ws');
+
+    // Verify path helpers distinguish compiled root PDF from vector figure PDFs
+    expect(isIgnoredWorkspacePath('main.pdf', 'main.tex')).toBe(true);
+    expect(isBinaryAssetPath('main.pdf', 'main.tex')).toBe(false);
+    expect(isIgnoredWorkspacePath('figures/ablation.pdf', 'main.tex')).toBe(false);
+    expect(isBinaryAssetPath('figures/ablation.pdf', 'main.tex')).toBe(true);
+    expect(isBinaryAssetPath('figures/plot.png', 'main.tex')).toBe(true);
+    expect(isBinaryAssetPath('figures/arch.svg', 'main.tex')).toBe(true);
+
+    await openWorkspace({
+      hubUrl: `http://127.0.0.1:${hubPort}`,
+      projectId: 'prj_figs',
+      token: secretToken,
+      dir: wsDir,
+    });
+
+    // Existing figure downloaded and recorded in `.colatex/.base-blobs.json`
+    expect(await fs.readFile(path.join(wsDir, 'figures/existing.png'))).toEqual(existingFigBytes);
+    const agentsMd = await fs.readFile(path.join(wsDir, 'AGENTS.md'), 'utf8');
+    expect(agentsMd).toContain('upload --dir .');
+
+    // Drop compiled main.pdf (MUST be ignored) + new vector figure PDF + new PNG + .tex edit
+    await fs.writeFile(path.join(wsDir, 'main.pdf'), Buffer.from('%PDF-1.4\n% compiled root\n'));
+    await fs.writeFile(
+      path.join(wsDir, 'figures/ablation.pdf'),
+      Buffer.from('%PDF-1.4\n% ablation plot\n'),
+    );
+    await fs.writeFile(path.join(wsDir, 'figures/plot.png'), Buffer.from('NEW_PNG_PLOT_DATA'));
+    await fs.writeFile(
+      path.join(wsDir, 'main.tex'),
+      '\\documentclass{article}\n\\begin{document}\nSee Fig.~\\ref{fig:ablation}.\n\\end{document}\n',
+    );
+
+    const propRes = await proposeWorkspace({
+      dir: wsDir,
+      title: 'Add ablation plot and figure reference',
+      rationale: 'Includes generated ablation PDF and PNG curve for Section 4.',
+    });
+
+    // Root main.pdf ignored, existing.png unchanged (not re-uploaded), new ablation.pdf & plot.png uploaded!
+    expect(propRes.skipped).toBe(false);
+    expect(propRes.changedFiles).toEqual(['main.tex']);
+    expect(propRes.uploadedAssets).toEqual(['figures/ablation.pdf', 'figures/plot.png']);
+    expect(proposalEdits[0].map((e) => e.path)).toEqual(['main.tex']);
+    expect(uploadedBlobs.map((b) => b.mimeType)).toEqual(['application/pdf', 'image/png']);
+    expect(registeredFiles.map((f) => f.path)).toEqual(['figures/ablation.pdf', 'figures/plot.png']);
+
+    // Running `colatex upload` from outside the workspace directory pushes external plot cleanly
+    const externalPlotPath = path.join(tmp, 'loss_curve.pdf');
+    await fs.writeFile(externalPlotPath, Buffer.from('%PDF-1.4\n% external loss curve\n'));
+
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const outChunks: string[] = [];
+    stdout.on('data', (c) => outChunks.push(c.toString('utf8')));
+
+    const program = createCliProgram({ stdout, stderr });
+    await program.parseAsync([
+      'node',
+      'colatex',
+      'upload',
+      '--dir',
+      wsDir,
+      externalPlotPath,
+      '--as',
+      'figures/loss_curve.pdf',
+      '--json',
+    ]);
+
+    const uploadJson = JSON.parse(outChunks.join('')) as {
+      path: string;
+      mimeType: string;
+      sha256: string;
+    };
+    expect(uploadJson.path).toBe('figures/loss_curve.pdf');
+    expect(uploadJson.mimeType).toBe('application/pdf');
+    expect(registeredFiles.some((f) => f.path === 'figures/loss_curve.pdf')).toBe(true);
+    // Also mirrored into local workspace so local compiles find it immediately
+    expect(await fs.readFile(path.join(wsDir, 'figures/loss_curve.pdf'), 'utf8')).toContain(
+      'external loss curve',
+    );
+  });
+});
