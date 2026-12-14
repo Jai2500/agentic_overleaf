@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Columns2 } from 'lucide-react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { Principal } from '@colatex/shared';
 import { apiClient } from './api/client';
@@ -19,7 +20,11 @@ import {
   type AwarenessPresenceUser,
   type SyncConnectionState,
 } from './stores/yjsManager';
-import { useWorkspaceStore } from './stores/workspaceStore';
+import {
+  LEFT_PANE_DEFAULT,
+  PDF_SPLIT_DEFAULT,
+  useWorkspaceStore,
+} from './stores/workspaceStore';
 import { useResolvedTheme } from './stores/useResolvedTheme';
 import { nextCalmnessMode } from './stores/calmness';
 import { AuthOnboarding } from './components/AuthOnboarding';
@@ -27,6 +32,7 @@ import { TopWorkspaceBar } from './components/TopWorkspaceBar';
 import { LeftNavPane } from './components/LeftNavPane';
 import { ActivityRail } from './components/ActivityRail';
 import { ConnectAgentModal } from './components/ConnectAgentModal';
+import { ResizeHandle } from './components/ResizeHandle';
 import { LatexEditor } from './editor/LatexEditor';
 import { PdfViewer } from './pdf/PdfViewer';
 import { ClashResolverModal } from './features/ClashResolverModal';
@@ -47,8 +53,14 @@ const ProjectWorkspace: React.FC<{
   onBackToProjects: () => void;
 }> = ({ projectId, currentPrincipal, onBackToProjects }) => {
   const leftPaneOpen = useWorkspaceStore((s) => s.leftPaneOpen);
-  const pdfPaneOpen = useWorkspaceStore((s) => s.pdfPaneOpen);
+  const leftPaneWidth = useWorkspaceStore((s) => s.leftPaneWidth);
+  const setLeftPaneWidth = useWorkspaceStore((s) => s.setLeftPaneWidth);
+  const viewMode = useWorkspaceStore((s) => s.viewMode);
+  const setViewMode = useWorkspaceStore((s) => s.setViewMode);
+  const pdfSplitPercent = useWorkspaceStore((s) => s.pdfSplitPercent);
+  const setPdfSplitPercent = useWorkspaceStore((s) => s.setPdfSplitPercent);
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
+  const mainRef = useRef<HTMLElement | null>(null);
   const openFile = useWorkspaceStore((s) => s.openFile);
   const cursorLine = useWorkspaceStore((s) => s.cursorLine);
   const cursorCol = useWorkspaceStore((s) => s.cursorCol);
@@ -193,19 +205,36 @@ const ProjectWorkspace: React.FC<{
         onQuickCheckpoint={() => void handleQuickCheckpoint()}
       />
 
-      {/* 3-Pane Core + Collapsible Right Activity Rail */}
+      {/* 3-Pane Resizable Core + Collapsible Right Activity Rail */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {leftPaneOpen && (
-          <LeftNavPane
-            projectId={projectId}
-            files={files}
-            activeText={activeText}
-            proposals={proposals}
-          />
+          <>
+            <LeftNavPane
+              projectId={projectId}
+              files={files}
+              activeText={activeText}
+              proposals={proposals}
+              width={leftPaneWidth}
+            />
+            <ResizeHandle
+              ariaLabel="Resize files and outline sidebar"
+              onDragDelta={(dx) =>
+                setLeftPaneWidth(useWorkspaceStore.getState().leftPaneWidth + dx)
+              }
+              onReset={() => setLeftPaneWidth(LEFT_PANE_DEFAULT)}
+            />
+          </>
         )}
 
-        <main className="flex-1 flex min-w-0 overflow-hidden">
-          <div className="flex-1 min-w-[320px] h-full overflow-hidden">
+        <main ref={mainRef} className="flex-1 flex min-w-0 overflow-hidden relative">
+          {/* Keep LatexEditor mounted in pdf_only mode via `hidden` so CM6 undo/scroll/Yjs state survive toggles */}
+          <div
+            className={
+              viewMode === 'pdf_only'
+                ? 'hidden'
+                : 'flex-1 min-w-[240px] h-full overflow-hidden'
+            }
+          >
             <LatexEditor
               projectId={projectId}
               files={files}
@@ -217,15 +246,53 @@ const ProjectWorkspace: React.FC<{
             />
           </div>
 
-          {pdfPaneOpen && (
-            <div className="w-[42%] min-w-[300px] max-w-[55%] h-full overflow-hidden">
-              <PdfViewer
-                projectId={projectId}
-                agents={agents}
-                serverDiagnostics={serverDiagnostics}
-              />
-            </div>
+          {viewMode === 'split' && (
+            <ResizeHandle
+              ariaLabel="Resize editor and PDF split"
+              onDragDelta={(dx) => {
+                const containerWidth = mainRef.current?.clientWidth ?? 0;
+                if (containerWidth <= 0) return;
+                const deltaPct = (-dx / containerWidth) * 100;
+                setPdfSplitPercent(useWorkspaceStore.getState().pdfSplitPercent + deltaPct);
+              }}
+              onReset={() => setPdfSplitPercent(PDF_SPLIT_DEFAULT)}
+              onCollapseLeft={() => setViewMode('pdf_only')}
+              onCollapseRight={() => setViewMode('editor_only')}
+              collapseLeftTitle="Expand PDF to full view (PDF only)"
+              collapseRightTitle="Collapse PDF (Editor only)"
+            />
           )}
+
+          {/* Keep PdfViewer mounted in editor_only mode via `hidden` to avoid re-fetching PDF on toggle */}
+          <div
+            style={
+              viewMode === 'split' ? { width: `${pdfSplitPercent}%` } : undefined
+            }
+            className={
+              viewMode === 'editor_only'
+                ? 'hidden'
+                : viewMode === 'pdf_only'
+                  ? 'flex-1 w-full h-full overflow-hidden relative'
+                  : 'min-w-[240px] h-full overflow-hidden relative shrink-0'
+            }
+          >
+            {viewMode === 'pdf_only' && (
+              <button
+                type="button"
+                onClick={() => setViewMode('split')}
+                className="absolute bottom-11 left-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/95 border border-gray-300 shadow-sm text-xs font-medium text-gray-800 hover:border-indigo-400 hover:text-indigo-700"
+                title="Restore Split Editor & PDF view"
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+                Restore Split
+              </button>
+            )}
+            <PdfViewer
+              projectId={projectId}
+              agents={agents}
+              serverDiagnostics={serverDiagnostics}
+            />
+          </div>
         </main>
 
         <ActivityRail

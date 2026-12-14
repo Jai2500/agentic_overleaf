@@ -7,7 +7,12 @@ import {
 import { EditorView } from '@codemirror/view';
 import type { Extension } from '@codemirror/state';
 import { tags } from '@lezer/highlight';
-import type { Completion, CompletionContext, CompletionResult } from '@codemirror/autocomplete';
+import {
+  startCompletion,
+  type Completion,
+  type CompletionContext,
+  type CompletionResult,
+} from '@codemirror/autocomplete';
 import { THEME_PRESETS, clampEditorFontSize, type ThemeDefinition } from '../stores/themes';
 
 interface LatexParserState {
@@ -132,11 +137,15 @@ export function createLatexThemeExtensions(
         backgroundColor: theme.colors.editorActiveLine,
         color: theme.colors.accent,
       },
-      '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': {
-        backgroundColor:
-          theme.appearance === 'dark'
-            ? 'rgba(129, 140, 248, 0.28)'
-            : 'rgba(79, 70, 229, 0.16)',
+      '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground':
+        {
+          backgroundColor:
+            theme.appearance === 'dark'
+              ? 'rgba(99, 102, 241, 0.30)'
+              : 'rgba(79, 70, 229, 0.18)',
+        },
+      '.cm-line::selection, .cm-line > span::selection': {
+        backgroundColor: 'transparent !important',
       },
       '.cm-tooltip': {
         backgroundColor: theme.colors.surface,
@@ -202,20 +211,167 @@ export const COMMON_ENVIRONMENTS: readonly string[] = [
   'quote',
 ];
 
-const COMMON_COMMANDS: readonly Completion[] = [
-  { label: '\\section', detail: 'Section heading', apply: '\\section{}' },
-  { label: '\\subsection', detail: 'Subsection heading', apply: '\\subsection{}' },
-  { label: '\\subsubsection', detail: 'Subsubsection heading', apply: '\\subsubsection{}' },
-  { label: '\\cite', detail: 'Bibliography citation', apply: '\\cite{}' },
-  { label: '\\ref', detail: 'Cross-reference', apply: '\\ref{}' },
-  { label: '\\eqref', detail: 'Equation reference', apply: '\\eqref{}' },
-  { label: '\\label', detail: 'Anchor label', apply: '\\label{}' },
-  { label: '\\textbf', detail: 'Bold text', apply: '\\textbf{}' },
-  { label: '\\emph', detail: 'Italic emphasis', apply: '\\emph{}' },
-  { label: '\\includegraphics', detail: 'Insert figure', apply: '\\includegraphics[width=\\linewidth]{}' },
-  { label: '\\caption', detail: 'Figure/table caption', apply: '\\caption{}' },
-  { label: '\\footnote', detail: 'Footnote', apply: '\\footnote{}' },
-  { label: '\\begin', detail: 'Begin environment', apply: '\\begin{}' },
+function applyBracedCommand(
+  beforeCursor: string,
+  afterCursor = '}',
+  triggerNextCompletion = false,
+): (view: EditorView, completion: Completion, from: number, to: number) => void {
+  return (view, _completion, from, to) => {
+    const hasTrailingBrace =
+      afterCursor.endsWith('}') && view.state.sliceDoc(to, to + 1) === '}';
+    const replaceTo = hasTrailingBrace ? to + 1 : to;
+    const insert = `${beforeCursor}${afterCursor}`;
+    view.dispatch({
+      changes: { from, to: replaceTo, insert },
+      selection: { anchor: from + beforeCursor.length },
+    });
+    if (triggerNextCompletion) {
+      startCompletion(view);
+    }
+  };
+}
+
+function applySnippet(
+  beforeCursor: string,
+  afterCursor: string,
+): (view: EditorView, completion: Completion, from: number, to: number) => void {
+  return (view, _completion, from, to) => {
+    const insert = `${beforeCursor}${afterCursor}`;
+    view.dispatch({
+      changes: { from, to, insert },
+      selection: { anchor: from + beforeCursor.length },
+    });
+  };
+}
+
+export function applyBeginEnvironment(
+  env: string,
+): (view: EditorView, completion: Completion, from: number, to: number) => void {
+  return (view, _completion, applyFrom, applyTo) => {
+    const hasClosingBrace = view.state.sliceDoc(applyTo, applyTo + 1) === '}';
+    const replaceTo = hasClosingBrace ? applyTo + 1 : applyTo;
+    const bodyPrefix = env === 'itemize' || env === 'enumerate' ? '  \\item ' : '  ';
+    const beforeCursor = `${env}}\n${bodyPrefix}`;
+    const insert = `${beforeCursor}\n\\end{${env}}`;
+    view.dispatch({
+      changes: { from: applyFrom, to: replaceTo, insert },
+      selection: { anchor: applyFrom + beforeCursor.length },
+    });
+  };
+}
+
+export const COMMON_COMMANDS: readonly Completion[] = [
+  // Sectioning & structural commands (cursor placed inside {|})
+  { label: '\\section', type: 'keyword', detail: 'Section heading', apply: applyBracedCommand('\\section{') },
+  { label: '\\subsection', type: 'keyword', detail: 'Subsection heading', apply: applyBracedCommand('\\subsection{') },
+  { label: '\\subsubsection', type: 'keyword', detail: 'Subsubsection heading', apply: applyBracedCommand('\\subsubsection{') },
+  { label: '\\paragraph', type: 'keyword', detail: 'Paragraph heading', apply: applyBracedCommand('\\paragraph{') },
+  { label: '\\usepackage', type: 'keyword', detail: 'Load LaTeX package', apply: applyBracedCommand('\\usepackage{') },
+
+  // Citations, references & labels (chain autocomplete immediately inside {|})
+  { label: '\\cite', type: 'function', detail: 'Bibliography citation', apply: applyBracedCommand('\\cite{', '}', true) },
+  { label: '\\ref', type: 'function', detail: 'Cross-reference', apply: applyBracedCommand('\\ref{', '}', true) },
+  { label: '\\eqref', type: 'function', detail: 'Equation reference', apply: applyBracedCommand('\\eqref{', '}', true) },
+  { label: '\\autoref', type: 'function', detail: 'Auto-labeled reference', apply: applyBracedCommand('\\autoref{', '}', true) },
+  { label: '\\cref', type: 'function', detail: 'Cleveref reference', apply: applyBracedCommand('\\cref{', '}', true) },
+  { label: '\\label', type: 'function', detail: 'Anchor label', apply: applyBracedCommand('\\label{') },
+
+  // Formatting & figures (cursor placed inside {|})
+  { label: '\\textbf', type: 'function', detail: 'Bold text', apply: applyBracedCommand('\\textbf{') },
+  { label: '\\textit', type: 'function', detail: 'Italic text', apply: applyBracedCommand('\\textit{') },
+  { label: '\\emph', type: 'function', detail: 'Emphasized text', apply: applyBracedCommand('\\emph{') },
+  { label: '\\texttt', type: 'function', detail: 'Monospace text', apply: applyBracedCommand('\\texttt{') },
+  { label: '\\includegraphics', type: 'function', detail: 'Insert figure', apply: applyBracedCommand('\\includegraphics[width=\\linewidth]{') },
+  { label: '\\caption', type: 'function', detail: 'Figure/table caption', apply: applyBracedCommand('\\caption{') },
+  { label: '\\footnote', type: 'function', detail: 'Footnote', apply: applyBracedCommand('\\footnote{') },
+  { label: '\\frac', type: 'function', detail: 'Fraction \\frac{a}{b}', apply: applyBracedCommand('\\frac{', '}{}') },
+  { label: '\\begin', type: 'keyword', detail: 'Begin environment', apply: applyBracedCommand('\\begin{', '}', true) },
+
+  // Direct \-triggered environment snippets
+  {
+    label: '\\itemize',
+    type: 'keyword',
+    detail: 'Bulleted list environment',
+    apply: applySnippet('\\begin{itemize}\n  \\item ', '\n\\end{itemize}'),
+  },
+  {
+    label: '\\enumerate',
+    type: 'keyword',
+    detail: 'Numbered list environment',
+    apply: applySnippet('\\begin{enumerate}\n  \\item ', '\n\\end{enumerate}'),
+  },
+  {
+    label: '\\figure',
+    type: 'keyword',
+    detail: 'Figure float environment',
+    apply: applySnippet(
+      '\\begin{figure}[htbp]\n  \\centering\n  \\includegraphics[width=0.8\\linewidth]{',
+      '}\n  \\caption{}\n  \\label{fig:}\n\\end{figure}',
+    ),
+  },
+  {
+    label: '\\table',
+    type: 'keyword',
+    detail: 'Table float + tabular',
+    apply: applySnippet(
+      '\\begin{table}[htbp]\n  \\centering\n  \\caption{',
+      '}\n  \\label{tab:}\n  \\begin{tabular}{lc}\n    \\hline\n    Col 1 & Col 2 \\\\\n    \\hline\n  \\end{tabular}\n\\end{table}',
+    ),
+  },
+  {
+    label: '\\tabular',
+    type: 'keyword',
+    detail: 'Tabular environment',
+    apply: applySnippet('\\begin{tabular}{lc}\n  \\hline\n  ', ' \\\\\n  \\hline\n\\end{tabular}'),
+  },
+  {
+    label: '\\equation',
+    type: 'keyword',
+    detail: 'Numbered equation',
+    apply: applySnippet('\\begin{equation}\n  ', '\n\\end{equation}'),
+  },
+  {
+    label: '\\align',
+    type: 'keyword',
+    detail: 'Aligned equations',
+    apply: applySnippet('\\begin{align}\n  ', '\n\\end{align}'),
+  },
+  {
+    label: '\\abstract',
+    type: 'keyword',
+    detail: 'Abstract environment',
+    apply: applySnippet('\\begin{abstract}\n  ', '\n\\end{abstract}'),
+  },
+  {
+    label: '\\theorem',
+    type: 'keyword',
+    detail: 'Theorem environment',
+    apply: applySnippet('\\begin{theorem}\n  ', '\n\\end{theorem}'),
+  },
+  {
+    label: '\\lemma',
+    type: 'keyword',
+    detail: 'Lemma environment',
+    apply: applySnippet('\\begin{lemma}\n  ', '\n\\end{lemma}'),
+  },
+  {
+    label: '\\proof',
+    type: 'keyword',
+    detail: 'Proof environment',
+    apply: applySnippet('\\begin{proof}\n  ', '\n\\end{proof}'),
+  },
+  {
+    label: '\\algorithm',
+    type: 'keyword',
+    detail: 'Algorithm environment',
+    apply: applySnippet('\\begin{algorithm}\n  ', '\n\\end{algorithm}'),
+  },
+  {
+    label: '\\quote',
+    type: 'keyword',
+    detail: 'Block quote environment',
+    apply: applySnippet('\\begin{quote}\n  ', '\n\\end{quote}'),
+  },
 ];
 
 export function extractBibKeys(bibTexts: readonly string[]): Array<{ key: string; title?: string }> {
@@ -305,13 +461,7 @@ export function createLatexCompletionSource(sources: LatexCompletionSources) {
           label: env,
           type: 'keyword',
           detail: 'Environment',
-          apply: (view, _completion, applyFrom, applyTo) => {
-            const insert = `${env}}\n  \n\\end{${env}}`;
-            view.dispatch({
-              changes: { from: applyFrom, to: applyTo, insert },
-              selection: { anchor: applyFrom + env.length + 4 },
-            });
-          },
+          apply: applyBeginEnvironment(env),
         })),
       };
     }

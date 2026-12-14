@@ -383,7 +383,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const launchCmd = buildDaemonLaunchCommand(projectId, undefined, daemon.pairingToken);
 
   return (
-    <div className="flex flex-col h-full bg-[#F1F3F5] border-l border-gray-200 min-w-0">
+    <div className="flex flex-col h-full bg-[#F1F3F5] min-w-0">
       {/* PDF Toolbar */}
       <div className="flex items-center justify-between px-2.5 h-9 bg-white border-b border-gray-200 text-xs shrink-0 gap-2">
         <div className="flex items-center gap-1.5">

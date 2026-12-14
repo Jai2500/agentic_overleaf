@@ -16,8 +16,13 @@ import type {
   Proposal,
   Revision,
 } from '@colatex/shared';
-import { useWorkspaceStore, type ActivityTab } from '../stores/workspaceStore';
+import {
+  RIGHT_DRAWER_DEFAULT,
+  useWorkspaceStore,
+  type ActivityTab,
+} from '../stores/workspaceStore';
 import { getCalmnessCapabilities } from '../stores/calmness';
+import { ResizeHandle } from './ResizeHandle';
 import { ProposalsPanel } from '../features/ProposalsPanel';
 import { CommentsPanel } from '../features/CommentsPanel';
 import { DiscussionsPanel } from '../features/DiscussionsPanel';
@@ -51,6 +56,8 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
 }) => {
   const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
   const drawerOpen = useWorkspaceStore((s) => s.drawerOpen);
+  const rightDrawerWidth = useWorkspaceStore((s) => s.rightDrawerWidth);
+  const setRightDrawerWidth = useWorkspaceStore((s) => s.setRightDrawerWidth);
   const activeDrawerTab = useWorkspaceStore((s) => s.activeDrawerTab);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
   const closeDrawer = useWorkspaceStore((s) => s.closeDrawer);
@@ -91,9 +98,20 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
 
   return (
     <div className="flex h-full shrink-0">
-      {/* Collapsible Collaboration Drawer */}
+      {/* Collapsible & Resizable Collaboration Drawer */}
       {drawerOpen && (
-        <aside className="w-[360px] max-w-[90vw] bg-[#FBFBFC] border-l border-gray-200 flex flex-col h-full">
+        <>
+          <ResizeHandle
+            ariaLabel="Resize collaboration drawer"
+            onDragDelta={(dx) =>
+              setRightDrawerWidth(useWorkspaceStore.getState().rightDrawerWidth - dx)
+            }
+            onReset={() => setRightDrawerWidth(RIGHT_DRAWER_DEFAULT)}
+          />
+          <aside
+            style={{ width: `${rightDrawerWidth}px` }}
+            className="max-w-[90vw] bg-[#FBFBFC] flex flex-col h-full overflow-hidden"
+          >
           <div className="h-9 px-3 bg-white border-b border-gray-200 flex items-center justify-between shrink-0">
             <span className="text-xs font-semibold text-gray-800">{activeTitle}</span>
             <button
@@ -148,6 +166,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
             )}
           </div>
         </aside>
+        </>
       )}
 
       {/* 36px Vertical Activity Rail */}

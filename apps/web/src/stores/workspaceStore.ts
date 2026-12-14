@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import {
   DEFAULT_CALMNESS_MODE,
   DEFAULT_DAEMON_URL,
@@ -19,6 +19,35 @@ import {
 export type ActivityTab = 'proposals' | 'comments' | 'discussions' | 'history' | 'agents';
 export type PdfViewMode = 'live' | 'proposal_preview';
 export type DaemonStatus = 'disconnected' | 'connected' | 'compiling' | 'pna_blocked';
+export type AutocompleteAcceptKey = 'tab_and_enter' | 'tab' | 'enter';
+export type WorkspaceViewMode = 'split' | 'editor_only' | 'pdf_only';
+
+export const LEFT_PANE_MIN = 180;
+export const LEFT_PANE_MAX = 420;
+export const LEFT_PANE_DEFAULT = 240;
+
+export const PDF_SPLIT_MIN = 22;
+export const PDF_SPLIT_MAX = 78;
+export const PDF_SPLIT_DEFAULT = 44;
+
+export const RIGHT_DRAWER_MIN = 280;
+export const RIGHT_DRAWER_MAX = 640;
+export const RIGHT_DRAWER_DEFAULT = 360;
+
+export function clampLeftPaneWidth(px: number): number {
+  if (!Number.isFinite(px)) return LEFT_PANE_DEFAULT;
+  return Math.round(Math.max(LEFT_PANE_MIN, Math.min(LEFT_PANE_MAX, px)));
+}
+
+export function clampPdfSplitPercent(pct: number): number {
+  if (!Number.isFinite(pct)) return PDF_SPLIT_DEFAULT;
+  return Math.round(Math.max(PDF_SPLIT_MIN, Math.min(PDF_SPLIT_MAX, pct)) * 10) / 10;
+}
+
+export function clampRightDrawerWidth(px: number): number {
+  if (!Number.isFinite(px)) return RIGHT_DRAWER_DEFAULT;
+  return Math.round(Math.max(RIGHT_DRAWER_MIN, Math.min(RIGHT_DRAWER_MAX, px)));
+}
 
 export interface SyncTeXEditorTarget {
   filePath: string;
@@ -54,10 +83,12 @@ export interface WorkspaceStoreState {
   openFileIds: string[];
 
   // Layout panes
+  viewMode: WorkspaceViewMode;
   leftPaneOpen: boolean;
   leftPaneWidth: number;
   pdfPaneOpen: boolean;
-  pdfPaneWidthPercent: number;
+  pdfSplitPercent: number;
+  rightDrawerWidth: number;
   drawerOpen: boolean;
   activeDrawerTab: ActivityTab;
   diagnosticsDrawerOpen: boolean;
@@ -90,12 +121,20 @@ export interface WorkspaceStoreState {
   // Configurable Frontend Theme state
   theme: ThemeConfig;
 
+  // Editor preferences
+  autocompleteAcceptKey: AutocompleteAcceptKey;
+
   // Actions
   setActiveProjectId: (projectId: string | null) => void;
   openFile: (fileId: string) => void;
   closeFileTab: (fileId: string) => void;
+  setViewMode: (mode: WorkspaceViewMode) => void;
   setLeftPaneOpen: (open: boolean) => void;
+  setLeftPaneWidth: (width: number) => void;
   setPdfPaneOpen: (open: boolean) => void;
+  setPdfSplitPercent: (percent: number) => void;
+  setRightDrawerWidth: (width: number) => void;
+  resetPaneSizes: () => void;
   openDrawerTab: (tab: ActivityTab) => void;
   closeDrawer: () => void;
   setDiagnosticsDrawerOpen: (open: boolean) => void;
@@ -127,6 +166,7 @@ export interface WorkspaceStoreState {
   setInvertPdfInDark: (invert: boolean) => void;
   setCustomTheme: (theme: ThemeDefinition) => void;
   resetTheme: () => void;
+  setAutocompleteAcceptKey: (key: AutocompleteAcceptKey) => void;
 }
 
 const initialDaemonState: LocalDaemonState = {
@@ -149,6 +189,21 @@ const initialDaemonState: LocalDaemonState = {
   lastError: null,
 };
 
+const dynamicBrowserStorage: StateStorage = {
+  getItem: (name) =>
+    typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage.getItem(name) : null,
+  setItem: (name, value) => {
+    if (typeof globalThis.localStorage !== 'undefined') {
+      globalThis.localStorage.setItem(name, value);
+    }
+  },
+  removeItem: (name) => {
+    if (typeof globalThis.localStorage !== 'undefined') {
+      globalThis.localStorage.removeItem(name);
+    }
+  },
+};
+
 export const useWorkspaceStore = create<WorkspaceStoreState>()(
   persist(
     (set) => ({
@@ -156,10 +211,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       activeFileId: null,
       openFileIds: [],
 
+      viewMode: 'split',
       leftPaneOpen: true,
-      leftPaneWidth: 248,
+      leftPaneWidth: LEFT_PANE_DEFAULT,
       pdfPaneOpen: true,
-      pdfPaneWidthPercent: 42,
+      pdfSplitPercent: PDF_SPLIT_DEFAULT,
+      rightDrawerWidth: RIGHT_DRAWER_DEFAULT,
       drawerOpen: false,
       activeDrawerTab: 'proposals',
       diagnosticsDrawerOpen: false,
@@ -184,6 +241,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
 
       daemon: initialDaemonState,
       theme: DEFAULT_THEME_CONFIG,
+      autocompleteAcceptKey: 'tab_and_enter',
 
       setActiveProjectId: (projectId) =>
         set({
@@ -215,8 +273,33 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           };
         }),
 
+      setViewMode: (mode) =>
+        set({
+          viewMode: mode,
+          pdfPaneOpen: mode !== 'editor_only',
+        }),
+
       setLeftPaneOpen: (open) => set({ leftPaneOpen: open }),
-      setPdfPaneOpen: (open) => set({ pdfPaneOpen: open }),
+      setLeftPaneWidth: (width) => set({ leftPaneWidth: clampLeftPaneWidth(width) }),
+
+      setPdfPaneOpen: (open) =>
+        set((state) => ({
+          pdfPaneOpen: open,
+          viewMode: open
+            ? state.viewMode === 'editor_only'
+              ? 'split'
+              : state.viewMode
+            : 'editor_only',
+        })),
+
+      setPdfSplitPercent: (percent) => set({ pdfSplitPercent: clampPdfSplitPercent(percent) }),
+      setRightDrawerWidth: (width) => set({ rightDrawerWidth: clampRightDrawerWidth(width) }),
+      resetPaneSizes: () =>
+        set({
+          leftPaneWidth: LEFT_PANE_DEFAULT,
+          pdfSplitPercent: PDF_SPLIT_DEFAULT,
+          rightDrawerWidth: RIGHT_DRAWER_DEFAULT,
+        }),
 
       openDrawerTab: (tab) =>
         set((state) => ({
@@ -264,9 +347,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
 
       setCursorPosition: (line, col) => set({ cursorLine: line, cursorCol: col }),
       jumpToEditorLine: (filePath, line, column = 1) =>
-        set({
+        set((state) => ({
           pendingEditorJump: { filePath, line, column, nonce: Date.now() + Math.random() },
-        }),
+          ...(state.viewMode === 'pdf_only'
+            ? { viewMode: 'split' as const, pdfPaneOpen: true }
+            : {}),
+        })),
       clearEditorJump: () => set({ pendingEditorJump: null }),
       setSyncTeXPdfHighlight: (result) => set({ synctexPdfHighlight: result }),
 
@@ -314,17 +400,23 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         set({
           theme: DEFAULT_THEME_CONFIG,
         }),
+
+      setAutocompleteAcceptKey: (autocompleteAcceptKey) => set({ autocompleteAcceptKey }),
     }),
     {
       name: 'colatex-workspace-v1',
+      storage: createJSONStorage(() => dynamicBrowserStorage),
       partialize: (state) => ({
+        viewMode: state.viewMode,
         leftPaneOpen: state.leftPaneOpen,
         leftPaneWidth: state.leftPaneWidth,
         pdfPaneOpen: state.pdfPaneOpen,
-        pdfPaneWidthPercent: state.pdfPaneWidthPercent,
+        pdfSplitPercent: state.pdfSplitPercent,
+        rightDrawerWidth: state.rightDrawerWidth,
         calmnessMode: state.calmnessMode,
         collapseAgentChatter: state.collapseAgentChatter,
         theme: state.theme,
+        autocompleteAcceptKey: state.autocompleteAcceptKey,
         daemon: {
           daemonUrl: state.daemon.daemonUrl,
           pairingToken: state.daemon.pairingToken,
@@ -335,9 +427,20 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       }),
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<WorkspaceStoreState>;
+        const viewMode: WorkspaceViewMode =
+          p.viewMode === 'editor_only' || p.viewMode === 'pdf_only' || p.viewMode === 'split'
+            ? p.viewMode
+            : p.pdfPaneOpen === false
+              ? 'editor_only'
+              : current.viewMode;
         return {
           ...current,
           ...p,
+          viewMode,
+          pdfPaneOpen: viewMode !== 'editor_only',
+          leftPaneWidth: clampLeftPaneWidth(p.leftPaneWidth ?? current.leftPaneWidth),
+          pdfSplitPercent: clampPdfSplitPercent(p.pdfSplitPercent ?? current.pdfSplitPercent),
+          rightDrawerWidth: clampRightDrawerWidth(p.rightDrawerWidth ?? current.rightDrawerWidth),
           theme: {
             ...current.theme,
             ...(p.theme ?? {}),

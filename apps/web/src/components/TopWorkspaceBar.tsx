@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import {
   BookOpen,
   PanelLeft,
-  PanelRight,
   BookmarkCheck,
   Bell,
   Bot,
@@ -12,10 +11,13 @@ import {
   Check,
   Link2,
   X,
+  Code2,
+  Columns2,
+  FileText,
 } from 'lucide-react';
 import type { CalmnessMode, Principal, Project } from '@colatex/shared';
 import type { AwarenessPresenceUser, SyncConnectionState } from '../stores/yjsManager';
-import { useWorkspaceStore } from '../stores/workspaceStore';
+import { useWorkspaceStore, type WorkspaceViewMode } from '../stores/workspaceStore';
 import {
   CALMNESS_MODES,
   CALMNESS_MODE_ORDER,
@@ -44,8 +46,8 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
 }) => {
   const leftPaneOpen = useWorkspaceStore((s) => s.leftPaneOpen);
   const setLeftPaneOpen = useWorkspaceStore((s) => s.setLeftPaneOpen);
-  const pdfPaneOpen = useWorkspaceStore((s) => s.pdfPaneOpen);
-  const setPdfPaneOpen = useWorkspaceStore((s) => s.setPdfPaneOpen);
+  const viewMode = useWorkspaceStore((s) => s.viewMode);
+  const setViewMode = useWorkspaceStore((s) => s.setViewMode);
   const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
   const setCalmnessMode = useWorkspaceStore((s) => s.setCalmnessMode);
   const digestItems = useWorkspaceStore((s) => s.digestItems);
@@ -323,18 +325,46 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           </span>
         </button>
 
-        <ThemePicker />
-
-        <button
-          type="button"
-          onClick={() => setPdfPaneOpen(!pdfPaneOpen)}
-          className={`p-1.5 rounded-md transition-colors ${
-            pdfPaneOpen ? 'bg-gray-100 text-gray-800' : 'text-gray-500 hover:bg-gray-100'
-          }`}
-          title="Toggle PDF Preview"
+        {/* View Mode Segmented Toggle: Editor | Split | PDF */}
+        <div
+          className="inline-flex items-center rounded-lg bg-gray-100 p-0.5 border border-gray-200/80"
+          role="group"
+          aria-label="Workspace view mode"
         >
-          <PanelRight className="w-4 h-4" />
-        </button>
+          {(
+            [
+              { id: 'editor_only', label: 'Editor', icon: Code2, title: 'Editor only' },
+              { id: 'split', label: 'Split', icon: Columns2, title: 'Split Editor & PDF' },
+              { id: 'pdf_only', label: 'PDF', icon: FileText, title: 'PDF only' },
+            ] as Array<{
+              id: WorkspaceViewMode;
+              label: string;
+              icon: React.ComponentType<{ className?: string }>;
+              title: string;
+            }>
+          ).map((opt) => {
+            const Icon = opt.icon;
+            const active = viewMode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setViewMode(opt.id)}
+                title={opt.title}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-all ${
+                  active
+                    ? 'bg-white text-gray-900 shadow-xs'
+                    : 'text-gray-500 hover:text-gray-800'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">{opt.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <ThemePicker />
       </div>
     </header>
   );

@@ -197,6 +197,10 @@ body,
 [data-appearance='dark'] .bg-gray-900 {
   background-color: var(--cx-accent) !important;
 }
+[data-appearance='dark'] ::selection {
+  background: rgba(129, 140, 248, 0.32);
+  color: inherit;
+}
 [data-appearance='dark'] input,
 [data-appearance='dark'] textarea,
 [data-appearance='dark'] select {
@@ -232,11 +236,11 @@ body,
 }
 
 .cm-activeLine {
-  background-color: var(--cx-editor-active-line) !important;
+  background-color: var(--cx-editor-active-line);
 }
 
 .cm-activeLineGutter {
-  background-color: var(--cx-editor-active-line) !important;
+  background-color: var(--cx-editor-active-line);
   color: var(--cx-accent) !important;
   font-weight: 500;
 }
@@ -376,6 +380,11 @@ body,
 
 .colatex-pdf-text-layer ::selection {
   background: rgba(79, 70, 229, 0.24);
+  color: transparent;
+}
+
+[data-appearance='dark'] .colatex-pdf-text-layer ::selection {
+  background: rgba(129, 140, 248, 0.30);
   color: transparent;
 }
 

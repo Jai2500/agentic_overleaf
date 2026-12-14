@@ -23,6 +23,7 @@ interface LeftNavPaneProps {
   files: DocumentFile[];
   activeText: string;
   proposals: Proposal[];
+  width: number;
 }
 
 export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
@@ -30,6 +31,7 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
   files,
   activeText,
   proposals,
+  width,
 }) => {
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const openFile = useWorkspaceStore((s) => s.openFile);
@@ -154,7 +156,10 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
   };
 
   return (
-    <aside className="w-60 bg-[#FBFBFC] border-r border-gray-200 flex flex-col h-full shrink-0 select-none">
+    <aside
+      style={{ width: `${width}px` }}
+      className="bg-[#FBFBFC] flex flex-col h-full shrink-0 select-none overflow-hidden"
+    >
       {/* Files Section */}
       <div className="flex flex-col flex-1 min-h-0">
         <div className="flex items-center justify-between px-3 h-9 border-b border-gray-200/80">

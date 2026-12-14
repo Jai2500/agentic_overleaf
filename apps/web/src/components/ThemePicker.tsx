@@ -23,7 +23,7 @@ import {
   type ThemePreferenceId,
 } from '../stores/themes';
 import { useResolvedTheme } from '../stores/useResolvedTheme';
-import { useWorkspaceStore } from '../stores/workspaceStore';
+import { useWorkspaceStore, type AutocompleteAcceptKey } from '../stores/workspaceStore';
 
 export const ThemePicker: React.FC = () => {
   const { activeTheme, config } = useResolvedTheme();
@@ -33,6 +33,8 @@ export const ThemePicker: React.FC = () => {
   const setInvertPdfInDark = useWorkspaceStore((s) => s.setInvertPdfInDark);
   const setCustomTheme = useWorkspaceStore((s) => s.setCustomTheme);
   const resetTheme = useWorkspaceStore((s) => s.resetTheme);
+  const autocompleteAcceptKey = useWorkspaceStore((s) => s.autocompleteAcceptKey);
+  const setAutocompleteAcceptKey = useWorkspaceStore((s) => s.setAutocompleteAcceptKey);
 
   const [open, setOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -172,6 +174,37 @@ export const ThemePicker: React.FC = () => {
               >
                 <Plus className="w-3 h-3" />
               </button>
+            </div>
+          </div>
+
+          {/* Autocomplete Accept Key Selector */}
+          <div className="flex items-center justify-between gap-2 pt-1 border-t border-gray-100">
+            <span className="text-gray-700 font-medium">Autocomplete Key</span>
+            <div
+              className="inline-flex rounded-md bg-gray-100 p-0.5 border border-gray-200"
+              role="group"
+              aria-label="Autocomplete accept key"
+            >
+              {(
+                [
+                  { id: 'tab_and_enter', label: 'Tab & Enter' },
+                  { id: 'tab', label: 'Tab' },
+                  { id: 'enter', label: 'Enter' },
+                ] as Array<{ id: AutocompleteAcceptKey; label: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setAutocompleteAcceptKey(opt.id)}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                    autocompleteAcceptKey === opt.id
+                      ? 'bg-white text-gray-900 shadow-xs'
+                      : 'text-gray-500 hover:text-gray-800'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
           </div>
 

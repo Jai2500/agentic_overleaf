@@ -1,8 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Compartment, EditorState } from '@codemirror/state';
+import { Compartment, EditorState, Prec, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { basicSetup } from 'codemirror';
-import { autocompletion } from '@codemirror/autocomplete';
+import {
+  acceptCompletion,
+  autocompletion,
+  closeCompletion,
+  moveCompletionSelection,
+  startCompletion,
+  type CompletionSource,
+} from '@codemirror/autocomplete';
 import { yCollab } from 'y-codemirror.next';
 import {
   FileText,
@@ -24,7 +31,7 @@ import {
   type ManagedFileDoc,
   type ProjectYjsManager,
 } from '../stores/yjsManager';
-import { useWorkspaceStore } from '../stores/workspaceStore';
+import { useWorkspaceStore, type AutocompleteAcceptKey } from '../stores/workspaceStore';
 import { useResolvedTheme } from '../stores/useResolvedTheme';
 import { getCalmnessCapabilities, isTypingShieldActive } from '../stores/calmness';
 import { useCreateComment, useCreateProposal } from '../api/queries';
@@ -69,6 +76,37 @@ interface SelectionDraft {
 }
 
 const editorThemeCompartment = new Compartment();
+const autocompleteCompartment = new Compartment();
+
+export function buildAutocompleteExtensions(
+  completionSource: CompletionSource,
+  acceptKey: AutocompleteAcceptKey,
+): Extension {
+  if (acceptKey === 'tab') {
+    return [
+      autocompletion({ override: [completionSource], defaultKeymap: false }),
+      Prec.high(
+        keymap.of([
+          { key: 'Tab', run: acceptCompletion },
+          { key: 'ArrowDown', run: moveCompletionSelection(true) },
+          { key: 'ArrowUp', run: moveCompletionSelection(false) },
+          { key: 'PageDown', run: moveCompletionSelection(true, 'page') },
+          { key: 'PageUp', run: moveCompletionSelection(false, 'page') },
+          { key: 'Escape', run: closeCompletion },
+          { key: 'Ctrl-Space', run: startCompletion },
+        ]),
+      ),
+    ];
+  }
+  if (acceptKey === 'enter') {
+    return autocompletion({ override: [completionSource], defaultKeymap: true });
+  }
+  // Default: 'tab_and_enter'
+  return [
+    autocompletion({ override: [completionSource], defaultKeymap: true }),
+    Prec.high(keymap.of([{ key: 'Tab', run: acceptCompletion }])),
+  ];
+}
 
 export const LatexEditor: React.FC<LatexEditorProps> = ({
   projectId,
@@ -97,6 +135,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const clearEditorJump = useWorkspaceStore((s) => s.clearEditorJump);
   const setSyncTeXPdfHighlight = useWorkspaceStore((s) => s.setSyncTeXPdfHighlight);
   const daemon = useWorkspaceStore((s) => s.daemon);
+  const autocompleteAcceptKey = useWorkspaceStore((s) => s.autocompleteAcceptKey);
   const { activeTheme, config: themeConfig } = useResolvedTheme();
 
   const createComment = useCreateComment(projectId);
@@ -105,6 +144,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const managedDocRef = useRef<ManagedFileDoc | null>(null);
+  const completionSourceRef = useRef<CompletionSource | null>(null);
 
   const [selectionDraft, setSelectionDraft] = useState<SelectionDraft | null>(null);
   const [commentComposerOpen, setCommentComposerOpen] = useState(false);
@@ -164,6 +204,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
           .map((f) => yjsManager.getFileText(f.id) ?? '')
           .filter(Boolean),
     });
+    completionSourceRef.current = completionSource;
 
     const handleGutterClick = (data: { hasClash: boolean; proposalIds: string[] }) => {
       if (data.hasClash && data.proposalIds[0]) {
@@ -215,7 +256,12 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         editorThemeCompartment.of(
           createLatexThemeExtensions(activeTheme, themeConfig.editorFontSize),
         ),
-        autocompletion({ override: [completionSource] }),
+        autocompleteCompartment.of(
+          buildAutocompleteExtensions(
+            completionSource,
+            useWorkspaceStore.getState().autocompleteAcceptKey,
+          ),
+        ),
         yCollab(managed.ytext, managed.provider.awareness, {
           undoManager: managed.undoManager,
         }),
@@ -285,6 +331,18 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       ),
     });
   }, [activeTheme, themeConfig.editorFontSize]);
+
+  // Reconfigure autocomplete accept-key binding reactively without remounting
+  useEffect(() => {
+    const view = viewRef.current;
+    const source = completionSourceRef.current;
+    if (!view || !source) return;
+    view.dispatch({
+      effects: autocompleteCompartment.reconfigure(
+        buildAutocompleteExtensions(source, autocompleteAcceptKey),
+      ),
+    });
+  }, [autocompleteAcceptKey]);
 
   // Reconfigure calmness compartment without remounting CM6
   useEffect(() => {
