@@ -1,4 +1,14 @@
+import type { Proposal } from '@colatex/shared';
 import type { ProposalOverlayHunk } from '../editor/extensions';
+
+export type ProposalFileChangeKind = 'added' | 'deleted' | 'modified';
+
+export interface ProposalFileChangeSummary {
+  path: string;
+  changeKind: ProposalFileChangeKind;
+  addedLines: number;
+  deletedLines: number;
+}
 
 export interface DiffLine {
   kind: 'context' | 'del' | 'add';
@@ -324,4 +334,72 @@ export function extractMinimalOverlayHunks(
   }
 
   return overlays;
+}
+
+/**
+ * Classifies each file touched by a Proposal as `'added'` (NEW), `'deleted'` (DEL),
+ * or `'modified'` (MOD) along with exact line addition/deletion counts.
+ */
+export function classifyProposalFileChanges(
+  proposal: Pick<Proposal, 'status' | 'files_touched' | 'hunks'>,
+  existingFilePaths: ReadonlySet<string>,
+): ProposalFileChangeSummary[] {
+  const orderedPaths: string[] = [];
+  const seen = new Set<string>();
+  const addPath = (p: string) => {
+    if (p && !seen.has(p)) {
+      seen.add(p);
+      orderedPaths.push(p);
+    }
+  };
+
+  for (const fp of proposal.files_touched) addPath(fp);
+  for (const h of proposal.hunks ?? []) addPath(h.file_path);
+
+  const isProposalOpen = proposal.status === 'open' || proposal.status === 'draft';
+
+  return orderedPaths.map((path) => {
+    const fileHunks = (proposal.hunks ?? []).filter((h) => h.file_path === path);
+    let addedLines = 0;
+    let deletedLines = 0;
+
+    for (const h of fileHunks) {
+      const diff = computeLineDiff(h.base_text, h.proposed_text, h.start_line ?? 1);
+      for (const line of diff) {
+        if (line.kind === 'add') addedLines += 1;
+        else if (line.kind === 'del') deletedLines += 1;
+      }
+    }
+
+    const allHunksNewFile =
+      fileHunks.length > 0 &&
+      fileHunks.every(
+        (h) =>
+          (h.start_line ?? 1) === 1 &&
+          normalizeLineEndings(h.base_text).length === 0 &&
+          normalizeLineEndings(h.proposed_text).length > 0,
+      );
+
+    const allHunksDeletedFile =
+      fileHunks.length > 0 &&
+      fileHunks.every(
+        (h) =>
+          normalizeLineEndings(h.base_text).length > 0 &&
+          normalizeLineEndings(h.proposed_text).length === 0,
+      );
+
+    let changeKind: ProposalFileChangeKind = 'modified';
+    if (allHunksNewFile || (isProposalOpen && !existingFilePaths.has(path))) {
+      changeKind = 'added';
+    } else if (allHunksDeletedFile) {
+      changeKind = 'deleted';
+    }
+
+    return {
+      path,
+      changeKind,
+      addedLines,
+      deletedLines,
+    };
+  });
 }

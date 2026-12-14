@@ -130,6 +130,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                 projectId={project.id}
                 currentPrincipal={currentPrincipal}
                 principalsById={principalsById}
+                files={files}
                 proposals={proposals}
               />
             )}

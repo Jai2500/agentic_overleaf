@@ -911,4 +911,64 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
     expect(propB.data.proposal.hunks[0].base_text).toBe('');
     expect(propB.data.proposal.hunks[0].proposed_text).toBe('\\usepackage{graphicx}');
   });
+
+  it('emits file.created on the Event Bus when merging a proposal that introduces a brand-new .tex file', async () => {
+    const { pid, aliceToken, agentAToken } = await setupProjectWithAgents();
+
+    const propRes = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Add standalone method.tex section file',
+          rationale: 'Splits methodology into a dedicated included file for modularity.',
+          edits: [
+            {
+              path: 'method.tex',
+              new_content: '\\section{Method}\n\\label{sec:new-method}\nDetailed derivation.\n',
+            },
+          ],
+        },
+      },
+    );
+    expect(propRes.status).toBe(201);
+    const proposalId = propRes.data.proposal.id;
+
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = harness.server.eventBus.subscribe(pid, (ev) => {
+      events.push({ type: ev.type, payload: ev.payload });
+    });
+
+    try {
+      const mergeRes = await apiJson<{ proposal: { status: string } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/proposals/${proposalId}/merge`,
+        { method: 'POST', token: aliceToken, body: {} },
+      );
+      expect(mergeRes.status).toBe(200);
+      expect(mergeRes.data.proposal.status).toBe('merged');
+
+      const fileCreatedEv = events.find(
+        (e) => e.type === 'file.created' && e.payload.path === 'method.tex',
+      );
+      expect(fileCreatedEv).toBeDefined();
+      expect(fileCreatedEv?.payload.kind).toBe('text');
+      expect(fileCreatedEv?.payload.proposal_id).toBe(proposalId);
+      expect(typeof fileCreatedEv?.payload.file_id).toBe('string');
+
+      // Verify manifest & live Yjs doc contain method.tex
+      const manifestRes = await apiJson<{ files: Array<{ id: string; path: string }> }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/manifest`,
+        { token: aliceToken },
+      );
+      const methodFile = manifestRes.data.files.find((f) => f.path === 'method.tex');
+      expect(methodFile).toBeDefined();
+      expect(harness.server.crdt.getFileText(pid, methodFile!.id)).toContain('Detailed derivation.');
+    } finally {
+      unsubscribe();
+    }
+  });
 });

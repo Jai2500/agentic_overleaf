@@ -25,6 +25,7 @@ export function handleProjectEvent(
     void queryClient.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
     if (type === 'proposal.merged') {
       void queryClient.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
       // Auto-refresh PDF when a proposal is merged even when typing auto-compile is off
       if (useWorkspaceStore.getState().daemon.status === 'connected') {
         void triggerLocalCompileFromStore();

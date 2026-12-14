@@ -17,7 +17,7 @@ import {
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';
-import type { Principal, Proposal, VerificationBadges } from '@colatex/shared';
+import type { DocumentFile, Principal, Proposal, VerificationBadges } from '@colatex/shared';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import {
   useMergeProposal,
@@ -28,6 +28,7 @@ import { buildProposalPreview } from '../api/daemon';
 import { PrincipalBadge } from '../components/PrincipalBadge';
 import {
   buildSideBySideRows,
+  classifyProposalFileChanges,
   collapseDiffContext,
   computeLineDiff,
 } from './lineDiff';
@@ -36,6 +37,7 @@ interface ProposalsPanelProps {
   projectId: string;
   currentPrincipal: Principal;
   principalsById: Map<string, Principal>;
+  files: DocumentFile[];
   proposals: Proposal[];
 }
 
@@ -106,6 +108,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   projectId,
   currentPrincipal,
   principalsById,
+  files,
   proposals,
 }) => {
   const inspectedProposalId = useWorkspaceStore((s) => s.inspectedProposalId);
@@ -123,6 +126,11 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
   const [actionError, setActionError] = useState<string | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
+
+  const existingFilePaths = useMemo(
+    () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
+    [files],
+  );
 
   const filtered = useMemo(() => {
     return proposals.filter((p) => {
@@ -292,6 +300,8 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
             const isInspecting = inspectedProposalId === proposal.id;
             const isDiffExpanded = expandedDiffId === proposal.id;
             const isOpen = proposal.status === 'open' || proposal.status === 'draft';
+            const fileChanges = classifyProposalFileChanges(proposal, existingFilePaths);
+            const fileChangeByPath = new Map(fileChanges.map((fc) => [fc.path, fc]));
 
             return (
               <article
@@ -364,15 +374,44 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                 {/* InkSync Verification Badges */}
                 <VerificationPillRow badges={proposal.verification_badges} />
 
-                {/* Files touched */}
-                {proposal.files_touched.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1 text-[10px] text-gray-500 font-mono">
-                    <FileText className="w-3 h-3 text-gray-400" />
-                    {proposal.files_touched.map((fp) => (
-                      <span key={fp} className="px-1.5 py-0.5 rounded bg-gray-100">
-                        {fp}
-                      </span>
-                    ))}
+                {/* Files touched with unmistakable NEW / DEL / MOD badges */}
+                {fileChanges.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                    <FileText className="w-3 h-3 text-gray-400 shrink-0" />
+                    {fileChanges.map((fc) => {
+                      const badgeCls =
+                        fc.changeKind === 'added'
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : fc.changeKind === 'deleted'
+                            ? 'bg-red-50 text-red-700 border-red-200'
+                            : 'bg-gray-100 text-gray-700 border-gray-200';
+                      const pillLabel =
+                        fc.changeKind === 'added'
+                          ? 'NEW'
+                          : fc.changeKind === 'deleted'
+                            ? 'DEL'
+                            : 'MOD';
+                      const countText =
+                        fc.changeKind === 'added' && fc.addedLines > 0
+                          ? `+${fc.addedLines}`
+                          : fc.changeKind === 'deleted' && fc.deletedLines > 0
+                            ? `-${fc.deletedLines}`
+                            : fc.addedLines > 0 || fc.deletedLines > 0
+                              ? `+${fc.addedLines}/-${fc.deletedLines}`
+                              : '';
+                      return (
+                        <span
+                          key={fc.path}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${badgeCls}`}
+                        >
+                          <span className="font-sans text-[9px] font-bold tracking-wide">
+                            {pillLabel}
+                          </span>
+                          <span>{fc.path}</span>
+                          {countText && <span className="opacity-75">{countText}</span>}
+                        </span>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -399,25 +438,49 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                           );
                           const displayRows = collapseDiffContext(diffLines, 2);
                           const hasDiffChanges = diffLines.some((l) => l.kind !== 'context');
+                          const fileInfo = fileChangeByPath.get(hunk.file_path);
+                          const isNewFile = fileInfo?.changeKind === 'added';
+                          const isDeletedFile = fileInfo?.changeKind === 'deleted';
+                          const addCount = diffLines.filter((l) => l.kind === 'add').length;
+                          const delCount = diffLines.filter((l) => l.kind === 'del').length;
 
                           return (
                             <div
                               key={hunk.id}
                               className="rounded-lg border border-gray-200 overflow-hidden text-[11px] font-mono"
                             >
-                              <div className="px-2 py-1 bg-gray-50 border-b border-gray-200 text-[10px] text-gray-600 flex justify-between">
-                                <span>
-                                  {hunk.file_path}
-                                  {hunk.start_line ? `:${hunk.start_line}` : ''}
+                              <div className="px-2 py-1 bg-gray-50 border-b border-gray-200 text-[10px] text-gray-600 flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5 min-w-0 truncate">
+                                  <span className="font-semibold text-gray-800 truncate">
+                                    {hunk.file_path}
+                                    {!isNewFile && !isDeletedFile && hunk.start_line
+                                      ? `:${hunk.start_line}`
+                                      : ''}
+                                  </span>
+                                  {isNewFile && (
+                                    <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 shrink-0">
+                                      NEW FILE · +{addCount} line{addCount === 1 ? '' : 's'}
+                                    </span>
+                                  )}
+                                  {isDeletedFile && (
+                                    <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-red-100 text-red-700 shrink-0">
+                                      DELETED FILE · -{delCount} line{delCount === 1 ? '' : 's'}
+                                    </span>
+                                  )}
+                                  {!isNewFile && !isDeletedFile && (
+                                    <span className="text-[10px] text-gray-400 shrink-0">
+                                      +{addCount}/-{delCount}
+                                    </span>
+                                  )}
                                 </span>
-                                <span>{hunk.status}</span>
+                                <span className="shrink-0">{hunk.status}</span>
                               </div>
                               {!hasDiffChanges ? (
                                 <div className="px-2.5 py-2 text-[11px] text-gray-500 bg-white font-sans">
                                   No textual line changes (line endings normalized).
                                 </div>
                               ) : diffLayout === 'side-by-side' ? (
-                                <div className="divide-y divide-gray-100 bg-white">
+                                <div className="max-h-72 overflow-y-auto divide-y divide-gray-100 bg-white">
                                   {buildSideBySideRows(displayRows).map((row, idx) => {
                                     if (row.kind === 'collapsed') {
                                       return (
@@ -489,7 +552,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                                   })}
                                 </div>
                               ) : (
-                                <div className="bg-white divide-y divide-gray-100/60">
+                                <div className="max-h-72 overflow-y-auto bg-white divide-y divide-gray-100/60">
                                   {displayRows.map((row, idx) => {
                                     if (row.kind === 'collapsed') {
                                       return (

@@ -784,6 +784,7 @@ export class MergeEngine {
       // 1. Minimal-delta CRDT injection (preserving cursors & Y.RelativePosition anchors!)
       for (const [filePath, mergedText] of Object.entries(finalFiles)) {
         let docFile = this.sqlite.getActiveDocumentFileByPath(projectId, filePath);
+        let createdNewFile = false;
         if (!docFile) {
           // Proposal created a new text file
           const now = new Date().toISOString();
@@ -802,6 +803,7 @@ export class MergeEngine {
           };
           this.sqlite.insertDocumentFile(docFile);
           this.crdt.syncManifestDoc(projectId);
+          createdNewFile = true;
         }
 
         this.crdt.applyMinimalDeltaMerge(projectId, docFile.id, mergedText, {
@@ -810,6 +812,20 @@ export class MergeEngine {
           authorPrincipalId: proposal.author_principal_id,
           approvedByPrincipalId: ctx.principal.id,
         });
+
+        if (createdNewFile) {
+          this.eventBus.publish({
+            projectId,
+            type: 'file.created',
+            actorPrincipalId: ctx.principal.id,
+            payload: {
+              file_id: docFile.id,
+              path: docFile.path,
+              kind: docFile.kind,
+              proposal_id: proposal.id,
+            },
+          });
+        }
       }
 
       // 2. Write 2-parent Git merge commit onto refs/heads/main with dual attribution trailers

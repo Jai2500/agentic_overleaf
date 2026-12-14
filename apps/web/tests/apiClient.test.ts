@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
+import type { QueryClient } from '@tanstack/react-query';
 import {
   ApiClientError,
   apiRequest,
@@ -10,6 +11,8 @@ import {
   unwrapList,
   unwrapObject,
 } from '../src/api/client';
+import { handleProjectEvent } from '../src/api/sse';
+import { queryKeys } from '../src/api/queries';
 import {
   buildDaemonLaunchCommand,
   daemonPdfUrl,
@@ -270,5 +273,36 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
     );
     expect(fallback).not.toBeNull();
     expect(ytext.toString().slice(fallback!.from, fallback!.to)).toBe('surrogate model');
+  });
+
+  it('invalidates project manifest, revisions, proposals, and clashGroups on SSE proposal.merged', () => {
+    const invalidated: unknown[][] = [];
+    const mockQueryClient = {
+      invalidateQueries: (opts: { queryKey: unknown[] }) => {
+        invalidated.push(opts.queryKey);
+        return Promise.resolve();
+      },
+    } as unknown as QueryClient;
+
+    handleProjectEvent(
+      'prj_99',
+      {
+        id: 'evt_1',
+        seq: 12,
+        project_id: 'prj_99',
+        type: 'proposal.merged',
+        actor_principal_id: 'usr_1',
+        payload: { proposal_id: 'prp_1' },
+        mentions: [],
+        created_at: new Date().toISOString(),
+      },
+      mockQueryClient,
+      'usr_1',
+    );
+
+    expect(invalidated).toContainEqual(queryKeys.manifest('prj_99'));
+    expect(invalidated).toContainEqual(queryKeys.revisions('prj_99'));
+    expect(invalidated).toContainEqual(queryKeys.proposals('prj_99'));
+    expect(invalidated).toContainEqual(queryKeys.clashGroups('prj_99'));
   });
 });

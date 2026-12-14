@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildSideBySideRows,
+  classifyProposalFileChanges,
   collapseDiffContext,
   computeLineDiff,
   extractMinimalOverlayHunks,
@@ -95,5 +96,75 @@ describe('LCS Line-Level Proposal Diff & Minimal Overlay Spans', () => {
     expect(overlays).toHaveLength(1);
     expect(overlays[0].baseText).toBe('');
     expect(overlays[0].proposedText).toBe('\\usepackage{graphicx}');
+  });
+
+  it('classifies added (NEW), modified (MOD), and deleted (DEL) proposal files accurately', () => {
+    const existing = new Set(['main.tex', 'old.tex']);
+    const changes = classifyProposalFileChanges(
+      {
+        status: 'open',
+        files_touched: ['main.tex', 'method.tex', 'old.tex'],
+        hunks: [
+          {
+            id: 'h1',
+            proposal_id: 'prp_1',
+            file_id: 'f1',
+            file_path: 'main.tex',
+            section_path: null,
+            unit_kind: 'line',
+            base_start_relpos: null,
+            base_end_relpos: null,
+            start_line: 10,
+            end_line: 10,
+            base_text: '% placeholder',
+            proposed_text: '\\input{method}',
+            canonical_text_at_eval: null,
+            status: 'clean',
+            syntax_risk: 'none',
+          },
+          {
+            id: 'h2',
+            proposal_id: 'prp_1',
+            file_id: 'f_new',
+            file_path: 'method.tex',
+            section_path: null,
+            unit_kind: 'line',
+            base_start_relpos: null,
+            base_end_relpos: null,
+            start_line: 1,
+            end_line: 3,
+            base_text: '',
+            proposed_text: '\\section{Method}\nWe propose X.\n\\label{sec:method}',
+            canonical_text_at_eval: null,
+            status: 'clean',
+            syntax_risk: 'none',
+          },
+          {
+            id: 'h3',
+            proposal_id: 'prp_1',
+            file_id: 'f_old',
+            file_path: 'old.tex',
+            section_path: null,
+            unit_kind: 'line',
+            base_start_relpos: null,
+            base_end_relpos: null,
+            start_line: 1,
+            end_line: 2,
+            base_text: '% deprecated\nOld text.',
+            proposed_text: '',
+            canonical_text_at_eval: null,
+            status: 'clean',
+            syntax_risk: 'none',
+          },
+        ],
+      },
+      existing,
+    );
+
+    expect(changes).toEqual([
+      { path: 'main.tex', changeKind: 'modified', addedLines: 1, deletedLines: 1 },
+      { path: 'method.tex', changeKind: 'added', addedLines: 3, deletedLines: 0 },
+      { path: 'old.tex', changeKind: 'deleted', addedLines: 0, deletedLines: 2 },
+    ]);
   });
 });

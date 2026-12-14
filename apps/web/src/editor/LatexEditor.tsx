@@ -42,7 +42,10 @@ import {
   createLatexThemeExtensions,
   latexLanguageSupport,
 } from './latexLanguage';
-import { extractMinimalOverlayHunks } from '../features/lineDiff';
+import {
+  classifyProposalFileChanges,
+  extractMinimalOverlayHunks,
+} from '../features/lineDiff';
 import { BinaryAssetViewer } from '../components/BinaryAssetViewer';
 import {
   buildCalmnessExtensions,
@@ -164,6 +167,19 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const inspectedProposal = useMemo(
     () => (inspectedProposalId ? proposals.find((p) => p.id === inspectedProposalId) ?? null : null),
     [inspectedProposalId, proposals],
+  );
+
+  const existingFilePaths = useMemo(
+    () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
+    [files],
+  );
+
+  const inspectedFileChanges = useMemo(
+    () =>
+      inspectedProposal
+        ? classifyProposalFileChanges(inspectedProposal, existingFilePaths)
+        : [],
+    [inspectedProposal, existingFilePaths],
   );
 
   // Keep latest diagnostics in ref for CM6 linter
@@ -585,23 +601,68 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
 
       {/* Non-destructive Proposal Inline Preview Banner */}
       {inspectedProposal && caps.showProposalGutter && (
-        <div className="flex items-center justify-between px-3 py-1.5 bg-indigo-50 border-b border-indigo-200 text-xs text-indigo-900 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <Eye className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-            <span className="font-medium truncate">
-              Previewing Proposal: {inspectedProposal.title}
-            </span>
-            <span className="text-indigo-600/80 hidden md:inline">
-              (non-destructive overlay — live manuscript untouched)
-            </span>
+        <div className="px-3 py-1.5 bg-indigo-50 border-b border-indigo-200 text-xs text-indigo-900 shrink-0 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Eye className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+              <span className="font-medium truncate">
+                Previewing Proposal: {inspectedProposal.title}
+              </span>
+              <span className="text-indigo-600/80 hidden lg:inline">
+                (non-destructive overlay)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setInspectedProposalId(null)}
+              className="text-indigo-700 hover:text-indigo-900 font-medium px-2 py-0.5 rounded hover:bg-indigo-100 shrink-0"
+            >
+              Exit Preview
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setInspectedProposalId(null)}
-            className="text-indigo-700 hover:text-indigo-900 font-medium px-2 py-0.5 rounded hover:bg-indigo-100"
-          >
-            Exit Preview
-          </button>
+          {inspectedFileChanges.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono">
+              {inspectedFileChanges.map((fc) => {
+                const existing = files.find((f) => !f.deleted_at && f.path === fc.path);
+                const isActivePath = activeFile?.path === fc.path;
+                const chipStyle =
+                  fc.changeKind === 'added'
+                    ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200/70'
+                    : fc.changeKind === 'deleted'
+                      ? 'bg-red-100 text-red-800 border-red-300 hover:bg-red-200/70'
+                      : isActivePath
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-white text-indigo-900 border-indigo-200 hover:bg-indigo-100';
+                const label =
+                  fc.changeKind === 'added'
+                    ? `+ New file: ${fc.path}`
+                    : fc.changeKind === 'deleted'
+                      ? `- Deleted: ${fc.path}`
+                      : fc.path;
+                return (
+                  <button
+                    key={fc.path}
+                    type="button"
+                    onClick={() => {
+                      if (existing) {
+                        openFile(existing.id);
+                      } else {
+                        openDrawerTab('proposals');
+                      }
+                    }}
+                    title={
+                      existing
+                        ? `Switch to ${fc.path}`
+                        : `Inspect ${fc.path} diff in Proposals panel`
+                    }
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border transition-colors ${chipStyle}`}
+                  >
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
