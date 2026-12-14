@@ -43,6 +43,18 @@ interface ProposalsPanelProps {
   proposals: Proposal[];
 }
 
+export function parseRevisionRequests(descriptionMd: string | null | undefined): string[] {
+  if (!descriptionMd) return [];
+  const entries: string[] = [];
+  const pattern = /\*\*Revision Requested:\*\*\s*([\s\S]*?)(?=\n\n\*\*(?:Revision Requested|Rejected):\*\*|$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(descriptionMd)) !== null) {
+    const note = match[1]?.trim();
+    if (note) entries.push(note);
+  }
+  return entries;
+}
+
 const VerificationPillRow: React.FC<{ badges: VerificationBadges }> = ({ badges }) => {
   const compileColor =
     badges.compile_status === 'pass'
@@ -130,6 +142,8 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
   const [actionError, setActionError] = useState<string | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
+  const [revisingProposalId, setRevisingProposalId] = useState<string | null>(null);
+  const [revisionReason, setRevisionReason] = useState('');
 
   const existingFilePaths = useMemo(
     () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
@@ -185,17 +199,23 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     }
   };
 
-  const handleReject = async (proposalId: string, requestRevision: boolean) => {
+  const handleReject = async (proposalId: string, requestRevision: boolean, customReason?: string) => {
     setActionError(null);
+    const trimmedReason = customReason?.trim();
     try {
       await rejectProposal.mutateAsync({
         proposalId,
         input: {
           request_revision: requestRevision,
-          reason: requestRevision ? 'Please revise and re-submit.' : 'Rejected during review.',
+          reason: requestRevision
+            ? trimmedReason || 'Please revise and re-submit.'
+            : 'Rejected during review.',
         },
       });
-      if (!requestRevision) {
+      if (requestRevision) {
+        setRevisingProposalId(null);
+        setRevisionReason('');
+      } else {
         closeProposalTabsForProposal(proposalId);
       }
     } catch (err) {
@@ -311,6 +331,8 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
             const isInspecting = inspectedProposalId === proposal.id;
             const isDiffExpanded = expandedDiffId === proposal.id;
             const isOpen = proposal.status === 'open' || proposal.status === 'draft';
+            const isRevising = revisingProposalId === proposal.id;
+            const revisionNotes = parseRevisionRequests(proposal.description_md);
             const fileChanges = classifyProposalFileChanges(proposal, existingFilePaths);
             const fileChangeByPath = new Map(fileChanges.map((fc) => [fc.path, fc]));
 
@@ -344,6 +366,12 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                         <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200">
                           <Zap className="w-2.5 h-2.5" />
                           Clash
+                        </span>
+                      )}
+                      {revisionNotes.length > 0 && isOpen && (
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-300">
+                          <RotateCcw className="w-2.5 h-2.5" />
+                          Revision Requested
                         </span>
                       )}
                       {!isOpen && (
@@ -381,6 +409,32 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                   </span>
                   {proposal.rationale}
                 </div>
+
+                {/* Visible Revision Requested Banner */}
+                {revisionNotes.length > 0 && (
+                  <div
+                    style={{
+                      backgroundColor: 'var(--cx-surface-subtle)',
+                      borderColor: 'var(--cx-border-strong)',
+                      color: 'var(--cx-text)',
+                    }}
+                    className="rounded-lg border border-l-2 border-l-amber-500 px-2.5 py-2 text-xs space-y-1.5"
+                  >
+                    <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider font-semibold text-amber-700">
+                      <RotateCcw className="w-3 h-3 shrink-0" />
+                      <span>
+                        Revision Requested{revisionNotes.length > 1 ? ` (${revisionNotes.length})` : ''}
+                      </span>
+                    </div>
+                    <ul className="space-y-1">
+                      {revisionNotes.map((note, idx) => (
+                        <li key={idx} className="leading-relaxed whitespace-pre-wrap break-words">
+                          {note}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {/* InkSync Verification Badges */}
                 <VerificationPillRow badges={proposal.verification_badges} />
@@ -741,9 +795,21 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => void handleReject(proposal.id, true)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 text-[11px] text-gray-600 hover:bg-gray-50"
-                      title="Request revision from author"
+                      onClick={() => {
+                        if (isRevising) {
+                          setRevisingProposalId(null);
+                          setRevisionReason('');
+                        } else {
+                          setRevisingProposalId(proposal.id);
+                          setRevisionReason('');
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
+                        isRevising
+                          ? 'bg-amber-100 border-amber-300 text-amber-900'
+                          : 'border-gray-200 text-gray-600 hover:bg-gray-50'
+                      }`}
+                      title="Request revision from author or agent"
                     >
                       <RotateCcw className="w-3 h-3" />
                       Revise
@@ -758,6 +824,60 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                       <X className="w-3 h-3" />
                     </button>
                   </div>
+                )}
+
+                {/* Inline Request Revision Form */}
+                {isOpen && isRevising && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!revisionReason.trim()) return;
+                      void handleReject(proposal.id, true, revisionReason);
+                    }}
+                    style={{
+                      backgroundColor: 'var(--cx-surface-subtle)',
+                      borderColor: 'var(--cx-border-strong)',
+                      color: 'var(--cx-text)',
+                    }}
+                    className="rounded-lg border border-l-2 border-l-amber-500 p-2.5 space-y-2"
+                  >
+                    <label className="block text-[11px] font-medium">
+                      Request Revision from Author / Agent
+                    </label>
+                    <textarea
+                      value={revisionReason}
+                      onChange={(e) => setRevisionReason(e.target.value)}
+                      placeholder="Describe what the author/agent should revise..."
+                      rows={2}
+                      style={{
+                        backgroundColor: 'var(--cx-surface)',
+                        borderColor: 'var(--cx-border-strong)',
+                        color: 'var(--cx-text)',
+                      }}
+                      className="w-full rounded-md border px-2 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-500/50"
+                      autoFocus
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRevisingProposalId(null);
+                          setRevisionReason('');
+                        }}
+                        className="px-2 py-1 rounded text-[11px] text-gray-600 hover:text-gray-900"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={!revisionReason.trim() || rejectProposal.isPending}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-600 text-white text-[11px] font-medium hover:bg-amber-700 disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        {rejectProposal.isPending ? 'Sending...' : 'Send Request'}
+                      </button>
+                    </div>
+                  </form>
                 )}
               </article>
             );

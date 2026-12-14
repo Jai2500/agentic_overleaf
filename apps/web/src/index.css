@@ -65,8 +65,12 @@ body,
   background-color: var(--cx-pdf-backdrop) !important;
 }
 [data-theme]:not([data-theme='light']) .bg-gray-50,
+[data-theme]:not([data-theme='light']) .bg-gray-50\/40,
 [data-theme]:not([data-theme='light']) .bg-gray-100,
+[data-theme]:not([data-theme='light']) .bg-gray-100\/70,
+[data-theme]:not([data-theme='light']) .bg-gray-100\/80,
 [data-theme]:not([data-theme='light']) .bg-slate-50,
+[data-theme]:not([data-theme='light']) .bg-slate-50\/40,
 [data-theme]:not([data-theme='light']) .bg-slate-100 {
   background-color: var(--cx-surface-subtle) !important;
 }
@@ -143,18 +147,24 @@ body,
 [data-appearance='dark'] .bg-amber-50,
 [data-appearance='dark'] .bg-amber-50\/80,
 [data-appearance='dark'] .bg-amber-50\/60,
-[data-appearance='dark'] .bg-amber-100 {
+[data-appearance='dark'] .bg-amber-50\/40,
+[data-appearance='dark'] .bg-amber-100,
+[data-appearance='dark'] .bg-amber-100\/80 {
   background-color: rgba(217, 119, 6, 0.16) !important;
 }
 [data-appearance='dark'] .text-amber-900,
-[data-appearance='dark'] .text-amber-800 {
+[data-appearance='dark'] .text-amber-800,
+[data-appearance='dark'] .text-amber-700 {
   color: #fcd34d !important;
 }
 [data-appearance='dark'] .border-amber-200,
-[data-appearance='dark'] .border-amber-300 {
-  border-color: rgba(217, 119, 6, 0.4) !important;
+[data-appearance='dark'] .border-amber-200\/80,
+[data-appearance='dark'] .border-amber-300,
+[data-appearance='dark'] .border-amber-300\/80 {
+  border-color: rgba(217, 119, 6, 0.42) !important;
 }
 [data-appearance='dark'] .bg-emerald-50,
+[data-appearance='dark'] .bg-emerald-50\/80,
 [data-appearance='dark'] .bg-emerald-50\/60,
 [data-appearance='dark'] .bg-emerald-50\/30,
 [data-appearance='dark'] .bg-emerald-100 {
@@ -170,6 +180,7 @@ body,
   border-color: rgba(16, 185, 129, 0.38) !important;
 }
 [data-appearance='dark'] .bg-red-50,
+[data-appearance='dark'] .bg-red-50\/80,
 [data-appearance='dark'] .bg-red-50\/60,
 [data-appearance='dark'] .bg-red-100 {
   background-color: rgba(239, 68, 68, 0.16) !important;

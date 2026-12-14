@@ -516,7 +516,11 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
 
           {/* Dock Position Switcher: Left | Bottom | Right | Float */}
           <div
-            className="inline-flex items-center rounded border border-gray-200 bg-gray-100/70 p-0.5 mr-0.5"
+            style={{
+              backgroundColor: 'var(--cx-surface-subtle)',
+              borderColor: 'var(--cx-border-strong)',
+            }}
+            className="inline-flex items-center gap-0.5 rounded border p-0.5 mr-0.5"
             role="group"
             aria-label="Terminal dock position"
           >
@@ -530,10 +534,15 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
                   aria-label={opt.label}
                   aria-pressed={active}
                   title={opt.label}
-                  className={`p-0.5 rounded transition-colors ${
+                  style={
                     active
-                      ? 'bg-white text-indigo-600 shadow-2xs'
-                      : 'text-gray-500 hover:text-gray-800 hover:bg-gray-200/60'
+                      ? { backgroundColor: 'var(--cx-accent)', color: '#ffffff' }
+                      : { color: 'var(--cx-text)' }
+                  }
+                  className={`p-0.5 rounded transition-all ${
+                    active
+                      ? 'shadow-2xs opacity-100'
+                      : 'opacity-75 hover:opacity-100 hover:bg-gray-200/70'
                   }`}
                 >
                   {opt.icon}

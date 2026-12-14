@@ -15,7 +15,8 @@ import {
   FileWarning,
   Layers,
   ScanEye,
-  Columns3,
+  Columns2,
+  SlidersHorizontal,
   ChevronUp,
   ChevronDown,
   Lock,
@@ -35,8 +36,9 @@ import {
 } from '../api/daemon';
 import { apiClient } from '../api/client';
 import {
-  computeCanvasPixelDiff,
+  computePdfBandDiff,
   extractNormalizedCanvasRgba,
+  type PdfContentBand,
 } from './visualPdfDiff';
 
 // Configure PDF.js worker using Vite-resolvable ESM worker URL
@@ -252,10 +254,12 @@ const PdfPageCard: React.FC<PdfPageCardProps> = ({
 
 interface VisualDiffPageMetrics {
   hasVisualChange: boolean;
-  changedRatio: number;
+  changedBandCount: number;
   isNewPage: boolean;
   isDeletedPage: boolean;
 }
+
+type VisualDiffLayout = 'side_by_side' | 'swipe';
 
 interface VisualDiffPageCardProps {
   baseDoc: pdfjsLib.PDFDocumentProxy | null;
@@ -263,7 +267,7 @@ interface VisualDiffPageCardProps {
   docVersion: number;
   pageNumber: number;
   scale: number;
-  layout: 'overlay' | 'side_by_side';
+  layout: VisualDiffLayout;
   shouldInvertPdf: boolean;
   registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
   onMetrics: (pageNumber: number, metrics: VisualDiffPageMetrics) => void;
@@ -288,6 +292,32 @@ async function renderPdfPageToOffscreen(
   return canvas;
 }
 
+const BandHighlightOverlay: React.FC<{
+  bands: PdfContentBand[];
+  variant: 'removed' | 'added';
+}> = ({ bands, variant }) => {
+  if (bands.length === 0) return null;
+  const isRemoved = variant === 'removed';
+  return (
+    <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
+      {bands.map((b, idx) => (
+        <div
+          key={`${variant}-${idx}`}
+          style={{
+            top: `${Math.max(0, b.yStart - 1)}px`,
+            height: `${Math.max(4, b.yEnd - b.yStart + 3)}px`,
+            backgroundColor: isRemoved
+              ? 'rgba(239, 68, 68, 0.14)'
+              : 'rgba(16, 185, 129, 0.14)',
+            borderLeft: isRemoved ? '3px solid #ef4444' : '3px solid #10b981',
+          }}
+          className="absolute left-0 right-0"
+        />
+      ))}
+    </div>
+  );
+};
+
 const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = ({
   baseDoc,
   propDoc,
@@ -299,71 +329,88 @@ const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = ({
   registerPageEl,
   onMetrics,
 }) => {
-  const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const propCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const swipeContainerRef = useRef<HTMLDivElement | null>(null);
+  const swipeDraggingRef = useRef(false);
+
+  const [pageSize, setPageSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+  const [removedBands, setRemovedBands] = useState<PdfContentBand[]>([]);
+  const [addedBands, setAddedBands] = useState<PdfContentBand[]>([]);
   const [pageStatus, setPageStatus] = useState<VisualDiffPageMetrics | null>(null);
+  const [swipePct, setSwipePct] = useState(50);
 
   const hasBase = Boolean(baseDoc && pageNumber <= baseDoc.numPages);
   const hasProp = pageNumber <= propDoc.numPages;
 
   useEffect(() => {
     let cancelled = false;
-    const renderScale = layout === 'side_by_side' ? Math.max(0.45, scale * 0.55) : scale;
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const cssScale = layout === 'side_by_side' ? Math.max(0.45, scale * 0.68) : scale;
+    const hiResScale = cssScale * dpr;
 
     (async () => {
       const [baseOff, propOff] = await Promise.all([
-        hasBase && baseDoc ? renderPdfPageToOffscreen(baseDoc, pageNumber, renderScale) : Promise.resolve(null),
-        hasProp ? renderPdfPageToOffscreen(propDoc, pageNumber, renderScale) : Promise.resolve(null),
+        hasBase && baseDoc
+          ? renderPdfPageToOffscreen(baseDoc, pageNumber, hiResScale)
+          : Promise.resolve(null),
+        hasProp
+          ? renderPdfPageToOffscreen(propDoc, pageNumber, hiResScale)
+          : Promise.resolve(null),
       ]);
       if (cancelled) return;
 
-      const width = Math.max(baseOff?.width ?? 0, propOff?.width ?? 0, 1);
-      const height = Math.max(baseOff?.height ?? 0, propOff?.height ?? 0, 1);
+      const hiWidth = Math.max(baseOff?.width ?? 0, propOff?.width ?? 0, 1);
+      const hiHeight = Math.max(baseOff?.height ?? 0, propOff?.height ?? 0, 1);
+      const cssWidth = Math.max(1, Math.round(hiWidth / dpr));
+      const cssHeight = Math.max(1, Math.round(hiHeight / dpr));
 
-      const baseRgba = extractNormalizedCanvasRgba(baseOff, width, height);
-      const propRgba = extractNormalizedCanvasRgba(propOff, width, height);
-      const diff = computeCanvasPixelDiff(baseRgba, propRgba, width, height);
+      // Compute shift-tolerant LCS content-band diff at crisp 1x CSS resolution
+      const baseRgba = extractNormalizedCanvasRgba(baseOff, cssWidth, cssHeight);
+      const propRgba = extractNormalizedCanvasRgba(propOff, cssWidth, cssHeight);
+      const bandDiff =
+        hasBase && hasProp
+          ? computePdfBandDiff(baseRgba, propRgba, cssWidth, cssHeight)
+          : {
+              removedBands: [],
+              addedBands: [],
+              hasVisualChange: true,
+              changedBandCount: 1,
+            };
 
       if (cancelled) return;
 
-      const diffCanvas = diffCanvasRef.current;
-      if (diffCanvas) {
-        diffCanvas.width = width;
-        diffCanvas.height = height;
-        diffCanvas.style.width = `${width}px`;
-        diffCanvas.style.height = `${height}px`;
-        const ctx = diffCanvas.getContext('2d');
-        if (ctx) {
-          const imgData = ctx.createImageData(width, height);
-          imgData.data.set(diff.diffData);
-          ctx.putImageData(imgData, 0, 0);
+      const drawCrispCanvas = (
+        target: HTMLCanvasElement | null,
+        source: HTMLCanvasElement | null,
+      ) => {
+        if (!target) return;
+        target.width = hiWidth;
+        target.height = hiHeight;
+        target.style.width = `${cssWidth}px`;
+        target.style.height = `${cssHeight}px`;
+        const ctx = target.getContext('2d');
+        if (!ctx) return;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, hiWidth, hiHeight);
+        if (source) {
+          ctx.drawImage(source, 0, 0);
         }
-      }
+      };
 
-      if (layout === 'side_by_side') {
-        const drawTarget = (
-          target: HTMLCanvasElement | null,
-          source: HTMLCanvasElement | null,
-        ) => {
-          if (!target) return;
-          target.width = width;
-          target.height = height;
-          target.style.width = `${width}px`;
-          target.style.height = `${height}px`;
-          const ctx = target.getContext('2d');
-          if (!ctx) return;
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, width, height);
-          if (source) ctx.drawImage(source, 0, 0);
-        };
-        drawTarget(baseCanvasRef.current, baseOff);
-        drawTarget(propCanvasRef.current, propOff);
-      }
+      drawCrispCanvas(baseCanvasRef.current, baseOff);
+      drawCrispCanvas(propCanvasRef.current, propOff);
+
+      setPageSize({ width: cssWidth, height: cssHeight });
+      setRemovedBands(bandDiff.removedBands);
+      setAddedBands(bandDiff.addedBands);
 
       const metrics: VisualDiffPageMetrics = {
-        hasVisualChange: diff.hasVisualChange || !hasBase || !hasProp,
-        changedRatio: diff.changedRatio,
+        hasVisualChange: bandDiff.hasVisualChange || !hasBase || !hasProp,
+        changedBandCount: bandDiff.changedBandCount,
         isNewPage: !hasBase && hasProp,
         isDeletedPage: hasBase && !hasProp,
       };
@@ -378,12 +425,24 @@ const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = ({
     };
   }, [baseDoc, propDoc, docVersion, pageNumber, scale, layout, hasBase, hasProp, onMetrics]);
 
+  const updateSwipeFromClientX = useCallback((clientX: number) => {
+    const el = swipeContainerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    setSwipePct(Math.max(2, Math.min(98, Math.round(pct * 10) / 10)));
+  }, []);
+
   const badge = pageStatus?.isNewPage
     ? { label: '+ New Page', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' }
     : pageStatus?.isDeletedPage
       ? { label: '- Removed Page', cls: 'bg-red-100 text-red-800 border-red-200' }
       : pageStatus?.hasVisualChange
-        ? { label: 'Changed', cls: 'bg-amber-100 text-amber-900 border-amber-200' }
+        ? {
+            label: `${pageStatus.changedBandCount} changed region${pageStatus.changedBandCount === 1 ? '' : 's'}`,
+            cls: 'bg-amber-100 text-amber-900 border-amber-200',
+          }
         : { label: 'Unchanged', cls: 'bg-gray-100 text-gray-500 border-gray-200' };
 
   return (
@@ -394,47 +453,139 @@ const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = ({
     >
       <div className="flex items-center gap-2 text-[11px] font-mono text-gray-600">
         <span className="font-semibold">Page {pageNumber}</span>
-        <span className={`font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded border ${badge.cls}`}>
+        <span
+          className={`font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded border ${badge.cls}`}
+        >
           {badge.label}
         </span>
       </div>
 
       {layout === 'side_by_side' ? (
         <div className="flex flex-wrap items-start justify-center gap-3">
+          {/* Crisp Base (Live) Page */}
           <div className="flex flex-col items-center gap-1">
-            <span className="text-[10px] font-medium text-gray-500">Base (Live)</span>
-            <div className="shadow-md bg-white border border-gray-200 rounded-xs overflow-hidden">
+            <span className="text-[10px] font-medium text-gray-500">
+              Base (Live)
+              {removedBands.length > 0 ? ` · ${removedBands.length} removed/edited` : ''}
+            </span>
+            <div
+              className={`relative shadow-md bg-white rounded-xs overflow-hidden ${
+                pageStatus?.isDeletedPage
+                  ? 'border-2 border-red-400 ring-1 ring-red-200'
+                  : 'border border-gray-200'
+              }`}
+            >
               <canvas
                 ref={baseCanvasRef}
-                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
+                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''} ${
+                  !hasBase ? 'opacity-20' : ''
+                }`}
               />
+              {hasBase && <BandHighlightOverlay bands={removedBands} variant="removed" />}
+              {!hasBase && pageSize.width > 0 && (
+                <div className="absolute inset-0 flex items-center justify-center bg-gray-50/80 border-2 border-dashed border-gray-300 text-xs text-gray-500 font-medium">
+                  Not in Base
+                </div>
+              )}
             </div>
           </div>
+
+          {/* Crisp Proposal Page */}
           <div className="flex flex-col items-center gap-1">
-            <span className="text-[10px] font-semibold text-indigo-700">Visual Diff</span>
-            <div className="shadow-md bg-white border-2 border-indigo-300 rounded-xs overflow-hidden">
-              <canvas
-                ref={diffCanvasRef}
-                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
-              />
-            </div>
-          </div>
-          <div className="flex flex-col items-center gap-1">
-            <span className="text-[10px] font-medium text-emerald-700">Proposal</span>
-            <div className="shadow-md bg-white border border-emerald-200 rounded-xs overflow-hidden">
+            <span className="text-[10px] font-semibold text-emerald-700">
+              Proposal
+              {addedBands.length > 0 ? ` · ${addedBands.length} added/edited` : ''}
+            </span>
+            <div
+              className={`relative shadow-md bg-white rounded-xs overflow-hidden ${
+                pageStatus?.isNewPage
+                  ? 'border-2 border-emerald-400 ring-1 ring-emerald-200'
+                  : 'border border-emerald-200'
+              }`}
+            >
               <canvas
                 ref={propCanvasRef}
-                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
+                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''} ${
+                  !hasProp ? 'opacity-20' : ''
+                }`}
               />
+              {hasProp && <BandHighlightOverlay bands={addedBands} variant="added" />}
+              {!hasProp && pageSize.width > 0 && (
+                <div className="absolute inset-0 flex items-center justify-center bg-red-50/60 border-2 border-dashed border-red-300 text-xs text-red-700 font-medium">
+                  Removed in Proposal
+                </div>
+              )}
             </div>
           </div>
         </div>
       ) : (
-        <div className="relative inline-block shadow-md bg-white border border-gray-200 rounded-xs overflow-hidden">
-          <canvas
-            ref={diffCanvasRef}
-            className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
-          />
+        /* Swipe Curtain (Before / After) — Two Crisp Canvases, Zero Ghosting */
+        <div
+          ref={swipeContainerRef}
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            swipeDraggingRef.current = true;
+            updateSwipeFromClientX(e.clientX);
+          }}
+          onPointerMove={(e) => {
+            if (!swipeDraggingRef.current) return;
+            updateSwipeFromClientX(e.clientX);
+          }}
+          onPointerUp={(e) => {
+            if (!swipeDraggingRef.current) return;
+            swipeDraggingRef.current = false;
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          }}
+          style={
+            pageSize.width > 0
+              ? { width: `${pageSize.width}px`, height: `${pageSize.height}px` }
+              : undefined
+          }
+          className="relative inline-block shadow-md bg-white border border-gray-300 rounded-xs overflow-hidden select-none cursor-ew-resize"
+          title="Drag horizontally to compare Base (left) vs Proposal (right)"
+        >
+          {/* Right / Underneath Layer: Proposal */}
+          <div className="relative">
+            <canvas
+              ref={propCanvasRef}
+              className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
+            />
+            {hasProp && <BandHighlightOverlay bands={addedBands} variant="added" />}
+          </div>
+
+          {/* Left / Clipped Top Layer: Base */}
+          <div
+            className="absolute inset-0 overflow-hidden"
+            style={{ clipPath: `inset(0 ${100 - swipePct}% 0 0)` }}
+          >
+            <canvas
+              ref={baseCanvasRef}
+              className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
+            />
+            {hasBase && <BandHighlightOverlay bands={removedBands} variant="removed" />}
+          </div>
+
+          {/* Corner Labels */}
+          <span className="pointer-events-none absolute top-2 left-2 z-20 px-1.5 py-0.5 rounded bg-gray-900/75 text-white text-[10px] font-medium">
+            Base
+          </span>
+          <span className="pointer-events-none absolute top-2 right-2 z-20 px-1.5 py-0.5 rounded bg-emerald-700/85 text-white text-[10px] font-medium">
+            Proposal
+          </span>
+
+          {/* Vertical Swipe Divider Line & Handle */}
+          <div
+            style={{ left: `${swipePct}%` }}
+            className="pointer-events-none absolute top-0 bottom-0 z-20 w-0.5 -ml-[1px] bg-indigo-500 shadow-sm"
+          >
+            <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-6 h-6 rounded-full bg-indigo-600 text-white border-2 border-white shadow-md flex items-center justify-center">
+              <SlidersHorizontal className="w-3 h-3" />
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -476,7 +627,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const [scale, setScale] = useState(1.15);
   const [loadingPdf, setLoadingPdf] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
-  const [diffLayout, setDiffLayout] = useState<'overlay' | 'side_by_side'>('overlay');
+  const [diffLayout, setDiffLayout] = useState<VisualDiffLayout>('side_by_side');
   const [diffMetricsByPage, setDiffMetricsByPage] = useState<
     Record<number, VisualDiffPageMetrics>
   >({});
@@ -978,17 +1129,38 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
               Added
             </span>
-            <button
-              type="button"
-              onClick={() =>
-                setDiffLayout((l) => (l === 'overlay' ? 'side_by_side' : 'overlay'))
-              }
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-gray-200 bg-gray-50 hover:bg-gray-100 text-[10px] font-medium text-gray-700"
-              title="Toggle Overlay Diff vs Side-by-Side (Base | Diff | Proposal)"
+            <div
+              className="inline-flex items-center rounded border border-gray-200 bg-gray-50 p-0.5 text-[10px]"
+              role="group"
+              aria-label="Visual diff layout"
             >
-              <Columns3 className="w-3 h-3" />
-              {diffLayout === 'overlay' ? 'Overlay Diff' : 'Side-by-Side'}
-            </button>
+              <button
+                type="button"
+                onClick={() => setDiffLayout('side_by_side')}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-medium transition-colors ${
+                  diffLayout === 'side_by_side'
+                    ? 'bg-white text-gray-900 shadow-2xs'
+                    : 'text-gray-500 hover:text-gray-800'
+                }`}
+                title="Side-by-side Base and Proposal pages with shift-tolerant change highlights"
+              >
+                <Columns2 className="w-3 h-3" />
+                Side-by-Side
+              </button>
+              <button
+                type="button"
+                onClick={() => setDiffLayout('swipe')}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-medium transition-colors ${
+                  diffLayout === 'swipe'
+                    ? 'bg-white text-gray-900 shadow-2xs'
+                    : 'text-gray-500 hover:text-gray-800'
+                }`}
+                title="Draggable Before / After swipe curtain"
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+                Swipe
+              </button>
+            </div>
           </div>
         </div>
       )}

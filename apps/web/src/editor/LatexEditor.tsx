@@ -735,19 +735,42 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
 
       {/* Selection Floating Action Bar */}
       {selectionDraft && !commentComposerOpen && !suggestModalOpen && (
-        <div className="flex items-center justify-between px-3 py-1.5 bg-amber-50/80 border-b border-amber-200/80 text-xs shrink-0">
-          <span className="text-amber-900 truncate max-w-[55%]">
-            Selected Ln {selectionDraft.startLine}
-            {selectionDraft.endLine !== selectionDraft.startLine ? `–${selectionDraft.endLine}` : ''}
-            : <code className="bg-amber-100/80 px-1 rounded">{selectionDraft.exact.slice(0, 48)}</code>
-          </span>
-          <div className="flex items-center gap-1.5">
+        <div
+          style={{
+            backgroundColor: 'var(--cx-surface-subtle)',
+            borderColor: 'var(--cx-border-strong)',
+            color: 'var(--cx-text)',
+          }}
+          className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-l-2 border-l-amber-500 text-xs shrink-0"
+        >
+          <div className="flex items-center gap-1.5 min-w-0 max-w-[58%]">
+            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-semibold shrink-0">
+              Ln {selectionDraft.startLine}
+              {selectionDraft.endLine !== selectionDraft.startLine ? `–${selectionDraft.endLine}` : ''}
+            </span>
+            <code
+              style={{
+                backgroundColor: 'var(--cx-surface)',
+                borderColor: 'var(--cx-border-strong)',
+                color: 'var(--cx-text)',
+              }}
+              className="px-1.5 py-0.5 rounded border font-mono text-[11px] truncate"
+            >
+              {selectionDraft.exact.slice(0, 64)}
+            </code>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => setCommentComposerOpen(true)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 font-medium transition-colors"
+              style={{
+                backgroundColor: 'var(--cx-surface)',
+                borderColor: 'var(--cx-border-strong)',
+                color: 'var(--cx-text)',
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border hover:border-amber-500 font-medium transition-colors"
             >
-              <MessageSquarePlus className="w-3.5 h-3.5" />
+              <MessageSquarePlus className="w-3.5 h-3.5 text-amber-500" />
               Comment on selection
             </button>
             <button
@@ -756,9 +779,14 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                 setSuggestReplacement(selectionDraft.exact);
                 setSuggestModalOpen(true);
               }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-indigo-200 text-indigo-800 hover:bg-indigo-50 font-medium transition-colors"
+              style={{
+                backgroundColor: 'var(--cx-surface)',
+                borderColor: 'var(--cx-border-strong)',
+                color: 'var(--cx-text)',
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border hover:border-indigo-500 font-medium transition-colors"
             >
-              <GitPullRequest className="w-3.5 h-3.5" />
+              <GitPullRequest className="w-3.5 h-3.5 text-indigo-600" />
               Suggest Edit
             </button>
           </div>
@@ -769,16 +797,22 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       {commentComposerOpen && selectionDraft && (
         <form
           onSubmit={(e) => void handleSubmitSelectionComment(e)}
-          className="p-3 bg-amber-50/60 border-b border-amber-200 space-y-2 shrink-0"
+          style={{
+            backgroundColor: 'var(--cx-surface-subtle)',
+            borderColor: 'var(--cx-border-strong)',
+            color: 'var(--cx-text)',
+          }}
+          className="p-3 border-b border-l-2 border-l-amber-500 space-y-2 shrink-0"
         >
-          <div className="flex items-center justify-between text-xs text-amber-900">
-            <span className="font-medium">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium flex items-center gap-1.5">
+              <span className="inline-block w-2 h-2 rounded-full bg-amber-500" />
               New anchored comment on Ln {selectionDraft.startLine}–{selectionDraft.endLine}
             </span>
             <button
               type="button"
               onClick={() => setCommentComposerOpen(false)}
-              className="text-amber-700 hover:text-amber-900"
+              className="text-gray-500 hover:text-gray-900"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -788,7 +822,12 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
             onChange={(e) => setCommentBody(e.target.value)}
             placeholder="Write a comment (use @handle to mention a co-author or agent)..."
             rows={2}
-            className="w-full rounded-md border border-amber-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-400"
+            style={{
+              backgroundColor: 'var(--cx-surface)',
+              borderColor: 'var(--cx-border-strong)',
+              color: 'var(--cx-text)',
+            }}
+            className="w-full rounded-md border px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-500/60"
             autoFocus
           />
           <div className="flex justify-end gap-2">
