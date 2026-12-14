@@ -23,6 +23,7 @@ export interface AuthorizeOptions {
   requiredCapability: AgentCapability;
   humanOnly?: boolean;
   isWrite?: boolean;
+  enforcePause?: boolean;
   paths?: string[];
   action?: string;
   targetType?: string;
@@ -35,46 +36,103 @@ export interface AuthorizedAccess {
   ownerRole: HumanProjectRole;
 }
 
+type GlobToken =
+  | { kind: 'globstar_slash' }
+  | { kind: 'globstar' }
+  | { kind: 'star' }
+  | { kind: 'qmark' }
+  | { kind: 'lit'; ch: string };
+
 /**
- * Match a POSIX file path against a simple glob pattern (`**`, `*`, `?`).
+ * Match a POSIX file path against a simple glob pattern (`**`, `*`, `?`)
+ * using a strictly linear-time O(pattern * path) DP matcher (immune to ReDoS).
  */
 export function matchGlob(pattern: string, filePath: string): boolean {
   const normPattern = pattern.replace(/\\/g, '/').replace(/^\/+/, '');
   const normPath = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (normPattern === '**' || normPattern === '*') return true;
+  if (normPattern === '**') return true;
 
-  // Escape regex metacharacters except * and ?
-  let regexStr = '^';
+  const tokens: GlobToken[] = [];
   let i = 0;
   while (i < normPattern.length) {
     const ch = normPattern[i];
     if (ch === '*') {
       if (normPattern[i + 1] === '*') {
-        // `**/` matches zero or more directories
-        if (normPattern[i + 2] === '/') {
-          regexStr += '(?:.*/)?';
-          i += 3;
+        // Collapse consecutive `*` runs beyond `**`
+        const precededByBoundary = i === 0 || normPattern[i - 1] === '/';
+        let end = i + 2;
+        while (end < normPattern.length && normPattern[end] === '*') end += 1;
+        if (precededByBoundary && normPattern[end] === '/') {
+          tokens.push({ kind: 'globstar_slash' });
+          i = end + 1;
         } else {
-          regexStr += '.*';
-          i += 2;
+          tokens.push({ kind: 'globstar' });
+          i = end;
         }
       } else {
-        regexStr += '[^/]*';
+        tokens.push({ kind: 'star' });
         i += 1;
       }
     } else if (ch === '?') {
-      regexStr += '[^/]';
-      i += 1;
-    } else if ('.+^${}()|[]\\'.includes(ch)) {
-      regexStr += `\\${ch}`;
+      tokens.push({ kind: 'qmark' });
       i += 1;
     } else {
-      regexStr += ch;
+      tokens.push({ kind: 'lit', ch });
       i += 1;
     }
   }
-  regexStr += '$';
-  return new RegExp(regexStr).test(normPath);
+
+  const n = normPath.length;
+  let prev = new Uint8Array(n + 1);
+  let curr = new Uint8Array(n + 1);
+  prev[0] = 1;
+
+  for (const tok of tokens) {
+    curr.fill(0);
+    if (tok.kind === 'globstar') {
+      let seen = prev[0] === 1;
+      curr[0] = prev[0];
+      for (let j = 1; j <= n; j++) {
+        if (prev[j] === 1) seen = true;
+        if (seen) curr[j] = 1;
+      }
+    } else if (tok.kind === 'globstar_slash') {
+      let seen = prev[0] === 1;
+      curr[0] = prev[0];
+      for (let j = 1; j <= n; j++) {
+        if (prev[j] === 1 || (seen && normPath.charCodeAt(j - 1) === 47)) {
+          curr[j] = 1;
+        }
+        if (prev[j] === 1) seen = true;
+      }
+    } else if (tok.kind === 'star') {
+      curr[0] = prev[0];
+      for (let j = 1; j <= n; j++) {
+        if (prev[j] === 1 || (curr[j - 1] === 1 && normPath.charCodeAt(j - 1) !== 47)) {
+          curr[j] = 1;
+        }
+      }
+    } else if (tok.kind === 'qmark') {
+      for (let j = 1; j <= n; j++) {
+        if (prev[j - 1] === 1 && normPath.charCodeAt(j - 1) !== 47) {
+          curr[j] = 1;
+        }
+      }
+    } else {
+      const targetCode = tok.ch.charCodeAt(0);
+      for (let j = 1; j <= n; j++) {
+        if (prev[j - 1] === 1 && normPath.charCodeAt(j - 1) === targetCode) {
+          curr[j] = 1;
+        }
+      }
+    }
+
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return prev[n] === 1;
 }
 
 export function isPathAllowedByScope(
@@ -162,19 +220,14 @@ export class MiddlewarePipeline {
    * cross-project token isolation (`403`), and human-only gates (`403`).
    */
   authorize(ctx: AuthContext, projectId: string, opts: AuthorizeOptions): AuthorizedAccess {
-    const project = this.sqlite.getProjectById(projectId);
-    if (!project) {
-      throw new AppError(404, 'project_not_found', `Project ${projectId} not found`);
-    }
-
     const actionLabel = opts.action ?? 'access';
     const targetType = opts.targetType ?? 'project';
     const targetId = opts.targetId ?? projectId;
 
-    // Cross-project token isolation
+    // Cross-project token isolation BEFORE project lookup (logs to caller's own project, never victim project!)
     if (ctx.tokenProjectId && ctx.tokenProjectId !== projectId) {
-      this.logAudit(ctx, projectId, `denied.cross_project.${actionLabel}`, targetType, targetId, {
-        token_project_id: ctx.tokenProjectId,
+      this.logAudit(ctx, ctx.tokenProjectId, `denied.cross_project.${actionLabel}`, targetType, targetId, {
+        attempted_project_id: projectId,
       });
       throw new AppError(
         403,
@@ -183,12 +236,18 @@ export class MiddlewarePipeline {
       );
     }
 
+    const project = this.sqlite.getProjectById(projectId);
+    if (!project) {
+      throw new AppError(404, 'project_not_found', `Project ${projectId} not found`);
+    }
+
     const principal = ctx.principal;
 
     if (principal.kind === 'human') {
       const member = this.sqlite.getProjectMember(projectId, principal.id);
       if (!member) {
-        throw new AppError(403, 'not_project_member', 'You are not a member of this project');
+        // Return uniform 404 to avoid leaking whether an arbitrary projectId exists
+        throw new AppError(404, 'project_not_found', `Project ${projectId} not found`);
       }
       const effectiveCapability = HUMAN_ROLE_TO_CAPABILITY[member.role];
       if (!capabilityAtLeast(effectiveCapability, opts.requiredCapability)) {
@@ -239,8 +298,8 @@ export class MiddlewarePipeline {
       );
     }
 
-    // Global & per-agent pause kill-switch (`423 Locked`) on writes
-    if (opts.isWrite) {
+    // Global & per-agent pause kill-switch (`423 Locked`) on writes or explicitly pause-gated ops
+    if (opts.isWrite || opts.enforcePause) {
       if (project.policy.agents_paused) {
         this.logAudit(ctx, projectId, `denied.paused.${actionLabel}`, targetType, targetId, {
           scope: 'project',

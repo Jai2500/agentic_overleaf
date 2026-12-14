@@ -20,7 +20,10 @@ describe('Idle Git Auto-Snapshots & Graceful Shutdown Flush', () => {
     const alice = await apiJson<{ principal: { id: string }; token: string }>(
       harness.baseUrl,
       '/api/v1/auth/session',
-      { method: 'POST', body: { handle: 'alice', display_name: 'Alice Chen' } },
+      {
+        method: 'POST',
+        body: { handle: 'alice', display_name: 'Alice Chen', passphrase: 'alice-snapshot-pw' },
+      },
     );
     const proj = await apiJson<{ project: { id: string; head_revision_id: string } }>(
       harness.baseUrl,
@@ -168,7 +171,10 @@ describe('Idle Git Auto-Snapshots & Graceful Shutdown Flush', () => {
     const alice2 = await apiJson<{ token: string }>(
       harness2.baseUrl,
       '/api/v1/auth/session',
-      { method: 'POST', body: { handle: 'alice', display_name: 'Alice Chen' } },
+      {
+        method: 'POST',
+        body: { handle: 'alice', display_name: 'Alice Chen', passphrase: 'alice-snapshot-pw' },
+      },
     );
 
     const revs = await apiJson<{

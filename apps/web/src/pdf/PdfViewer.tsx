@@ -730,7 +730,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         throw new Error(`Failed to fetch compiled PDF (HTTP ${res.status})`);
       }
       const bytes = new Uint8Array(await res.arrayBuffer());
-      const task = pdfjsLib.getDocument({ data: bytes });
+      const task = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
       loadingTasks.push(task);
       return task.promise;
     };

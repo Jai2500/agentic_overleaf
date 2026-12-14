@@ -62,12 +62,30 @@ export type ParsedAvatar =
   | { kind: 'emoji'; emoji: string }
   | { kind: 'glyph' };
 
+const RASTER_DATA_URI_RE =
+  /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i;
+
 export function parseAvatarUrl(avatarUrl?: string | null): ParsedAvatar {
   const trimmed = avatarUrl?.trim();
-  if (!trimmed) return { kind: 'glyph' };
-  if (/^(https?:\/\/|data:image\/)/i.test(trimmed)) {
+  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return { kind: 'glyph' };
+
+  if (/^https:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' && parsed.hostname && !parsed.username && !parsed.password) {
+        return { kind: 'image', src: parsed.toString() };
+      }
+    } catch {
+      return { kind: 'glyph' };
+    }
+    return { kind: 'glyph' };
+  }
+
+  const dataMatch = RASTER_DATA_URI_RE.exec(trimmed);
+  if (dataMatch && dataMatch[1].replace(/\s+/g, '').length > 0) {
     return { kind: 'image', src: trimmed };
   }
+
   if (trimmed.startsWith('emoji:')) {
     const emoji = trimmed.slice('emoji:'.length).trim();
     if (emoji) return { kind: 'emoji', emoji };
@@ -158,6 +176,7 @@ export const PrincipalAvatar: React.FC<{
           <img
             src={parsed.src}
             alt={displayName}
+            referrerPolicy="no-referrer"
             onError={() => setImgError(true)}
             className="w-full h-full object-contain"
           />
@@ -206,6 +225,7 @@ export const PrincipalAvatar: React.FC<{
         <img
           src={parsed.src}
           alt={displayName}
+          referrerPolicy="no-referrer"
           onError={() => setImgError(true)}
           className="w-full h-full object-cover"
         />

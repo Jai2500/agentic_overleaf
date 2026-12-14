@@ -818,12 +818,13 @@ describe('CoLaTeX Phase 1 MVP — Real Cross-App E2E Suite', () => {
       projectId,
       compiler,
       pairingToken,
+      allowedOrigins: ['https://colatex.example.edu'],
       materializeProposal: (pid, inlineFiles) => mirror.materializeProposal(pid, inlineFiles),
     });
     const daemonInfo = await daemonServer.start();
 
     try {
-      // 1. PNA CORS preflight header
+      // 1. PNA CORS preflight header (allowlisted origin succeeds; unlisted origin rejected)
       const pnaRes = await originalFetch(`${daemonInfo.url}/builds/trigger`, {
         method: 'OPTIONS',
         headers: {
@@ -835,6 +836,16 @@ describe('CoLaTeX Phase 1 MVP — Real Cross-App E2E Suite', () => {
       expect(pnaRes.status).toBe(204);
       expect(pnaRes.headers.get('access-control-allow-private-network')).toBe('true');
       expect(pnaRes.headers.get('access-control-allow-origin')).toBe('https://colatex.example.edu');
+
+      const untrustedPnaRes = await originalFetch(`${daemonInfo.url}/builds/trigger`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://evil.example.com',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Private-Network': 'true',
+        },
+      });
+      expect(untrustedPnaRes.headers.get('access-control-allow-origin')).toBeNull();
 
       // 2. apps/web probeDaemonHealth + triggerDaemonBuild
       const probe = await probeDaemonHealth(daemonInfo.url, pairingToken);
@@ -991,9 +1002,12 @@ describe('CoLaTeX Phase 1 MVP — Real Cross-App E2E Suite', () => {
     const resumed = await apiClient.updateAgent(projectId, agent1Id, { status: 'active' });
     expect(resumed.status).toBe('active');
 
-    // Fresh load SSE (`buildSseUrl(projectId, 0)` -> `after_seq=latest`) connects cleanly without replay storm
+    // Fresh load SSE (`buildSseUrl(projectId, 0)` -> `after_seq=latest`, never leaks ?token= in URL)
+    const latestSseUrl = buildSseUrl(projectId, 0);
+    expect(latestSseUrl).not.toContain('token=');
     const latestController = new AbortController();
-    const latestRes = await originalFetch(`${baseUrl}${buildSseUrl(projectId, 0)}`, {
+    const latestRes = await originalFetch(`${baseUrl}${latestSseUrl}`, {
+      headers: { Cookie: `colatex_session=${aliceToken}` },
       signal: latestController.signal,
     });
     expect(latestRes.status).toBe(200);
@@ -1011,8 +1025,11 @@ describe('CoLaTeX Phase 1 MVP — Real Cross-App E2E Suite', () => {
     expect(latestChunk).not.toContain('data: ');
 
     // Reconnect SSE (`buildSseUrl(projectId, 1)` -> `after_seq=1`) replays missed project events
+    const reconnectSseUrl = buildSseUrl(projectId, 1);
+    expect(reconnectSseUrl).not.toContain('token=');
     const sseController = new AbortController();
-    const sseRes = await originalFetch(`${baseUrl}${buildSseUrl(projectId, 1)}`, {
+    const sseRes = await originalFetch(`${baseUrl}${reconnectSseUrl}`, {
+      headers: { Cookie: `colatex_session=${aliceToken}` },
       signal: sseController.signal,
     });
     expect(sseRes.status).toBe(200);

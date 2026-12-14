@@ -1,4 +1,5 @@
 import type { RefIntegrityStatus } from '@colatex/shared';
+import { stripTexCommentsAndVerbatim } from './stripVerbatimAndComments.js';
 
 export interface SymbolOccurrence {
   key: string;
@@ -23,56 +24,36 @@ export type RefIntegrityFilesInput =
   | Record<string, string>
   | Array<{ path: string; content: string }>;
 
-/**
- * Strip `%` comments (preserving line numbers) and verbatim blocks so commented
- * `\ref` / `\cite` / `\label` macros are ignored.
- */
-function stripTexCommentsAndVerbatim(tex: string): string {
-  // Replace verbatim/comment environments with equivalent newlines to preserve line numbers
-  let cleaned = tex.replace(
-    /\\begin\{(verbatim\*?|lstlisting|minted|comment|Verbatim)\}[\s\S]*?\\end\{\1\}/g,
-    (match) => match.replace(/[^\n]/g, ' '),
-  );
-
-  // Strip unescaped % comments line-by-line
-  const lines = cleaned.replace(/\r\n/g, '\n').split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    for (let j = 0; j < line.length; j++) {
-      if (line[j] === '%') {
-        // Count preceding backslashes
-        let bs = 0;
-        for (let k = j - 1; k >= 0 && line[k] === '\\'; k--) bs += 1;
-        if (bs % 2 === 0) {
-          lines[i] = line.slice(0, j);
-          break;
-        }
-      }
+function createLineLookup(text: string): (offset: number) => number {
+  const lineOffsets: number[] = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      lineOffsets.push(i + 1);
     }
   }
-  cleaned = lines.join('\n');
-  return cleaned;
+  return (offset: number): number => {
+    let lo = 0;
+    let hi = lineOffsets.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (lineOffsets[mid] <= offset) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return Math.max(1, hi + 1);
+  };
 }
 
-function lineNumberAtOffset(text: string, offset: number): number {
-  let line = 1;
-  for (let i = 0; i < offset && i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) line += 1;
-  }
-  return line;
-}
-
-const LABEL_RE = /\\label\{([^}]+)\}/g;
+const LABEL_RE = /\\label\{([^}]{1,512})\}/g;
 
 const REF_RE =
-  /\\(?:ref|eqref|autoref|pageref|nameref|vref|Vref|cref|Cref|cpageref|Cpageref|labelcref|subref|fref|Fref)\*?\{([^}]+)\}/g;
+  /\\(?:ref|eqref|autoref|pageref|nameref|vref|Vref|cref|Cref|cpageref|Cpageref|labelcref|subref|fref|Fref)\*?\{([^}]{1,512})\}/g;
 
 // Matches \cite, \citep, \citet, \autocite, \parencite, \textcite, \nocite, \citeauthor, \citeyear, etc.
 // Supports optional `*` and up to two optional `[...]` arguments before `{keys}`.
 const CITE_RE =
-  /\\(?:[a-zA-Z]*cite[a-zA-Z]*)\*?(?:\s*\[[^\]]*\]){0,2}\s*\{([^}]+)\}/g;
+  /\\(?:[a-zA-Z]{0,20}cite[a-zA-Z]{0,20})\*?(?:\s*\[[^\]]{0,256}\]){0,2}\s*\{([^}]{1,512})\}/g;
 
-const BIB_ENTRY_RE = /@([A-Za-z]+)\s*[{(]\s*([^,\s}]+)\s*,/g;
+const BIB_ENTRY_RE = /@([A-Za-z]{1,32})\s*[{(]\s*([^,\s}]{1,256})\s*,/g;
 const IGNORED_BIB_TYPES = new Set(['comment', 'preamble', 'string']);
 
 /**
@@ -96,6 +77,7 @@ export function checkRefIntegrity(files: RefIntegrityFilesInput): RefIntegrityRe
     if (lower.endsWith('.bib')) {
       hasBibFiles = true;
       const normalized = content.replace(/\r\n/g, '\n');
+      const offsetToLine = createLineLookup(normalized);
       BIB_ENTRY_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = BIB_ENTRY_RE.exec(normalized)) !== null) {
@@ -106,7 +88,7 @@ export function checkRefIntegrity(files: RefIntegrityFilesInput): RefIntegrityRe
         bibKeys.push({
           key,
           path,
-          line: lineNumberAtOffset(normalized, m.index),
+          line: offsetToLine(m.index),
         });
       }
       continue;
@@ -120,6 +102,7 @@ export function checkRefIntegrity(files: RefIntegrityFilesInput): RefIntegrityRe
       !lower.includes('.')
     ) {
       const cleaned = stripTexCommentsAndVerbatim(content);
+      const offsetToLine = createLineLookup(cleaned);
 
       // 1. Labels
       LABEL_RE.lastIndex = 0;
@@ -130,14 +113,14 @@ export function checkRefIntegrity(files: RefIntegrityFilesInput): RefIntegrityRe
         labels.push({
           key,
           path,
-          line: lineNumberAtOffset(cleaned, m.index),
+          line: offsetToLine(m.index),
         });
       }
 
       // 2. Refs (including multi-key \cref{a,b})
       REF_RE.lastIndex = 0;
       while ((m = REF_RE.exec(cleaned)) !== null) {
-        const line = lineNumberAtOffset(cleaned, m.index);
+        const line = offsetToLine(m.index);
         for (const rawKey of m[1].split(',')) {
           const key = rawKey.trim();
           if (!key) continue;
@@ -148,7 +131,7 @@ export function checkRefIntegrity(files: RefIntegrityFilesInput): RefIntegrityRe
       // 3. Citations (including multi-key \cite{a, b})
       CITE_RE.lastIndex = 0;
       while ((m = CITE_RE.exec(cleaned)) !== null) {
-        const line = lineNumberAtOffset(cleaned, m.index);
+        const line = offsetToLine(m.index);
         for (const rawKey of m[1].split(',')) {
           const key = rawKey.trim();
           if (!key || key === '*') continue;

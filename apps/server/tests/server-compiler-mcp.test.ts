@@ -372,7 +372,7 @@ describe('Hub Server Fallback Compiler & MCP Full Parity', () => {
     expect(pdfRes.status).toBe(200);
     expect(pdfRes.headers.get('content-type')).toBe('application/pdf');
     expect(pdfRes.headers.get('accept-ranges')).toBe('bytes');
-    expect(pdfRes.headers.get('cache-control')).toBe('public, max-age=3600, immutable');
+    expect(pdfRes.headers.get('cache-control')).toBe('private, max-age=3600, immutable');
     const pdfBytes = Buffer.from(await pdfRes.arrayBuffer());
     expect(pdfBytes.subarray(0, 5).toString('latin1')).toBe('%PDF-');
 
@@ -620,7 +620,7 @@ describe('Hub Server Fallback Compiler & MCP Full Parity', () => {
         version: '0.15',
       },
       '/tmp/out',
-      '.colatex-draft-entry.tex',
+      '_colatex_draft_entry.tex',
       { fastDraft: true },
     );
     expect(tectonicFast).toContain('--keep-intermediates');
@@ -637,7 +637,7 @@ describe('Hub Server Fallback Compiler & MCP Full Parity', () => {
         version: '4.80',
       },
       '/tmp/out',
-      '.colatex-draft-entry.tex',
+      '_colatex_draft_entry.tex',
       { fastDraft: true },
     );
     expect(latexmkFast).toContain('-no-shell-escape');
@@ -807,7 +807,7 @@ describe('Hub Server Fallback Compiler & MCP Full Parity', () => {
     expect(runnerCalls).toBe(3);
     expect(sawDraftWrapperContent).toContain('\\PassOptionsToPackage{draft}{graphicx}');
     expect(sawDraftWrapperContent).toContain('\\input{main.tex}');
-    expect(existsSync(path.join(lastWorkDir, '.colatex-draft-entry.tex'))).toBe(false);
+    expect(existsSync(path.join(lastWorkDir, '_colatex_draft_entry.tex'))).toBe(false);
 
     // Repeating fast_draft: true hits the fast_draft cache!
     const c4Cached = await apiJson<{ build_id: string; cached: boolean }>(

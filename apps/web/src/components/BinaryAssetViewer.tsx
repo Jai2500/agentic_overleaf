@@ -16,18 +16,67 @@ import { buildBlobUrl, getAuthToken } from '../api/client';
 
 export type BinaryAssetKind = 'image' | 'pdf' | 'other';
 
-const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']);
+const SAFE_RASTER_MIME_BY_EXT: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+};
+
+const SAFE_RASTER_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
 export function classifyBinaryAsset(path: string, mimeType?: string): BinaryAssetKind {
-  const mime = (mimeType ?? '').toLowerCase();
+  const mime = (mimeType ?? '').toLowerCase().split(';')[0]?.trim() ?? '';
   const ext = path.split('.').pop()?.toLowerCase() ?? '';
-  if (mime.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) {
+  // Never render SVG/SVGZ as an inline same-origin blob: URL (prevents stored SVG script execution)
+  if (mime.includes('svg') || ext === 'svg' || ext === 'svgz') {
+    return 'other';
+  }
+  // Reject non-whitelisted declared MIME types (e.g. text/html spoofed as .png)
+  if (
+    mime &&
+    mime !== 'application/octet-stream' &&
+    !SAFE_RASTER_MIMES.has(mime) &&
+    mime !== 'application/pdf'
+  ) {
+    return 'other';
+  }
+  if (
+    SAFE_RASTER_MIMES.has(mime) ||
+    ((!mime || mime === 'application/octet-stream') && ext in SAFE_RASTER_MIME_BY_EXT)
+  ) {
     return 'image';
   }
-  if (mime === 'application/pdf' || ext === 'pdf') {
+  if (mime === 'application/pdf' || ((!mime || mime === 'application/octet-stream') && ext === 'pdf')) {
     return 'pdf';
   }
   return 'other';
+}
+
+/**
+ * Returns a strictly whitelisted MIME type safe for constructing a same-origin `Blob` URL.
+ * Never passes untrusted server/metadata MIME types (such as `text/html` or `image/svg+xml`).
+ */
+export function resolveSafeBlobMimeType(
+  kind: BinaryAssetKind,
+  filePath: string,
+  mimeType?: string,
+): string {
+  if (kind === 'pdf') {
+    return 'application/pdf';
+  }
+  if (kind === 'image') {
+    const mime = (mimeType ?? '').toLowerCase().split(';')[0]?.trim() ?? '';
+    if (SAFE_RASTER_MIMES.has(mime)) {
+      return mime;
+    }
+    const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
+    if (ext in SAFE_RASTER_MIME_BY_EXT) {
+      return SAFE_RASTER_MIME_BY_EXT[ext];
+    }
+  }
+  return 'application/octet-stream';
 }
 
 export function buildIncludeGraphicsSnippet(filePath: string): string {
@@ -142,15 +191,14 @@ export const BinaryAssetViewer: React.FC<BinaryAssetViewerProps> = ({ projectId,
         const buffer = await res.arrayBuffer();
         if (cancelled) return;
 
-        const blob = new Blob([buffer], {
-          type: file.mime_type || res.headers.get('content-type') || 'application/octet-stream',
-        });
+        const blobType = resolveSafeBlobMimeType(assetKind, file.path, file.mime_type);
+        const blob = new Blob([buffer], { type: blobType });
         createdUrl = URL.createObjectURL(blob);
         setObjectUrl(createdUrl);
 
         if (assetKind === 'pdf') {
           const bytes = new Uint8Array(buffer);
-          const task = pdfjsLib.getDocument({ data: bytes });
+          const task = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
           loadedPdf = await task.promise;
           if (cancelled) {
             void loadedPdf.destroy();

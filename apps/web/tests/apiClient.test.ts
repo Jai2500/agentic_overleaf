@@ -25,6 +25,7 @@ import { queryKeys } from '../src/api/queries';
 import {
   buildDaemonLaunchCommand,
   buildDaemonSseUrl,
+  buildDaemonTerminalLaunchCommand,
   daemonPdfUrl,
   daemonProposalPdfUrl,
   healthResponseToDaemonPatch,
@@ -33,7 +34,7 @@ import {
   setDaemonAutoCompile,
   triggerDaemonBuild,
 } from '../src/api/daemon';
-import { useWorkspaceStore } from '../src/stores/workspaceStore';
+import { sanitizeLoopbackDaemonUrl, useWorkspaceStore } from '../src/stores/workspaceStore';
 import { extractBibKeys, extractLabels } from '../src/editor/latexLanguage';
 import { captureSelectionAnchor, resolveAnchorOffsets } from '../src/stores/yjsManager';
 
@@ -113,7 +114,10 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
       'http://127.0.0.1:47821/builds/proposal/prp_09/output.pdf',
     );
     expect(buildDaemonLaunchCommand('prj_abc', 'http://192.168.1.10:8443', '')).toContain(
-      'npm run colatex -- daemon --hub http://192.168.1.10:8443 --project prj_abc --token <YOUR_TOKEN> --no-pairing',
+      'npm run colatex -- daemon --hub http://192.168.1.10:8443 --project prj_abc --token <YOUR_TOKEN> --pairing-token <GENERATE_SECRET_TOKEN>',
+    );
+    expect(buildDaemonLaunchCommand('prj_abc', 'http://192.168.1.10:8443', '')).not.toContain(
+      '--no-pairing',
     );
     expect(buildDaemonLaunchCommand('prj_abc', 'http://192.168.1.10:8443', 'secret123')).toContain(
       '--pairing-token secret123',
@@ -510,5 +514,56 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
       kind: 'image',
       src: DEFAULT_HARNESS_AVATAR_URLS.antigravity,
     });
+  });
+
+  it('enforces client security hardening (no SSE ?token=, safe avatar URLs, loopback daemonUrl, no --no-pairing terminal)', () => {
+    // 1. buildSseUrl never leaks session token into query string
+    setAuthToken('colatex_ses_secret_123');
+    expect(getAuthToken()).toBe('colatex_ses_secret_123');
+    expect(buildSseUrl('prj_sec', 0)).toBe('/api/v1/projects/prj_sec/events/sse?after_seq=latest');
+    expect(buildSseUrl('prj_sec', 42)).toBe('/api/v1/projects/prj_sec/events/sse?after_seq=42');
+    expect(buildSseUrl('prj_sec', 42)).not.toContain('token=');
+    setAuthToken(null);
+
+    // 2. parseAvatarUrl accepts https:// and raster base64 data URIs, rejects svg+xml and http://
+    expect(parseAvatarUrl('https://example.com/avatar.png')).toEqual({
+      kind: 'image',
+      src: 'https://example.com/avatar.png',
+    });
+    expect(parseAvatarUrl('data:image/png;base64,iVBORw0KGgo=')).toEqual({
+      kind: 'image',
+      src: 'data:image/png;base64,iVBORw0KGgo=',
+    });
+    expect(parseAvatarUrl('data:image/svg+xml;base64,PHN2Zz48c2NyaXB0Pjwvc2NyaXB0Pjwvc3ZnPg==')).toEqual({
+      kind: 'glyph',
+    });
+    expect(parseAvatarUrl('data:image/svg+xml,<svg onload=alert(1)>')).toEqual({ kind: 'glyph' });
+    expect(parseAvatarUrl('http://insecure.example.com/pixel.png')).toEqual({ kind: 'glyph' });
+    expect(parseAvatarUrl('https://user:pass@example.com/a.png')).toEqual({ kind: 'glyph' });
+    expect(parseAvatarUrl('https://example.com/a.png\r\nX-Injected: 1')).toEqual({ kind: 'glyph' });
+    expect(parseAvatarUrl('data:image/png;base64,<script>alert(1)</script>')).toEqual({ kind: 'glyph' });
+    expect(parseAvatarUrl('javascript:alert(1)')).toEqual({ kind: 'glyph' });
+
+    // 3. sanitizeLoopbackDaemonUrl & normalizeDaemonUrl allow only loopback origins and reject external hosts
+    expect(sanitizeLoopbackDaemonUrl('http://127.0.0.1:47821/')).toBe('http://127.0.0.1:47821');
+    expect(sanitizeLoopbackDaemonUrl('http://localhost:47821')).toBe('http://localhost:47821');
+    expect(sanitizeLoopbackDaemonUrl('https://localhost:47821')).toBe('https://localhost:47821');
+    expect(sanitizeLoopbackDaemonUrl('http://[::1]:47821')).toBe('http://[::1]:47821');
+    expect(sanitizeLoopbackDaemonUrl('https://evil.example.com')).toBe('http://127.0.0.1:47821');
+    expect(sanitizeLoopbackDaemonUrl('http://192.168.1.50:47821')).toBe('http://127.0.0.1:47821');
+    expect(sanitizeLoopbackDaemonUrl('http://user:pass@127.0.0.1:47821')).toBe('http://127.0.0.1:47821');
+    expect(sanitizeLoopbackDaemonUrl('javascript:alert(1)')).toBe('http://127.0.0.1:47821');
+    expect(normalizeDaemonUrl('https://evil.example.com:47821')).toBe('http://127.0.0.1:47821');
+    expect(normalizeDaemonUrl('http://192.168.1.50:47821')).toBe('http://127.0.0.1:47821');
+
+    // 4. buildDaemonTerminalLaunchCommand never emits --no-pairing
+    const emptyPairCmd = buildDaemonTerminalLaunchCommand('prj_sec', 'https://hub.example.com', '');
+    expect(emptyPairCmd).not.toContain('--no-pairing');
+    expect(emptyPairCmd).toContain('--pairing-token <GENERATE_SECRET_TOKEN>');
+    expect(emptyPairCmd).toContain('--enable-terminal');
+
+    const withPairCmd = buildDaemonTerminalLaunchCommand('prj_sec', 'https://hub.example.com', 'mysecret99');
+    expect(withPairCmd).not.toContain('--no-pairing');
+    expect(withPairCmd).toContain('--pairing-token mysecret99');
   });
 });

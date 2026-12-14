@@ -1,11 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import pako from 'pako';
+import zlib from 'node:zlib';
 import type {
   SyncTeXForwardResult,
   SyncTeXInverseResult,
   SyncTeXRect,
 } from '@colatex/shared';
+
+export const MAX_SYNCTEX_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
 
 export type SyncTeXRecordKind = 'vbox' | 'hbox' | 'void_vbox' | 'void_hbox' | 'current' | 'kern' | 'glue' | 'math';
 
@@ -756,26 +758,38 @@ export function parseSyncTeX(rawText: string, options: SyncTeXParseOptions = {})
 }
 
 /**
- * Decompress a `.synctex.gz` buffer (or decode raw UTF-8 `.synctex` bytes) and parse it.
+ * Decompress a `.synctex.gz` buffer (or decode raw UTF-8 `.synctex` bytes) and parse it,
+ * enforcing a strict 32 MiB ceiling to prevent gzip-bomb OOM attacks.
  */
 export function parseSyncTeXBuffer(
   data: Uint8Array | Buffer,
   options: SyncTeXParseOptions = {},
 ): SyncTeXIndex {
+  if (data.byteLength > MAX_SYNCTEX_DECOMPRESSED_BYTES) {
+    throw new Error(
+      `SyncTeX input exceeds maximum allowed size (${MAX_SYNCTEX_DECOMPRESSED_BYTES} bytes).`,
+    );
+  }
   const isGzip = data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b;
   const text = isGzip
-    ? pako.ungzip(data, { to: 'string' })
+    ? zlib.gunzipSync(data, { maxOutputLength: MAX_SYNCTEX_DECOMPRESSED_BYTES }).toString('utf8')
     : Buffer.from(data).toString('utf8');
   return parseSyncTeX(text, options);
 }
 
 /**
- * Load and parse a `.synctex.gz` or `.synctex` file from disk.
+ * Load and parse a `.synctex.gz` or `.synctex` file from disk, rejecting files > 32 MiB.
  */
 export async function loadSyncTeXFile(
   filePath: string,
   options: SyncTeXParseOptions = {},
 ): Promise<SyncTeXIndex> {
+  const st = await fs.stat(filePath);
+  if (st.size > MAX_SYNCTEX_DECOMPRESSED_BYTES) {
+    throw new Error(
+      `SyncTeX file "${filePath}" exceeds maximum allowed size (${MAX_SYNCTEX_DECOMPRESSED_BYTES} bytes).`,
+    );
+  }
   const buf = await fs.readFile(filePath);
   return parseSyncTeXBuffer(buf, options);
 }

@@ -36,6 +36,16 @@ export interface ManagedFileDoc {
 
 export type SyncConnectionState = 'connecting' | 'connected' | 'offline';
 
+const trackedIndexedDbNames = new Set<string>();
+
+export function getTrackedIndexedDbNames(): string[] {
+  return Array.from(trackedIndexedDbNames);
+}
+
+export function clearTrackedIndexedDbNames(): void {
+  trackedIndexedDbNames.clear();
+}
+
 function buildYjsWsUrl(): string {
   if (typeof window === 'undefined') {
     return `ws://127.0.0.1:8443${YJS_WS_PATH}`;
@@ -88,7 +98,9 @@ export class ProjectYjsManager {
     const mKey = manifestDocKey(projectId);
     this.manifestDoc = new Y.Doc();
     if (typeof indexedDB !== 'undefined') {
-      this.manifestIdb = new IndexeddbPersistence(`colatex:${mKey}`, this.manifestDoc);
+      const dbName = `colatex:${mKey}`;
+      trackedIndexedDbNames.add(dbName);
+      this.manifestIdb = new IndexeddbPersistence(dbName, this.manifestDoc);
     }
 
     this.manifestProvider = new HocuspocusProvider({
@@ -217,7 +229,9 @@ export class ProjectYjsManager {
 
     let idb: IndexeddbPersistence | null = null;
     if (typeof indexedDB !== 'undefined') {
-      idb = new IndexeddbPersistence(`colatex:${docKey}`, ydoc);
+      const dbName = `colatex:${docKey}`;
+      trackedIndexedDbNames.add(dbName);
+      idb = new IndexeddbPersistence(dbName, ydoc);
     }
 
     const provider = new HocuspocusProvider({

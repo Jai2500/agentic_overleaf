@@ -215,17 +215,19 @@ describe('Daemon ergonomics (--tex-bin, condabin discovery, PID/stop, idle-timeo
     });
     expect(rejectStatus).toBe(403);
 
-    // Now start daemon with opt-in `terminalEnabled: true`
+    // Now start daemon with opt-in `terminalEnabled: true` (requires pairingToken!)
     const compiler2 = new CompilerRunner({
       projectId: 'prj_term_on',
       workDir: tmp,
       canonicalOutDir: path.join(tmp, 'out2'),
     });
+    const ptyPairingToken = 'clp_test_pty_secret_123';
     const daemonOn = new DaemonServer({
       host: '127.0.0.1',
       port: 0,
       projectId: 'prj_term_on',
       compiler: compiler2,
+      pairingToken: ptyPairingToken,
       terminalEnabled: true,
       terminalCwd: tmp,
     });
@@ -235,7 +237,11 @@ describe('Daemon ergonomics (--tex-bin, condabin discovery, PID/stop, idle-timeo
       await daemonOn.stop();
     });
 
-    const healthOn = (await (await fetch(`${startedOn.url}/health`)).json()) as {
+    const healthOn = (await (
+      await fetch(`${startedOn.url}/health`, {
+        headers: { 'X-Colatex-Pairing': ptyPairingToken },
+      })
+    ).json()) as {
       terminal_enabled: boolean;
       terminal_cwd: string | null;
     };
@@ -243,7 +249,7 @@ describe('Daemon ergonomics (--tex-bin, condabin discovery, PID/stop, idle-timeo
     expect(healthOn.terminal_cwd).toBe(tmp);
 
     const ws = new WebSocket(
-      `ws://127.0.0.1:${startedOn.port}/ws/terminal?cols=90&rows=25`,
+      `ws://127.0.0.1:${startedOn.port}/ws/terminal?cols=90&rows=25&pairing=${ptyPairingToken}`,
     );
 
     let readyMsg: { pid: number; cwd: string; shell: string; pty: boolean } | null = null;

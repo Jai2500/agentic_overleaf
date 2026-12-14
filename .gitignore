@@ -23,6 +23,8 @@ claude-work/
 .env
 .env.local
 .env.*.local
+.colatex/
+.mcp.json
 
 # OS & editor files
 .DS_Store

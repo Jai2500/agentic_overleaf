@@ -13,6 +13,7 @@ import {
   GIT_SIGNED_TOKEN_PREFIX,
   type SignedTokenService,
 } from '../middleware/signedTokens.js';
+import { RATE_LIMIT_RULES, type RateLimiter } from '../middleware/rateLimit.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -20,6 +21,19 @@ const UPLOAD_PACK_HEADER = Buffer.from('001e# service=git-upload-pack\n0000', 'a
 const RECEIVE_PACK_HEADER = Buffer.from('001f# service=git-receive-pack\n0000', 'ascii');
 const PROPOSAL_REF_RE = /^refs\/for\/proposal(?:\/(prp_[a-zA-Z0-9_-]+))?$/;
 const ZERO_OID_RE = /^0+$/;
+const MAX_GIT_RPC_BODY_BYTES = 50 * 1024 * 1024;
+const MAX_GIT_RPC_STDOUT_BYTES = 50 * 1024 * 1024;
+const MAX_GIT_PUSH_CUMULATIVE_BYTES = 50 * 1024 * 1024;
+const MAX_GIT_PUSH_FILES = 200;
+const GIT_RPC_TIMEOUT_MS = 60_000;
+const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
+  '.latexmkrc',
+  'latexmkrc',
+  'texmf.cnf',
+  '.colatex-manifest.json',
+  '.colatex-materialized.json',
+  '_colatex_draft_entry.tex',
+]);
 
 export interface GitReceivePackCommand {
   oldOid: string;
@@ -75,14 +89,24 @@ function normalizeGitProjectId(rawProjectId: string): string {
 
 function validateSafePushedPath(rawPath: string): string {
   const normalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+  const segments = normalized.split('/');
+  const baseLower = (segments[segments.length - 1] ?? '').toLowerCase();
   if (
     !normalized ||
     normalized.includes('\0') ||
     normalized.startsWith('/') ||
     /^[a-zA-Z]:/.test(normalized) ||
-    normalized.split('/').some((seg) => seg === '..' || seg === '' || seg === '.') ||
+    segments.some(
+      (seg) =>
+        seg === '..' ||
+        seg === '' ||
+        seg === '.' ||
+        seg.startsWith('-') ||
+        seg.toLowerCase() === '.git',
+    ) ||
     normalized === '.colatex' ||
-    normalized.startsWith('.colatex/')
+    normalized.startsWith('.colatex/') ||
+    BLOCKED_TEX_CONFIG_BASENAMES.has(baseLower)
   ) {
     throw new AppError(400, 'invalid_file_path', `Unsafe or reserved path in git push: '${rawPath}'`);
   }
@@ -157,6 +181,13 @@ function authenticateGitRequest(
       sendGitAuthChallenge(reply, 'Signed Git token is invalid or has expired');
       return null;
     }
+    if (verified.sessionId) {
+      const sess = kernel.sqlite.getSessionById(verified.sessionId);
+      if (!sess || sess.revoked_at) {
+        sendGitAuthChallenge(reply, 'Session associated with signed Git token has been revoked');
+        return null;
+      }
+    }
     const principal = kernel.sqlite.getPrincipalById(verified.actorPrincipalId);
     if (!principal || principal.status !== 'active') {
       sendGitAuthChallenge(reply, 'Principal associated with signed Git token is not active');
@@ -165,7 +196,7 @@ function authenticateGitRequest(
     ctx = {
       principal,
       adapter: 'rest_api',
-      tokenId: 'signed_git_read',
+      tokenId: verified.sessionId ?? 'signed_git_read',
       tokenProjectId: principal.kind === 'agent' ? projectId : null,
     };
   } else if (rawToken.startsWith(GIT_PUSH_TOKEN_PREFIX)) {
@@ -173,6 +204,13 @@ function authenticateGitRequest(
     if (!verified) {
       sendGitAuthChallenge(reply, 'Signed Git push token is invalid or has expired');
       return null;
+    }
+    if (verified.sessionId) {
+      const sess = kernel.sqlite.getSessionById(verified.sessionId);
+      if (!sess || sess.revoked_at) {
+        sendGitAuthChallenge(reply, 'Session associated with signed Git push token has been revoked');
+        return null;
+      }
     }
     const principal = kernel.sqlite.getPrincipalById(verified.actorPrincipalId);
     if (!principal || principal.status !== 'active') {
@@ -182,7 +220,7 @@ function authenticateGitRequest(
     ctx = {
       principal,
       adapter: 'rest_api',
-      tokenId: 'signed_git_push',
+      tokenId: verified.sessionId ?? 'signed_git_push',
       tokenProjectId: principal.kind === 'agent' ? projectId : null,
     };
   } else {
@@ -224,10 +262,16 @@ function authenticateGitRequest(
 }
 
 function buildGitProcessEnv(req: FastifyRequest): NodeJS.ProcessEnv {
-  const gitProtocol = req.headers['git-protocol'];
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (typeof gitProtocol === 'string' && gitProtocol.trim()) {
-    env.GIT_PROTOCOL = gitProtocol.trim();
+  const gitProtocol =
+    typeof req.headers['git-protocol'] === 'string' ? req.headers['git-protocol'].trim() : '';
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+    LANG: process.env.LANG || 'C.UTF-8',
+    GIT_TERMINAL_PROMPT: '0',
+  };
+  // Only forward strictly allowlisted Git wire protocol value
+  if (gitProtocol === 'version=2') {
+    env.GIT_PROTOCOL = 'version=2';
   }
   return env;
 }
@@ -245,8 +289,16 @@ function decodeRequestBuffer(req: FastifyRequest): Buffer {
       : '';
   if (contentEncoding === 'gzip' && requestBody.length > 0) {
     try {
-      requestBody = zlib.gunzipSync(requestBody);
-    } catch {
+      requestBody = zlib.gunzipSync(requestBody, { maxOutputLength: MAX_GIT_RPC_BODY_BYTES });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ERR_BUFFER_TOO_LARGE') {
+        throw new AppError(
+          413,
+          'payload_too_large',
+          'Decompressed Git Smart HTTP request body exceeds 50 MB limit',
+        );
+      }
       throw new AppError(400, 'invalid_gzip', 'Invalid gzipped Git Smart HTTP request body');
     }
   }
@@ -259,21 +311,85 @@ function spawnGitRpc(
   env: NodeJS.ProcessEnv,
 ): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
+    const isPosix = process.platform !== 'win32';
     const child = spawn('git', args, {
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: isPosix,
     });
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let killEscalation: NodeJS.Timeout | null = null;
 
-    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    const killGroup = (signal: NodeJS.Signals) => {
+      if (isPosix && typeof child.pid === 'number') {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // fallback to direct kill
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // already exited
+      }
+    };
+
+    const cleanupTimers = () => {
+      clearTimeout(timeoutTimer);
+      if (killEscalation) clearTimeout(killEscalation);
+    };
+
+    const failAndKill = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      killGroup('SIGTERM');
+      killEscalation = setTimeout(() => killGroup('SIGKILL'), 2_000);
+      killEscalation.unref?.();
+      reject(err);
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      failAndKill(new AppError(504, 'git_rpc_timeout', 'Git Smart HTTP operation timed out'));
+    }, GIT_RPC_TIMEOUT_MS);
+    timeoutTimer.unref?.();
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_GIT_RPC_STDOUT_BYTES) {
+        failAndKill(
+          new AppError(500, 'git_rpc_output_limit', 'Git Smart HTTP output exceeded 50 MB limit'),
+        );
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderrBytes < 64 * 1024) {
+        stderrChunks.push(chunk);
+        stderrBytes += chunk.length;
+      }
+    });
     child.stdin.on('error', () => {
       // Ignore EPIPE if git closes stdin early
     });
-    child.on('error', (err) => reject(err));
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      reject(err);
+    });
     child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
       if (code !== 0) {
         const errText = Buffer.concat(stderrChunks).toString('utf8').trim();
         reject(
@@ -304,6 +420,7 @@ export function registerGitHttpRoutes(
   app: FastifyInstance,
   kernel: DomainKernel,
   signedTokens?: SignedTokenService,
+  rateLimiter?: RateLimiter,
 ): void {
   // Per-project mutex serializing ephemeral `refs/for/proposal` pushes
   const pushLocks = new Map<string, Promise<void>>();
@@ -331,6 +448,9 @@ export function registerGitHttpRoutes(
     Params: { projectId: string };
     Querystring: { service?: string };
   }>('/git/:projectId/info/refs', async (req, reply) => {
+    if (rateLimiter && !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.GIT_HTTP)) {
+      return reply;
+    }
     const projectId = normalizeGitProjectId(req.params.projectId);
     const service = req.query.service?.trim() ?? '';
 
@@ -410,7 +530,11 @@ export function registerGitHttpRoutes(
   // POST /git/:projectId(.git)/git-upload-pack
   app.post<{ Params: { projectId: string } }>(
     '/git/:projectId/git-upload-pack',
+    { bodyLimit: MAX_GIT_RPC_BODY_BYTES },
     async (req, reply) => {
+      if (rateLimiter && !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.GIT_HTTP)) {
+        return reply;
+      }
       const projectId = normalizeGitProjectId(req.params.projectId);
       const auth = authenticateGitRequest(req, reply, kernel, projectId, 'read', signedTokens);
       if (!auth) return reply;
@@ -441,7 +565,11 @@ export function registerGitHttpRoutes(
   // POST /git/:projectId(.git)/git-receive-pack -> ONLY HEAD:refs/for/proposal[/<proposalId>]
   app.post<{ Params: { projectId: string } }>(
     '/git/:projectId/git-receive-pack',
+    { bodyLimit: MAX_GIT_RPC_BODY_BYTES },
     async (req, reply) => {
+      if (rateLimiter && !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.GIT_HTTP)) {
+        return reply;
+      }
       const projectId = normalizeGitProjectId(req.params.projectId);
       const auth = authenticateGitRequest(req, reply, kernel, projectId, 'push', signedTokens);
       if (!auth) return reply;
@@ -488,6 +616,7 @@ export function registerGitHttpRoutes(
       const targetProposalId = refMatch[1] ?? null;
 
       return withProjectPushLock(projectId, async () => {
+        let pushSucceeded = false;
         // Ensure ephemeral ref doesn't collide before receiving objects
         await execFileAsync('git', ['--git-dir', auth.repoPath, 'update-ref', '-d', cmd.refName]).catch(
           () => {},
@@ -495,6 +624,10 @@ export function registerGitHttpRoutes(
 
         const receivePackStdout = await spawnGitRpc(
           [
+            '-c',
+            'core.hooksPath=/dev/null',
+            '-c',
+            'receive.maxInputSize=25m',
             '-c',
             'receive.denyDeletes=true',
             '-c',
@@ -555,7 +688,7 @@ export function registerGitHttpRoutes(
               auth.repoPath,
               'diff-tree',
               '-r',
-              '--name-status',
+              '--raw',
               '--no-renames',
               '-z',
               baseOid,
@@ -569,14 +702,77 @@ export function registerGitHttpRoutes(
             .split('\0')
             .filter((t) => t.length > 0);
 
+          const diffItems: Array<{ status: string; cleanPath: string }> = [];
+          for (let i = 0; i + 1 < tokens.length; i += 2) {
+            const meta = tokens[i];
+            const rawPath = tokens[i + 1];
+            // Format: `:<oldMode> <newMode> <oldOid> <newOid> <status>`
+            const metaMatch = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/i.exec(meta);
+            if (!metaMatch) continue;
+            const newMode = metaMatch[2];
+            const status = metaMatch[3].toUpperCase();
+
+            // Skip non-regular git modes (e.g. `120000` symlinks, `160000` submodules/gitlinks)
+            if (status !== 'D' && newMode !== '100644' && newMode !== '100755') {
+              continue;
+            }
+
+            const cleanPath = validateSafePushedPath(rawPath);
+            diffItems.push({ status, cleanPath });
+          }
+
+          if (diffItems.length === 0) {
+            throw new AppError(
+              400,
+              'empty_proposal_push',
+              'No file changes found compared to canonical main',
+            );
+          }
+          if (diffItems.length > MAX_GIT_PUSH_FILES) {
+            throw new AppError(
+              413,
+              'git_push_too_many_files',
+              `Push touches ${diffItems.length} files, exceeding maximum ${MAX_GIT_PUSH_FILES}`,
+            );
+          }
+
+          // Pre-validate path scope, open proposal cap, and target proposal ownership BEFORE uploading any blobs!
+          const { project } = kernel.middleware.authorize(auth.ctx, projectId, {
+            requiredCapability: 'proposer',
+            isWrite: true,
+            paths: diffItems.map((d) => d.cleanPath),
+            action: targetProposalId ? 'proposal.update' : 'proposal.create',
+            targetType: 'proposal',
+            targetId: targetProposalId ?? projectId,
+          });
+          if (targetProposalId) {
+            const existingProp = kernel.getVisibleProposal(auth.ctx, projectId, targetProposalId);
+            if (
+              auth.ctx.principal.kind === 'agent' &&
+              existingProp.author_principal_id !== auth.ctx.principal.id
+            ) {
+              throw new AppError(
+                403,
+                'not_proposal_author',
+                'Agents may only update their own proposals.',
+              );
+            }
+            if (existingProp.status === 'merged' || existingProp.status === 'superseded') {
+              throw new AppError(
+                409,
+                'proposal_immutable',
+                `Proposal ${targetProposalId} is '${existingProp.status}' and cannot be updated`,
+              );
+            }
+          } else {
+            kernel.middleware.assertOpenProposalCap(auth.ctx, project);
+          }
+
           const edits: ProposalFileEditInput[] = [];
           const proposedAssets: ProposalAsset[] = [];
+          let cumulativeUnpackedBytes = 0;
 
-          for (let i = 0; i + 1 < tokens.length; i += 2) {
-            const status = tokens[i];
-            const rawPath = tokens[i + 1];
-            const cleanPath = validateSafePushedPath(rawPath);
-
+          for (const { status, cleanPath } of diffItems) {
             if (status === 'D') {
               const existing = kernel.sqlite.getActiveDocumentFileByPath(projectId, cleanPath);
               if (existing && existing.kind === 'binary' && existing.blob_sha256) {
@@ -596,6 +792,14 @@ export function registerGitHttpRoutes(
                 ['--git-dir', auth.repoPath, 'cat-file', 'blob', `${cmd.newOid}:${cleanPath}`],
                 { encoding: 'buffer', maxBuffer: 30 * 1024 * 1024 },
               );
+              cumulativeUnpackedBytes += blobBuf.length;
+              if (cumulativeUnpackedBytes > MAX_GIT_PUSH_CUMULATIVE_BYTES) {
+                throw new AppError(
+                  413,
+                  'git_push_too_large',
+                  'Cumulative unpacked files in git push exceed 50 MB limit',
+                );
+              }
               const { kind, mimeType } = classifyImportedFile(cleanPath, blobBuf);
               if (kind === 'text') {
                 edits.push({
@@ -639,6 +843,8 @@ export function registerGitHttpRoutes(
                 assets: proposedAssets.length > 0 ? proposedAssets : undefined,
               });
 
+          pushSucceeded = true;
+
           return reply
             .code(200)
             .header('Content-Type', 'application/x-git-receive-pack-result')
@@ -657,6 +863,16 @@ export function registerGitHttpRoutes(
           await execFileAsync('git', ['--git-dir', auth.repoPath, 'update-ref', '-d', cmd.refName]).catch(
             () => {},
           );
+          if (!pushSucceeded) {
+            await execFileAsync('git', ['--git-dir', auth.repoPath, 'gc', '--prune=now'], {
+              timeout: 15_000,
+              env: {
+                PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+                HOME: process.env.HOME ?? '/tmp',
+                GIT_TERMINAL_PROMPT: '0',
+              },
+            }).catch(() => {});
+          }
         }
       });
     },

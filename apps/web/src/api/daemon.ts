@@ -12,6 +12,7 @@ import {
   type HubCompileStatusResponse,
 } from './client';
 import {
+  sanitizeLoopbackDaemonUrl,
   useWorkspaceStore,
   type CompileBackend,
   type DaemonStatus,
@@ -65,7 +66,7 @@ export interface CompileTriggerOptions {
 
 export function normalizeDaemonUrl(url: string): string {
   const trimmed = url.trim().replace(/\/+$/, '');
-  return trimmed || DEFAULT_DAEMON_URL;
+  return sanitizeLoopbackDaemonUrl(trimmed || DEFAULT_DAEMON_URL);
 }
 
 export function daemonPdfUrl(daemonUrl: string, buildId: string): string {
@@ -93,10 +94,8 @@ export function buildDaemonLaunchCommand(
     pairingToken !== undefined
       ? pairingToken
       : useWorkspaceStore.getState().daemon.pairingToken;
-  const pairingFlag = effectivePairing.trim()
-    ? `--pairing-token ${effectivePairing.trim()}`
-    : '--no-pairing';
-  return `npm run colatex -- daemon --hub ${hubOrigin} --project ${projectId} --token ${token} ${pairingFlag}`;
+  const pairingValue = effectivePairing.trim() || '<GENERATE_SECRET_TOKEN>';
+  return `npm run colatex -- daemon --hub ${hubOrigin} --project ${projectId} --token ${token} --pairing-token ${pairingValue}`;
 }
 
 export function buildDaemonTerminalLaunchCommand(
@@ -104,8 +103,15 @@ export function buildDaemonTerminalLaunchCommand(
   origin?: string,
   pairingToken?: string,
 ): string {
-  const base = buildDaemonLaunchCommand(projectId, origin, pairingToken);
-  return `${base} --enable-terminal --terminal-cwd ./claude-work`;
+  const hubOrigin =
+    origin ?? (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8443');
+  const token = getAuthToken() ?? '<YOUR_TOKEN>';
+  const effectivePairing =
+    pairingToken !== undefined
+      ? pairingToken
+      : useWorkspaceStore.getState().daemon.pairingToken;
+  const pairingValue = effectivePairing.trim() || '<GENERATE_SECRET_TOKEN>';
+  return `npm run colatex -- daemon --hub ${hubOrigin} --project ${projectId} --token ${token} --pairing-token ${pairingValue} --enable-terminal --terminal-cwd ./claude-work`;
 }
 
 export function buildDaemonTerminalWsUrl(

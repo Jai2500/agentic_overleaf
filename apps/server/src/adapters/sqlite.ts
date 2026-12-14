@@ -368,6 +368,14 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   created_at TEXT NOT NULL,
   PRIMARY KEY (project_id, actor_principal_id, idempotency_key)
 );
+
+CREATE TABLE IF NOT EXISTS project_blobs (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  sha256 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_project_blobs_sha ON project_blobs(sha256);
 `;
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -409,6 +417,34 @@ export class SqliteStore {
     }>;
     if (!principalCols.some((c) => c.name === 'avatar_url')) {
       this.db.exec(`ALTER TABLE principals ADD COLUMN avatar_url TEXT`);
+    }
+
+    // Backfill project_blobs idempotently from existing document_files & proposals.proposed_assets_json
+    const now = new Date().toISOString();
+    const insertBlobStmt = this.db.prepare(
+      `INSERT OR IGNORE INTO project_blobs (project_id, sha256, created_at) VALUES (?, ?, ?)`,
+    );
+    const docBlobRows = this.db
+      .prepare(
+        `SELECT project_id, blob_sha256, updated_at FROM document_files WHERE blob_sha256 IS NOT NULL AND blob_sha256 != ''`,
+      )
+      .all() as Array<{ project_id: string; blob_sha256: string; updated_at: string | null }>;
+    for (const row of docBlobRows) {
+      insertBlobStmt.run(row.project_id, row.blob_sha256.toLowerCase(), row.updated_at ?? now);
+    }
+
+    const propAssetRows = this.db
+      .prepare(
+        `SELECT project_id, proposed_assets_json, updated_at FROM proposals WHERE proposed_assets_json IS NOT NULL AND proposed_assets_json != '[]'`,
+      )
+      .all() as Array<{ project_id: string; proposed_assets_json: string; updated_at: string | null }>;
+    for (const row of propAssetRows) {
+      const assets = safeParseJson<ProposalAsset[]>(row.proposed_assets_json, []);
+      for (const asset of assets) {
+        if (asset && typeof asset.blob_sha256 === 'string' && asset.blob_sha256) {
+          insertBlobStmt.run(row.project_id, asset.blob_sha256.toLowerCase(), row.updated_at ?? now);
+        }
+      }
     }
   }
 
@@ -554,6 +590,29 @@ export class SqliteStore {
     return this.getPrincipalById(id);
   }
 
+  updatePrincipalPassphraseHash(id: string, passphraseHash: string): void {
+    this.db
+      .prepare(`UPDATE principals SET passphrase_hash = ? WHERE id = ?`)
+      .run(passphraseHash, id);
+  }
+
+  // ---- Project Blob Ownership ----
+
+  recordProjectBlob(projectId: string, sha256: string): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO project_blobs (project_id, sha256, created_at) VALUES (?, ?, ?)`,
+      )
+      .run(projectId, sha256.toLowerCase(), new Date().toISOString());
+  }
+
+  hasProjectBlob(projectId: string, sha256: string): boolean {
+    const row = this.db
+      .prepare(`SELECT 1 FROM project_blobs WHERE project_id = ? AND sha256 = ? LIMIT 1`)
+      .get(projectId, sha256.toLowerCase());
+    return Boolean(row);
+  }
+
   // ---- Sessions & Tokens ----
 
   insertSession(s: SessionRecord): void {
@@ -579,6 +638,13 @@ export class SqliteStore {
     const row = this.db
       .prepare(`SELECT * FROM sessions WHERE token_hash = ? LIMIT 1`)
       .get(tokenHash) as SessionRecord | undefined;
+    return row ?? null;
+  }
+
+  getSessionById(sessionId: string): SessionRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM sessions WHERE id = ? LIMIT 1`)
+      .get(sessionId) as SessionRecord | undefined;
     return row ?? null;
   }
 
@@ -1671,6 +1737,13 @@ export class SqliteStore {
         report.compiled_by_principal_id,
         report.created_at,
       );
+  }
+
+  getCompileReportByBuildId(projectId: string, buildId: string): CompileReport | null {
+    const row = this.db
+      .prepare(`SELECT * FROM compile_reports WHERE project_id = ? AND build_id = ? LIMIT 1`)
+      .get(projectId, buildId) as Record<string, unknown> | undefined;
+    return row ? this.mapCompileReport(row) : null;
   }
 
   getLatestCompileReport(

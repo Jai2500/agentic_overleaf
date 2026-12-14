@@ -302,3 +302,75 @@ describe('@colatex/latex-merge: threeWayTextMerge & threeWayBibMerge', () => {
     });
   });
 });
+
+describe('@colatex/latex-merge: ReDoS & linear-time hardening', () => {
+  it('handles 10,000 unclosed \\begin{verbatim} tags in <100ms in outline and refIntegrity', () => {
+    const adversarial =
+      '\\begin{verbatim}\n'.repeat(10_000) +
+      '\\begin{lstlisting}\n\\section{IgnoredInVerbatim}\\label{ignored}\n\\end{lstlisting}\n' +
+      '\\section{Real Section}\\label{sec:real}\nSee \\ref{sec:real}.\n';
+
+    const t0 = performance.now();
+    const outline = parseLatexOutline(adversarial, 'main.tex');
+    const refs = checkRefIntegrity({ 'main.tex': adversarial });
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(100);
+    expect(outline.map((s) => s.title)).toEqual(['Real Section']);
+    expect(outline[0].start_line).toBe(10_004);
+    expect(refs.ref_integrity).toBe('ok');
+    expect(refs.labels.map((l) => l.key)).toEqual(['sec:real']);
+    expect(refs.labels[0].line).toBe(10_004);
+  });
+
+  it('tokenizes a 300KB .tex document in linear time (<100ms) losslessly', () => {
+    const block =
+      '\\section{Experiment}\n' +
+      'As shown in Fig. 1 and Eq. 2 (see Kaplan et al. 2020), the loss $L = 0.5$ drops steadily. Second sentence verifies convergence!\n' +
+      '\\begin{equation}\n  E = mc^2\n\\end{equation}\n\n';
+    const repeatCount = Math.ceil(300_000 / block.length);
+    const bigTex = block.repeat(repeatCount);
+    expect(bigTex.length).toBeGreaterThanOrEqual(300_000);
+
+    const t0 = performance.now();
+    const units = tokenizeLatexSemantic(bigTex);
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(100);
+    expect(units.map((u) => u.text).join('')).toBe(bigTex);
+  });
+
+  it('computes outline word counts in O(N) on 2,000 sections and merges large documents with compact Myers trace', () => {
+    const manySections = Array.from(
+      { length: 2000 },
+      (_, idx) => `\\section{Sec ${idx}}\rWords one two three four five.\r`,
+    ).join('');
+
+    const t0 = performance.now();
+    const sections = parseLatexOutline(manySections, 'big.tex');
+    const outlineMs = performance.now() - t0;
+    expect(outlineMs).toBeLessThan(150);
+    expect(sections).toHaveLength(2000);
+    expect(sections[0].word_count).toBeGreaterThanOrEqual(5);
+    expect(sections[1999].start_line).toBe(3999);
+
+    const baseSentences = Array.from({ length: 2500 }, (_, i) => `Sentence number ${i} holds steady. `);
+    const oursSentences = [...baseSentences];
+    oursSentences[50] = 'Sentence number 50 was refined by ours. ';
+    const theirsSentences = [...baseSentences];
+    theirsSentences[2450] = 'Sentence number 2450 was refined by theirs. ';
+
+    const t1 = performance.now();
+    const merged = threeWayTextMerge(
+      baseSentences.join(''),
+      oursSentences.join(''),
+      theirsSentences.join(''),
+      { filePath: 'large.tex' },
+    );
+    const mergeMs = performance.now() - t1;
+    expect(mergeMs).toBeLessThan(200);
+    expect(merged.clean).toBe(true);
+    expect(merged.mergedText).toContain('refined by ours');
+    expect(merged.mergedText).toContain('refined by theirs');
+  });
+});

@@ -1,6 +1,9 @@
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import path from 'node:path';
 import {
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
@@ -9,10 +12,86 @@ import {
 } from '@colatex/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { EnvironmentStatus } from '../compiler/env.js';
-import type { BuildLifecycleEvent, CompilerRunner } from '../compiler/runner.js';
+import {
+  type BuildLifecycleEvent,
+  type CompilerRunner,
+  validateRootTexPath,
+} from '../compiler/runner.js';
+import { isForbiddenProjectFilePath, SAFE_ENTITY_ID_RE } from './sync.js';
 import { spawnTerminalSession, type TerminalSession } from './terminal.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+const LOOPBACK_HOST_HEADER_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
+export const MAX_CONCURRENT_TERMINALS = 4;
+export const MAX_CONCURRENT_SSE_CLIENTS = 16;
+
+function constantTimeTokenEqual(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a).digest();
+  const digestB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+/**
+ * Validate HTTP `Host` header strictly against loopback (`127.0.0.1`, `localhost`, `[::1]`)
+ * with optional numeric port to block DNS rebinding attacks.
+ */
+export function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader || typeof hostHeader !== 'string') return false;
+  const trimmed = hostHeader.trim();
+  const match = LOOPBACK_HOST_HEADER_RE.exec(trimmed);
+  if (!match) return false;
+  if (match[1] !== undefined) {
+    const port = Number.parseInt(match[1], 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Resolve and confine a requested terminal `cwd` strictly within `baseCwd` using `realpathSync`.
+ * Returns `null` if the requested path does not exist, is not a directory, or escapes `baseCwd`.
+ */
+export function resolveConfinedTerminalCwd(
+  baseCwd: string,
+  requestedCwd?: string | null,
+): string | null {
+  const resolvedBase = path.resolve(baseCwd);
+  let realBase: string;
+  try {
+    realBase = fsSync.realpathSync(resolvedBase);
+  } catch {
+    realBase = resolvedBase;
+  }
+
+  if (!requestedCwd || !requestedCwd.trim()) {
+    return realBase;
+  }
+
+  const trimmed = requestedCwd.trim();
+  if (trimmed.includes('\0')) return null;
+
+  const candidate = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : path.resolve(realBase, trimmed);
+
+  let realCandidate: string;
+  try {
+    realCandidate = fsSync.realpathSync(candidate);
+    if (!fsSync.statSync(realCandidate).isDirectory()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const basePrefix = realBase.endsWith(path.sep) ? realBase : `${realBase}${path.sep}`;
+  if (realCandidate !== realBase && !realCandidate.startsWith(basePrefix)) {
+    return null;
+  }
+  return realCandidate;
+}
 
 export interface ProposalMaterializer {
   (
@@ -67,11 +146,25 @@ export interface OriginPolicyOptions {
   allowedHostnames?: string[];
 }
 
+function normalizeOriginValue(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === '*') return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 export function isAllowedOrigin(
   origin: string | undefined,
   allowlistOrOpts?: string[] | OriginPolicyOptions,
 ): boolean {
   if (!origin) return false;
+  const normalizedOrigin = normalizeOriginValue(origin);
+  if (!normalizedOrigin) return false;
 
   const allowedOrigins = Array.isArray(allowlistOrOpts)
     ? allowlistOrOpts
@@ -81,7 +174,10 @@ export function isAllowedOrigin(
     : allowlistOrOpts?.allowedHostnames;
 
   if (allowedOrigins && allowedOrigins.length > 0) {
-    if (allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+    const normalizedAllowlist = allowedOrigins
+      .map(normalizeOriginValue)
+      .filter((v): v is string => v !== null);
+    if (normalizedAllowlist.includes(normalizedOrigin)) {
       return true;
     }
     // Preserve strict explicit-list behavior when called with a bare string[] allowlist
@@ -91,32 +187,33 @@ export function isAllowedOrigin(
   }
 
   try {
-    const parsed = new URL(origin);
-    // Allow HTTPS origins (WAN) and HTTP loopback / private LAN / matched Hub hostnames
-    if (parsed.protocol === 'https:') return true;
-    if (parsed.protocol === 'http:') {
-      const host = parsed.hostname.toLowerCase();
-      if (
-        host === 'localhost' ||
-        host === '127.0.0.1' ||
-        host === '::1' ||
-        host.endsWith('.local') ||
-        /^10\./.test(host) ||
-        /^192\.168\./.test(host) ||
-        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-      ) {
-        return true;
-      }
-      if (
-        allowedHostnames &&
-        allowedHostnames.some((h) => h.trim().toLowerCase() === host)
-      ) {
-        return true;
-      }
+    const parsed = new URL(normalizedOrigin);
+    const host = parsed.hostname.toLowerCase();
+    // Always allow loopback origins (http:// or https:// localhost / 127.0.0.1 / [::1])
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+      return true;
+    }
+    // Allow explicitly configured hostnames if passed programmatically
+    if (
+      allowedHostnames &&
+      allowedHostnames.some((h) => h.trim().toLowerCase() === host)
+    ) {
+      return true;
     }
     return false;
   } catch {
     return false;
+  }
+}
+
+class HttpRequestValidationError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
   }
 }
 
@@ -137,15 +234,29 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > 10 * 1024 * 1024) {
-      throw new Error('Request body too large');
+      throw new HttpRequestValidationError(413, 'payload_too_large', 'Request body too large.');
     }
     chunks.push(buf);
   }
   if (chunks.length === 0) return {};
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
-  const parsed = JSON.parse(raw) as unknown;
-  return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+
+  const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    throw new HttpRequestValidationError(
+      415,
+      'unsupported_media_type',
+      'Non-empty JSON request bodies must specify Content-Type: application/json.',
+    );
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    throw new HttpRequestValidationError(400, 'invalid_json', 'Malformed JSON request body.');
+  }
 }
 
 /**
@@ -178,6 +289,7 @@ export class DaemonServer {
   private readonly terminalWss: WebSocketServer;
   private readonly sseClients = new Set<ServerResponse>();
   private readonly activeTerminals = new Set<TerminalSession>();
+  private pendingTerminals = 0;
   private keepaliveTimer: NodeJS.Timeout | null = null;
   private idleCheckTimer: NodeJS.Timeout | null = null;
   private lastActivityAt = Date.now();
@@ -193,11 +305,19 @@ export class DaemonServer {
       );
     }
 
+    const normalizedPairingToken = options.pairingToken?.trim() || undefined;
+    const terminalEnabled = options.terminalEnabled ?? false;
+    if (terminalEnabled && !normalizedPairingToken) {
+      throw new Error(
+        'DaemonServer refuses to enable terminal PTY (--enable-terminal) without a pairing token. Provide a non-empty pairingToken.',
+      );
+    }
+
     this.host = host;
     this.boundPort = options.port ?? DEFAULT_DAEMON_PORT;
     this.projectId = options.projectId;
     this.compiler = options.compiler;
-    this.pairingToken = options.pairingToken;
+    this.pairingToken = normalizedPairingToken;
     this.allowedOrigins = options.allowedOrigins;
     this.allowedHostnames = options.allowedHostnames;
     this.localOnly = options.localOnly ?? false;
@@ -208,8 +328,8 @@ export class DaemonServer {
         ? options.idleTimeoutMs
         : 0;
     this.onIdleTimeout = options.onIdleTimeout;
-    this.terminalEnabled = options.terminalEnabled ?? false;
-    this.terminalCwd = options.terminalCwd ?? process.cwd();
+    this.terminalEnabled = terminalEnabled;
+    this.terminalCwd = path.resolve(options.terminalCwd ?? process.cwd());
     this.environment = options.environment;
     this.version = options.version ?? '0.1.0';
     this.materializeProposal = options.materializeProposal;
@@ -219,8 +339,8 @@ export class DaemonServer {
       void this.handleHttp(req, res);
     });
 
-    this.wss = new WebSocketServer({ noServer: true });
-    this.terminalWss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+    this.terminalWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
     this.server.on('upgrade', (req, socket, head) => {
       this.handleUpgrade(req, socket, head);
     });
@@ -409,7 +529,8 @@ export class DaemonServer {
   private isPaired(req: IncomingMessage, url: URL): boolean {
     if (!this.pairingToken) return true;
     const supplied = this.extractPairingToken(req, url);
-    return supplied === this.pairingToken;
+    if (!supplied) return false;
+    return constantTimeTokenEqual(supplied, this.pairingToken);
   }
 
   private isOriginPermitted(origin: string | undefined): boolean {
@@ -450,6 +571,12 @@ export class DaemonServer {
     head: Buffer,
   ): void {
     this.touchActivity();
+    if (!isLoopbackHostHeader(req.headers.host)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
     const url = new URL(req.url ?? '/', this.baseUrl);
     if (url.pathname !== '/ws/events' && url.pathname !== '/ws/terminal') {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
@@ -477,9 +604,24 @@ export class DaemonServer {
     }
 
     if (url.pathname === '/ws/terminal') {
+      if (this.activeTerminals.size + this.pendingTerminals >= MAX_CONCURRENT_TERMINALS) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const confinedCwd = resolveConfinedTerminalCwd(
+        this.terminalCwd,
+        url.searchParams.get('cwd')?.trim(),
+      );
+      if (!confinedCwd) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      this.pendingTerminals += 1;
       this.terminalWss.handleUpgrade(req, socket, head, (ws) => {
         this.terminalWss.emit('connection', ws, req);
-        void this.attachTerminalSocket(ws, url);
+        void this.attachTerminalSocket(ws, url, confinedCwd);
       });
       return;
     }
@@ -525,11 +667,14 @@ export class DaemonServer {
     }
   }
 
-  private async attachTerminalSocket(ws: WebSocket, url: URL): Promise<void> {
+  private async attachTerminalSocket(
+    ws: WebSocket,
+    url: URL,
+    confinedCwd: string,
+  ): Promise<void> {
     const colsRaw = Number.parseInt(url.searchParams.get('cols') ?? '100', 10);
     const rowsRaw = Number.parseInt(url.searchParams.get('rows') ?? '30', 10);
-    const cwdParam = url.searchParams.get('cwd')?.trim();
-    const cwd = cwdParam || this.terminalCwd;
+    const cwd = confinedCwd;
 
     let session: TerminalSession;
     try {
@@ -538,22 +683,23 @@ export class DaemonServer {
         cols: Number.isFinite(colsRaw) ? colsRaw : 100,
         rows: Number.isFinite(rowsRaw) ? rowsRaw : 30,
       });
-    } catch (err) {
+      this.activeTerminals.add(session);
+    } catch {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(
           JSON.stringify({
             type: 'exit',
             exitCode: 1,
             signal: null,
-            error: err instanceof Error ? err.message : String(err),
+            error: 'Failed to launch terminal session.',
           }),
         );
         ws.close();
       }
       return;
+    } finally {
+      this.pendingTerminals = Math.max(0, this.pendingTerminals - 1);
     }
-
-    this.activeTerminals.add(session);
 
     const cleanup = () => {
       this.activeTerminals.delete(session);
@@ -658,17 +804,40 @@ export class DaemonServer {
         this.proposalBuildQueues.delete(proposalId);
       }
     });
+    tail.catch(() => undefined);
     this.proposalBuildQueues.set(proposalId, tail);
     return next;
   }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     this.touchActivity();
+    if (!isLoopbackHostHeader(req.headers.host)) {
+      sendJson(res, 403, {
+        error: {
+          code: 'invalid_host',
+          message: 'Non-loopback Host header rejected (DNS rebinding protection).',
+        },
+      });
+      return;
+    }
+
     this.applyCorsAndPnaHeaders(req, res);
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    // Block cross-origin HTTP CSRF (e.g. text/plain no-cors POSTs) from any untrusted Origin
+    const originHeader = req.headers.origin;
+    if (originHeader && !this.isOriginPermitted(originHeader)) {
+      sendJson(res, 403, {
+        error: {
+          code: 'origin_not_allowed',
+          message: 'Origin is not permitted by this CoLaTeX Companion Daemon.',
+        },
+      });
       return;
     }
 
@@ -680,6 +849,7 @@ export class DaemonServer {
       // 1. GET /health
       if (method === 'GET' && pathname === '/health') {
         const latest = this.compiler.getLatestCanonicalBuild();
+        const paired = this.isPaired(req, url);
         const health: DaemonHealthResponse = {
           status: 'ok',
           version: this.version,
@@ -691,13 +861,13 @@ export class DaemonServer {
           available_engines: this.environment?.availableEngines ?? [],
           can_compile: this.environment?.canCompile ?? false,
           latest_build_id: latest?.buildId ?? null,
-          latest_report: latest?.report ?? null,
+          latest_report: paired ? (latest?.report ?? null) : null,
           pairing_required: Boolean(this.pairingToken),
-          paired: this.isPaired(req, url),
+          paired,
           local_only: this.localOnly,
           auto_compile: this.autoCompileEnabled,
           terminal_enabled: this.terminalEnabled,
-          terminal_cwd: this.terminalEnabled ? this.terminalCwd : null,
+          terminal_cwd: this.terminalEnabled && paired ? this.terminalCwd : null,
         };
         sendJson(res, 200, health);
         return;
@@ -716,6 +886,15 @@ export class DaemonServer {
 
       // 1a. GET /events/sse (HTTP Server-Sent Events fallback for https:// -> loopback when ws:// is blocked)
       if (method === 'GET' && pathname === '/events/sse') {
+        if (this.sseClients.size >= MAX_CONCURRENT_SSE_CLIENTS) {
+          sendJson(res, 429, {
+            error: {
+              code: 'too_many_sse_clients',
+              message: `Maximum concurrent SSE connections (${MAX_CONCURRENT_SSE_CLIENTS}) reached.`,
+            },
+          });
+          return;
+        }
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache',
@@ -766,7 +945,21 @@ export class DaemonServer {
       // 2. POST /builds/trigger (and POST /build alias)
       if (method === 'POST' && (pathname === '/builds/trigger' || pathname === '/build')) {
         const body = await readJsonBody(req);
-        const rootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
+        const rawRootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
+        let rootTex: string | undefined;
+        if (rawRootTex !== undefined) {
+          try {
+            rootTex = validateRootTexPath(this.compiler.workDir, rawRootTex);
+          } catch (err) {
+            sendJson(res, 400, {
+              error: {
+                code: 'invalid_root_tex',
+                message: err instanceof Error ? err.message : 'Invalid root_tex path.',
+              },
+            });
+            return;
+          }
+        }
         const revisionOid = typeof body.revision_oid === 'string' ? body.revision_oid : undefined;
         const force = body.force === true;
         const fastDraft = body.fast_draft === true;
@@ -796,6 +989,15 @@ export class DaemonServer {
       const proposalBuildMatch = /^\/builds\/proposal\/([^/]+)$/.exec(pathname);
       if (method === 'POST' && proposalBuildMatch) {
         const proposalId = decodeURIComponent(proposalBuildMatch[1]);
+        if (!SAFE_ENTITY_ID_RE.test(proposalId)) {
+          sendJson(res, 400, {
+            error: {
+              code: 'invalid_proposal_id',
+              message: `Invalid proposal ID "${proposalId}".`,
+            },
+          });
+          return;
+        }
         if (!this.materializeProposal) {
           sendJson(res, 501, {
             error: {
@@ -810,7 +1012,34 @@ export class DaemonServer {
           body.files && typeof body.files === 'object' && !Array.isArray(body.files)
             ? (body.files as Record<string, string>)
             : undefined;
-        const rootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
+        if (inlineFiles) {
+          for (const relPath of Object.keys(inlineFiles)) {
+            if (isForbiddenProjectFilePath(relPath)) {
+              sendJson(res, 400, {
+                error: {
+                  code: 'forbidden_file',
+                  message: `Forbidden file path "${relPath}" is not permitted.`,
+                },
+              });
+              return;
+            }
+          }
+        }
+        const rawRootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
+        let rootTex: string | undefined;
+        if (rawRootTex !== undefined) {
+          try {
+            rootTex = validateRootTexPath(this.compiler.workDir, rawRootTex);
+          } catch (err) {
+            sendJson(res, 400, {
+              error: {
+                code: 'invalid_root_tex',
+                message: err instanceof Error ? err.message : 'Invalid root_tex path.',
+              },
+            });
+            return;
+          }
+        }
         const force = body.force === true;
         const fastDraft = body.fast_draft === true;
 
@@ -840,6 +1069,15 @@ export class DaemonServer {
       const proposalPdfMatch = /^\/builds\/proposal\/([^/]+)\/output\.pdf$/.exec(pathname);
       if (method === 'GET' && proposalPdfMatch) {
         const proposalId = decodeURIComponent(proposalPdfMatch[1]);
+        if (!SAFE_ENTITY_ID_RE.test(proposalId)) {
+          sendJson(res, 400, {
+            error: {
+              code: 'invalid_proposal_id',
+              message: `Invalid proposal ID "${proposalId}".`,
+            },
+          });
+          return;
+        }
         const record = this.compiler.getProposalBuild(proposalId);
         if (!record?.pdfPath) {
           sendJson(res, 404, {
@@ -964,11 +1202,19 @@ export class DaemonServer {
         },
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof HttpRequestValidationError) {
+        sendJson(res, err.statusCode, {
+          error: {
+            code: err.code,
+            message: err.message,
+          },
+        });
+        return;
+      }
       sendJson(res, 500, {
         error: {
           code: 'daemon_internal_error',
-          message,
+          message: 'Internal daemon error.',
         },
       });
     }

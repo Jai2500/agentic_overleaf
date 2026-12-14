@@ -16,17 +16,20 @@ export interface ParseTexLogOptions {
   maxPrintLine?: number;
 }
 
+const MAX_SCANNED_LINE_LENGTH = 4096;
+
 const FILE_LINE_ERROR_RE =
-  /^((?:\.{1,2}\/|\/|[A-Za-z]:[\\/])?[\w./ -]+\.(?:tex|ltx|sty|cls|bbl|bib|dtx|inc)):(\d+):\s+(.+)$/;
+  /^((?:\.{1,2}\/|\/|[A-Za-z]:[\\/])?[\w./ -]{1,512}\.(?:tex|ltx|sty|cls|bbl|bib|dtx|inc)):(\d+):\s+(.+)$/;
 
 const LINE_NUMBER_CONTEXT_RE = /^l\.(\d+)\s*(.*)$/;
 
 const WARNING_HEADER_RE =
-  /^(LaTeX (?:Font )?Warning|Package ([\w.-]+) Warning|Class ([\w.-]+) Warning):\s*(.*)$/;
+  /^(LaTeX (?:Font )?Warning|Package ([\w.-]{1,128}) Warning|Class ([\w.-]{1,128}) Warning):\s*(.*)$/;
 
-const PACKAGE_ERROR_RE = /^! (?:LaTeX Error|Package ([\w.-]+) Error|Class ([\w.-]+) Error):\s*(.*)$/;
+const PACKAGE_ERROR_RE =
+  /^! (?:LaTeX Error|Package ([\w.-]{1,128}) Error|Class ([\w.-]{1,128}) Error):\s*(.*)$/;
 
-const BOX_WARNING_RE = /^((?:Overfull|Underfull) \\[hv]box \([^)]*\).*?)(?:at lines (\d+)--(\d+)|at line (\d+)|detected at line (\d+))?.*$/;
+const BOX_WARNING_LINE_RE = /\b(?:at lines (\d+)--\d+|(?:detected )?at line (\d+))/;
 
 function buildExcerpt(lines: string[], startIdx: number, endIdx: number): string {
   const from = Math.max(0, startIdx);
@@ -65,7 +68,9 @@ export function parseTexLog(rawLog: string, options: ParseTexLogOptions = {}): C
     maxPrintLine = 79,
   } = options;
 
-  const lines = unwrapTexLog(rawLog, { maxPrintLine });
+  const lines = unwrapTexLog(rawLog, { maxPrintLine }).map((l) =>
+    l.length > MAX_SCANNED_LINE_LENGTH ? l.slice(0, MAX_SCANNED_LINE_LENGTH) : l,
+  );
   const fileStack = new TexFileStack(rootDir);
   const diagnostics: CompileDiagnostic[] = [];
   const seenIds = new Set<string>();
@@ -300,12 +305,15 @@ export function parseTexLog(rawLog: string, options: ParseTexLogOptions = {}): C
 
     // 5. Check for Overfull / Underfull \hbox or \vbox
     if (includeBoxWarnings && /^(?:Overfull|Underfull) \\[hv]box/.test(line)) {
-      const boxMatch = BOX_WARNING_RE.exec(line);
-      const lineStr = boxMatch?.[2] ?? boxMatch?.[4] ?? boxMatch?.[5];
+      const boxMatch = BOX_WARNING_LINE_RE.exec(line);
+      const lineStr = boxMatch?.[1] ?? boxMatch?.[2];
       const lineNum = lineStr ? Number.parseInt(lineStr, 10) : extractInputLine(line);
       const message = line.trim();
       const endIdx =
-        i + 1 < lines.length && lines[i + 1].trim() && !/^(?:Overfull|Underfull|!|LaTeX|\()/.test(lines[i + 1])
+        i + 1 < lines.length &&
+        lines[i + 1].trim() &&
+        !/^(?:Overfull|Underfull|!|LaTeX|\()/.test(lines[i + 1]) &&
+        !FILE_LINE_ERROR_RE.test(lines[i + 1])
           ? i + 1
           : i;
       const excerpt = buildExcerpt(lines, i, endIdx);

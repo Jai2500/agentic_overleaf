@@ -20,6 +20,14 @@ export async function startTestServer(opts?: {
   maxConcurrentCompiles?: number;
   compileTimeoutMs?: number;
   compileRunner?: ServerCompileRunner;
+  allowedOrigins?: string[];
+  publicOrigin?: string;
+  accessSecret?: string;
+  inviteOnly?: boolean;
+  rateLimitEnabled?: boolean;
+  maxYjsDocStateBytes?: number;
+  maxYjsGlobalConnections?: number;
+  maxYjsPerPrincipalConnections?: number;
   keepDataDirOnCleanup?: boolean;
 }): Promise<TestHarness> {
   const dataDir = opts?.dataDir ?? mkdtempSync(path.join(os.tmpdir(), 'colatex-server-test-'));
@@ -34,6 +42,14 @@ export async function startTestServer(opts?: {
     maxConcurrentCompiles: opts?.maxConcurrentCompiles,
     compileTimeoutMs: opts?.compileTimeoutMs,
     compileRunner: opts?.compileRunner,
+    allowedOrigins: opts?.allowedOrigins,
+    publicOrigin: opts?.publicOrigin,
+    accessSecret: opts?.accessSecret,
+    inviteOnly: opts?.inviteOnly,
+    rateLimitEnabled: opts?.rateLimitEnabled,
+    maxYjsDocStateBytes: opts?.maxYjsDocStateBytes,
+    maxYjsGlobalConnections: opts?.maxYjsGlobalConnections,
+    maxYjsPerPrincipalConnections: opts?.maxYjsPerPrincipalConnections,
     logger: false,
   });
   const info = await server.start();

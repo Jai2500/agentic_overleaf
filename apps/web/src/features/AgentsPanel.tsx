@@ -147,8 +147,9 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
             const isEditing = editingAgentId === agent.id;
             const editDefaultBrandUrl = getDefaultHarnessAvatarUrl(editHarnessHint);
             const editIsImageUrl =
-              /^(https?:\/\/|data:image\/)/i.test(editAvatarUrl.trim()) &&
-              !isDefaultHarnessAvatarUrl(editAvatarUrl);
+              /^(?:https:\/\/|data:image\/(?:png|jpeg|jpg|webp|gif);base64,)/i.test(
+                editAvatarUrl.trim(),
+              ) && !isDefaultHarnessAvatarUrl(editAvatarUrl);
             const previewEditedAgent: PrincipalWithAvatar = {
               ...agent,
               display_name: editName.trim() || agent.display_name,

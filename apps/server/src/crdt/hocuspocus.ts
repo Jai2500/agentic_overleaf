@@ -23,6 +23,9 @@ import type { MiddlewarePipeline } from '../middleware/guardrails.js';
 export const YJS_TEXT_FIELD = 'content';
 export const YJS_MANIFEST_MAP_FIELD = 'files';
 export const YJS_TRACK_CHANGES_FIELD = 'trackChanges';
+export const MAX_YJS_DOC_STATE_BYTES = 10 * 1024 * 1024; // 10 MB per Y.Doc state cap
+export const MAX_YJS_GLOBAL_CONNECTIONS = 256;
+export const MAX_YJS_PER_PRINCIPAL_CONNECTIONS = 32;
 
 export interface TrackChangeSummary {
   id: string;
@@ -107,6 +110,15 @@ export class CrdtManager {
   >();
   private readonly autoSnapshotIdleMs: number;
   private readonly onAutoSnapshot?: (projectId: string, revision: Revision) => void;
+  private readonly maxDocStateBytes: number;
+  private readonly maxGlobalConnections: number;
+  private readonly maxPerPrincipalConnections: number;
+  private activeGlobalConnections = 0;
+  private readonly activeSocketsByPrincipal = new Map<string, Set<string>>();
+  private readonly socketDocMembership = new Map<
+    string,
+    { principalId: string; docs: Set<string> }
+  >();
   private destroyed = false;
 
   constructor(deps: {
@@ -116,6 +128,9 @@ export class CrdtManager {
     auth: AuthService;
     middleware: MiddlewarePipeline;
     autoSnapshotIdleMs?: number;
+    maxDocStateBytes?: number;
+    maxGlobalConnections?: number;
+    maxPerPrincipalConnections?: number;
     onAutoSnapshot?: (projectId: string, revision: Revision) => void;
   }) {
     this.sqlite = deps.sqlite;
@@ -124,6 +139,10 @@ export class CrdtManager {
     this.auth = deps.auth;
     this.middleware = deps.middleware;
     this.autoSnapshotIdleMs = deps.autoSnapshotIdleMs ?? CRDT_MATERIALIZE_QUIESCENCE_MS;
+    this.maxDocStateBytes = deps.maxDocStateBytes ?? MAX_YJS_DOC_STATE_BYTES;
+    this.maxGlobalConnections = deps.maxGlobalConnections ?? MAX_YJS_GLOBAL_CONNECTIONS;
+    this.maxPerPrincipalConnections =
+      deps.maxPerPrincipalConnections ?? MAX_YJS_PER_PRINCIPAL_CONNECTIONS;
     this.onAutoSnapshot = deps.onAutoSnapshot;
 
     this.hocuspocus = new Hocuspocus({
@@ -133,7 +152,7 @@ export class CrdtManager {
       maxDebounce: 2000,
       quiet: true,
       stopOnSignals: false,
-      onAuthenticate: async ({ token, documentName, requestHeaders, connection }) => {
+      onAuthenticate: async ({ token, documentName, requestHeaders, connection, socketId }) => {
         const rawToken =
           (token && token.trim().length > 0 ? token.trim() : null) ??
           this.auth.extractTokenFromRequest({
@@ -158,6 +177,27 @@ export class CrdtManager {
           targetId: documentName,
         });
 
+        // Strictly validate documentName is either the project's manifest doc (always read-only)
+        // or an active text DocumentFile in SQLite (prevents arbitrary Y.Doc key creation DoS).
+        const expectedManifestKey = manifestDocKey(projectId);
+        if (documentName === expectedManifestKey) {
+          connection.readOnly = true;
+        } else {
+          const filePrefix = `${projectId}:file:`;
+          if (!documentName.startsWith(filePrefix)) {
+            throw new Error(`Invalid document key: ${documentName}`);
+          }
+          const fileId = documentName.slice(filePrefix.length);
+          const docFile = fileId ? this.sqlite.getDocumentFileById(projectId, fileId) : null;
+          if (!docFile || docFile.deleted_at || docFile.kind !== 'text') {
+            throw new Error(`Unknown or inactive text document: ${documentName}`);
+          }
+        }
+
+        // Enforce per-principal concurrent WebSocket cap AFTER validation passes
+        // (multiplexed docs on same socketId share 1 slot and are ref-counted across onDisconnect).
+        this.acquirePrincipalSocketSlot(ctx.principal.id, socketId, documentName);
+
         // Agents are read-only on canonical live Y.Doc in Phase 1 (P1 Non-Destructive Isolation)
         if (ctx.principal.kind === 'agent' || access.effectiveCapability !== 'co-editor') {
           connection.readOnly = true;
@@ -168,6 +208,22 @@ export class CrdtManager {
           projectId,
           effectiveCapability: access.effectiveCapability,
         };
+      },
+      beforeHandleMessage: async ({ documentName, document, update }) => {
+        // Enforce 10 MB Y.Doc state cap BEFORE mutating live in-memory Y.Doc
+        const currentBytes = Y.encodeStateAsUpdate(document).byteLength;
+        if (currentBytes + update.byteLength > this.maxDocStateBytes) {
+          const err = Object.assign(
+            new Error(
+              `Yjs document '${documentName}' exceeds maximum state size (${this.maxDocStateBytes} bytes)`,
+            ),
+            { code: 4009, reason: 'Document size limit exceeded' },
+          );
+          throw err;
+        }
+      },
+      onDisconnect: async ({ socketId, documentName }) => {
+        this.releasePrincipalSocketSlot(socketId, documentName);
       },
       onLoadDocument: async ({ documentName, document }) => {
         const stored = this.sqlite.getYjsDocument(documentName);
@@ -193,7 +249,74 @@ export class CrdtManager {
     });
   }
 
+  private acquirePrincipalSocketSlot(
+    principalId: string,
+    socketId: string,
+    documentName: string,
+  ): void {
+    const existing = this.socketDocMembership.get(socketId);
+    if (existing && existing.principalId === principalId) {
+      existing.docs.add(documentName);
+      return;
+    }
+    let sockets = this.activeSocketsByPrincipal.get(principalId);
+    if (!sockets) {
+      sockets = new Set<string>();
+      this.activeSocketsByPrincipal.set(principalId, sockets);
+    }
+    if (sockets.size >= this.maxPerPrincipalConnections) {
+      const err = Object.assign(
+        new Error(
+          `Principal '${principalId}' exceeded maximum concurrent Yjs connections (${this.maxPerPrincipalConnections})`,
+        ),
+        { code: 4029, reason: 'Too many concurrent Yjs connections' },
+      );
+      throw err;
+    }
+    sockets.add(socketId);
+    this.socketDocMembership.set(socketId, {
+      principalId,
+      docs: new Set([documentName]),
+    });
+  }
+
+  private releasePrincipalSocketSlot(socketId: string, documentName: string): void {
+    const entry = this.socketDocMembership.get(socketId);
+    if (!entry) return;
+    entry.docs.delete(documentName);
+    if (entry.docs.size > 0) return;
+    this.socketDocMembership.delete(socketId);
+    const sockets = this.activeSocketsByPrincipal.get(entry.principalId);
+    if (sockets) {
+      sockets.delete(socketId);
+      if (sockets.size === 0) {
+        this.activeSocketsByPrincipal.delete(entry.principalId);
+      }
+    }
+  }
+
+  hasGlobalConnectionCapacity(): boolean {
+    return this.activeGlobalConnections < this.maxGlobalConnections;
+  }
+
+  getActiveConnectionCount(): number {
+    return this.activeGlobalConnections;
+  }
+
   handleWebSocketConnection(socket: WebSocket, request: IncomingMessage): void {
+    if (this.activeGlobalConnections >= this.maxGlobalConnections) {
+      socket.close(4029, 'Too many concurrent Yjs connections');
+      return;
+    }
+    this.activeGlobalConnections += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.activeGlobalConnections = Math.max(0, this.activeGlobalConnections - 1);
+    };
+    socket.once('close', release);
+    socket.once('error', release);
     this.hocuspocus.handleConnection(socket, request);
   }
 
@@ -281,7 +404,11 @@ export class CrdtManager {
    */
   async flushAllDirtySnapshots(): Promise<void> {
     for (const [docKey, doc] of this.hocuspocus.documents.entries()) {
-      this.persistDoc(docKey, doc);
+      try {
+        this.persistDoc(docKey, doc);
+      } catch {
+        // Never allow one oversized/failing document to abort shutdown flush for other projects
+      }
     }
 
     const projectIds = Array.from(this.dirtyProjects.keys());
@@ -296,6 +423,11 @@ export class CrdtManager {
 
   private persistDoc(docKey: string, doc: Y.Doc): void {
     const state = Y.encodeStateAsUpdate(doc);
+    if (state.byteLength > this.maxDocStateBytes) {
+      throw new Error(
+        `Yjs document '${docKey}' exceeds maximum persisted state size (${this.maxDocStateBytes} bytes)`,
+      );
+    }
     const vector = Y.encodeStateVector(doc);
     this.sqlite.saveYjsDocument(docKey, state, vector);
   }

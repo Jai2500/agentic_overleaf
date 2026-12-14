@@ -31,8 +31,16 @@ import type { ServerCompiler } from '../compiler/serverCompiler.js';
 import { AppError } from '../errors.js';
 import type { DomainKernel } from '../kernel/domainKernel.js';
 import { SESSION_COOKIE_NAME, type AuthContext } from '../middleware/auth.js';
+import { RATE_LIMIT_RULES, type RateLimiter } from '../middleware/rateLimit.js';
 import type { SignedTokenService } from '../middleware/signedTokens.js';
+import type { OriginValidator } from '../server.js';
 import type { FlexibleHunkResolutionAction } from '../vcs/merge.js';
+
+const LARGE_UPLOAD_BODY_LIMIT_BYTES = 50 * 1024 * 1024;
+
+const RegisterHumanExtendedSchema = RegisterHumanRequestSchema.extend({
+  access_secret: z.string().max(256).optional(),
+});
 
 const JoinProjectSchema = z.object({
   invite_code: z.string().trim().min(1),
@@ -121,16 +129,22 @@ function parseBody<S extends z.ZodTypeAny>(schema: S, raw: unknown): z.output<S>
   return res.data;
 }
 
-function getRequestOrigin(req: FastifyRequest): string {
-  const protoHeader = req.headers['x-forwarded-proto'];
-  const proto =
-    typeof protoHeader === 'string' && protoHeader.trim()
-      ? protoHeader.split(',')[0].trim()
-      : req.protocol || 'http';
-  const hostHeader = req.headers['x-forwarded-host'] ?? req.headers.host;
-  const host =
-    typeof hostHeader === 'string' && hostHeader.trim() ? hostHeader.trim() : '127.0.0.1:8443';
+function getRequestOrigin(req: FastifyRequest, publicOrigin?: string): string {
+  if (publicOrigin && publicOrigin.trim()) {
+    return publicOrigin.trim().replace(/\/+$/, '');
+  }
+  const proto = req.protocol || 'http';
+  const host = req.host || '127.0.0.1:8443';
   return `${proto}://${host}`;
+}
+
+const MAX_STREAM_CONNECTIONS_PER_PRINCIPAL = 16;
+const MAX_STREAM_CONNECTIONS_GLOBAL = 256;
+
+export interface ApiRoutesSecurityOptions {
+  rateLimiter?: RateLimiter;
+  isOriginAllowed?: OriginValidator;
+  publicOrigin?: string;
 }
 
 export function registerApiRoutes(
@@ -139,7 +153,38 @@ export function registerApiRoutes(
   serverCompiler?: ServerCompiler,
   signedTokens?: SignedTokenService,
   activeSseCleanups?: Set<() => void>,
+  securityOpts?: ApiRoutesSecurityOptions,
 ): void {
+  const rateLimiter = securityOpts?.rateLimiter;
+  const isOriginAllowed = securityOpts?.isOriginAllowed;
+  const publicOrigin = securityOpts?.publicOrigin;
+
+  let activeStreamsGlobal = 0;
+  const activeStreamsByPrincipal = new Map<string, number>();
+
+  const tryAcquireStreamSlot = (principalId: string): (() => void) | null => {
+    const currentForPrincipal = activeStreamsByPrincipal.get(principalId) ?? 0;
+    if (
+      activeStreamsGlobal >= MAX_STREAM_CONNECTIONS_GLOBAL ||
+      currentForPrincipal >= MAX_STREAM_CONNECTIONS_PER_PRINCIPAL
+    ) {
+      return null;
+    }
+    activeStreamsGlobal += 1;
+    activeStreamsByPrincipal.set(principalId, currentForPrincipal + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      activeStreamsGlobal = Math.max(0, activeStreamsGlobal - 1);
+      const next = (activeStreamsByPrincipal.get(principalId) ?? 1) - 1;
+      if (next <= 0) {
+        activeStreamsByPrincipal.delete(principalId);
+      } else {
+        activeStreamsByPrincipal.set(principalId, next);
+      }
+    };
+  };
   const authenticate = (req: FastifyRequest, queryToken?: string): AuthContext => {
     const rawToken = kernel.auth.extractTokenFromRequest(
       {
@@ -165,11 +210,19 @@ export function registerApiRoutes(
 
   // ---- Auth ----
   app.post(`${API_BASE_PATH}/auth/session`, async (req, reply) => {
-    const body = parseBody(RegisterHumanRequestSchema, req.body);
-    const { principal, token, joinedProjectId } = kernel.auth.createOrSignInHumanSession(body);
+    if (rateLimiter && !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.AUTH_SESSION)) {
+      return reply;
+    }
+    const body = parseBody(RegisterHumanExtendedSchema, req.body);
+    const accessSecretHeader =
+      typeof req.headers['x-colatex-access-secret'] === 'string'
+        ? req.headers['x-colatex-access-secret']
+        : undefined;
+    const { principal, token, joinedProjectId } = kernel.auth.createOrSignInHumanSession(body, {
+      accessSecretHeader,
+    });
 
-    const isSecure =
-      req.headers['x-forwarded-proto'] === 'https' || req.protocol === 'https';
+    const isSecure = req.protocol === 'https';
 
     reply.setCookie(SESSION_COOKIE_NAME, token, {
       httpOnly: true,
@@ -209,8 +262,7 @@ export function registerApiRoutes(
       kernel.auth.revokeSessionToken(cookieToken);
     }
 
-    const isSecure =
-      req.headers['x-forwarded-proto'] === 'https' || req.protocol === 'https';
+    const isSecure = req.protocol === 'https';
 
     reply.clearCookie(SESSION_COOKIE_NAME, {
       httpOnly: true,
@@ -231,6 +283,12 @@ export function registerApiRoutes(
 
   app.post(`${API_BASE_PATH}/projects`, async (req, reply) => {
     const ctx = authenticate(req);
+    if (
+      rateLimiter &&
+      !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.PROJECTS_CREATE, ctx.principal.id)
+    ) {
+      return reply;
+    }
     const body = parseBody(CreateProjectRequestSchema, req.body);
     const project = await kernel.createProject(ctx, body);
     return reply.code(201).send({ project });
@@ -241,9 +299,18 @@ export function registerApiRoutes(
       name?: string;
       default_proposal_visibility?: 'team_visible' | 'owner_staged';
     };
-  }>(`${API_BASE_PATH}/projects/import-zip`, async (req, reply) => {
-    const ctx = authenticate(req);
-    const zipBuffer = Buffer.isBuffer(req.body) ? req.body : null;
+  }>(
+    `${API_BASE_PATH}/projects/import-zip`,
+    { bodyLimit: LARGE_UPLOAD_BODY_LIMIT_BYTES },
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      if (
+        rateLimiter &&
+        !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.PROJECTS_IMPORT_ZIP, ctx.principal.id)
+      ) {
+        return reply;
+      }
+      const zipBuffer = Buffer.isBuffer(req.body) ? req.body : null;
     if (!zipBuffer || zipBuffer.length === 0) {
       throw new AppError(
         400,
@@ -284,6 +351,12 @@ export function registerApiRoutes(
     Querystring: { token?: string };
   }>(`${API_BASE_PATH}/projects/:projectId/export.zip`, async (req, reply) => {
     const ctx = authenticate(req, req.query.token);
+    if (
+      rateLimiter &&
+      !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.EXPORT_ZIP, ctx.principal.id)
+    ) {
+      return reply;
+    }
     const { filename, buffer } = await kernel.exportProjectToZip(ctx, req.params.projectId);
     const safeFilename = filename.replace(/["\\\r\n]/g, '_');
     reply.header('Content-Type', 'application/zip');
@@ -293,7 +366,10 @@ export function registerApiRoutes(
     return reply.send(buffer);
   });
 
-  app.post(`${API_BASE_PATH}/projects/join`, async (req) => {
+  app.post(`${API_BASE_PATH}/projects/join`, async (req, reply) => {
+    if (rateLimiter && !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.PROJECTS_JOIN)) {
+      return reply;
+    }
     const ctx = authenticate(req);
     const body = parseBody(JoinProjectSchema, req.body);
     const project = kernel.joinProjectByInviteCode(ctx, body.invite_code);
@@ -411,7 +487,11 @@ export function registerApiRoutes(
     Querystring: { mode?: string; sig?: string };
   }>(
     `${API_BASE_PATH}/projects/:projectId/blobs`,
+    { bodyLimit: LARGE_UPLOAD_BODY_LIMIT_BYTES },
     async (req, reply) => {
+      if (rateLimiter && !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.BLOBS_UPLOAD)) {
+        return reply;
+      }
       let buffer: Buffer;
       if (Buffer.isBuffer(req.body)) {
         buffer = req.body;
@@ -440,8 +520,18 @@ export function registerApiRoutes(
           throw new AppError(
             401,
             'invalid_upload_signature',
-            'Signed blob upload URL is invalid or has expired',
+            'Signed blob upload URL is invalid, already used, or has expired',
           );
+        }
+        if (verified.sessionId) {
+          const sess = kernel.sqlite.getSessionById(verified.sessionId);
+          if (!sess || sess.revoked_at) {
+            throw new AppError(
+              401,
+              'token_revoked',
+              'Session associated with signed upload URL has been revoked',
+            );
+          }
         }
         const principal = kernel.sqlite.getPrincipalById(verified.actorPrincipalId);
         if (!principal || principal.status !== 'active') {
@@ -488,7 +578,7 @@ export function registerApiRoutes(
     async (req, reply) => {
       const ctx = authenticate(req);
       const data = await kernel.downloadBlob(ctx, req.params.projectId, req.params.sha256);
-      reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+      reply.header('Cache-Control', 'private, max-age=31536000, immutable');
       reply.header('ETag', `"${req.params.sha256.toLowerCase()}"`);
       reply.type('application/octet-stream');
       return reply.send(data);
@@ -551,7 +641,12 @@ export function registerApiRoutes(
     async (req, reply) => {
       const ctx = authenticate(req);
       const body = parseBody(RegisterAgentExtendedSchema, req.body);
-      const result = kernel.registerAgent(ctx, req.params.projectId, body, getRequestOrigin(req));
+      const result = kernel.registerAgent(
+        ctx,
+        req.params.projectId,
+        body,
+        getRequestOrigin(req, publicOrigin),
+      );
       return reply.code(201).send(result);
     },
   );
@@ -926,8 +1021,14 @@ export function registerApiRoutes(
 
   app.post<{ Params: { projectId: string } }>(
     `${API_BASE_PATH}/projects/:projectId/compile`,
-    async (req) => {
+    async (req, reply) => {
       const ctx = authenticate(req);
+      if (
+        rateLimiter &&
+        !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.COMPILE, ctx.principal.id)
+      ) {
+        return reply;
+      }
       const parsed = parseBody(CompileTriggerBodySchema, req.body ?? {});
       return requireServerCompiler().compileCanonical(ctx, req.params.projectId, {
         force: parsed?.force,
@@ -938,8 +1039,14 @@ export function registerApiRoutes(
 
   app.post<{ Params: { projectId: string; proposalId: string } }>(
     `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId/compile`,
-    async (req) => {
+    async (req, reply) => {
       const ctx = authenticate(req);
+      if (
+        rateLimiter &&
+        !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.COMPILE, ctx.principal.id)
+      ) {
+        return reply;
+      }
       const parsed = parseBody(CompileTriggerBodySchema, req.body ?? {});
       return requireServerCompiler().compileProposal(
         ctx,
@@ -974,7 +1081,10 @@ export function registerApiRoutes(
 
       reply.header('Content-Type', 'application/pdf');
       reply.header('Accept-Ranges', 'bytes');
-      reply.header('Cache-Control', 'public, max-age=3600, immutable');
+      reply.header(
+        'Cache-Control',
+        req.query.sig ? 'private, no-store' : 'private, max-age=3600, immutable',
+      );
 
       const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
       if (rangeHeader && rangeHeader.startsWith('bytes=')) {
@@ -1092,9 +1202,20 @@ export function registerApiRoutes(
     const afterSeq = skipHistoricalReplay ? 0 : Number.parseInt(rawAfterSeq, 10) || 0;
     const mentionsOnly = req.query.mentions_only === 'true';
 
+    const releaseStreamSlot = tryAcquireStreamSlot(ctx.principal.id);
+    if (!releaseStreamSlot) {
+      return reply.code(429).send({
+        error: {
+          code: 'too_many_connections',
+          message: 'Maximum concurrent realtime stream connections reached',
+        },
+      });
+    }
+
     reply.hijack();
     const res = reply.raw;
     if (res.destroyed || res.writableEnded || req.raw.destroyed) {
+      releaseStreamSlot();
       return;
     }
 
@@ -1103,6 +1224,9 @@ export function registerApiRoutes(
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
     });
     res.flushHeaders?.();
 
@@ -1113,6 +1237,7 @@ export function registerApiRoutes(
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      releaseStreamSlot();
       if (heartbeat) {
         clearInterval(heartbeat);
         heartbeat = null;
@@ -1156,19 +1281,39 @@ export function registerApiRoutes(
     req.socket?.on('close', cleanup);
     req.raw.on('aborted', cleanup);
 
-    const shouldSend = (mentions: string[]) => {
+    const isEventVisibleToPrincipal = (
+      ev: { payload?: Record<string, unknown> },
+      principalId: string,
+    ): boolean => {
+      const visibleIds = ev.payload?.visible_to_principal_ids;
+      if (Array.isArray(visibleIds)) {
+        return visibleIds.includes(principalId);
+      }
+      return true;
+    };
+
+    const sanitizeEventForClient = <T extends { payload?: Record<string, unknown> }>(ev: T): T => {
+      if (!ev.payload || !Object.prototype.hasOwnProperty.call(ev.payload, 'visible_to_principal_ids')) {
+        return ev;
+      }
+      const { visible_to_principal_ids: _ignored, ...restPayload } = ev.payload;
+      return { ...ev, payload: restPayload };
+    };
+
+    const shouldSend = (ev: { mentions: string[]; payload?: Record<string, unknown> }) => {
+      if (!isEventVisibleToPrincipal(ev, ctx.principal.id)) return false;
       if (!mentionsOnly) return true;
       const myHandle = ctx.principal.handle.toLowerCase();
       return (
-        mentions.includes(myHandle) ||
-        mentions.includes(ctx.principal.id) ||
-        mentions.includes('all')
+        ev.mentions.includes(myHandle) ||
+        ev.mentions.includes(ctx.principal.id) ||
+        ev.mentions.includes('all')
       );
     };
 
-    const writeEvent = (ev: { seq: number; mentions: string[] }) => {
-      if (!shouldSend(ev.mentions)) return;
-      safeWrite(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
+    const writeEvent = (ev: { seq: number; mentions: string[]; payload?: Record<string, unknown> }) => {
+      if (!shouldSend(ev)) return;
+      safeWrite(`id: ${ev.seq}\ndata: ${JSON.stringify(sanitizeEventForClient(ev))}\n\n`);
     };
 
     // Replay missed events unless client explicitly asked for `after_seq=latest`
@@ -1199,9 +1344,25 @@ export function registerApiRoutes(
     Querystring: { after_seq?: string; token?: string };
   }>(
     `${API_BASE_PATH}/projects/:projectId/events/ws`,
-    { websocket: true },
+    {
+      websocket: true,
+      preValidation: async (req, reply) => {
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+        if (origin && isOriginAllowed && !isOriginAllowed(origin, req.host, req.protocol)) {
+          return reply.code(403).send({
+            error: { code: 'origin_not_allowed', message: 'WebSocket origin not allowed' },
+          });
+        }
+      },
+    },
     (socket, req) => {
+      let releaseStreamSlot: (() => void) | null = null;
       try {
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+        if (origin && isOriginAllowed && !isOriginAllowed(origin, req.host, req.protocol)) {
+          socket.close(4003, 'Origin not allowed');
+          return;
+        }
         const ctx = authenticate(req, req.query.token);
         const projectId = req.params.projectId;
         kernel.middleware.authorize(ctx, projectId, {
@@ -1209,10 +1370,20 @@ export function registerApiRoutes(
           action: 'events.ws',
         });
 
+        releaseStreamSlot = tryAcquireStreamSlot(ctx.principal.id);
+        if (!releaseStreamSlot) {
+          socket.close(4029, 'Too many concurrent connections');
+          return;
+        }
+
         let afterSeq = Number.parseInt(req.query.after_seq ?? '0', 10) || 0;
         let mentionsOnly = false;
 
-        const sendIfMatch = (ev: { seq: number; mentions: string[] }) => {
+        const sendIfMatch = (ev: { seq: number; mentions: string[]; payload?: Record<string, unknown> }) => {
+          const visibleIds = ev.payload?.visible_to_principal_ids;
+          if (Array.isArray(visibleIds) && !visibleIds.includes(ctx.principal.id)) {
+            return;
+          }
           if (mentionsOnly) {
             const myHandle = ctx.principal.handle.toLowerCase();
             if (
@@ -1224,7 +1395,16 @@ export function registerApiRoutes(
             }
           }
           if (socket.readyState === 1) {
-            socket.send(JSON.stringify(ev));
+            const outEv =
+              ev.payload && Object.prototype.hasOwnProperty.call(ev.payload, 'visible_to_principal_ids')
+                ? {
+                    ...ev,
+                    payload: Object.fromEntries(
+                      Object.entries(ev.payload).filter(([k]) => k !== 'visible_to_principal_ids'),
+                    ),
+                  }
+                : ev;
+            socket.send(JSON.stringify(outEv));
           }
         };
 
@@ -1267,8 +1447,10 @@ export function registerApiRoutes(
         socket.on('close', () => {
           clearInterval(pingInterval);
           unsubscribe();
+          releaseStreamSlot?.();
         });
       } catch {
+        releaseStreamSlot?.();
         socket.close(4001, 'Unauthorized');
       }
     },

@@ -180,14 +180,42 @@ export interface CompareProposalsResult {
   clash_groups: ClashGroup[];
 }
 
-function normalizeRelativePath(raw: string): string {
+const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
+  '.latexmkrc',
+  'latexmkrc',
+  'texmf.cnf',
+  '.colatex-manifest.json',
+  '.colatex-materialized.json',
+  '_colatex_draft_entry.tex',
+]);
+
+export function normalizeRelativePath(raw: string): string {
+  if (raw.includes('\0')) {
+    throw new AppError(400, 'invalid_file_path', `Invalid relative file path: ${raw}`);
+  }
   const cleaned = raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+  const segments = cleaned.split('/');
+  const baseLower = (segments[segments.length - 1] ?? '').toLowerCase();
   if (
     !cleaned ||
-    cleaned.includes('..') ||
-    cleaned.split('/').some((seg) => seg === '' || seg === '.')
+    /^[a-zA-Z]:/.test(cleaned) ||
+    segments.some(
+      (seg) =>
+        seg === '' ||
+        seg === '.' ||
+        seg === '..' ||
+        seg.startsWith('-') ||
+        seg.toLowerCase() === '.git',
+    )
   ) {
     throw new AppError(400, 'invalid_file_path', `Invalid relative file path: ${raw}`);
+  }
+  if (BLOCKED_TEX_CONFIG_BASENAMES.has(baseLower)) {
+    throw new AppError(
+      400,
+      'invalid_file_path',
+      `Blocked TeX configuration filename '${segments[segments.length - 1]}' is not permitted`,
+    );
   }
   return cleaned;
 }
@@ -298,7 +326,7 @@ function computeQuoteBoundsInText(
 }
 
 function generateInviteCode(): string {
-  return `inv_${randomBytes(6).toString('hex')}`;
+  return `inv_${randomBytes(16).toString('base64url')}`;
 }
 
 export class DomainKernel {
@@ -311,6 +339,7 @@ export class DomainKernel {
   readonly middleware: MiddlewarePipeline;
   readonly mergeEngine: MergeEngine;
   readonly diagnosticStormDelayMs: number;
+  private onProposalClosed?: (projectId: string, proposalId: string) => Promise<void> | void;
 
   constructor(deps: {
     sqlite: SqliteStore;
@@ -334,18 +363,38 @@ export class DomainKernel {
     this.diagnosticStormDelayMs = deps.diagnosticStormDelayMs ?? COMPILE_ERROR_STORM_DELAY_MS;
   }
 
+  setProposalCleanupHandler(
+    handler: (projectId: string, proposalId: string) => Promise<void> | void,
+  ): void {
+    this.onProposalClosed = handler;
+  }
+
+  private triggerProposalCleanup(projectId: string, proposalId: string): void {
+    if (!this.onProposalClosed) return;
+    void Promise.resolve(this.onProposalClosed(projectId, proposalId)).catch(() => {});
+  }
+
   // =========================================================================
   // Projects & Files
   // =========================================================================
 
-  listProjects(ctx: AuthContext): ProjectRowExtra[] {
+  listProjects(ctx: AuthContext): Array<ProjectRowExtra | Omit<ProjectRowExtra, 'invite_code'>> {
     if (ctx.principal.kind === 'agent') {
       const scopedId = ctx.tokenProjectId ?? ctx.principal.scope?.project_id;
       if (!scopedId) return [];
       const p = this.sqlite.getProjectById(scopedId);
-      return p ? [p] : [];
+      if (!p) return [];
+      const { invite_code: _hidden, ...rest } = p;
+      return [rest];
     }
-    return this.sqlite.listProjectsForPrincipal(ctx.principal.id);
+    return this.sqlite.listProjectsForPrincipal(ctx.principal.id).map((p) => {
+      const member = this.sqlite.getProjectMember(p.id, ctx.principal.id);
+      if (member && (member.role === 'owner' || member.role === 'editor')) {
+        return p;
+      }
+      const { invite_code: _hidden, ...rest } = p;
+      return rest;
+    });
   }
 
   async createProject(ctx: AuthContext, req: CreateProjectRequest): Promise<ProjectRowExtra> {
@@ -512,6 +561,7 @@ export class DomainKernel {
         textFilesCount += 1;
       } else {
         const stored = await this.blobs.put(entry.data);
+        this.sqlite.recordProjectBlob(projectId, stored.sha256);
         const docFile: DocumentFile = {
           id: fileId,
           project_id: projectId,
@@ -665,10 +715,12 @@ export class DomainKernel {
       latest_revision_id?: string | null;
     }
   > {
-    let { project } = this.middleware.authorize(ctx, projectId, {
+    const authz = this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'observer',
       action: 'project.manifest',
     });
+    let { project } = authz;
+    const { ownerRole } = authz;
 
     if (opts?.ensureSnapshot) {
       await this.crdt.snapshotToGit(projectId, {
@@ -685,16 +737,17 @@ export class DomainKernel {
       ? this.sqlite.getRevisionById(projectId, project.head_revision_id)
       : null;
 
-    const projectPayload =
-      ctx.principal.kind === 'human'
-        ? project
-        : (({ invite_code: _hidden, ...rest }) => rest)(project);
+    const canSeeInviteCode =
+      ctx.principal.kind === 'human' && (ownerRole === 'owner' || ownerRole === 'editor');
+    const projectPayload = canSeeInviteCode
+      ? project
+      : (({ invite_code: _hidden, ...rest }) => rest)(project);
 
     return {
       project: projectPayload,
       files,
       principals,
-      ...(ctx.principal.kind === 'human' ? { invite_code: project.invite_code } : {}),
+      ...(canSeeInviteCode ? { invite_code: project.invite_code } : {}),
       head_commit_oid: headRev?.git_commit_oid ?? null,
       latest_revision_id: project.head_revision_id ?? null,
     };
@@ -758,6 +811,16 @@ export class DomainKernel {
     });
 
     const now = new Date().toISOString();
+    if (isBinary && req.blob_sha256) {
+      const normalizedBlobSha = req.blob_sha256.toLowerCase();
+      if (!this.sqlite.hasProjectBlob(projectId, normalizedBlobSha)) {
+        throw new AppError(
+          404,
+          'blob_not_found',
+          `Blob ${normalizedBlobSha} not found in project ${projectId}`,
+        );
+      }
+    }
     const existing = this.sqlite.getActiveDocumentFileByPath(projectId, cleanPath);
     if (existing) {
       // Allow smooth re-upload/update of an existing binary figure (e.g. re-running a plotting script),
@@ -945,9 +1008,11 @@ export class DomainKernel {
       const revRecord =
         this.sqlite.getRevisionById(projectId, opts.rev) ??
         this.sqlite.getRevisionByOid(projectId, opts.rev);
-      const oid = revRecord?.git_commit_oid ?? opts.rev;
-      content = await this.git.readFileAtCommit(projectId, oid, cleanPath);
-      revId = revRecord?.id ?? oid;
+      if (!revRecord) {
+        throw new AppError(404, 'revision_not_found', `Revision '${opts.rev}' not found`);
+      }
+      content = await this.git.readFileAtCommit(projectId, revRecord.git_commit_oid, cleanPath);
+      revId = revRecord.id;
     } else {
       const docFile = this.sqlite.getActiveDocumentFileByPath(projectId, cleanPath);
       if (docFile && docFile.kind === 'text') {
@@ -1034,6 +1099,7 @@ export class DomainKernel {
     }
 
     const stored = await this.blobs.put(data);
+    this.sqlite.recordProjectBlob(projectId, stored.sha256);
     this.middleware.logAudit(ctx, projectId, 'blob.upload', 'blob', stored.sha256, {
       size_bytes: stored.sizeBytes,
       mime_type: mimeType,
@@ -1054,7 +1120,11 @@ export class DomainKernel {
       targetType: 'blob',
       targetId: sha256,
     });
-    const data = await this.blobs.get(sha256);
+    const normalizedSha = sha256.toLowerCase();
+    if (!this.sqlite.hasProjectBlob(projectId, normalizedSha)) {
+      throw new AppError(404, 'blob_not_found', `Blob ${sha256} not found`);
+    }
+    const data = await this.blobs.get(normalizedSha);
     if (!data) {
       throw new AppError(404, 'blob_not_found', `Blob ${sha256} not found`);
     }
@@ -1188,11 +1258,17 @@ export class DomainKernel {
     const fromRev =
       this.sqlite.getRevisionById(projectId, fromId) ??
       this.sqlite.getRevisionByOid(projectId, fromId);
+    if (!fromRev) {
+      throw new AppError(404, 'revision_not_found', `Revision '${fromId}' not found`);
+    }
     const toRev =
       this.sqlite.getRevisionById(projectId, toId) ?? this.sqlite.getRevisionByOid(projectId, toId);
+    if (!toRev) {
+      throw new AppError(404, 'revision_not_found', `Revision '${toId}' not found`);
+    }
 
-    const fromOid = fromRev?.git_commit_oid ?? fromId;
-    const toOid = toRev?.git_commit_oid ?? toId;
+    const fromOid = fromRev.git_commit_oid;
+    const toOid = toRev.git_commit_oid;
 
     const diff = await this.git.diffCommits(projectId, fromOid, toOid);
     const files: RevisionDiffFileEntry[] = [];
@@ -1209,8 +1285,8 @@ export class DomainKernel {
     }
 
     return {
-      from_revision_id: fromRev?.id ?? fromOid,
-      to_revision_id: toRev?.id ?? toOid,
+      from_revision_id: fromRev.id,
+      to_revision_id: toRev.id,
       unified_diff: diff.unifiedDiff,
       files,
     };
@@ -1673,6 +1749,7 @@ export class DomainKernel {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
     this.assertProposalVisibleTo(ctx, proposal);
+    this.assertProposalVisibleTo(ctx, proposal);
     return proposal;
   }
 
@@ -1711,6 +1788,7 @@ export class DomainKernel {
     if (!proposal) {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
+    this.assertProposalVisibleTo(ctx, proposal);
     this.assertProposalVisibleTo(ctx, proposal);
 
     let conflicts: ConflictHunk[] = [];
@@ -1751,6 +1829,7 @@ export class DomainKernel {
   }
 
   private async normalizeAndValidateProposedAssets(
+    projectId: string,
     rawAssets: ProposalAsset[] | undefined,
   ): Promise<{ assets: ProposalAsset[]; buffers: Map<string, Buffer> }> {
     const byPath = new Map<string, ProposalAsset>();
@@ -1767,6 +1846,14 @@ export class DomainKernel {
         action,
       };
       if (action === 'upsert') {
+        if (!this.sqlite.hasProjectBlob(projectId, normalized.blob_sha256)) {
+          throw new AppError(
+            404,
+            'blob_not_found',
+            `Blob ${normalized.blob_sha256} for proposed asset '${cleanPath}' not found`,
+            { path: cleanPath, blob_sha256: normalized.blob_sha256 },
+          );
+        }
         const buf = await this.blobs.get(normalized.blob_sha256);
         if (!buf) {
           throw new AppError(
@@ -1776,8 +1863,10 @@ export class DomainKernel {
             { path: cleanPath, blob_sha256: normalized.blob_sha256 },
           );
         }
+        normalized.size_bytes = buf.length;
         buffers.set(cleanPath, buf);
       } else {
+        normalized.size_bytes = 0;
         buffers.delete(cleanPath);
       }
       byPath.set(cleanPath, normalized);
@@ -1831,9 +1920,9 @@ export class DomainKernel {
     // Enforce max_open_proposals cap (default 5 per agent)
     this.middleware.assertOpenProposalCap(ctx, project);
 
-    // Validate all proposed binary asset blobs exist in BlobStore before committing proposal ref
+    // Validate all proposed binary asset blobs exist in BlobStore and belong to this project before committing proposal ref
     const { assets: proposedAssets, buffers: assetBuffers } =
-      await this.normalizeAndValidateProposedAssets(rawAssets);
+      await this.normalizeAndValidateProposedAssets(projectId, rawAssets);
     const assetPathSet = new Set(proposedAssets.map((a) => a.path));
 
     // Ensure canonical live CRDT is materialized in Git before branching
@@ -2027,6 +2116,10 @@ export class DomainKernel {
       mergeability: finalProposal.mergeability,
       visibility: finalProposal.visibility,
     });
+    const stagedVisibleTo =
+      finalProposal.visibility === 'owner_staged'
+        ? Array.from(new Set([finalProposal.owner_user_id, finalProposal.author_principal_id]))
+        : undefined;
     this.eventBus.publish({
       projectId,
       type: 'proposal.created',
@@ -2039,6 +2132,7 @@ export class DomainKernel {
         visibility: finalProposal.visibility,
         files_touched: finalProposal.files_touched,
         proposed_assets: finalProposal.proposed_assets ?? [],
+        ...(stagedVisibleTo ? { visible_to_principal_ids: stagedVisibleTo } : {}),
       },
     });
 
@@ -2069,11 +2163,6 @@ export class DomainKernel {
       if (cached) return cached;
     }
 
-    const existing = this.sqlite.getProposalById(projectId, proposalId);
-    if (!existing) {
-      throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
-    }
-
     const editPaths = req.edits?.map((e) => normalizeRelativePath(e.path)) ?? [];
     const assetPaths = req.assets?.map((a) => normalizeRelativePath(a.path)) ?? [];
     const touchedPaths = Array.from(new Set([...editPaths, ...assetPaths]));
@@ -2086,6 +2175,12 @@ export class DomainKernel {
       targetType: 'proposal',
       targetId: proposalId,
     });
+
+    const existing = this.sqlite.getProposalById(projectId, proposalId);
+    if (!existing) {
+      throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
+    }
+    this.assertProposalVisibleTo(ctx, existing);
 
     // Agents may only mutate their own proposals; humans who own the agent or are editors can withdraw
     if (ctx.principal.kind === 'agent' && existing.author_principal_id !== ctx.principal.id) {
@@ -2134,7 +2229,7 @@ export class DomainKernel {
     if (hasEdits || hasAssets) {
       const mergedAssetList = [...nextProposedAssets, ...(req.assets ?? [])];
       const { assets: validatedAssets, buffers: assetBuffers } =
-        await this.normalizeAndValidateProposedAssets(mergedAssetList);
+        await this.normalizeAndValidateProposedAssets(projectId, mergedAssetList);
       nextProposedAssets = validatedAssets;
       const assetPathSet = new Set(nextProposedAssets.map((a) => a.path));
 
@@ -2250,11 +2345,18 @@ export class DomainKernel {
     const finalProposal = this.sqlite.getProposalById(projectId, proposalId)!;
     const eventType =
       req.status === 'withdrawn' ? 'proposal.withdrawn' : 'proposal.updated';
+    if (finalProposal.status === 'withdrawn') {
+      this.triggerProposalCleanup(projectId, proposalId);
+    }
 
     this.middleware.logAudit(ctx, projectId, eventType, 'proposal', proposalId, {
       revision_number: finalProposal.revision_number,
       status: finalProposal.status,
     });
+    const stagedVisibleTo =
+      finalProposal.visibility === 'owner_staged'
+        ? Array.from(new Set([finalProposal.owner_user_id, finalProposal.author_principal_id]))
+        : undefined;
     this.eventBus.publish({
       projectId,
       type: eventType,
@@ -2265,6 +2367,7 @@ export class DomainKernel {
         revision_number: finalProposal.revision_number,
         status: finalProposal.status,
         mergeability: finalProposal.mergeability,
+        ...(stagedVisibleTo ? { visible_to_principal_ids: stagedVisibleTo } : {}),
       },
     });
 
@@ -2299,6 +2402,7 @@ export class DomainKernel {
     if (!proposal) {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
+    this.assertProposalVisibleTo(ctx, proposal);
     if (proposal.owner_user_id !== ctx.principal.id && ownerRole !== 'owner') {
       throw new AppError(
         403,
@@ -2314,6 +2418,10 @@ export class DomainKernel {
     this.middleware.logAudit(ctx, projectId, 'proposal.visibility_changed', 'proposal', proposalId, {
       visibility: req.visibility,
     });
+    const stagedVisibleTo =
+      req.visibility === 'owner_staged'
+        ? Array.from(new Set([updated.owner_user_id, updated.author_principal_id]))
+        : undefined;
     this.eventBus.publish({
       projectId,
       type: 'proposal.visibility_changed',
@@ -2322,6 +2430,7 @@ export class DomainKernel {
         proposal_id: proposalId,
         title: updated.title,
         visibility: req.visibility,
+        ...(stagedVisibleTo ? { visible_to_principal_ids: stagedVisibleTo } : {}),
       },
     });
     return updated;
@@ -2346,6 +2455,7 @@ export class DomainKernel {
     if (!proposal) {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
+    this.assertProposalVisibleTo(ctx, proposal);
 
     const nextStatus = req.request_revision ? 'open' : 'rejected';
     const nextDescription = req.reason
@@ -2361,6 +2471,10 @@ export class DomainKernel {
       reason: req.reason ?? null,
       request_revision: req.request_revision,
     });
+    const stagedVisibleTo =
+      updated.visibility === 'owner_staged'
+        ? Array.from(new Set([updated.owner_user_id, updated.author_principal_id]))
+        : undefined;
     this.eventBus.publish({
       projectId,
       type: req.request_revision ? 'proposal.updated' : 'proposal.rejected',
@@ -2370,11 +2484,13 @@ export class DomainKernel {
         title: updated.title,
         reason: req.reason ?? null,
         request_revision: req.request_revision,
+        ...(stagedVisibleTo ? { visible_to_principal_ids: stagedVisibleTo } : {}),
       },
       mentions: [proposal.author_principal_id],
     });
 
     if (!req.request_revision) {
+      this.triggerProposalCleanup(projectId, proposalId);
       autoCloseProposalDiscussions({
         sqlite: this.sqlite,
         eventBus: this.eventBus,
@@ -2412,6 +2528,7 @@ export class DomainKernel {
     if (!proposal) {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
+    this.assertProposalVisibleTo(ctx, proposal);
     this.assertProposalVisibleTo(ctx, proposal);
 
     const evaluation = await this.mergeEngine.evaluateProposal(projectId, proposalId, ctx.principal);
@@ -2519,7 +2636,11 @@ export class DomainKernel {
     proposalId: string,
     input: MergeProposalInput,
   ): Promise<MergeProposalResult> {
-    return this.mergeEngine.resolveAndMergeProposal(ctx, projectId, proposalId, input);
+    const res = await this.mergeEngine.resolveAndMergeProposal(ctx, projectId, proposalId, input);
+    if (res.proposal.status === 'merged') {
+      this.triggerProposalCleanup(projectId, proposalId);
+    }
+    return res;
   }
 
   // =========================================================================
@@ -3338,9 +3459,27 @@ export class DomainKernel {
       targetId: messageId,
     });
 
+    const thread = this.sqlite.getDiscussionThreadById(projectId, threadId);
+    if (!thread) {
+      throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
+    }
+
     const msg = this.sqlite.getDiscussionMessageById(threadId, messageId);
     if (!msg) {
       throw new AppError(404, 'message_not_found', `Message ${messageId} not found in thread ${threadId}`);
+    }
+
+    if (
+      ctx.principal.kind === 'agent' &&
+      thread.stage === 'blind_propose' &&
+      msg.blind_round_hidden &&
+      msg.author_principal_id !== ctx.principal.id
+    ) {
+      throw new AppError(
+        403,
+        'blind_round_hidden',
+        'Cannot endorse peer messages hidden during blind_propose round',
+      );
     }
 
     const kind = req.kind ?? 'agree';
@@ -3493,9 +3632,13 @@ export class DomainKernel {
     this.sqlite.insertCompileReport(report, signature);
 
     // Update proposal verification badges if this report targeted a proposal
+    let reportVisibleTo: string[] | undefined;
     if (report.target.kind === 'proposal') {
       const prop = this.sqlite.getProposalById(projectId, report.target.proposal_id);
       if (prop) {
+        if (prop.visibility === 'owner_staged') {
+          reportVisibleTo = Array.from(new Set([prop.owner_user_id, prop.author_principal_id]));
+        }
         const nextStatus: Proposal['verification_badges']['compile_status'] =
           report.status === 'success'
             ? 'pass'
@@ -3524,6 +3667,7 @@ export class DomainKernel {
             mergeability: updatedProp?.mergeability ?? prop.mergeability,
             verification_badges: nextBadges,
             build_id: report.build_id,
+            ...(reportVisibleTo ? { visible_to_principal_ids: reportVisibleTo } : {}),
           },
         });
       }
@@ -3540,6 +3684,7 @@ export class DomainKernel {
         error_count: errorDiags.length,
         page_count: report.page_count,
         page_count_delta: report.page_count_delta ?? null,
+        ...(reportVisibleTo ? { visible_to_principal_ids: reportVisibleTo } : {}),
       },
     });
 
@@ -3572,6 +3717,23 @@ export class DomainKernel {
     return report;
   }
 
+  private isCompileReportVisibleTo(
+    ctx: AuthContext,
+    projectId: string,
+    report: CompileReport,
+  ): boolean {
+    if (report.target.kind !== 'proposal' || !report.target.proposal_id) {
+      return true;
+    }
+    const proposal = this.sqlite.getProposalById(projectId, report.target.proposal_id);
+    if (!proposal) return true;
+    if (proposal.visibility === 'team_visible') return true;
+    return (
+      ctx.principal.id === proposal.owner_user_id ||
+      ctx.principal.id === proposal.author_principal_id
+    );
+  }
+
   getLatestCompileReport(
     ctx: AuthContext,
     projectId: string,
@@ -3582,10 +3744,21 @@ export class DomainKernel {
       action: 'diagnostics.read',
     });
 
-    const report = this.sqlite.getLatestCompileReport(projectId, {
+    if (opts?.proposalId) {
+      this.getVisibleProposal(ctx, projectId, opts.proposalId);
+    }
+
+    let report = this.sqlite.getLatestCompileReport(projectId, {
       proposalId: opts?.proposalId,
       principalId: opts?.principalId,
     });
+    if (report && !this.isCompileReportVisibleTo(ctx, projectId, report)) {
+      const visibleList = this.sqlite
+        .listCompileReports(projectId, 50)
+        .filter((r) => (!opts?.principalId || r.compiled_by_principal_id === opts.principalId))
+        .filter((r) => this.isCompileReportVisibleTo(ctx, projectId, r));
+      report = visibleList[0] ?? null;
+    }
     if (!report) return null;
 
     if (opts?.severity && opts.severity !== 'all') {
@@ -3602,6 +3775,8 @@ export class DomainKernel {
       requiredCapability: 'observer',
       action: 'diagnostics.list',
     });
-    return this.sqlite.listCompileReports(projectId);
+    return this.sqlite
+      .listCompileReports(projectId)
+      .filter((r) => this.isCompileReportVisibleTo(ctx, projectId, r));
   }
 }

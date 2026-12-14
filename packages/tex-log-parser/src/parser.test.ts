@@ -257,4 +257,47 @@ Repeated entry---line 12 of file refs.bib`;
     expect(combined.map((d) => d.severity)).toEqual(['error', 'warning', 'info']);
     expect(combined[0].source).toBe('bibtex');
   });
+
+  it('parses pathological 100KB unwrapped .log and .blg lines in <100ms without ReDoS', () => {
+    const longBoxLine = `Overfull \\hbox (12.0pt too wide) ${'in paragraph at lines '.repeat(4_600)}`;
+    const longNoiseLine = `${'a.tex '.repeat(17_000)}no-colon`;
+    const unclosedQuotesLine = '("./foo.tex '.repeat(8_000);
+    const adversarialTexLog = [
+      '(./main.tex',
+      longBoxLine,
+      longNoiseLine,
+      unclosedQuotesLine,
+      'Overfull \\hbox (5.0pt too wide) in paragraph at lines 42--45',
+      './main.tex:99: Undefined control sequence.',
+      'l.99 \\badmacro',
+      ')',
+    ].join('\n');
+    expect(longBoxLine.length).toBeGreaterThan(100_000);
+
+    const adversarialBlgLog = [
+      'This is Biber 2.20',
+      `ERROR - BibTeX subsystem: ${'a,'.repeat(50_000)}`,
+      `${'foo---'.repeat(17_000)}not-a-line`,
+      'Repeated entry---line 19 of file refs.bib',
+    ].join('\n');
+
+    const t0 = performance.now();
+    const texDiags = parseTexLog(adversarialTexLog);
+    const blgDiags = parseBlgLog(adversarialBlgLog);
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(100);
+    expect(texDiags.some((d) => d.line === 42 && d.code === 'overfull_hbox')).toBe(true);
+    expect(texDiags.some((d) => d.line === 99 && d.code === 'undefined_control_sequence')).toBe(true);
+    expect(blgDiags.some((d) => d.line === 19 && d.code === 'bibtex_duplicate_entry')).toBe(true);
+  });
+
+  it('caps unwrapped line length at 16KB on pathological 79-column wrapped blobs', () => {
+    const wrappedBlob = `${'x'.repeat(79)}\n`.repeat(500);
+    const unwrapped = unwrapTexLog(wrappedBlob);
+    expect(unwrapped.length).toBeGreaterThanOrEqual(2);
+    for (const line of unwrapped) {
+      expect(line.length).toBeLessThanOrEqual(16_384 + 79);
+    }
+  });
 });

@@ -65,15 +65,18 @@ export class TexFileStack {
 
     let i = 0;
     const len = line.length;
+    let noMoreQuotes = false;
 
     while (i < len) {
       const ch = line[i];
 
       if (ch === '(') {
         // Check if quoted file path: ("./path with spaces/sec 1.tex"
-        if (i + 1 < len && line[i + 1] === '"') {
+        if (!noMoreQuotes && i + 1 < len && line[i + 1] === '"') {
           const closeQuote = line.indexOf('"', i + 2);
-          if (closeQuote !== -1) {
+          if (closeQuote === -1) {
+            noMoreQuotes = true;
+          } else {
             const rawPath = line.slice(i + 2, closeQuote);
             if (looksLikeTexFilePath(rawPath)) {
               this.stack.push({

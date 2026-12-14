@@ -314,6 +314,15 @@ const ATOMIC_ENV_NAMES = new Set([
   'minted',
 ]);
 
+const ATOMIC_ENV_START_RE =
+  /\\begin\{(equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?|flalign\*?|tabular\*?|verbatim\*?|lstlisting|minted)\}/y;
+
+const STANDALONE_STRUCTURAL_RE =
+  /\\(?:documentclass|usepackage|title|author|date|maketitle|part|chapter|section|subsection|subsubsection|paragraph|begin|end|label|bibliography|bibliographystyle|addbibresource|input|include|newcommand|renewcommand|DeclareMathOperator)\b/y;
+
+const PROSE_BREAK_CMD_RE =
+  /\\(?:part|chapter|section|subsection|subsubsection|paragraph|begin|end|label|bibliography|input|include|item)\b/y;
+
 interface SemanticUnit {
   text: string;
   kind: HunkUnitKind;
@@ -333,6 +342,16 @@ function endsWithAcademicAbbreviation(segment: string): boolean {
   return false;
 }
 
+function endsWithAcademicAbbreviationAt(tex: string, start: number, end: number): boolean {
+  const windowStart = Math.max(start, end - 64);
+  const segment = tex.slice(windowStart, end);
+  // If we truncated mid-word right at windowStart, a single word >64 chars cannot be an abbreviation
+  if (windowStart > start && /[A-Za-z]/.test(tex[windowStart - 1]) && !/\s/.test(segment)) {
+    return false;
+  }
+  return endsWithAcademicAbbreviation(segment);
+}
+
 /**
  * Tokenize a LaTeX `.tex` document into semantic merge units:
  * - Protected atomic blocks (`\begin{equation}...\end{equation}`, `\[...\]`, `$$...$$`, `\begin{tabular}...`)
@@ -344,6 +363,7 @@ function endsWithAcademicAbbreviation(segment: string): boolean {
 export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
   const units: SemanticUnit[] = [];
   const len = tex.length;
+  const missingEndMarkers = new Set<string>();
   let i = 0;
 
   while (i < len) {
@@ -371,28 +391,36 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
       }
 
       // 3. Atomic environments: \begin{equation}...\end{equation}, \begin{tabular}...
-      const envStartMatch = tex
-        .slice(ws)
-        .match(/^\\begin\{(equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?|flalign\*?|tabular\*?|verbatim\*?|lstlisting|minted)\}/);
-      if (envStartMatch && ATOMIC_ENV_NAMES.has(envStartMatch[1])) {
-        const envName = envStartMatch[1];
-        const endMarker = `\\end{${envName}}`;
-        const endPos = tex.indexOf(endMarker, ws + envStartMatch[0].length);
-        if (endPos !== -1) {
-          let afterEnd = endPos + endMarker.length;
-          if (afterEnd < len && tex[afterEnd] === '\n') afterEnd += 1;
-          const isMath = !envName.startsWith('tabular') && !envName.startsWith('verbatim') && envName !== 'lstlisting' && envName !== 'minted';
-          units.push({
-            text: tex.slice(i, afterEnd),
-            kind: isMath ? 'math_env' : 'latex_block',
-          });
-          i = afterEnd;
-          continue;
+      if (ws < len && tex.charCodeAt(ws) === 92) {
+        ATOMIC_ENV_START_RE.lastIndex = ws;
+        const envStartMatch = ATOMIC_ENV_START_RE.exec(tex);
+        if (envStartMatch && ATOMIC_ENV_NAMES.has(envStartMatch[1])) {
+          const envName = envStartMatch[1];
+          const endMarker = `\\end{${envName}}`;
+          if (!missingEndMarkers.has(endMarker)) {
+            const endPos = tex.indexOf(endMarker, ws + envStartMatch[0].length);
+            if (endPos !== -1) {
+              let afterEnd = endPos + endMarker.length;
+              if (afterEnd < len && tex[afterEnd] === '\n') afterEnd += 1;
+              const isMath =
+                !envName.startsWith('tabular') &&
+                !envName.startsWith('verbatim') &&
+                envName !== 'lstlisting' &&
+                envName !== 'minted';
+              units.push({
+                text: tex.slice(i, afterEnd),
+                kind: isMath ? 'math_env' : 'latex_block',
+              });
+              i = afterEnd;
+              continue;
+            }
+            missingEndMarkers.add(endMarker);
+          }
         }
       }
 
       // 4. Display math blocks `\[ ... \]` or `$$ ... $$`
-      if (tex.startsWith('\\[', ws)) {
+      if (tex.startsWith('\\[', ws) && !missingEndMarkers.has('\\]')) {
         const endPos = tex.indexOf('\\]', ws + 2);
         if (endPos !== -1) {
           let afterEnd = endPos + 2;
@@ -401,8 +429,9 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
           i = afterEnd;
           continue;
         }
+        missingEndMarkers.add('\\]');
       }
-      if (tex.startsWith('$$', ws)) {
+      if (tex.startsWith('$$', ws) && !missingEndMarkers.has('$$')) {
         const endPos = tex.indexOf('$$', ws + 2);
         if (endPos !== -1) {
           let afterEnd = endPos + 2;
@@ -411,19 +440,19 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
           i = afterEnd;
           continue;
         }
+        missingEndMarkers.add('$$');
       }
 
       // 5. Standalone structural lines (\documentclass, \usepackage, \section, \begin, \end, \label, \item)
-      if (
-        /^\\(?:documentclass|usepackage|title|author|date|maketitle|part|chapter|section|subsection|subsubsection|paragraph|begin|end|label|bibliography|bibliographystyle|addbibresource|input|include|newcommand|renewcommand|DeclareMathOperator)\b/.test(
-          tex.slice(ws),
-        )
-      ) {
-        let nl = tex.indexOf('\n', ws);
-        nl = nl === -1 ? len : nl + 1;
-        units.push({ text: tex.slice(i, nl), kind: 'latex_block' });
-        i = nl;
-        continue;
+      if (ws < len && tex.charCodeAt(ws) === 92) {
+        STANDALONE_STRUCTURAL_RE.lastIndex = ws;
+        if (STANDALONE_STRUCTURAL_RE.test(tex)) {
+          let nl = tex.indexOf('\n', ws);
+          nl = nl === -1 ? len : nl + 1;
+          units.push({ text: tex.slice(i, nl), kind: 'latex_block' });
+          i = nl;
+          continue;
+        }
       }
     }
 
@@ -445,17 +474,17 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
       if (ch === '\n' && braceDepth === 0 && !inInlineMath) {
         let peek = i + 1;
         while (peek < len && (tex[peek] === ' ' || tex[peek] === '\t')) peek += 1;
-        if (
-          peek < len &&
-          (tex[peek] === '%' ||
-            tex.startsWith('\\[', peek) ||
-            tex.startsWith('$$', peek) ||
-            /^\\(?:part|chapter|section|subsection|subsubsection|paragraph|begin|end|label|bibliography|input|include|item)\b/.test(
-              tex.slice(peek),
-            ))
-        ) {
-          i += 1;
-          break;
+        if (peek < len) {
+          let isBreak =
+            tex[peek] === '%' || tex.startsWith('\\[', peek) || tex.startsWith('$$', peek);
+          if (!isBreak && tex.charCodeAt(peek) === 92) {
+            PROSE_BREAK_CMD_RE.lastIndex = peek;
+            isBreak = PROSE_BREAK_CMD_RE.test(tex);
+          }
+          if (isBreak) {
+            i += 1;
+            break;
+          }
         }
       }
 
@@ -491,8 +520,7 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
         }
         // Must be followed by whitespace (not `~` non-breaking space or letter) or EOF
         if (end < len && (tex[end] === ' ' || tex[end] === '\t' || tex[end] === '\n')) {
-          const candidate = tex.slice(start, end);
-          if (ch !== '.' || !endsWithAcademicAbbreviation(candidate)) {
+          if (ch !== '.' || !endsWithAcademicAbbreviationAt(tex, start, end)) {
             // Attach trailing single space/tabs or single newline to keep lossless join
             while (end < len && (tex[end] === ' ' || tex[end] === '\t')) end += 1;
             if (end < len && tex[end] === '\n' && !(end + 1 < len && tex[end + 1] === '\n')) {
@@ -527,24 +555,54 @@ interface EditSpan {
  * Compute LCS-based edit spans mapping `base` tokens to `target` tokens.
  */
 function computeEditSpans(base: readonly string[], target: readonly string[]): EditSpan[] {
-  const n = base.length;
-  const m = target.length;
+  // Trim common prefix and suffix tokens to minimize Myers search space & memory
+  let prefixLen = 0;
+  const minLen = Math.min(base.length, target.length);
+  while (prefixLen < minLen && base[prefixLen] === target[prefixLen]) {
+    prefixLen += 1;
+  }
 
-  // Myers shortest edit script over token strings
+  let suffixLen = 0;
+  const maxSuffix = minLen - prefixLen;
+  while (
+    suffixLen < maxSuffix &&
+    base[base.length - 1 - suffixLen] === target[target.length - 1 - suffixLen]
+  ) {
+    suffixLen += 1;
+  }
+
+  const n = base.length - prefixLen - suffixLen;
+  const m = target.length - prefixLen - suffixLen;
+
+  if (n === 0 && m === 0) {
+    return [];
+  }
+  if (n === 0 || m === 0) {
+    return [
+      {
+        baseStart: prefixLen,
+        baseEnd: prefixLen + n,
+        replacement: target.slice(prefixLen, prefixLen + m),
+      },
+    ];
+  }
+
+  // Myers shortest edit script over trimmed token range
   const maxD = Math.min(n + m, 3000);
   const offset = maxD;
   const v = new Int32Array(2 * maxD + 1);
+  // Store only the active `2 * d + 1` slice (centered at `d`) per iteration to avoid O(maxD^2) allocations
   const trace: Int32Array[] = [];
   let foundD = -1;
 
   for (let d = 0; d <= maxD; d++) {
-    trace.push(v.slice());
+    trace.push(v.slice(offset - d, offset + d + 1));
     for (let k = -d; k <= d; k += 2) {
       const kIdx = k + offset;
       let x =
         k === -d || (k !== d && v[kIdx - 1] < v[kIdx + 1]) ? v[kIdx + 1] : v[kIdx - 1] + 1;
       let y = x - k;
-      while (x < n && y < m && base[x] === target[y]) {
+      while (x < n && y < m && base[prefixLen + x] === target[prefixLen + y]) {
         x += 1;
         y += 1;
       }
@@ -558,19 +616,25 @@ function computeEditSpans(base: readonly string[], target: readonly string[]): E
   }
 
   if (foundD === -1) {
-    return [{ baseStart: 0, baseEnd: n, replacement: [...target] }];
+    return [
+      {
+        baseStart: prefixLen,
+        baseEnd: prefixLen + n,
+        replacement: target.slice(prefixLen, prefixLen + m),
+      },
+    ];
   }
 
-  // Backtrack to matched (baseIdx, targetIdx) pairs
+  // Backtrack to matched (baseIdx, targetIdx) pairs in trimmed coordinates
   const matches: Array<[number, number]> = [];
   let x = n;
   let y = m;
   for (let d = foundD; d > 0; d--) {
     const vd = trace[d];
     const k = x - y;
-    const kIdx = k + offset;
+    const kIdx = k + d;
     const prevK = k === -d || (k !== d && vd[kIdx - 1] < vd[kIdx + 1]) ? k + 1 : k - 1;
-    const prevX = vd[prevK + offset];
+    const prevX = vd[prevK + d];
     const prevY = prevX - prevK;
 
     while (x > prevX && y > prevY) {
@@ -588,16 +652,16 @@ function computeEditSpans(base: readonly string[], target: readonly string[]): E
   }
   matches.reverse();
 
-  // Convert gaps between matches into EditSpans
+  // Convert gaps between matches into EditSpans in original coordinates
   const spans: EditSpan[] = [];
   let bCur = 0;
   let tCur = 0;
   for (const [bx, ty] of matches) {
     if (bCur < bx || tCur < ty) {
       spans.push({
-        baseStart: bCur,
-        baseEnd: bx,
-        replacement: target.slice(tCur, ty),
+        baseStart: prefixLen + bCur,
+        baseEnd: prefixLen + bx,
+        replacement: target.slice(prefixLen + tCur, prefixLen + ty),
       });
     }
     bCur = bx + 1;
@@ -605,9 +669,9 @@ function computeEditSpans(base: readonly string[], target: readonly string[]): E
   }
   if (bCur < n || tCur < m) {
     spans.push({
-      baseStart: bCur,
-      baseEnd: n,
-      replacement: target.slice(tCur, m),
+      baseStart: prefixLen + bCur,
+      baseEnd: prefixLen + n,
+      replacement: target.slice(prefixLen + tCur, prefixLen + m),
     });
   }
 

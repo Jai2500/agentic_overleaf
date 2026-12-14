@@ -134,6 +134,33 @@ export function clampTerminalFontSize(px: number): number {
   return Math.round(Math.max(TERMINAL_FONT_MIN, Math.min(TERMINAL_FONT_MAX, px)));
 }
 
+/**
+ * Validates that a daemon URL points strictly to a loopback origin
+ * (`127.0.0.1`, `localhost`, or `[::1]` over `http:`/`https:`), falling back
+ * to `DEFAULT_DAEMON_URL` if non-loopback or malformed.
+ */
+export function sanitizeLoopbackDaemonUrl(url: unknown): string {
+  if (typeof url !== 'string') return DEFAULT_DAEMON_URL;
+  const trimmed = url.trim();
+  if (!trimmed) return DEFAULT_DAEMON_URL;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return DEFAULT_DAEMON_URL;
+    }
+    if (parsed.username || parsed.password) {
+      return DEFAULT_DAEMON_URL;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]' && host !== '::1') {
+      return DEFAULT_DAEMON_URL;
+    }
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return DEFAULT_DAEMON_URL;
+  }
+}
+
 export interface SyncTeXEditorTarget {
   filePath: string;
   line: number;
@@ -611,7 +638,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
 
       updateDaemon: (patch) =>
         set((state) => ({
-          daemon: { ...state.daemon, ...patch },
+          daemon: {
+            ...state.daemon,
+            ...patch,
+            ...(patch.daemonUrl !== undefined
+              ? { daemonUrl: sanitizeLoopbackDaemonUrl(patch.daemonUrl) }
+              : {}),
+          },
         })),
 
       setPdfViewMode: (mode) =>
@@ -706,7 +739,6 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         autocompleteAcceptKey: state.autocompleteAcceptKey,
         daemon: {
           daemonUrl: state.daemon.daemonUrl,
-          pairingToken: state.daemon.pairingToken,
           autoCompile: state.daemon.autoCompile,
           fastDraft: state.daemon.fastDraft,
           localOnlyBuild: state.daemon.localOnlyBuild,
@@ -766,6 +798,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           daemon: {
             ...current.daemon,
             ...(p.daemon ?? {}),
+            daemonUrl: sanitizeLoopbackDaemonUrl(p.daemon?.daemonUrl ?? current.daemon.daemonUrl),
+            // Never hydrate daemon pairingToken from persistent localStorage
+            pairingToken: current.daemon.pairingToken,
           },
         };
       },

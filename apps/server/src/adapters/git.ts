@@ -2,8 +2,32 @@ import { execFile, spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { AppError } from '../errors.js';
 
 const execFileAsync = promisify(execFile);
+const GIT_OID_RE = /^[0-9a-f]{40,64}$/i;
+
+export function assertValidGitOid(oid: string, label = 'git OID'): string {
+  const trimmed = oid.trim();
+  if (!GIT_OID_RE.test(trimmed)) {
+    throw new AppError(400, 'invalid_git_oid', `Invalid ${label}: '${oid}'`);
+  }
+  return trimmed;
+}
+
+function assertValidGitRef(ref: string): string {
+  const trimmed = ref.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('-') ||
+    trimmed.includes('\0') ||
+    trimmed.includes('..') ||
+    /[\s~^:?*[\]\\]/.test(trimmed)
+  ) {
+    throw new AppError(400, 'invalid_git_ref', `Invalid git ref: '${ref}'`);
+  }
+  return trimmed;
+}
 
 export interface GitExecResult {
   stdout: string;
@@ -277,7 +301,8 @@ export class BareGitStore {
 
   async resolveRef(projectId: string, ref: string): Promise<string | null> {
     const repoPath = this.getRepoPath(projectId);
-    const res = await this.runGit(repoPath, ['rev-parse', '--verify', '--quiet', ref], {
+    const safeRef = assertValidGitRef(ref);
+    const res = await this.runGit(repoPath, ['rev-parse', '--verify', '--quiet', safeRef], {
       allowFailure: true,
     });
     if (res.exitCode !== 0) return null;
@@ -287,13 +312,15 @@ export class BareGitStore {
 
   async getCommitTreeOid(projectId: string, commitOid: string): Promise<string> {
     const repoPath = this.getRepoPath(projectId);
-    const res = await this.runGit(repoPath, ['rev-parse', `${commitOid}^{tree}`]);
+    const safeOid = assertValidGitOid(commitOid, 'commit OID');
+    const res = await this.runGit(repoPath, ['rev-parse', `${safeOid}^{tree}`]);
     return res.stdout.trim();
   }
 
   async listTreePaths(projectId: string, commitOrTreeOid: string): Promise<string[]> {
     const repoPath = this.getRepoPath(projectId);
-    const res = await this.runGit(repoPath, ['ls-tree', '-r', '--name-only', '-z', commitOrTreeOid], {
+    const safeOid = assertValidGitOid(commitOrTreeOid, 'commit/tree OID');
+    const res = await this.runGit(repoPath, ['ls-tree', '-r', '--name-only', '-z', safeOid], {
       allowFailure: true,
     });
     if (res.exitCode !== 0 || !res.stdout) return [];
@@ -306,17 +333,21 @@ export class BareGitStore {
     filePath: string,
   ): Promise<string | null> {
     const repoPath = this.getRepoPath(projectId);
+    const safeOid = assertValidGitOid(commitOrTreeOid, 'commit/tree OID');
     const normalized = normalizePosixPath(filePath);
-    const res = await this.runGit(repoPath, ['show', `${commitOrTreeOid}:${normalized}`], {
-      allowFailure: true,
-    });
+    const res = await this.runGit(
+      repoPath,
+      ['show', '--end-of-options', `${safeOid}:${normalized}`],
+      { allowFailure: true },
+    );
     if (res.exitCode !== 0) return null;
     return res.stdout;
   }
 
   async readBlobText(projectId: string, blobOid: string): Promise<string> {
     const repoPath = this.getRepoPath(projectId);
-    const res = await this.runGit(repoPath, ['cat-file', 'blob', blobOid]);
+    const safeOid = assertValidGitOid(blobOid, 'blob OID');
+    const res = await this.runGit(repoPath, ['cat-file', 'blob', safeOid]);
     return res.stdout;
   }
 
@@ -347,9 +378,12 @@ export class BareGitStore {
     theirsOid: string,
   ): Promise<GitMergeTreeResult> {
     const repoPath = this.getRepoPath(projectId);
+    const safeBase = assertValidGitOid(baseOid, 'base OID');
+    const safeOurs = assertValidGitOid(oursOid, 'ours OID');
+    const safeTheirs = assertValidGitOid(theirsOid, 'theirs OID');
     const res = await this.runGit(
       repoPath,
-      ['merge-tree', '--write-tree', '--name-only', `--merge-base=${baseOid}`, oursOid, theirsOid],
+      ['merge-tree', '--write-tree', '--name-only', `--merge-base=${safeBase}`, safeOurs, safeTheirs],
       { allowFailure: true },
     );
 
@@ -388,11 +422,13 @@ export class BareGitStore {
     paths?: string[],
   ): Promise<GitDiffResult> {
     const repoPath = this.getRepoPath(projectId);
+    const safeFrom = assertValidGitOid(fromOid, 'from commit OID');
+    const safeTo = assertValidGitOid(toOid, 'to commit OID');
     const pathArgs = paths && paths.length > 0 ? ['--', ...paths] : [];
 
     const [diffRes, statRes] = await Promise.all([
-      this.runGit(repoPath, ['diff', '--unified=3', fromOid, toOid, ...pathArgs]),
-      this.runGit(repoPath, ['diff', '--numstat', fromOid, toOid, ...pathArgs]),
+      this.runGit(repoPath, ['diff', '--unified=3', '--end-of-options', safeFrom, safeTo, ...pathArgs]),
+      this.runGit(repoPath, ['diff', '--numstat', '--end-of-options', safeFrom, safeTo, ...pathArgs]),
     ]);
 
     const filesChanged: GitDiffStat[] = [];
@@ -413,9 +449,10 @@ export class BareGitStore {
 
   async getCommitInfo(projectId: string, commitOid: string): Promise<GitCommitInfo | null> {
     const repoPath = this.getRepoPath(projectId);
+    const safeOid = assertValidGitOid(commitOid, 'commit OID');
     const res = await this.runGit(
       repoPath,
-      ['show', '-s', '--format=%H%n%P%n%an%n%ae%n%aI%n%B', commitOid],
+      ['show', '-s', '--format=%H%n%P%n%an%n%ae%n%aI%n%B', '--end-of-options', safeOid],
       { allowFailure: true },
     );
     if (res.exitCode !== 0) return null;

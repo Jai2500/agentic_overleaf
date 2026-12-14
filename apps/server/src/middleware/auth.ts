@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import {
   TOKEN_PREFIXES,
   createPrefixedId,
@@ -47,24 +47,44 @@ export function normalizeInviteCode(raw: string): string {
 }
 
 /**
- * Validate optional `avatar_url`: accepts `http://`, `https://`, `data:image/`, or `emoji:<glyph>`.
+ * Validate optional `avatar_url`: accepts `https://` (no credentials or control chars),
+ * safe raster `data:image/(png|jpeg|jpg|webp|gif);base64,<b64>`, or `emoji:<glyph>`.
+ * Rejects `http://` and `data:image/svg+xml` (stored XSS vector).
  */
+const SAFE_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+
 export function sanitizeAvatarUrl(raw: string | null | undefined): string | null {
   if (raw === undefined || raw === null) return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('data:image/') ||
-    trimmed.startsWith('emoji:')
-  ) {
+  if (CONTROL_CHARS_RE.test(trimmed)) {
+    throw new AppError(400, 'invalid_avatar_url', 'avatar_url contains invalid control characters');
+  }
+  if (trimmed.startsWith('https://')) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new AppError(400, 'invalid_avatar_url', 'avatar_url is not a valid https:// URL');
+    }
+    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+      throw new AppError(
+        400,
+        'invalid_avatar_url',
+        'avatar_url https:// URL must have a valid host and must not embed credentials',
+      );
+    }
+    return parsed.toString();
+  }
+  if (SAFE_DATA_IMAGE_RE.test(trimmed) || trimmed.startsWith('emoji:')) {
     return trimmed;
   }
   throw new AppError(
     400,
     'invalid_avatar_url',
-    'avatar_url must start with http://, https://, data:image/, or emoji:',
+    'avatar_url must be a valid https:// URL, data:image/(png|jpeg|jpg|webp|gif);base64,..., or emoji:',
   );
 }
 
@@ -92,6 +112,56 @@ export function hashSecret(secret: string): string {
   return createHash('sha256').update(secret).digest('hex');
 }
 
+export function hashPassphrase(passphrase: string): string {
+  const salt = randomBytes(16);
+  const derived = scryptSync(passphrase, salt, 32);
+  return `scrypt:${salt.toString('hex')}:${derived.toString('hex')}`;
+}
+
+export function verifyPassphrase(
+  passphrase: string,
+  storedHash: string,
+): { valid: boolean; needsUpgrade: boolean } {
+  if (storedHash.startsWith('scrypt:')) {
+    const parts = storedHash.split(':');
+    if (parts.length !== 3) return { valid: false, needsUpgrade: false };
+    const [, saltHex, derivedHex] = parts;
+    if (!saltHex || !derivedHex || saltHex.length % 2 !== 0 || derivedHex.length % 2 !== 0) {
+      return { valid: false, needsUpgrade: false };
+    }
+    try {
+      const salt = Buffer.from(saltHex, 'hex');
+      const expected = Buffer.from(derivedHex, 'hex');
+      const actual = scryptSync(passphrase, salt, expected.length);
+      const valid = expected.length === actual.length && timingSafeEqual(expected, actual);
+      return { valid, needsUpgrade: false };
+    } catch {
+      return { valid: false, needsUpgrade: false };
+    }
+  }
+
+  // Legacy unsalted SHA-256 hex compatibility (auto-upgraded to scrypt on valid login)
+  try {
+    const expected = Buffer.from(storedHash, 'hex');
+    const actual = Buffer.from(hashSecret(passphrase), 'hex');
+    const valid = expected.length > 0 && expected.length === actual.length && timingSafeEqual(expected, actual);
+    return { valid, needsUpgrade: valid };
+  } catch {
+    return { valid: false, needsUpgrade: false };
+  }
+}
+
+function constantTimeSecretEqual(a: string, b: string): boolean {
+  const hashA = createHash('sha256').update(a, 'utf8').digest();
+  const hashB = createHash('sha256').update(b, 'utf8').digest();
+  return timingSafeEqual(hashA, hashB);
+}
+
+export interface AuthServiceOptions {
+  accessSecret?: string;
+  inviteOnly?: boolean;
+}
+
 function pickAvatarColor(seed: string): string {
   let acc = 0;
   for (let i = 0; i < seed.length; i++) {
@@ -106,38 +176,87 @@ function generateRawToken(prefix: string): string {
 
 export class AuthService {
   private readonly sqlite: SqliteStore;
+  private readonly accessSecret: string | null;
+  private readonly inviteOnly: boolean;
 
-  constructor(sqlite: SqliteStore) {
+  constructor(sqlite: SqliteStore, options?: AuthServiceOptions) {
     this.sqlite = sqlite;
+    this.accessSecret = options?.accessSecret?.trim() || null;
+    this.inviteOnly = Boolean(options?.inviteOnly);
   }
 
   /**
    * LAN-first Human sign-in / registration.
-   * If a human with `handle` exists, verifies optional passphrase and issues a fresh session token;
-   * otherwise creates a new HumanPrincipal. If `invite_code` matches a project, auto-joins as `editor`.
+   * If a human with `handle` exists, requires a valid passphrase (blocks passwordless account
+   * takeover with `403 passphrase_required`); otherwise creates a new HumanPrincipal (enforcing
+   * optional `accessSecret` / `inviteOnly` gate). If `invite_code` matches a project, auto-joins as `editor`.
    */
   createOrSignInHumanSession(
-    req: RegisterHumanRequest,
+    req: RegisterHumanRequest & { access_secret?: string },
+    opts?: { accessSecretHeader?: string },
   ): { principal: Principal; token: string; joinedProjectId: string | null } {
     const now = new Date().toISOString();
+
+    // Pre-resolve optional invite code & access secret BEFORE revealing handle existence
+    const normalizedInvite = req.invite_code ? normalizeInviteCode(req.invite_code) : '';
+    const invitedProject = normalizedInvite
+      ? this.sqlite.getProjectByInviteCode(normalizedInvite)
+      : null;
+    const suppliedSecret = (req.access_secret ?? opts?.accessSecretHeader ?? '').trim();
+    const hasValidSecret =
+      Boolean(this.accessSecret) &&
+      suppliedSecret.length > 0 &&
+      constantTimeSecretEqual(suppliedSecret, this.accessSecret!);
+    const hasValidInvite = Boolean(invitedProject);
+
+    // On gated servers (accessSecret / inviteOnly), if caller supplies neither passphrase
+    // nor a valid access_secret/invite_code, reject immediately without leaking whether handle exists.
+    if ((this.accessSecret || this.inviteOnly) && !req.passphrase && !hasValidSecret && !hasValidInvite) {
+      throw new AppError(
+        403,
+        'access_secret_required',
+        this.accessSecret
+          ? 'A valid server access secret or project invite code is required to create an account'
+          : 'A valid project invite code is required to create an account on this invite-only server',
+      );
+    }
+
     const existing = this.sqlite.getHumanByHandle(req.handle);
     let principal: Principal;
 
     if (existing) {
-      if (existing.passphrase_hash && req.passphrase) {
-        const expected = Buffer.from(existing.passphrase_hash, 'hex');
-        const actual = Buffer.from(hashSecret(req.passphrase), 'hex');
-        if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
-          throw new AppError(401, 'invalid_credentials', 'Invalid passphrase for handle');
-        }
-      } else if (existing.passphrase_hash && !req.passphrase) {
+      if (!existing.passphrase_hash) {
+        throw new AppError(
+          403,
+          'passphrase_required',
+          'This handle already exists without a passphrase; pick a different handle or sign in with an existing session.',
+        );
+      }
+      if (!req.passphrase) {
         throw new AppError(401, 'invalid_credentials', 'Passphrase required for existing account');
+      }
+      const verified = verifyPassphrase(req.passphrase, existing.passphrase_hash);
+      if (!verified.valid) {
+        throw new AppError(401, 'invalid_credentials', 'Invalid passphrase for handle');
+      }
+      if (verified.needsUpgrade) {
+        this.sqlite.updatePrincipalPassphraseHash(existing.id, hashPassphrase(req.passphrase));
       }
       if (req.display_name && req.display_name !== existing.display_name) {
         this.sqlite.updatePrincipal(existing.id, { display_name: req.display_name });
       }
       principal = this.sqlite.getPrincipalById(existing.id) ?? existing;
     } else {
+      if ((this.accessSecret || this.inviteOnly) && !hasValidSecret && !hasValidInvite) {
+        throw new AppError(
+          403,
+          'access_secret_required',
+          this.accessSecret
+            ? 'A valid server access secret or project invite code is required to create an account'
+            : 'A valid project invite code is required to create an account on this invite-only server',
+        );
+      }
+
       principal = {
         id: createPrefixedId('usr'),
         kind: 'human',
@@ -153,22 +272,20 @@ export class AuthService {
         created_at: now,
       };
       this.sqlite.insertPrincipal(principal, {
-        passphraseHash: req.passphrase ? hashSecret(req.passphrase) : null,
+        passphraseHash: req.passphrase ? hashPassphrase(req.passphrase) : null,
       });
     }
 
     let joinedProjectId: string | null = null;
     if (req.invite_code) {
-      const normalizedCode = normalizeInviteCode(req.invite_code);
-      const project = this.sqlite.getProjectByInviteCode(normalizedCode);
-      if (!project) {
+      if (!invitedProject) {
         throw new AppError(404, 'invalid_invite_code', 'Invite code not found');
       }
-      const existingMember = this.sqlite.getProjectMember(project.id, principal.id);
+      const existingMember = this.sqlite.getProjectMember(invitedProject.id, principal.id);
       if (!existingMember) {
-        this.sqlite.upsertProjectMember(project.id, principal.id, 'editor');
+        this.sqlite.upsertProjectMember(invitedProject.id, principal.id, 'editor');
       }
-      joinedProjectId = project.id;
+      joinedProjectId = invitedProject.id;
     }
 
     const token = generateRawToken(TOKEN_PREFIXES.SESSION);

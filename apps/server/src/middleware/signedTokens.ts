@@ -34,6 +34,8 @@ function constantTimeStringEqual(a: string, b: string): boolean {
  */
 export class SignedTokenService {
   private readonly secret: Buffer;
+  /** Single-use JTI replay guard for signed blob upload URLs (jti -> expSec), bounded to 10,000 entries. */
+  private readonly consumedBlobUploadJtis = new Map<string, number>();
 
   constructor(secret?: string | Buffer) {
     if (Buffer.isBuffer(secret) && secret.length > 0) {
@@ -53,45 +55,97 @@ export class SignedTokenService {
     return createHmac('sha256', this.secret).update(`${purpose}\0${input}`).digest('hex');
   }
 
+  private consumeBlobUploadJti(jti: string, expSec: number): boolean {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (this.consumedBlobUploadJtis.has(jti)) {
+      return false;
+    }
+    if (this.consumedBlobUploadJtis.size >= 10_000) {
+      for (const [k, exp] of this.consumedBlobUploadJtis.entries()) {
+        if (exp < nowSec) {
+          this.consumedBlobUploadJtis.delete(k);
+        }
+      }
+      if (this.consumedBlobUploadJtis.size >= 10_000) {
+        const oldestKey = this.consumedBlobUploadJtis.keys().next().value;
+        if (oldestKey) this.consumedBlobUploadJtis.delete(oldestKey);
+      }
+    }
+    this.consumedBlobUploadJtis.set(jti, expSec);
+    return true;
+  }
+
   signPdfDownload(
     projectId: string,
     buildId: string,
+    actorPrincipalId: string,
     ttlSeconds = 900,
+    sessionId?: string,
   ): SignedPdfResult {
     const exp = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(ttlSeconds));
-    const mac = this.hmacBase64Url('pdf', `${projectId}\0${buildId}\0${exp}`);
+    const payload: Record<string, unknown> = { p: projectId, b: buildId, a: actorPrincipalId, e: exp };
+    if (sessionId) payload.s = sessionId;
+    const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const mac = this.hmacBase64Url('pdf', payloadB64);
     return {
-      sig: `${exp}.${mac}`,
+      sig: `${payloadB64}.${mac}`,
       expiresAt: new Date(exp * 1000).toISOString(),
     };
   }
 
-  verifyPdfDownload(projectId: string, buildId: string, sig: string): boolean {
-    if (!sig || typeof sig !== 'string' || !BUILD_ID_RE.test(buildId)) return false;
+  verifyPdfDownload(
+    projectId: string,
+    buildId: string,
+    sig: string,
+  ): { actorPrincipalId: string; sessionId?: string } | null {
+    if (!sig || typeof sig !== 'string' || !BUILD_ID_RE.test(buildId)) return null;
     const parts = sig.split('.');
-    if (parts.length !== 2) return false;
-    const [expStr, providedMac] = parts;
-    if (!/^\d+$/.test(expStr) || !providedMac) return false;
+    if (parts.length !== 2) return null;
+    const [payloadB64, providedMac] = parts;
+    if (!payloadB64 || !providedMac) return null;
 
-    const exp = Number.parseInt(expStr, 10);
-    if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) {
-      return false;
+    const expectedMac = this.hmacBase64Url('pdf', payloadB64);
+    if (!constantTimeStringEqual(providedMac, expectedMac)) return null;
+
+    try {
+      const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        p?: unknown;
+        b?: unknown;
+        a?: unknown;
+        s?: unknown;
+        e?: unknown;
+      };
+      if (
+        typeof parsed.p !== 'string' ||
+        parsed.p !== projectId ||
+        typeof parsed.b !== 'string' ||
+        parsed.b !== buildId ||
+        typeof parsed.a !== 'string' ||
+        !parsed.a ||
+        typeof parsed.e !== 'number' ||
+        parsed.e < Math.floor(Date.now() / 1000)
+      ) {
+        return null;
+      }
+      return {
+        actorPrincipalId: parsed.a,
+        ...(typeof parsed.s === 'string' && parsed.s ? { sessionId: parsed.s } : {}),
+      };
+    } catch {
+      return null;
     }
-
-    const expectedMac = this.hmacBase64Url('pdf', `${projectId}\0${buildId}\0${exp}`);
-    return constantTimeStringEqual(providedMac, expectedMac);
   }
 
   signGitRead(
     projectId: string,
     actorPrincipalId: string,
     ttlSeconds = 900,
+    sessionId?: string,
   ): SignedGitReadResult {
     const exp = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(ttlSeconds));
-    const payloadB64 = Buffer.from(
-      JSON.stringify({ p: projectId, a: actorPrincipalId, e: exp }),
-      'utf8',
-    ).toString('base64url');
+    const payload: Record<string, unknown> = { p: projectId, a: actorPrincipalId, e: exp };
+    if (sessionId) payload.s = sessionId;
+    const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
     const mac = this.hmacHex('git_read', payloadB64);
     return {
       token: `${GIT_SIGNED_TOKEN_PREFIX}${payloadB64}.${mac}`,
@@ -99,7 +153,10 @@ export class SignedTokenService {
     };
   }
 
-  verifyGitRead(projectId: string, token: string): { actorPrincipalId: string } | null {
+  verifyGitRead(
+    projectId: string,
+    token: string,
+  ): { actorPrincipalId: string; sessionId?: string } | null {
     if (!token || typeof token !== 'string' || !token.startsWith(GIT_SIGNED_TOKEN_PREFIX)) {
       return null;
     }
@@ -116,6 +173,7 @@ export class SignedTokenService {
       const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
         p?: unknown;
         a?: unknown;
+        s?: unknown;
         e?: unknown;
       };
       if (
@@ -128,7 +186,10 @@ export class SignedTokenService {
       ) {
         return null;
       }
-      return { actorPrincipalId: parsed.a };
+      return {
+        actorPrincipalId: parsed.a,
+        ...(typeof parsed.s === 'string' && parsed.s ? { sessionId: parsed.s } : {}),
+      };
     } catch {
       return null;
     }
@@ -138,12 +199,12 @@ export class SignedTokenService {
     projectId: string,
     actorPrincipalId: string,
     ttlSeconds = 900,
+    sessionId?: string,
   ): SignedGitReadResult {
     const exp = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(ttlSeconds));
-    const payloadB64 = Buffer.from(
-      JSON.stringify({ p: projectId, a: actorPrincipalId, e: exp }),
-      'utf8',
-    ).toString('base64url');
+    const payload: Record<string, unknown> = { p: projectId, a: actorPrincipalId, e: exp };
+    if (sessionId) payload.s = sessionId;
+    const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
     const mac = this.hmacHex('git_push', payloadB64);
     return {
       token: `${GIT_PUSH_TOKEN_PREFIX}${payloadB64}.${mac}`,
@@ -151,7 +212,10 @@ export class SignedTokenService {
     };
   }
 
-  verifyGitPush(projectId: string, token: string): { actorPrincipalId: string } | null {
+  verifyGitPush(
+    projectId: string,
+    token: string,
+  ): { actorPrincipalId: string; sessionId?: string } | null {
     if (!token || typeof token !== 'string' || !token.startsWith(GIT_PUSH_TOKEN_PREFIX)) {
       return null;
     }
@@ -168,6 +232,7 @@ export class SignedTokenService {
       const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
         p?: unknown;
         a?: unknown;
+        s?: unknown;
         e?: unknown;
       };
       if (
@@ -180,7 +245,10 @@ export class SignedTokenService {
       ) {
         return null;
       }
-      return { actorPrincipalId: parsed.a };
+      return {
+        actorPrincipalId: parsed.a,
+        ...(typeof parsed.s === 'string' && parsed.s ? { sessionId: parsed.s } : {}),
+      };
     } catch {
       return null;
     }
@@ -191,12 +259,19 @@ export class SignedTokenService {
     actorPrincipalId: string,
     targetPath: string,
     ttlSeconds = 900,
+    sessionId?: string,
   ): SignedBlobUploadResult {
     const exp = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(ttlSeconds));
-    const payloadB64 = Buffer.from(
-      JSON.stringify({ p: projectId, a: actorPrincipalId, t: targetPath, e: exp }),
-      'utf8',
-    ).toString('base64url');
+    const jti = randomBytes(16).toString('hex');
+    const payload: Record<string, unknown> = {
+      p: projectId,
+      a: actorPrincipalId,
+      t: targetPath,
+      e: exp,
+      j: jti,
+    };
+    if (sessionId) payload.s = sessionId;
+    const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
     const mac = this.hmacHex('blob_upload', payloadB64);
     return {
       sig: `${payloadB64}.${mac}`,
@@ -207,7 +282,7 @@ export class SignedTokenService {
   verifyBlobUpload(
     projectId: string,
     sig: string,
-  ): { actorPrincipalId: string; targetPath: string } | null {
+  ): { actorPrincipalId: string; targetPath: string; sessionId?: string } | null {
     if (!sig || typeof sig !== 'string') return null;
     const parts = sig.split('.');
     if (parts.length !== 2) return null;
@@ -223,6 +298,8 @@ export class SignedTokenService {
         a?: unknown;
         t?: unknown;
         e?: unknown;
+        j?: unknown;
+        s?: unknown;
       };
       if (
         typeof parsed.p !== 'string' ||
@@ -232,11 +309,20 @@ export class SignedTokenService {
         typeof parsed.t !== 'string' ||
         !parsed.t ||
         typeof parsed.e !== 'number' ||
-        parsed.e < Math.floor(Date.now() / 1000)
+        parsed.e < Math.floor(Date.now() / 1000) ||
+        typeof parsed.j !== 'string' ||
+        !parsed.j
       ) {
         return null;
       }
-      return { actorPrincipalId: parsed.a, targetPath: parsed.t };
+      if (!this.consumeBlobUploadJti(parsed.j, parsed.e)) {
+        return null;
+      }
+      return {
+        actorPrincipalId: parsed.a,
+        targetPath: parsed.t,
+        ...(typeof parsed.s === 'string' && parsed.s ? { sessionId: parsed.s } : {}),
+      };
     } catch {
       return null;
     }

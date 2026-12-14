@@ -161,6 +161,15 @@ function isJunkEntry(normalizedPath: string): boolean {
   return false;
 }
 
+const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
+  '.latexmkrc',
+  'latexmkrc',
+  'texmf.cnf',
+  '.colatex-manifest.json',
+  '.colatex-materialized.json',
+  '_colatex_draft_entry.tex',
+]);
+
 function validateAndNormalizeZipPath(rawName: string): {
   cleanPath: string;
   isDirectoryPath: boolean;
@@ -186,11 +195,30 @@ function validateAndNormalizeZipPath(rawName: string): {
         `ZIP archive contains path traversal entry '${rawName}'`,
       );
     }
+    if (seg.startsWith('-')) {
+      throw new AppError(
+        400,
+        'unsafe_zip_path',
+        `ZIP archive contains unsafe leading-hyphen path segment '${rawName}'`,
+      );
+    }
     cleanSegments.push(seg);
   }
 
+  const cleanPath = cleanSegments.join('/');
+  if (!isDirectoryPath && cleanSegments.length > 0) {
+    const baseLower = cleanSegments[cleanSegments.length - 1].toLowerCase();
+    if (BLOCKED_TEX_CONFIG_BASENAMES.has(baseLower)) {
+      throw new AppError(
+        400,
+        'unsafe_zip_path',
+        `ZIP archive contains blocked TeX configuration file '${rawName}'`,
+      );
+    }
+  }
+
   return {
-    cleanPath: cleanSegments.join('/'),
+    cleanPath,
     isDirectoryPath,
   };
 }
@@ -462,7 +490,7 @@ const TEXT_MIME_BY_EXT: Record<string, string> = {
   '.ts': 'text/typescript',
 };
 
-const TEXT_BASENAMES = new Set(['makefile', '.latexmkrc', 'latexmkrc', 'readme', 'license']);
+const TEXT_BASENAMES = new Set(['makefile', 'readme', 'license']);
 
 const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 

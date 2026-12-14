@@ -23,8 +23,147 @@ import { DomainKernel } from './kernel/domainKernel.js';
 import { registerMcpGateway } from './mcp/gateway.js';
 import { AuthService } from './middleware/auth.js';
 import { MiddlewarePipeline } from './middleware/guardrails.js';
+import { RateLimiter } from './middleware/rateLimit.js';
 import { SignedTokenService } from './middleware/signedTokens.js';
 import { MergeEngine } from './vcs/merge.js';
+
+const DEFAULT_BODY_LIMIT_BYTES = 1 * 1024 * 1024; // 1 MB global default
+const MAX_WS_PAYLOAD_BYTES = 2 * 1024 * 1024; // 2 MB max WebSocket frame payload
+
+function isLoopbackHostString(rawHost: string | undefined): boolean {
+  if (!rawHost) return false;
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) return false;
+  // Handle IPv6 `[::1]` or `[::1]:port`
+  if (trimmed.startsWith('[')) {
+    return trimmed === '[::1]' || trimmed.startsWith('[::1]:');
+  }
+  const colonIdx = trimmed.indexOf(':');
+  const hostname = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx);
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+}
+
+function extractSafeOriginHost(rawOrigin: string | undefined): string | null {
+  if (!rawOrigin || !rawOrigin.trim()) return null;
+  try {
+    const parsed = new URL(rawOrigin.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return /^[a-zA-Z0-9.:\[\]-]+$/.test(parsed.host) ? parsed.host : null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildContentSecurityPolicy(
+  reqHost: string | undefined,
+  publicOrigin?: string,
+): string {
+  const safeHost =
+    reqHost && /^[a-zA-Z0-9.:\[\]-]+$/.test(reqHost.trim()) ? reqHost.trim() : null;
+  const publicHost = extractSafeOriginHost(publicOrigin);
+  const wsHosts = Array.from(new Set([safeHost, publicHost].filter((h): h is string => Boolean(h))));
+  const connectSources = [
+    "'self'",
+    'http://127.0.0.1:*',
+    'https://127.0.0.1:*',
+    'http://localhost:*',
+    'https://localhost:*',
+    'http://[::1]:*',
+    'https://[::1]:*',
+    'ws://127.0.0.1:*',
+    'wss://127.0.0.1:*',
+    'ws://localhost:*',
+    'wss://localhost:*',
+    'ws://[::1]:*',
+    'wss://[::1]:*',
+    ...wsHosts.flatMap((h) => [`ws://${h}`, `wss://${h}`]),
+  ];
+  return [
+    "default-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "worker-src 'self' blob:",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https:",
+    `connect-src ${connectSources.join(' ')}`,
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ');
+}
+
+export type OriginValidator = (
+  origin: string | undefined,
+  reqHost: string | undefined,
+  reqProto?: string,
+) => boolean;
+
+export function buildAllowedOriginSet(opts?: {
+  allowedOrigins?: string[];
+  publicOrigin?: string;
+}): Set<string> {
+  const set = new Set<string>();
+  const rawList = [...(opts?.allowedOrigins ?? []), ...(opts?.publicOrigin ? [opts.publicOrigin] : [])];
+  for (const raw of rawList) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        set.add(parsed.origin.toLowerCase());
+      }
+    } catch {
+      // ignore invalid origin entries
+    }
+  }
+  return set;
+}
+
+export function isAllowedRequestOrigin(
+  origin: string | undefined,
+  reqHost: string | undefined,
+  allowedOrigins: ReadonlySet<string>,
+  reqProto?: string,
+  opts?: { allowImplicitLoopback?: boolean },
+): boolean {
+  if (!origin) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (allowedOrigins.has(parsed.origin.toLowerCase())) {
+    return true;
+  }
+  if (reqHost && parsed.host.toLowerCase() === reqHost.trim().toLowerCase()) {
+    // Enforce scheme match when served over HTTPS (prevents http:// downgrade origin match)
+    if (reqProto?.toLowerCase() === 'https' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    return true;
+  }
+  // Only implicitly allow loopback dev origins when no non-loopback publicOrigin is configured
+  // AND the server request host itself is loopback.
+  const allowImplicitLoopback = opts?.allowImplicitLoopback !== false;
+  if (!allowImplicitLoopback) {
+    return false;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const originIsLoopback =
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '::1' ||
+    hostname === '[::1]';
+  if (originIsLoopback && isLoopbackHostString(reqHost)) {
+    return true;
+  }
+  return false;
+}
 
 export interface ServerConfig {
   port?: number;
@@ -40,6 +179,15 @@ export interface ServerConfig {
   compileRunner?: ServerCompileRunner;
   signingSecret?: string;
   pdfSigningSecret?: string;
+  allowedOrigins?: string[];
+  publicOrigin?: string;
+  accessSecret?: string;
+  inviteOnly?: boolean;
+  trustProxy?: boolean | string | string[];
+  rateLimitEnabled?: boolean;
+  maxYjsDocStateBytes?: number;
+  maxYjsGlobalConnections?: number;
+  maxYjsPerPrincipalConnections?: number;
   logger?: boolean;
 }
 
@@ -67,15 +215,30 @@ export interface ColatexServerInstance {
  */
 export async function createServer(config: ServerConfig): Promise<ColatexServerInstance> {
   const port = config.port ?? DEFAULT_SERVER_PORT;
-  const host = config.host ?? '0.0.0.0';
+  const host = config.host ?? '127.0.0.1';
   const dataDir = path.resolve(config.dataDir);
+  const allowedOriginSet = buildAllowedOriginSet({
+    allowedOrigins: config.allowedOrigins,
+    publicOrigin: config.publicOrigin,
+  });
+  const publicOriginHost = extractSafeOriginHost(config.publicOrigin);
+  const allowImplicitLoopback =
+    !publicOriginHost || isLoopbackHostString(publicOriginHost);
+  const isOriginAllowed: OriginValidator = (origin, reqHost, reqProto) =>
+    isAllowedRequestOrigin(origin, reqHost, allowedOriginSet, reqProto, {
+      allowImplicitLoopback,
+    });
 
   const sqlite = new SqliteStore(dataDir);
   const blobs = new LocalBlobStore(dataDir);
   const git = new BareGitStore(dataDir);
   const eventBus = new RealtimeEventBus(sqlite);
-  const auth = new AuthService(sqlite);
+  const auth = new AuthService(sqlite, {
+    accessSecret: config.accessSecret,
+    inviteOnly: config.inviteOnly,
+  });
   const middleware = new MiddlewarePipeline(sqlite);
+  const rateLimiter = new RateLimiter({ enabled: config.rateLimitEnabled !== false });
   const signedTokens = new SignedTokenService(config.signingSecret ?? config.pdfSigningSecret);
   const crdt = new CrdtManager({
     sqlite,
@@ -84,6 +247,9 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     auth,
     middleware,
     autoSnapshotIdleMs: config.autoSnapshotIdleMs,
+    maxDocStateBytes: config.maxYjsDocStateBytes,
+    maxGlobalConnections: config.maxYjsGlobalConnections,
+    maxPerPrincipalConnections: config.maxYjsPerPrincipalConnections,
     onAutoSnapshot: (projectId, revision) => {
       eventBus.publish({
         projectId,
@@ -122,22 +288,93 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     signedTokens,
   });
   await serverCompiler.init();
+  kernel.setProposalCleanupHandler((projectId, proposalId) =>
+    serverCompiler.cleanupProposalWorkdir(projectId, proposalId),
+  );
 
   const app = Fastify({
     logger: config.logger ?? false,
-    bodyLimit: 50 * 1024 * 1024, // 50 MB for PDF/image/ZIP blob uploads
-    trustProxy: true,
+    bodyLimit: DEFAULT_BODY_LIMIT_BYTES,
+    trustProxy: config.trustProxy ?? 'loopback',
     keepAliveTimeout: 5000,
   });
   const activeSseCleanups = new Set<() => void>();
 
   await app.register(fastifyCors, {
-    origin: true,
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    delegator: (req, cb) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      if (isOriginAllowed(origin, req.host, req.protocol)) {
+        cb(null, {
+          origin: true,
+          credentials: true,
+          methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        });
+      } else {
+        cb(null, {
+          origin: false,
+          credentials: false,
+        });
+      }
+    },
   });
   await app.register(fastifyCookie);
-  await app.register(fastifyWebsocket);
+  await app.register(fastifyWebsocket, {
+    options: {
+      maxPayload: MAX_WS_PAYLOAD_BYTES,
+    },
+  });
+
+  // Cookie-authenticated CSRF protection on state-mutating requests (no Authorization: Bearer header)
+  app.addHook('preHandler', async (req, reply) => {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      return;
+    }
+    const authHeader =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      return;
+    }
+    const hasSessionCookie =
+      Boolean(req.cookies?.colatex_session) ||
+      (typeof req.headers.cookie === 'string' && req.headers.cookie.includes('colatex_session='));
+    if (!hasSessionCookie) {
+      return;
+    }
+    const secFetchSite =
+      typeof req.headers['sec-fetch-site'] === 'string'
+        ? req.headers['sec-fetch-site'].trim().toLowerCase()
+        : '';
+    if (secFetchSite === 'cross-site') {
+      return reply.code(403).send({
+        error: {
+          code: 'csrf_origin_rejected',
+          message: 'Cross-site cookie-authenticated mutation rejected',
+        },
+      });
+    }
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (origin && !isOriginAllowed(origin, req.host, req.protocol)) {
+      return reply.code(403).send({
+        error: {
+          code: 'csrf_origin_rejected',
+          message: 'Cross-origin cookie-authenticated mutation rejected',
+        },
+      });
+    }
+  });
+
+  // Defense-in-depth security headers on every HTTP response
+  app.addHook('onSend', async (req, reply, payload) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('Content-Security-Policy', buildContentSecurityPolicy(req.host, config.publicOrigin));
+    if (req.protocol === 'https') {
+      reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    return payload;
+  });
 
   // Raw binary body parser for figure/PDF/ZIP/Git Smart HTTP uploads
   const binaryMimeTypes = [
@@ -158,7 +395,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     done(null, body);
   });
 
-  // Unified AppError handler -> canonical ApiError JSON envelope
+  // Unified AppError handler -> canonical ApiError JSON envelope (never leak raw 500 internals)
   app.setErrorHandler((err, _req, reply) => {
     if (isAppError(err)) {
       return reply.code(err.statusCode).send(err.toApiError());
@@ -167,7 +404,12 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
       typeof (err as { statusCode?: number }).statusCode === 'number'
         ? (err as { statusCode: number }).statusCode
         : 500;
-    const message = err instanceof Error ? err.message : 'Internal Server Error';
+    const message =
+      statusCode >= 500
+        ? 'Internal Server Error'
+        : err instanceof Error
+          ? err.message
+          : 'Bad Request';
     return reply.code(statusCode).send({
       error: {
         code: statusCode >= 500 ? 'internal_error' : 'request_error',
@@ -181,19 +423,50 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     await crdt.flushAllDirtySnapshots();
   });
 
-  // Attach Hocuspocus CRDT WebSocket Gateway at `/ws/yjs`
-  app.get(YJS_WS_PATH, { websocket: true }, (socket, req) => {
-    crdt.handleWebSocketConnection(socket, req.raw);
-  });
+  // Attach Hocuspocus CRDT WebSocket Gateway at `/ws/yjs` with strict Origin validation & connection cap
+  app.get(
+    YJS_WS_PATH,
+    {
+      websocket: true,
+      preValidation: async (req, reply) => {
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+        if (origin && !isOriginAllowed(origin, req.host, req.protocol)) {
+          return reply.code(403).send({
+            error: { code: 'origin_not_allowed', message: 'WebSocket origin not allowed' },
+          });
+        }
+        if (!crdt.hasGlobalConnectionCapacity()) {
+          return reply.code(429).send({
+            error: { code: 'too_many_connections', message: 'Too many concurrent Yjs connections' },
+          });
+        }
+      },
+    },
+    (socket, req) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      if (origin && !isOriginAllowed(origin, req.host, req.protocol)) {
+        socket.close(4003, 'Origin not allowed');
+        return;
+      }
+      crdt.handleWebSocketConnection(socket, req.raw);
+    },
+  );
 
   // Register REST + SSE + WS routes under `/api/v1` and `/health`
-  registerApiRoutes(app, kernel, serverCompiler, signedTokens, activeSseCleanups);
+  registerApiRoutes(app, kernel, serverCompiler, signedTokens, activeSseCleanups, {
+    rateLimiter,
+    isOriginAllowed,
+    publicOrigin: config.publicOrigin,
+  });
 
-  // Register Read-Only Git Smart HTTP routes under `/git/:projectId(.git)/*`
-  registerGitHttpRoutes(app, kernel, signedTokens);
+  // Register Read-Only & Proposal-Push Git Smart HTTP routes under `/git/:projectId(.git)/*`
+  registerGitHttpRoutes(app, kernel, signedTokens, rateLimiter);
 
   // Register Streamable HTTP MCP Gateway at `/mcp`
-  registerMcpGateway(app, kernel, serverCompiler, signedTokens);
+  registerMcpGateway(app, kernel, serverCompiler, signedTokens, {
+    rateLimiter,
+    publicOrigin: config.publicOrigin,
+  });
 
   // Optional static Web SPA hosting
   if (config.staticWebDir && existsSync(config.staticWebDir)) {
@@ -248,6 +521,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   const stop = async () => {
     if (closed) return;
     closed = true;
+    rateLimiter.destroy();
     for (const cleanup of Array.from(activeSseCleanups)) {
       cleanup();
     }

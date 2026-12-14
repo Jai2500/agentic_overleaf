@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { Principal } from '@colatex/shared';
 import {
+  ApiClientError,
   apiClient,
   deriveProjectNameFromZipFilename,
   extractInviteCode,
@@ -78,7 +79,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       : '';
 
   const [displayName, setDisplayName] = useState('');
+  const [passphrase, setPassphrase] = useState('');
   const [inviteCode, setInviteCode] = useState(initialInvite);
+  const [showAccessSecret, setShowAccessSecret] = useState(false);
+  const [accessSecret, setAccessSecret] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
 
@@ -110,11 +114,20 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       const res = await apiClient.createSession({
         handle: slugifyHandle(displayName.trim()),
         display_name: displayName.trim(),
+        ...(passphrase.trim() ? { passphrase: passphrase.trim() } : {}),
         ...(extractedInvite ? { invite_code: extractedInvite } : {}),
+        ...(accessSecret.trim() ? { access_secret: accessSecret.trim() } : {}),
         avatar_color: color,
       });
       onAuthenticated(res.principal, res.joined_project_id ?? null);
     } catch (err) {
+      if (
+        err instanceof ApiClientError &&
+        (err.code === 'access_secret_required' ||
+          /access.?secret|passcode|invite.?only/i.test(err.message))
+      ) {
+        setShowAccessSecret(true);
+      }
       setAuthError(err instanceof Error ? err.message : 'Unable to sign in');
     } finally {
       setSigningIn(false);
@@ -253,6 +266,23 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
             <div className="space-y-1.5">
               <label className="block text-xs font-medium text-gray-700">
+                Passphrase <span className="text-gray-400 font-normal">(optional)</span>
+              </label>
+              <input
+                type="password"
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+                autoComplete="current-password"
+                placeholder="Set or enter your account passphrase"
+                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+              />
+              <p className="text-[11px] text-gray-500 leading-snug">
+                Recommended: set a passphrase so you can sign back in on other devices.
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-gray-700">
                 Invite Code <span className="text-gray-400 font-normal">(optional)</span>
               </label>
               <input
@@ -263,6 +293,44 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                 className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
               />
             </div>
+
+            {showAccessSecret ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-medium text-gray-700">
+                    Server Access Passcode
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAccessSecret(false);
+                      setAccessSecret('');
+                    }}
+                    className="text-[11px] text-gray-400 hover:text-gray-600"
+                  >
+                    Hide
+                  </button>
+                </div>
+                <input
+                  type="password"
+                  value={accessSecret}
+                  onChange={(e) => setAccessSecret(e.target.value)}
+                  autoComplete="off"
+                  placeholder="Enter hub server access passcode"
+                  className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                />
+              </div>
+            ) : (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowAccessSecret(true)}
+                  className="text-[11px] text-indigo-700 hover:underline font-medium"
+                >
+                  Have a server access passcode?
+                </button>
+              </div>
+            )}
 
             {authError && (
               <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">

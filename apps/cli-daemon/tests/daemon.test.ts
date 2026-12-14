@@ -248,6 +248,7 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
       projectId: 'prj_demo',
       compiler,
       pairingToken,
+      allowedOrigins: ['https://papers.lab.org'],
       onAutoCompileChange: (enabled) => {
         observedAutoCompile = enabled;
       },
@@ -1070,20 +1071,20 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
     });
 
     const pairingToken = 'clp_sse_secret';
+    const tunnelOrigin = 'https://example.trycloudflare.com';
     const daemon = new DaemonServer({
       host: '127.0.0.1',
       port: 0,
       projectId: 'prj_sse',
       compiler,
       pairingToken,
+      allowedOrigins: [tunnelOrigin],
     });
     const started = await daemon.start();
     cleanups.push(async () => {
       compiler.dispose();
       await daemon.stop();
     });
-
-    const tunnelOrigin = 'https://example.trycloudflare.com';
 
     // 1. Unconditional PNA header on regular GET /health (not just OPTIONS)
     const healthRes = await fetch(`${started.url}/health`, {

@@ -2,6 +2,8 @@
  * Fast LaTeX section hierarchy extractor for Editor Outline & MCP `list_sections`.
  */
 
+import { stripTexCommentsAndVerbatim } from './stripVerbatimAndComments.js';
+
 export type SectionCommand =
   | 'part'
   | 'chapter'
@@ -37,27 +39,7 @@ export interface LatexOutlineNode extends LatexSection {
 }
 
 const SECTION_CMD_RE = /\\(part|chapter|section|subsection|subsubsection|paragraph)(\*)?(?=\s*[\[{])/g;
-
-function stripCommentsForOutline(tex: string): string {
-  const withoutVerb = tex.replace(
-    /\\begin\{(verbatim\*?|lstlisting|minted|comment|Verbatim)\}[\s\S]*?\\end\{\1\}/g,
-    (match) => match.replace(/[^\n]/g, ' '),
-  );
-  return withoutVerb
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((line) => {
-      for (let i = 0; i < line.length; i++) {
-        if (line[i] === '%') {
-          let bs = 0;
-          for (let k = i - 1; k >= 0 && line[k] === '\\'; k--) bs += 1;
-          if (bs % 2 === 0) return line.slice(0, i);
-        }
-      }
-      return line;
-    })
-    .join('\n');
-}
+const MAX_SECTION_GROUP_LEN = 4096;
 
 function readBalancedGroup(
   text: string,
@@ -67,7 +49,8 @@ function readBalancedGroup(
 ): { content: string; endIdx: number } | null {
   if (text[startIdx] !== openCh) return null;
   let depth = 0;
-  for (let i = startIdx; i < text.length; i++) {
+  const maxEnd = Math.min(text.length, startIdx + MAX_SECTION_GROUP_LEN);
+  for (let i = startIdx; i < maxEnd; i++) {
     const ch = text[i];
     if (ch === '\\') {
       i += 1;
@@ -95,7 +78,7 @@ function slugify(text: string): string {
 
 function countProseWords(texSlice: string): number {
   const stripped = texSlice
-    .replace(/\\(?:label|ref|eqref|cite\w*|begin|end|usepackage|input|include)\*?\{[^}]*\}/g, ' ')
+    .replace(/\\(?:label|ref|eqref|cite\w*|begin|end|usepackage|input|include)\*?\{[^}]{0,512}\}/g, ' ')
     .replace(/\\[A-Za-z@]+\*?/g, ' ')
     .replace(/[{}$\\~^_&#]/g, ' ');
   const matches = stripped.match(/[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*/g);
@@ -107,7 +90,7 @@ function countProseWords(texSlice: string): number {
  * line ranges, optional `\label{...}`, and approximate word counts.
  */
 export function parseLatexOutline(tex: string, filePath?: string): LatexSection[] {
-  const cleaned = stripCommentsForOutline(tex);
+  const cleaned = stripTexCommentsAndVerbatim(tex);
   const lines = cleaned.split('\n');
   const totalLines = lines.length;
 
@@ -176,7 +159,7 @@ export function parseLatexOutline(tex: string, filePath?: string): LatexSection[
       nextCmdAfter === -1
         ? nearbySlice
         : nearbySlice.slice(0, titleGroup.endIdx - m.index + nextCmdAfter);
-    const labelMatch = labelSearchWindow.match(/\\label\{([^}]+)\}/);
+    const labelMatch = labelSearchWindow.match(/\\label\{([^}]{1,512})\}/);
 
     rawSections.push({
       command,
@@ -186,6 +169,12 @@ export function parseLatexOutline(tex: string, filePath?: string): LatexSection[
       label: labelMatch?.[1]?.trim(),
       start_line: startLine,
     });
+  }
+
+  // Precompute O(N) prefix sums of per-line prose word counts so each section's word_count is O(1)
+  const wordPrefix = new Int32Array(totalLines + 1);
+  for (let i = 0; i < totalLines; i++) {
+    wordPrefix[i + 1] = wordPrefix[i] + countProseWords(lines[i]);
   }
 
   // Compute end_line, word_count, and unique section_id
@@ -208,7 +197,7 @@ export function parseLatexOutline(tex: string, filePath?: string): LatexSection[
     }
     usedIds.add(sectionId);
 
-    const slice = lines.slice(sec.start_line - 1, endLine).join('\n');
+    const wordCount = wordPrefix[endLine] - wordPrefix[sec.start_line - 1];
     const result: LatexSection = {
       section_id: sectionId,
       command: sec.command,
@@ -217,7 +206,7 @@ export function parseLatexOutline(tex: string, filePath?: string): LatexSection[
       title: sec.title,
       start_line: sec.start_line,
       end_line: endLine,
-      word_count: countProseWords(slice),
+      word_count: wordCount,
     };
     if (sec.label) result.label = sec.label;
     if (filePath) result.path = filePath;

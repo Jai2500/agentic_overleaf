@@ -733,6 +733,13 @@ export class MergeEngine {
       if (!proposal) {
         throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
       }
+      if (
+        proposal.visibility === 'owner_staged' &&
+        ctx.principal.id !== proposal.owner_user_id &&
+        ctx.principal.id !== proposal.author_principal_id
+      ) {
+        throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
+      }
       if (proposal.status !== 'open' && proposal.status !== 'draft') {
         throw new AppError(
           409,

@@ -22,7 +22,9 @@ import {
   HubClient,
   type FetchLike,
   type HubTrackChange,
+  assertSafeEntityId,
   atomicWriteFile,
+  isForbiddenProjectFilePath,
   resolveSafeProjectPath,
 } from '../daemon/sync.js';
 
@@ -335,21 +337,11 @@ async function writeLastProposedBlobsMap(
 }
 
 /**
- * Write a sensitive file (`.colatex/token`, `.mcp.json`) with restrictive `0o600` permissions.
+ * Write a sensitive file (`.colatex/token`, `.mcp.json`) atomically with `0o600` permissions
+ * from initial file creation (eliminating any `0o644 -> 0o600` TOCTOU window).
  */
 async function writePrivateFile(filePath: string, content: string): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  try {
-    await fs.chmod(filePath, 0o600);
-  } catch {
-    // file does not exist yet
-  }
-  await atomicWriteFile(filePath, content);
-  try {
-    await fs.chmod(filePath, 0o600);
-  } catch {
-    // ignore chmod restrictions on exotic FS
-  }
+  await atomicWriteFile(filePath, content, { mode: 0o600 });
 }
 
 /**
@@ -1319,7 +1311,7 @@ export async function openWorkspace(
     fetchImpl: options.fetchImpl,
   });
 
-  const safeProject = options.projectId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeProject = assertSafeEntityId(options.projectId, 'projectId');
   const workspaceDir = path.resolve(
     options.dir ??
       path.join(
@@ -1333,11 +1325,17 @@ export async function openWorkspace(
 
   const sidecarDir = path.join(workspaceDir, SIDECAR_DIR_NAME);
   const baseDir = path.join(sidecarDir, BASE_SNAPSHOT_DIR_NAME);
-  await fs.mkdir(baseDir, { recursive: true });
+  await fs.mkdir(sidecarDir, { recursive: true, mode: 0o700 });
+  await fs.chmod(sidecarDir, 0o700).catch(() => undefined);
+  await fs.mkdir(baseDir, { recursive: true, mode: 0o700 });
 
   const manifest = await hub.getManifest({ ensureSnapshot: true });
-  const activeTextFiles = manifest.files.filter((f) => !f.deleted_at && f.kind === 'text');
-  const activeBinaryFiles = manifest.files.filter((f) => !f.deleted_at && f.kind === 'binary');
+  const activeTextFiles = manifest.files.filter(
+    (f) => !f.deleted_at && f.kind === 'text' && !isForbiddenProjectFilePath(f.path),
+  );
+  const activeBinaryFiles = manifest.files.filter(
+    (f) => !f.deleted_at && f.kind === 'binary' && !isForbiddenProjectFilePath(f.path),
+  );
 
   let rootTex = 'main.tex';
   const syncedFiles: string[] = [];
@@ -1593,8 +1591,12 @@ export async function syncWorkspace(
   const syncedTextPaths = new Set<string>(metadata.file_paths);
 
   if (manifest) {
-    const activeTextFiles = manifest.files.filter((f) => !f.deleted_at && f.kind === 'text');
-    const activeBinaryFiles = manifest.files.filter((f) => !f.deleted_at && f.kind === 'binary');
+    const activeTextFiles = manifest.files.filter(
+      (f) => !f.deleted_at && f.kind === 'text' && !isForbiddenProjectFilePath(f.path),
+    );
+    const activeBinaryFiles = manifest.files.filter(
+      (f) => !f.deleted_at && f.kind === 'binary' && !isForbiddenProjectFilePath(f.path),
+    );
 
     for (const file of activeTextFiles) {
       if (manifest.project.root_tex_file_id && file.id === manifest.project.root_tex_file_id) {

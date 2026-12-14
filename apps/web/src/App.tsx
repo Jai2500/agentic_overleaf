@@ -18,6 +18,8 @@ import { useProjectEventsSse } from './api/sse';
 import { triggerLocalCompileFromStore, useLocalDaemonConnection } from './api/daemon';
 import {
   ProjectYjsManager,
+  clearTrackedIndexedDbNames,
+  getTrackedIndexedDbNames,
   type AwarenessPresenceUser,
   type SyncConnectionState,
 } from './stores/yjsManager';
@@ -477,12 +479,18 @@ const AppRoot: React.FC = () => {
   const meQuery = useCurrentPrincipal();
   const [sessionPrincipal, setSessionPrincipal] = useState<Principal | null>(null);
   const [signedOutOverride, setSignedOutOverride] = useState(false);
+  const [pendingInvite, setPendingInvite] = useState<{
+    inviteCode: string;
+    projectId: string | null;
+  } | null>(null);
+  const [joiningPendingInvite, setJoiningPendingInvite] = useState(false);
+  const [pendingInviteError, setPendingInviteError] = useState<string | null>(null);
 
   const principal = signedOutOverride
     ? null
     : (sessionPrincipal ?? meQuery.data?.principal ?? null);
 
-  // Support deep link `/?project=<id>&invite=<inv_...>` — join via invite FIRST before opening!
+  // Support deep link `/?project=<id>&invite=<inv_...>` — confirm before joining to prevent link-click forced joins!
   useEffect(() => {
     if (!principal || typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
@@ -490,33 +498,66 @@ const AppRoot: React.FC = () => {
     const urlProject = params.get('project')?.trim();
     if (!urlInvite && (!urlProject || activeProjectId)) return;
 
-    let cancelled = false;
-    (async () => {
-      if (urlInvite) {
-        try {
-          const joined = await apiClient.joinProject(urlInvite);
-          if (cancelled) return;
-          void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
-          stripProjectInviteParams();
-          setActiveProjectId(joined.id || urlProject || null);
-          return;
-        } catch {
-          if (cancelled) return;
-          stripProjectInviteParams();
-        }
-      }
-      if (urlProject && !activeProjectId) {
-        setActiveProjectId(urlProject);
-      }
-    })();
+    if (urlInvite) {
+      stripProjectInviteParams();
+      setPendingInviteError(null);
+      setPendingInvite({
+        inviteCode: extractInviteCode(urlInvite),
+        projectId: urlProject || null,
+      });
+      return;
+    }
 
-    return () => {
-      cancelled = true;
-    };
+    if (urlProject && !activeProjectId) {
+      setActiveProjectId(urlProject);
+    }
   }, [principal, activeProjectId, setActiveProjectId]);
+
+  const handleConfirmPendingInvite = async () => {
+    if (!pendingInvite) return;
+    setJoiningPendingInvite(true);
+    setPendingInviteError(null);
+    try {
+      const joined = await apiClient.joinProject(pendingInvite.inviteCode);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+      const targetId = joined.id || pendingInvite.projectId || null;
+      setPendingInvite(null);
+      setActiveProjectId(targetId);
+    } catch (err) {
+      setPendingInviteError(err instanceof Error ? err.message : 'Unable to join project');
+    } finally {
+      setJoiningPendingInvite(false);
+    }
+  };
 
   const handleSignOut = async () => {
     await apiClient.signOut();
+    useWorkspaceStore.getState().updateDaemon({ pairingToken: '' });
+    if (typeof indexedDB !== 'undefined') {
+      const dbNames = new Set<string>(getTrackedIndexedDbNames());
+      if (typeof indexedDB.databases === 'function') {
+        try {
+          const dbs = await indexedDB.databases();
+          for (const db of dbs) {
+            if (db.name && db.name.startsWith('colatex:')) {
+              dbNames.add(db.name);
+            }
+          }
+        } catch {
+          // Ignore browsers restricting indexedDB.databases()
+        }
+      }
+      for (const name of dbNames) {
+        try {
+          indexedDB.deleteDatabase(name);
+        } catch {
+          // Ignore individual IndexedDB deletion errors
+        }
+      }
+      clearTrackedIndexedDbNames();
+    }
+    setPendingInvite(null);
+    setPendingInviteError(null);
     setSignedOutOverride(true);
     setSessionPrincipal(null);
     setActiveProjectId(null);
@@ -524,6 +565,72 @@ const AppRoot: React.FC = () => {
     queryClient.clear();
     stripProjectInviteParams();
   };
+
+  const inviteConfirmationModal =
+    principal && pendingInvite ? (
+      <div className="fixed inset-0 z-50 bg-gray-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+        <div
+          className="w-full max-w-md rounded-2xl border shadow-xl p-6 space-y-4"
+          style={{
+            backgroundColor: 'var(--cx-surface)',
+            borderColor: 'var(--cx-border-strong)',
+            color: 'var(--cx-text)',
+          }}
+        >
+          <div className="space-y-1">
+            <h2 className="text-sm font-semibold" style={{ color: 'var(--cx-text)' }}>
+              You were invited to join a CoLaTeX project
+            </h2>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--cx-text-secondary)' }}>
+              Confirm below to join this collaborative manuscript workspace using invite code{' '}
+              <code className="font-mono font-semibold" style={{ color: 'var(--cx-text)' }}>
+                {pendingInvite.inviteCode}
+              </code>
+              {pendingInvite.projectId ? (
+                <>
+                  {' '}
+                  (project <code className="font-mono">{pendingInvite.projectId}</code>)
+                </>
+              ) : null}
+              .
+            </p>
+          </div>
+
+          {pendingInviteError && (
+            <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+              {pendingInviteError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={joiningPendingInvite}
+              onClick={() => {
+                setPendingInvite(null);
+                setPendingInviteError(null);
+              }}
+              className="px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors disabled:opacity-50"
+              style={{
+                backgroundColor: 'var(--cx-surface-subtle)',
+                borderColor: 'var(--cx-border-strong)',
+                color: 'var(--cx-text)',
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={joiningPendingInvite}
+              onClick={() => void handleConfirmPendingInvite()}
+              className="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-50 transition-colors"
+            >
+              {joiningPendingInvite ? 'Joining...' : 'Join Project'}
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : null;
 
   if (meQuery.isLoading && !sessionPrincipal && !signedOutOverride) {
     return (
@@ -535,34 +642,40 @@ const AppRoot: React.FC = () => {
 
   if (!principal || !activeProjectId) {
     return (
-      <AuthOnboarding
-        principal={principal}
-        onAuthenticated={(p, joinedProjectId) => {
-          setSignedOutOverride(false);
-          setSessionPrincipal(p);
-          void queryClient.invalidateQueries();
-          if (joinedProjectId) {
-            stripProjectInviteParams();
-            setActiveProjectId(joinedProjectId);
-          }
-        }}
-        onSelectProject={(id) => setActiveProjectId(id)}
-        onSignOut={handleSignOut}
-      />
+      <>
+        <AuthOnboarding
+          principal={principal}
+          onAuthenticated={(p, joinedProjectId) => {
+            setSignedOutOverride(false);
+            setSessionPrincipal(p);
+            void queryClient.invalidateQueries();
+            if (joinedProjectId) {
+              stripProjectInviteParams();
+              setActiveProjectId(joinedProjectId);
+            }
+          }}
+          onSelectProject={(id) => setActiveProjectId(id)}
+          onSignOut={handleSignOut}
+        />
+        {inviteConfirmationModal}
+      </>
     );
   }
 
   return (
-    <ProjectWorkspace
-      projectId={activeProjectId}
-      currentPrincipal={principal}
-      onBackToProjects={() => {
-        stripProjectInviteParams();
-        setActiveProjectId(null);
-      }}
-      onSelectProject={(id) => setActiveProjectId(id)}
-      onSignOut={handleSignOut}
-    />
+    <>
+      <ProjectWorkspace
+        projectId={activeProjectId}
+        currentPrincipal={principal}
+        onBackToProjects={() => {
+          stripProjectInviteParams();
+          setActiveProjectId(null);
+        }}
+        onSelectProject={(id) => setActiveProjectId(id)}
+        onSignOut={handleSignOut}
+      />
+      {inviteConfirmationModal}
+    </>
   );
 };
 

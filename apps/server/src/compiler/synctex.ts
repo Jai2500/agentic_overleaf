@@ -642,13 +642,17 @@ export function parseSyncTeXText(
   return new ServerSyncTeXIndex({ inputsByTag, fileIdByPath, records });
 }
 
+const MAX_SYNCTEX_INFLATE_BYTES = 32 * 1024 * 1024;
+
 export function parseSyncTeXBuffer(
   data: Uint8Array | Buffer,
   options: SyncTeXParseOptions = {},
 ): ServerSyncTeXIndex {
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
   const isGzip = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
-  const text = isGzip ? zlib.gunzipSync(buf).toString('utf8') : buf.toString('utf8');
+  const text = isGzip
+    ? zlib.gunzipSync(buf, { maxOutputLength: MAX_SYNCTEX_INFLATE_BYTES }).toString('utf8')
+    : buf.toString('utf8');
   return parseSyncTeXText(text, options);
 }
 

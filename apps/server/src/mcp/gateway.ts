@@ -1,4 +1,5 @@
 import path from 'node:path';
+import vm from 'node:vm';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -6,20 +7,300 @@ import { z } from 'zod';
 import { MCP_ENDPOINT_PATH, type ProposalAsset } from '@colatex/shared';
 import type { ServerCompiler } from '../compiler/serverCompiler.js';
 import { AppError, isAppError } from '../errors.js';
-import type { DomainKernel } from '../kernel/domainKernel.js';
+import { normalizeRelativePath, type DomainKernel } from '../kernel/domainKernel.js';
 import type { AuthContext } from '../middleware/auth.js';
+import { RATE_LIMIT_RULES, type RateLimiter } from '../middleware/rateLimit.js';
 import type { SignedTokenService } from '../middleware/signedTokens.js';
 
-function getRequestOrigin(req: FastifyRequest): string {
-  const protoHeader = req.headers['x-forwarded-proto'];
-  const proto =
-    typeof protoHeader === 'string' && protoHeader.trim()
-      ? protoHeader.split(',')[0].trim()
-      : req.protocol || 'http';
-  const hostHeader = req.headers['x-forwarded-host'] ?? req.headers.host;
-  const host =
-    typeof hostHeader === 'string' && hostHeader.trim() ? hostHeader.trim() : '127.0.0.1:8443';
+function getRequestOrigin(req: FastifyRequest, publicOrigin?: string): string {
+  if (publicOrigin && publicOrigin.trim()) {
+    return publicOrigin.trim().replace(/\/+$/, '');
+  }
+  const proto = req.protocol || 'http';
+  const host = req.host || '127.0.0.1:8443';
   return `${proto}://${host}`;
+}
+
+const MAX_SEARCH_REGEX_LEN = 200;
+const MAX_SEARCH_LINE_LEN = 4096;
+const MAX_UNBOUNDED_QUANTIFIERS = 4;
+const SEARCH_VM_TIMEOUT_MS = 200;
+
+interface RegexGroupFrame {
+  hasInnerQuantifier: boolean;
+  hasAlternation: boolean;
+}
+
+/**
+ * Inspect whether a `{...}` token at index `start` is a valid regex quantifier,
+ * returning its end index (inclusive) and whether it is unbounded (`{n,}`).
+ */
+function parseBraceQuantifier(
+  pattern: string,
+  start: number,
+): { end: number; unbounded: boolean } | null {
+  const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(start));
+  if (!m) return null;
+  const hasComma = m[0].includes(',');
+  const upper = m[2];
+  const unbounded = hasComma && (!upper || upper.length === 0);
+  return { end: start + m[0].length - 1, unbounded };
+}
+
+/**
+ * Reject obviously catastrophic regex constructs (overly long patterns, backreferences,
+ * quantified groups containing inner quantifiers or alternation at ANY nesting depth
+ * such as `((a)+)+$`, `(a|aa)+$`, `([a-z]+)*`, and excessive unbounded quantifiers like `a*a*a*a*a*b`)
+ * before compiling `RegExp`.
+ */
+export function assertSafeSearchRegex(pattern: string): void {
+  if (pattern.length > MAX_SEARCH_REGEX_LEN) {
+    throw new AppError(
+      400,
+      'unsafe_regex',
+      `Regex query exceeds maximum length of ${MAX_SEARCH_REGEX_LEN} characters`,
+    );
+  }
+  if (/\\[1-9]/.test(pattern)) {
+    throw new AppError(400, 'unsafe_regex', 'Regex backreferences are not permitted');
+  }
+
+  const stack: RegexGroupFrame[] = [];
+  let inCharClass = false;
+  let unboundedQuantifiers = 0;
+  let lastTokenWasQuantifier = false;
+
+  const markAllFramesQuantified = () => {
+    for (const frame of stack) {
+      frame.hasInnerQuantifier = true;
+    }
+  };
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+
+    // Escaped character
+    if (ch === '\\') {
+      i += 1; // skip escaped char
+      lastTokenWasQuantifier = false;
+      continue;
+    }
+
+    // Character class `[...]`
+    if (inCharClass) {
+      if (ch === ']') {
+        inCharClass = false;
+        lastTokenWasQuantifier = false;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      lastTokenWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === '(') {
+      stack.push({ hasInnerQuantifier: false, hasAlternation: false });
+      lastTokenWasQuantifier = false;
+      // Skip non-capturing/lookaround group header `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!`, `(?<name>`
+      if (pattern[i + 1] === '?') {
+        const next2 = pattern[i + 2];
+        if (next2 === ':' || next2 === '=' || next2 === '!') {
+          i += 2;
+        } else if (next2 === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) {
+          i += 3;
+        } else if (next2 === '<') {
+          const closeAngle = pattern.indexOf('>', i + 3);
+          if (closeAngle !== -1) i = closeAngle;
+        }
+      }
+      continue;
+    }
+
+    if (ch === '|') {
+      for (const frame of stack) {
+        frame.hasAlternation = true;
+      }
+      lastTokenWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === ')') {
+      const closed = stack.pop();
+      if (closed && stack.length > 0) {
+        const parent = stack[stack.length - 1];
+        if (closed.hasInnerQuantifier) parent.hasInnerQuantifier = true;
+        if (closed.hasAlternation) parent.hasAlternation = true;
+      }
+
+      // Inspect quantifier immediately following `)`
+      const nextIdx = i + 1;
+      const nextCh = pattern[nextIdx];
+      let groupQuantified = false;
+      if (nextCh === '+' || nextCh === '*' || nextCh === '?') {
+        groupQuantified = true;
+      } else if (nextCh === '{' && parseBraceQuantifier(pattern, nextIdx)) {
+        groupQuantified = true;
+      }
+
+      if (closed && groupQuantified && (closed.hasInnerQuantifier || closed.hasAlternation)) {
+        throw new AppError(
+          400,
+          'unsafe_regex',
+          'Quantified groups containing nested quantifiers or alternation are not permitted',
+        );
+      }
+
+      lastTokenWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === '*' || ch === '+') {
+      if (lastTokenWasQuantifier) {
+        throw new AppError(
+          400,
+          'unsafe_regex',
+          'Consecutive quantifiers in search_document regex are not permitted',
+        );
+      }
+      unboundedQuantifiers += 1;
+      if (unboundedQuantifiers > MAX_UNBOUNDED_QUANTIFIERS) {
+        throw new AppError(
+          400,
+          'unsafe_regex',
+          `Regex exceeds maximum of ${MAX_UNBOUNDED_QUANTIFIERS} unbounded quantifiers`,
+        );
+      }
+      markAllFramesQuantified();
+      lastTokenWasQuantifier = true;
+      continue;
+    }
+
+    if (ch === '{') {
+      const brace = parseBraceQuantifier(pattern, i);
+      if (brace) {
+        if (lastTokenWasQuantifier) {
+          throw new AppError(
+            400,
+            'unsafe_regex',
+            'Consecutive quantifiers in search_document regex are not permitted',
+          );
+        }
+        if (brace.unbounded) {
+          unboundedQuantifiers += 1;
+          if (unboundedQuantifiers > MAX_UNBOUNDED_QUANTIFIERS) {
+            throw new AppError(
+              400,
+              'unsafe_regex',
+              `Regex exceeds maximum of ${MAX_UNBOUNDED_QUANTIFIERS} unbounded quantifiers`,
+            );
+          }
+        }
+        markAllFramesQuantified();
+        i = brace.end;
+        lastTokenWasQuantifier = true;
+        continue;
+      }
+    }
+
+    if (ch === '?') {
+      // Allow lazy modifier (`*?`, `+?`, `{n,m}?`), otherwise treat as optional quantifier
+      if (!lastTokenWasQuantifier) {
+        markAllFramesQuantified();
+      }
+      lastTokenWasQuantifier = false;
+      continue;
+    }
+
+    lastTokenWasQuantifier = false;
+  }
+}
+
+export interface SearchDocumentMatch {
+  path: string;
+  line: number;
+  column: number;
+  text: string;
+  context_before: string[];
+  context_after: string[];
+}
+
+const SEARCH_VM_SCRIPT = new vm.Script(`
+  (function () {
+    const regex = new RegExp(pattern, flags);
+    const matches = [];
+    let totalMatches = 0;
+    let truncated = false;
+
+    for (let f = 0; f < files.length; f++) {
+      const filePath = files[f].path;
+      const lines = files[f].content.replace(/\\r\\n/g, '\\n').split('\\n');
+      for (let i = 0; i < lines.length; i++) {
+        const lineText = lines[i];
+        const searchableLine =
+          lineText.length > maxLineLen ? lineText.slice(0, maxLineLen) : lineText;
+        regex.lastIndex = 0;
+        let m;
+        while ((m = regex.exec(searchableLine)) !== null) {
+          totalMatches += 1;
+          if (matches.length < maxMatches) {
+            const startCtx = Math.max(0, i - contextLines);
+            const endCtx = Math.min(lines.length, i + 1 + contextLines);
+            matches.push({
+              path: filePath,
+              line: i + 1,
+              column: m.index + 1,
+              text: lineText,
+              context_before: lines.slice(startCtx, i),
+              context_after: lines.slice(i + 1, endCtx),
+            });
+          } else {
+            truncated = true;
+          }
+          if (m[0].length === 0) {
+            regex.lastIndex += 1;
+          }
+        }
+      }
+    }
+    return { totalMatches, truncated, matches };
+  })()
+`);
+
+/**
+ * Execute regex document search inside an isolated V8 `vm` context with a hard execution timeout
+ * so even an adversarial pattern that slips past static analysis can never stall the event loop.
+ */
+export function runRegexSearchInVm(params: {
+  pattern: string;
+  flags: string;
+  files: Array<{ path: string; content: string }>;
+  maxMatches: number;
+  contextLines: number;
+  maxLineLen?: number;
+  timeoutMs?: number;
+}): { totalMatches: number; truncated: boolean; matches: SearchDocumentMatch[] } {
+  const sandbox = {
+    pattern: params.pattern,
+    flags: params.flags,
+    files: params.files,
+    maxMatches: params.maxMatches,
+    contextLines: params.contextLines,
+    maxLineLen: params.maxLineLen ?? MAX_SEARCH_LINE_LEN,
+  };
+  try {
+    return SEARCH_VM_SCRIPT.runInNewContext(sandbox, {
+      timeout: params.timeoutMs ?? SEARCH_VM_TIMEOUT_MS,
+    }) as { totalMatches: number; truncated: boolean; matches: SearchDocumentMatch[] };
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || /timed out/i.test(msg)) {
+      throw new AppError(400, 'invalid_regex', 'Regex evaluation timed out');
+    }
+    throw new AppError(400, 'invalid_regex', `Invalid regular expression: ${msg}`);
+  }
 }
 
 function buildSignedGitUrl(origin: string | undefined, projectId: string, gitSigToken: string): string {
@@ -60,22 +341,7 @@ function inferMimeTypeFromPath(filePath: string): string {
 }
 
 function validateSafeRelativeAssetPath(rawPath: string): string {
-  if (!rawPath || rawPath.includes('\0')) {
-    throw new AppError(400, 'invalid_path', 'Invalid asset path');
-  }
-  const normalized = rawPath.replace(/\\/g, '/').trim();
-  if (
-    normalized.startsWith('/') ||
-    /^[a-zA-Z]:/.test(normalized) ||
-    normalized.split('/').some((seg) => seg === '..')
-  ) {
-    throw new AppError(400, 'invalid_path', `Unsafe asset path '${rawPath}'`);
-  }
-  const clean = normalized.replace(/^\.\/+/, '').replace(/\/+/g, '/').replace(/\/+$/, '');
-  if (!clean || clean === '.') {
-    throw new AppError(400, 'invalid_path', `Invalid empty asset path '${rawPath}'`);
-  }
-  return clean;
+  return normalizeRelativePath(rawPath);
 }
 
 const McpProposedAssetInputSchema = z.object({
@@ -87,43 +353,27 @@ const McpProposedAssetInputSchema = z.object({
 });
 
 async function resolveMcpProposedAssets(
-  kernel: DomainKernel,
+  _kernel: DomainKernel,
   assetsInput?: Array<z.infer<typeof McpProposedAssetInputSchema>>,
   proposedAssetsInput?: Array<z.infer<typeof McpProposedAssetInputSchema>>,
 ): Promise<ProposalAsset[] | undefined> {
   const combined = [...(assetsInput ?? []), ...(proposedAssetsInput ?? [])];
   if (combined.length === 0) return undefined;
 
-  const resolved: ProposalAsset[] = [];
-  for (const item of combined) {
+  // Never read global BlobStore here before DomainKernel authorizes project + verifies `hasProjectBlob`!
+  // `DomainKernel.normalizeAndValidateProposedAssets` resolves authoritative `size_bytes` after AuthZ.
+  return combined.map((item) => {
     const cleanPath = validateSafeRelativeAssetPath(item.path);
     const action = item.action ?? 'upsert';
     const sha = item.blob_sha256.toLowerCase();
-    let sizeBytes = item.size_bytes;
-    if (sizeBytes === undefined) {
-      if (action === 'delete') {
-        sizeBytes = 0;
-      } else {
-        const buf = await kernel.blobs.get(sha);
-        if (!buf) {
-          throw new AppError(
-            404,
-            'blob_not_found',
-            `Blob ${sha} for proposed asset '${cleanPath}' not found`,
-          );
-        }
-        sizeBytes = buf.length;
-      }
-    }
-    resolved.push({
+    return {
       path: cleanPath,
       blob_sha256: sha,
       mime_type: item.mime_type?.trim() || inferMimeTypeFromPath(cleanPath),
-      size_bytes: sizeBytes,
+      size_bytes: action === 'delete' ? 0 : (item.size_bytes ?? 0),
       action,
-    });
-  }
-  return resolved;
+    };
+  });
 }
 
 function jsonToolResult(payload: unknown) {
@@ -188,7 +438,19 @@ export function createBoundMcpServer(
   serverCompiler?: ServerCompiler,
   signedTokens?: SignedTokenService,
   requestOrigin?: string,
+  rateLimiter?: RateLimiter,
 ): McpServer {
+  const assertToolRateLimit = (rule: (typeof RATE_LIMIT_RULES)[keyof typeof RATE_LIMIT_RULES]) => {
+    if (!rateLimiter) return;
+    const check = rateLimiter.check(rule.bucket, ctx.principal.id, rule.limit, rule.windowMs);
+    if (!check.allowed) {
+      throw new AppError(
+        429,
+        'rate_limited',
+        `Rate limit exceeded for ${rule.bucket}; retry in ${check.retryAfterSeconds}s`,
+      );
+    }
+  };
   const server = new McpServer(
     {
       name: 'colatex-hub',
@@ -807,6 +1069,7 @@ export function createBoundMcpServer(
           );
         }
         const mimeType = args.mime_type?.trim() || inferMimeTypeFromPath(cleanPath);
+        assertToolRateLimit(RATE_LIMIT_RULES.BLOBS_UPLOAD);
         const uploaded = await kernel.uploadBlob(ctx, pid, buffer, mimeType);
         return jsonToolResult({
           path: cleanPath,
@@ -841,6 +1104,7 @@ export function createBoundMcpServer(
             'Hub server-side compilation is disabled or unavailable.',
           );
         }
+        assertToolRateLimit(RATE_LIMIT_RULES.COMPILE);
         const res = await serverCompiler.compileProposal(ctx, pid, args.proposal_id, {
           force: args.force,
           fastDraft: args.fast_draft,
@@ -884,11 +1148,12 @@ export function createBoundMcpServer(
           action: 'document.search',
         });
 
-        let regex: RegExp;
+        let pattern: string;
         const flags = args.case_sensitive ? 'g' : 'gi';
         if (args.is_regex) {
+          assertSafeSearchRegex(args.query);
           try {
-            regex = new RegExp(args.query, flags);
+            new RegExp(args.query, flags);
           } catch (err) {
             throw new AppError(
               400,
@@ -896,9 +1161,9 @@ export function createBoundMcpServer(
               `Invalid regular expression '${args.query}': ${err instanceof Error ? err.message : String(err)}`,
             );
           }
+          pattern = args.query;
         } else {
-          const escaped = args.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          regex = new RegExp(escaped, flags);
+          pattern = args.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         }
 
         const filesMap: Record<string, string> = {
@@ -927,51 +1192,19 @@ export function createBoundMcpServer(
           .sort()
           .filter((p) => (!filterPath ? true : p === filterPath));
 
-        const matches: Array<{
-          path: string;
-          line: number;
-          column: number;
-          text: string;
-          context_before: string[];
-          context_after: string[];
-        }> = [];
-        let totalMatches = 0;
-        let truncated = false;
-
-        for (const filePath of targetPaths) {
-          const lines = filesMap[filePath].replace(/\r\n/g, '\n').split('\n');
-          for (let i = 0; i < lines.length; i++) {
-            const lineText = lines[i];
-            regex.lastIndex = 0;
-            let m: RegExpExecArray | null;
-            while ((m = regex.exec(lineText)) !== null) {
-              totalMatches += 1;
-              if (matches.length < args.max_matches) {
-                const startCtx = Math.max(0, i - args.context_lines);
-                const endCtx = Math.min(lines.length, i + 1 + args.context_lines);
-                matches.push({
-                  path: filePath,
-                  line: i + 1,
-                  column: m.index + 1,
-                  text: lineText,
-                  context_before: lines.slice(startCtx, i),
-                  context_after: lines.slice(i + 1, endCtx),
-                });
-              } else {
-                truncated = true;
-              }
-              if (m[0].length === 0) {
-                regex.lastIndex += 1;
-              }
-            }
-          }
-        }
+        const searchResult = runRegexSearchInVm({
+          pattern,
+          flags,
+          files: targetPaths.map((filePath) => ({ path: filePath, content: filesMap[filePath] })),
+          maxMatches: args.max_matches,
+          contextLines: args.context_lines,
+        });
 
         return jsonToolResult({
           query: args.query,
-          total_matches: totalMatches,
-          truncated,
-          matches,
+          total_matches: searchResult.totalMatches,
+          truncated: searchResult.truncated,
+          matches: searchResult.matches,
           content_trust: 'untrusted_document_or_peer',
         });
       } catch (err) {
@@ -1004,6 +1237,7 @@ export function createBoundMcpServer(
           report = status.latest_report;
 
           if (!buildId && args.compile_if_missing && serverCompiler.isAvailable()) {
+            assertToolRateLimit(RATE_LIMIT_RULES.COMPILE);
             const compiled = await serverCompiler.compileCanonical(ctx, pid);
             if (compiled.report.pdf_url) {
               buildId = compiled.build_id;
@@ -1013,7 +1247,9 @@ export function createBoundMcpServer(
         }
 
         const gitClonePath = `/git/${encodeURIComponent(pid)}.git`;
-        const signedGit = signedTokens ? signedTokens.signGitRead(pid, ctx.principal.id, 900) : null;
+        const signedGit = signedTokens
+          ? signedTokens.signGitRead(pid, ctx.principal.id, 900, ctx.tokenId)
+          : null;
         const signedGitUrl = signedGit
           ? buildSignedGitUrl(requestOrigin, pid, signedGit.token)
           : null;
@@ -1033,7 +1269,9 @@ export function createBoundMcpServer(
         }
 
         const signedGitPush =
-          canPropose && signedTokens ? signedTokens.signGitPush(pid, ctx.principal.id, 900) : null;
+          canPropose && signedTokens
+            ? signedTokens.signGitPush(pid, ctx.principal.id, 900, ctx.tokenId)
+            : null;
         const signedGitPushUrl = signedGitPush
           ? buildSignedGitUrl(requestOrigin, pid, signedGitPush.token)
           : null;
@@ -1051,7 +1289,13 @@ export function createBoundMcpServer(
         let expiresAt: string | null = signedGit?.expiresAt ?? null;
 
         if (buildId && serverCompiler) {
-          const signed = serverCompiler.createSignedPdfToken(pid, buildId, 900);
+          const signed = serverCompiler.createSignedPdfToken(
+            pid,
+            buildId,
+            ctx.principal.id,
+            900,
+            ctx.tokenId,
+          );
           pdfPath = `/api/v1/projects/${encodeURIComponent(pid)}/compile/builds/${encodeURIComponent(buildId)}/output.pdf`;
           signedDownloadPath = `${pdfPath}?sig=${encodeURIComponent(signed.sig)}`;
           signedDownloadUrl = requestOrigin
@@ -1122,6 +1366,7 @@ export function createBoundMcpServer(
           ctx.principal.id,
           cleanPath,
           900,
+          ctx.tokenId,
         );
         const uploadPath = `/api/v1/projects/${encodeURIComponent(pid)}/blobs?mode=proposal&sig=${encodeURIComponent(sig)}`;
         const uploadUrl = requestOrigin
@@ -1149,6 +1394,11 @@ export function createBoundMcpServer(
   return server;
 }
 
+export interface McpGatewaySecurityOptions {
+  rateLimiter?: RateLimiter;
+  publicOrigin?: string;
+}
+
 /**
  * Mount Streamable HTTP MCP endpoint at `/mcp` (`POST /mcp?project=:projectId`).
  */
@@ -1157,7 +1407,11 @@ export function registerMcpGateway(
   kernel: DomainKernel,
   serverCompiler?: ServerCompiler,
   signedTokens?: SignedTokenService,
+  securityOpts?: McpGatewaySecurityOptions,
 ): void {
+  const rateLimiter = securityOpts?.rateLimiter;
+  const publicOrigin = securityOpts?.publicOrigin;
+
   const handleMcp = async (
     req: FastifyRequest<{ Querystring: { project?: string; token?: string } }>,
     reply: FastifyReply,
@@ -1173,6 +1427,9 @@ export function registerMcpGateway(
     );
 
     const ctx = kernel.auth.authenticateToken(rawToken, 'mcp_http');
+    if (rateLimiter && !rateLimiter.enforce(req, reply, RATE_LIMIT_RULES.MCP, ctx.principal.id)) {
+      return reply;
+    }
     const defaultProjectId = req.query.project ?? ctx.tokenProjectId ?? undefined;
 
     if (defaultProjectId) {
@@ -1183,7 +1440,7 @@ export function registerMcpGateway(
       });
     }
 
-    const requestOrigin = getRequestOrigin(req);
+    const requestOrigin = getRequestOrigin(req, publicOrigin);
     const mcpServer = createBoundMcpServer(
       kernel,
       ctx,
@@ -1191,6 +1448,7 @@ export function registerMcpGateway(
       serverCompiler,
       signedTokens,
       requestOrigin,
+      rateLimiter,
     );
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -1199,6 +1457,9 @@ export function registerMcpGateway(
 
     await mcpServer.connect(transport);
 
+    reply.raw.setHeader('X-Content-Type-Options', 'nosniff');
+    reply.raw.setHeader('X-Frame-Options', 'DENY');
+    reply.raw.setHeader('Referrer-Policy', 'no-referrer');
     reply.hijack();
     reply.raw.on('close', () => {
       void transport.close();

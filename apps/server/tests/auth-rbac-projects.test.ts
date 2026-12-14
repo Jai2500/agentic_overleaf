@@ -144,7 +144,7 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
       headers: { Authorization: `Bearer ${aliceRes.data.token}` },
     });
     expect(blobResp.status).toBe(200);
-    expect(blobResp.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    expect(blobResp.headers.get('cache-control')).toBe('private, max-age=31536000, immutable');
     const downloaded = Buffer.from(await blobResp.arrayBuffer());
     expect(downloaded.equals(pngBytes)).toBe(true);
 
@@ -737,25 +737,33 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     expect(carolManifest.data.project.id).toBe(pid);
     expect(carolManifest.data.project.invite_code).toBe(inviteCode);
 
-    // 4. Already-existing user (Dave) signs in first (NOT a member yet), then signs in again with invite_code
+    // 4. Already-existing passphrase-protected user (Dave) signs in first (NOT a member yet), then signs in again with invite_code
     const daveInit = await apiJson<{ principal: { id: string }; token: string }>(
       harness.baseUrl,
       '/api/v1/auth/session',
-      { method: 'POST', body: { handle: 'dave', display_name: 'Dave Patel' } },
+      {
+        method: 'POST',
+        body: { handle: 'dave', display_name: 'Dave Patel', passphrase: 'dave-passphrase-123' },
+      },
     );
     expect(daveInit.status).toBe(200);
     const daveDenied = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/manifest`, {
       token: daveInit.data.token,
     });
-    expect(daveDenied.status).toBe(403);
+    expect(daveDenied.status).toBe(404);
 
-    // Dave signs in again passing invite_code -> joins existing project cleanly!
+    // Dave signs in again with his passphrase and invite_code -> joins existing project cleanly!
     const daveRejoin = await apiJson<{ token: string; joined_project_id?: string }>(
       harness.baseUrl,
       '/api/v1/auth/session',
       {
         method: 'POST',
-        body: { handle: 'dave', display_name: 'Dave Patel', invite_code: `  ${inviteCode}  ` },
+        body: {
+          handle: 'dave',
+          display_name: 'Dave Patel',
+          passphrase: 'dave-passphrase-123',
+          invite_code: `  ${inviteCode}  `,
+        },
       },
     );
     expect(daveRejoin.status).toBe(200);

@@ -33,7 +33,10 @@ export async function writeDaemonPidFile(
   cacheRoot?: string,
 ): Promise<string> {
   const pidFile = resolveDaemonPidFilePath(record.port, cacheRoot);
-  await atomicWriteFile(pidFile, `${JSON.stringify(record, null, 2)}\n`);
+  await atomicWriteFile(pidFile, `${JSON.stringify(record, null, 2)}\n`, {
+    mode: 0o600,
+    dirMode: 0o700,
+  });
   return pidFile;
 }
 
@@ -92,6 +95,24 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 /**
+ * Best-effort verification on Linux that `pid` still belongs to a `colatex` / `node` process
+ * (by inspecting `/proc/<pid>/cmdline`) so recycled OS PIDs are never signaled by mistake.
+ */
+export async function isLikelyColatexProcess(pid: number): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (process.platform !== 'linux') return true;
+  try {
+    const raw = await fs.readFile(`/proc/${pid}/cmdline`);
+    const cmdline = raw.toString('utf8').replace(/\0+/g, ' ').trim().toLowerCase();
+    if (!cmdline) return false;
+    return cmdline.includes('colatex') || cmdline.includes('node');
+  } catch {
+    // ENOENT/ESRCH (exited) or EACCES (owned by another user) -> never signal
+    return false;
+  }
+}
+
+/**
  * Stop a running CoLaTeX daemon by its loopback port PID file, sending `SIGTERM`,
  * waiting up to `timeoutMs` (default 3000ms) for exit, and cleaning up stale PID files.
  */
@@ -122,6 +143,17 @@ export async function stopDaemonByPort(options: {
       port,
       pidFile,
       message: `Cleaned up stale PID file for port ${port} (PID ${record.pid} was no longer running).`,
+    };
+  }
+
+  if (!(await isLikelyColatexProcess(record.pid))) {
+    await removeDaemonPidFile(port, cacheRoot, record.pid);
+    return {
+      status: 'stale_cleaned',
+      pid: record.pid,
+      port,
+      pidFile,
+      message: `Cleaned up stale PID file for port ${port} (PID ${record.pid} is not a CoLaTeX/Node process; skipped SIGTERM).`,
     };
   }
 

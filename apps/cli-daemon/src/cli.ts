@@ -194,13 +194,22 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
           : undefined;
       const cacheDir = cmdOpts.cacheDir ? String(cmdOpts.cacheDir) : undefined;
 
-      const token = resolveToken(cmdOpts.token);
-      const envStatus = await checkEnvironment({ extraBinDirs });
+      const terminalEnabled = Boolean(cmdOpts.enableTerminal);
+      const terminalCwd = cmdOpts.terminalCwd ? String(cmdOpts.terminalCwd) : process.cwd();
       const pairingToken =
         cmdOpts.pairing === false
           ? undefined
-          : (cmdOpts.pairingToken as string | undefined) ??
+          : (cmdOpts.pairingToken as string | undefined)?.trim() ||
             `clp_${crypto.randomBytes(16).toString('hex')}`;
+
+      if (terminalEnabled && !pairingToken) {
+        throw new Error(
+          'Security error: --enable-terminal cannot be used with --no-pairing (or an empty pairing token). Provide --pairing-token <tok> or omit --no-pairing.',
+        );
+      }
+
+      const token = resolveToken(cmdOpts.token);
+      const envStatus = await checkEnvironment({ extraBinDirs });
 
       const hub = new HubClient({
         hubUrl: String(cmdOpts.hub),
@@ -253,16 +262,28 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         );
       }
 
-      let hubHostname: string | undefined;
+      let hubOrigin: string | undefined;
       try {
-        hubHostname = new URL(hub.hubUrl).hostname;
+        hubOrigin = new URL(hub.hubUrl).origin;
       } catch {
-        hubHostname = undefined;
+        hubOrigin = undefined;
       }
-      const allowedOrigins =
-        Array.isArray(cmdOpts.allowedOrigin) && cmdOpts.allowedOrigin.length > 0
-          ? (cmdOpts.allowedOrigin as string[])
-          : undefined;
+      const explicitOrigins = (Array.isArray(cmdOpts.allowedOrigin)
+        ? (cmdOpts.allowedOrigin as string[])
+        : []
+      )
+        .map((o) => {
+          try {
+            return new URL(o).origin;
+          } catch {
+            return null;
+          }
+        })
+        .filter((o): o is string => o !== null);
+      const mergedAllowedOrigins = Array.from(
+        new Set([...(hubOrigin ? [hubOrigin] : []), ...explicitOrigins]),
+      );
+      const allowedOrigins = mergedAllowedOrigins.length > 0 ? mergedAllowedOrigins : undefined;
 
       let shutdownStarted = false;
       let boundPort = port;
@@ -281,9 +302,6 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         process.exit(0);
       };
 
-      const terminalEnabled = Boolean(cmdOpts.enableTerminal);
-      const terminalCwd = cmdOpts.terminalCwd ? String(cmdOpts.terminalCwd) : process.cwd();
-
       daemon = new DaemonServer({
         host: DEFAULT_DAEMON_HOST,
         port,
@@ -291,7 +309,6 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         compiler,
         pairingToken,
         allowedOrigins,
-        allowedHostnames: hubHostname ? [hubHostname] : undefined,
         localOnly: Boolean(cmdOpts.localOnly),
         autoCompile,
         onAutoCompileChange: (enabled) => {

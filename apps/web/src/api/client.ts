@@ -161,21 +161,22 @@ export interface BlobUploadResponse {
 
 let inMemoryToken: string | null = null;
 
+/**
+ * Returns the in-memory session token (never persisted to `localStorage`; browser reloads
+ * authenticate via the `HttpOnly` `colatex_session` cookie with `credentials: 'include'`).
+ */
 export function getAuthToken(): string | null {
-  if (inMemoryToken) return inMemoryToken;
-  if (typeof window !== 'undefined' && window.localStorage) {
-    return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
-  }
-  return null;
+  return inMemoryToken;
 }
 
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
+  // Purge any legacy plaintext session token left in localStorage from older builds
   if (typeof window !== 'undefined' && window.localStorage) {
-    if (token) {
-      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
-    } else {
+    try {
       window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
     }
   }
 }
@@ -314,10 +315,6 @@ export function buildSseUrl(projectId: string, afterSeq?: number | 'latest'): st
   } else {
     params.set('after_seq', 'latest');
   }
-  const token = getAuthToken();
-  if (token) {
-    params.set('token', token);
-  }
   const qs = params.toString();
   return `${buildProjectUrl(projectId, '/events/sse')}${qs ? `?${qs}` : ''}`;
 }
@@ -404,9 +401,9 @@ export function extractInviteCode(raw: string): string {
 export const apiClient = {
   // Auth
   async createSession(
-    input: RegisterHumanRequest,
+    input: RegisterHumanRequest & { access_secret?: string },
   ): Promise<AuthSessionResponse & { joined_project_id?: string | null }> {
-    const normalizedInput: RegisterHumanRequest = input.invite_code
+    const normalizedInput: RegisterHumanRequest & { access_secret?: string } = input.invite_code
       ? { ...input, invite_code: extractInviteCode(input.invite_code) }
       : input;
     const res = await apiRequest<AuthSessionResponse & { joined_project_id?: string | null }>(

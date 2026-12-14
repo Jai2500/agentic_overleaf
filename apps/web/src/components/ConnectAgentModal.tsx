@@ -84,7 +84,7 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
 
   const defaultBrandUrl = getDefaultHarnessAvatarUrl(harnessHint);
   const isCustomImageUrl =
-    /^(https?:\/\/|data:image\/)/i.test(avatarUrl.trim()) &&
+    /^(?:https:\/\/|data:image\/(?:png|jpeg|jpg|webp|gif);base64,)/i.test(avatarUrl.trim()) &&
     !isDefaultHarnessAvatarUrl(avatarUrl);
 
   const handleHarnessChange = (nextHarness: string) => {

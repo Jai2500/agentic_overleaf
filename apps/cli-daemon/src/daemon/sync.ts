@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -79,13 +80,111 @@ function extractProposedFileContent(entry: HubProposalFileEntry | unknown): stri
   return null;
 }
 
+export const SAFE_ENTITY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+export const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+export const FORBIDDEN_PROJECT_BASENAMES = new Set([
+  '.latexmkrc',
+  'latexmkrc',
+  'texmf.cnf',
+  '_colatex_draft_entry.tex',
+  '.git',
+]);
+
 /**
- * Safely resolve a relative POSIX file path inside `baseDir`, preventing path traversal.
+ * Strictly validate an entity ID (`projectId`, `proposalId`) so path traversal IDs such as
+ * `".."` or `"."` can never escape or wipe local cache directories.
+ */
+export function assertSafeEntityId(id: string, label = 'id'): string {
+  if (typeof id !== 'string' || !SAFE_ENTITY_ID_RE.test(id)) {
+    throw new Error(`Invalid ${label}: "${String(id)}"`);
+  }
+  return id;
+}
+
+/**
+ * Strictly validate a 64-character hexadecimal SHA-256 blob digest.
+ */
+export function assertValidSha256(sha256: string): string {
+  if (typeof sha256 !== 'string' || !SHA256_HEX_RE.test(sha256)) {
+    throw new Error(`Invalid SHA-256 hash: "${String(sha256)}"`);
+  }
+  return sha256.toLowerCase();
+}
+
+/**
+ * Check whether a relative project file path targets a dangerous TeX/latexmk config file
+ * (`.latexmkrc`, `latexmkrc`, `texmf.cnf`) that could execute Perl or weaken TeX sandboxing.
+ */
+export function isForbiddenProjectFilePath(relativePath: string): boolean {
+  const cleaned = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!cleaned) return false;
+  const parts = cleaned.split('/').filter(Boolean);
+  return parts.some((segment) => FORBIDDEN_PROJECT_BASENAMES.has(segment.toLowerCase()));
+}
+
+/**
+ * Verify that `targetPath` (and its nearest existing ancestor directory) does not escape
+ * `baseDir` via symlinks.
+ */
+function assertNoSymlinkEscapeSync(resolvedBase: string, resolvedTarget: string): void {
+  let realBase: string;
+  try {
+    realBase = fsSync.realpathSync(resolvedBase);
+  } catch {
+    // baseDir does not exist yet on disk; nothing to traverse via symlink inside it
+    return;
+  }
+
+  // Walk upward from targetPath to the nearest existing path on disk and confirm its realpath stays within realBase
+  let cursor = resolvedTarget;
+  while (true) {
+    try {
+      const lstat = fsSync.lstatSync(cursor);
+      if (lstat.isSymbolicLink()) {
+        // Check symlink destination via realpath (or reject dangling symlinks outright)
+        let realCursor: string;
+        try {
+          realCursor = fsSync.realpathSync(cursor);
+        } catch {
+          throw new Error(`Symlink escape rejected: "${resolvedTarget}"`);
+        }
+        if (realCursor !== realBase && !realCursor.startsWith(`${realBase}${path.sep}`)) {
+          throw new Error(`Symlink escape rejected: "${resolvedTarget}"`);
+        }
+      } else {
+        const realCursor = fsSync.realpathSync(cursor);
+        if (realCursor !== realBase && !realCursor.startsWith(`${realBase}${path.sep}`)) {
+          throw new Error(`Symlink escape rejected: "${resolvedTarget}"`);
+        }
+      }
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+}
+
+/**
+ * Safely resolve a relative POSIX file path inside `baseDir`, preventing path traversal,
+ * symlink escapes, and dangerous TeX config files (`.latexmkrc`, `latexmkrc`, `texmf.cnf`).
  */
 export function resolveSafeProjectPath(baseDir: string, relativePath: string): string {
-  const cleaned = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!cleaned || cleaned.includes('\0')) {
+  const cleaned = relativePath.replace(/\\/g, '/');
+  if (
+    !cleaned ||
+    cleaned.includes('\0') ||
+    cleaned.startsWith('/') ||
+    /^[a-zA-Z]:/.test(cleaned)
+  ) {
     throw new Error(`Invalid project file path: "${relativePath}"`);
+  }
+  if (isForbiddenProjectFilePath(cleaned)) {
+    throw new Error(`Forbidden project file rejected: "${relativePath}"`);
   }
   const resolvedBase = path.resolve(baseDir);
   const resolvedTarget = path.resolve(resolvedBase, cleaned);
@@ -95,21 +194,39 @@ export function resolveSafeProjectPath(baseDir: string, relativePath: string): s
   ) {
     throw new Error(`Path traversal rejected: "${relativePath}"`);
   }
+  assertNoSymlinkEscapeSync(resolvedBase, resolvedTarget);
   return resolvedTarget;
 }
 
 /**
  * Atomically write text or binary bytes to disk via temp file + rename.
+ * When `opts.mode` is provided (e.g. `0o600`), the temporary file is created directly with that
+ * mode so secrets are never transiently world-readable.
  */
 export async function atomicWriteFile(
   filePath: string,
   content: string | Uint8Array,
+  opts?: { mode?: number; dirMode?: number; baseDir?: string },
 ): Promise<void> {
+  if (opts?.baseDir) {
+    assertNoSymlinkEscapeSync(path.resolve(opts.baseDir), path.resolve(filePath));
+  }
   const dir = path.dirname(filePath);
-  await fs.mkdir(dir, { recursive: true });
+  await fs.mkdir(dir, { recursive: true, ...(opts?.dirMode !== undefined ? { mode: opts.dirMode } : {}) });
   const tmpName = `.colatex-tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const tmpPath = path.join(dir, tmpName);
-  await fs.writeFile(tmpPath, content);
+  await fs.writeFile(
+    tmpPath,
+    content,
+    opts?.mode !== undefined ? { mode: opts.mode } : undefined,
+  );
+  if (opts?.mode !== undefined) {
+    try {
+      await fs.chmod(tmpPath, opts.mode);
+    } catch {
+      // ignore chmod restrictions on exotic FS
+    }
+  }
   await fs.rename(tmpPath, filePath);
 }
 
@@ -219,14 +336,15 @@ export class HubClient {
   }
 
   async getBlob(sha256: string): Promise<Buffer> {
-    const url = `${this.projectApiBase}/blobs/${encodeURIComponent(sha256)}`;
+    const cleanSha = assertValidSha256(sha256);
+    const url = `${this.projectApiBase}/blobs/${encodeURIComponent(cleanSha)}`;
     const res = await this.fetchImpl(url, {
       method: 'GET',
       headers: this.buildHeaders(),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`Hub API GET blob "${sha256}" failed (${res.status}): ${text}`);
+      throw new Error(`Hub API GET blob "${cleanSha}" failed (${res.status}): ${text}`);
     }
     const arr = await res.arrayBuffer();
     return Buffer.from(arr);
@@ -436,7 +554,7 @@ export function resolveProjectCachePaths(
   projectId: string,
   cacheRoot = path.join(os.homedir(), '.cache', 'colatex'),
 ): ProjectCachePaths {
-  const safeId = projectId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeId = assertSafeEntityId(projectId, 'projectId');
   const resolvedRoot = path.resolve(cacheRoot);
   const projectDir = path.join(resolvedRoot, 'projects', safeId);
   return {
@@ -499,12 +617,14 @@ export class ProjectMirror {
    * and optionally attach live Hocuspocus Yjs subscriptions.
    */
   async start(): Promise<ProjectManifestResponse> {
+    await fs.mkdir(this.paths.cacheRoot, { recursive: true, mode: 0o700 });
+    await fs.chmod(this.paths.cacheRoot, 0o700).catch(() => undefined);
     await Promise.all([
-      fs.mkdir(this.paths.blobsDir, { recursive: true }),
-      fs.mkdir(this.paths.workDir, { recursive: true }),
-      fs.mkdir(this.paths.canonicalBuildDir, { recursive: true }),
-      fs.mkdir(this.paths.previewsDir, { recursive: true }),
-      fs.mkdir(this.paths.previewBuildsDir, { recursive: true }),
+      fs.mkdir(this.paths.blobsDir, { recursive: true, mode: 0o700 }),
+      fs.mkdir(this.paths.workDir, { recursive: true, mode: 0o700 }),
+      fs.mkdir(this.paths.canonicalBuildDir, { recursive: true, mode: 0o700 }),
+      fs.mkdir(this.paths.previewsDir, { recursive: true, mode: 0o700 }),
+      fs.mkdir(this.paths.previewBuildsDir, { recursive: true, mode: 0o700 }),
     ]);
 
     const manifest = await this.syncFromHub();
@@ -524,7 +644,9 @@ export class ProjectMirror {
     this.filesById.clear();
     this.fileIdByPathMap = {};
 
-    const activeFiles = manifest.files.filter((f) => !f.deleted_at);
+    const activeFiles = manifest.files.filter(
+      (f) => !f.deleted_at && !isForbiddenProjectFilePath(f.path),
+    );
     for (const file of activeFiles) {
       this.filesById.set(file.id, file);
       this.fileIdByPathMap[file.path] = file.id;
@@ -536,13 +658,13 @@ export class ProjectMirror {
     await Promise.all(
       activeFiles.map(async (file) => {
         if (file.kind === 'binary' && file.blob_sha256) {
-          const sha = file.blob_sha256.toLowerCase();
+          const sha = assertValidSha256(file.blob_sha256);
           await this.ensureHardlinkedBlob(sha, this.paths.workDir, file.path);
           this.workBinaryShaByPath.set(file.path, sha);
         } else if (file.kind === 'text') {
           const fetched = await this.hub.getFile(file.path);
           const targetPath = resolveSafeProjectPath(this.paths.workDir, file.path);
-          await atomicWriteFile(targetPath, fetched.content);
+          await atomicWriteFile(targetPath, fetched.content, { baseDir: this.paths.workDir });
         }
       }),
     );
@@ -562,7 +684,9 @@ export class ProjectMirror {
     this.filesById.clear();
     this.fileIdByPathMap = {};
 
-    const activeFiles = manifest.files.filter((f) => !f.deleted_at);
+    const activeFiles = manifest.files.filter(
+      (f) => !f.deleted_at && !isForbiddenProjectFilePath(f.path),
+    );
     for (const file of activeFiles) {
       this.filesById.set(file.id, file);
       this.fileIdByPathMap[file.path] = file.id;
@@ -574,7 +698,7 @@ export class ProjectMirror {
     await Promise.all(
       activeFiles.map(async (file) => {
         if (file.kind === 'binary' && file.blob_sha256) {
-          const sha = file.blob_sha256.toLowerCase();
+          const sha = assertValidSha256(file.blob_sha256);
           const destPath = resolveSafeProjectPath(this.paths.workDir, file.path);
           let existsOnDisk = false;
           try {
@@ -592,7 +716,7 @@ export class ProjectMirror {
           try {
             const fetched = await this.hub.getFile(file.path);
             const targetPath = resolveSafeProjectPath(this.paths.workDir, file.path);
-            await atomicWriteFile(targetPath, fetched.content);
+            await atomicWriteFile(targetPath, fetched.content, { baseDir: this.paths.workDir });
           } catch (err) {
             this.onSyncError?.(err instanceof Error ? err : new Error(String(err)));
           }
@@ -615,13 +739,13 @@ export class ProjectMirror {
     targetDir: string,
     relativePath: string,
   ): Promise<string> {
-    const cleanHash = sha256.toLowerCase();
+    const cleanHash = assertValidSha256(sha256);
     const blobPath = path.join(this.paths.blobsDir, cleanHash);
     try {
       await fs.access(blobPath);
     } catch {
       const data = await this.hub.getBlob(cleanHash);
-      await atomicWriteFile(blobPath, data);
+      await atomicWriteFile(blobPath, data, { baseDir: this.paths.blobsDir });
     }
 
     const destPath = resolveSafeProjectPath(targetDir, relativePath);
@@ -644,6 +768,7 @@ export class ProjectMirror {
     proposalId: string,
     inlineFiles?: Record<string, string>,
   ): Promise<{ previewWorkDir: string; previewOutDir: string }> {
+    assertSafeEntityId(proposalId, 'proposalId');
     const prev = this.materializeQueues.get(proposalId) ?? Promise.resolve();
     const next = prev.then(
       () => this.materializeProposalUnsafe(proposalId, inlineFiles),
@@ -654,6 +779,8 @@ export class ProjectMirror {
         this.materializeQueues.delete(proposalId);
       }
     });
+    // Prevent unhandledRejection on the internal queue bookkeeping promise when `next` rejects
+    tail.catch(() => undefined);
     this.materializeQueues.set(proposalId, tail);
     return next;
   }
@@ -662,13 +789,13 @@ export class ProjectMirror {
     proposalId: string,
     inlineFiles?: Record<string, string>,
   ): Promise<{ previewWorkDir: string; previewOutDir: string }> {
-    const safePropId = proposalId.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safePropId = assertSafeEntityId(proposalId, 'proposalId');
     const previewWorkDir = path.join(this.paths.previewsDir, safePropId);
     const previewOutDir = path.join(this.paths.previewBuildsDir, safePropId);
 
     await fs.rm(previewWorkDir, { recursive: true, force: true });
-    await fs.mkdir(previewWorkDir, { recursive: true });
-    await fs.mkdir(previewOutDir, { recursive: true });
+    await fs.mkdir(previewWorkDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(previewOutDir, { recursive: true, mode: 0o700 });
 
     // 0. Refresh manifest so any newly uploaded binary figures/files since startup are fetched & hardlinked
     await this.refreshManifestAssets().catch((err) => {
@@ -682,24 +809,26 @@ export class ProjectMirror {
     if (inlineFiles && Object.keys(inlineFiles).length > 0) {
       for (const [relPath, content] of Object.entries(inlineFiles)) {
         const dst = resolveSafeProjectPath(previewWorkDir, relPath);
-        await atomicWriteFile(dst, content);
+        await atomicWriteFile(dst, content, { baseDir: previewWorkDir });
       }
       return { previewWorkDir, previewOutDir };
     }
 
     const proposal = await this.hub.getProposal(proposalId);
-    const proposedAssets = proposal.proposed_assets ?? [];
+    const proposedAssets = (proposal.proposed_assets ?? []).filter(
+      (a) => !isForbiddenProjectFilePath(a.path),
+    );
     const proposedAssetPaths = new Set<string>(proposedAssets.map((a) => a.path));
 
     const directFiles = proposal.files ?? proposal.file_contents;
     let wroteTextFromDirect = false;
     if (directFiles && Object.keys(directFiles).length > 0) {
       for (const [relPath, entry] of Object.entries(directFiles)) {
-        if (proposedAssetPaths.has(relPath)) continue;
+        if (proposedAssetPaths.has(relPath) || isForbiddenProjectFilePath(relPath)) continue;
         const content = extractProposedFileContent(entry);
         if (content === null) continue;
         const dst = resolveSafeProjectPath(previewWorkDir, relPath);
-        await atomicWriteFile(dst, content);
+        await atomicWriteFile(dst, content, { baseDir: previewWorkDir });
         wroteTextFromDirect = true;
       }
     }
@@ -713,10 +842,10 @@ export class ProjectMirror {
       }
 
       for (const relPath of touchedPaths) {
-        if (proposedAssetPaths.has(relPath)) continue;
+        if (proposedAssetPaths.has(relPath) || isForbiddenProjectFilePath(relPath)) continue;
         const fetched = await this.hub.getFile(relPath, { proposalId });
         const dst = resolveSafeProjectPath(previewWorkDir, relPath);
-        await atomicWriteFile(dst, fetched.content);
+        await atomicWriteFile(dst, fetched.content, { baseDir: previewWorkDir });
       }
     }
 
@@ -754,7 +883,7 @@ export class ProjectMirror {
       }
       for (const entry of entries) {
         const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-        if (binaryPaths.has(rel)) continue;
+        if (binaryPaths.has(rel) || isForbiddenProjectFilePath(rel)) continue;
         const src = path.join(currentDir, entry.name);
         if (entry.isDirectory()) {
           await walk(src, rel);
@@ -817,7 +946,7 @@ export class ProjectMirror {
         if (text.length === 0) return;
         const currentFile = this.filesById.get(file.id) ?? file;
         const dest = resolveSafeProjectPath(this.paths.workDir, currentFile.path);
-        await atomicWriteFile(dest, text);
+        await atomicWriteFile(dest, text, { baseDir: this.paths.workDir });
         this.onFileChanged?.(currentFile.path);
       } catch (err) {
         this.onSyncError?.(err instanceof Error ? err : new Error(String(err)));

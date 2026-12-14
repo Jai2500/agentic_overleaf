@@ -45,10 +45,12 @@ describe('Environment detection & TeX command builder', () => {
     });
     expect(safeCmd.command).toBe('latexmk');
     expect(safeCmd.args).toContain('-pdf');
+    expect(safeCmd.args).toContain('-norc');
     expect(safeCmd.args).toContain('-synctex=1');
     expect(safeCmd.args).toContain('-file-line-error');
     expect(safeCmd.args).toContain('-interaction=nonstopmode');
     expect(safeCmd.args).toContain('-no-shell-escape');
+    expect(safeCmd.args).toContain('./main.tex');
     expect(safeCmd.args).not.toContain('-shell-escape');
 
     const optInCmd = buildTexCommand({
@@ -59,6 +61,7 @@ describe('Environment detection & TeX command builder', () => {
       shellEscape: true,
     });
     expect(optInCmd.args).toContain('-xelatex');
+    expect(optInCmd.args).toContain('-norc');
     expect(optInCmd.args).toContain('-shell-escape');
     expect(optInCmd.resolvedEngine).toBe('xelatex');
 
@@ -72,10 +75,11 @@ describe('Environment detection & TeX command builder', () => {
     expect(tectonicCmd.args).toEqual([
       '-X',
       'compile',
-      'paper.tex',
+      './paper.tex',
       '--synctex',
       '--keep-logs',
       '--keep-intermediates',
+      '--untrusted',
       '--outdir',
       '/tmp/out',
     ]);
@@ -83,7 +87,7 @@ describe('Environment detection & TeX command builder', () => {
     const tectonicFastCmd = buildTexCommand({
       selectedBinary: 'tectonic',
       outDir: '/tmp/out',
-      rootTex: '.colatex-draft-entry.tex',
+      rootTex: '_colatex_draft_entry.tex',
       shellEscape: false,
       fastDraft: true,
     });
@@ -91,10 +95,11 @@ describe('Environment detection & TeX command builder', () => {
     expect(tectonicFastCmd.args).toEqual([
       '-X',
       'compile',
-      '.colatex-draft-entry.tex',
+      './_colatex_draft_entry.tex',
       '--synctex',
       '--keep-logs',
       '--keep-intermediates',
+      '--untrusted',
       '--reruns',
       '0',
       '--outdir',
@@ -105,7 +110,7 @@ describe('Environment detection & TeX command builder', () => {
       selectedBinary: 'latexmk',
       texFlavor: 'xelatex',
       outDir: '/tmp/out',
-      rootTex: '.colatex-draft-entry.tex',
+      rootTex: '_colatex_draft_entry.tex',
       shellEscape: false,
       fastDraft: true,
     });
@@ -113,6 +118,7 @@ describe('Environment detection & TeX command builder', () => {
     expect(latexmkFastCmd.resolvedEngine).toBe('xelatex');
     expect(latexmkFastCmd.args).toContain('-output-directory=/tmp/out');
     expect(latexmkFastCmd.args).toContain('-no-shell-escape');
+    expect(latexmkFastCmd.args).toContain('./_colatex_draft_entry.tex');
     expect(latexmkFastCmd.args).not.toContain('-xelatex');
   });
 
@@ -551,7 +557,7 @@ describe('CompilerRunner debouncing, cancellation, log parsing & proposal previe
     await fs.writeFile(path.join(workDir, 'main.synctex.gz'), 'gz');
     await fs.writeFile(path.join(workDir, 'build', 'main.pdf'), '%PDF-1.4\nignored\n%%EOF');
     await fs.writeFile(path.join(workDir, '.colatex', 'status.json'), '{}');
-    await fs.writeFile(path.join(workDir, '.colatex-draft-entry.tex'), '\\input{main.tex}\n');
+    await fs.writeFile(path.join(workDir, '_colatex_draft_entry.tex'), '\\input{main.tex}\n');
 
     const hash2 = await computeLocalBuildInputHash({
       engine: 'pdflatex',

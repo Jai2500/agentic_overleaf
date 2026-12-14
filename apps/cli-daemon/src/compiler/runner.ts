@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
@@ -14,6 +15,7 @@ import {
   createPrefixedId,
 } from '@colatex/shared';
 import { hashDiagnosticId, parseCompileLogs } from '@colatex/tex-log-parser';
+import { isForbiddenProjectFilePath, resolveSafeProjectPath } from '../daemon/sync.js';
 import { checkEnvironment, type EnvironmentStatus } from './env.js';
 import { loadSyncTeXFile, type SyncTeXIndex } from './synctex.js';
 
@@ -25,7 +27,10 @@ export type LocalEngineChoice =
   | 'lualatex'
   | 'tectonic';
 
-export const FAST_DRAFT_ENTRY_FILE = '.colatex-draft-entry.tex';
+/** Non-dot wrapper filename so TeX `openin_any=p` allows reading it cleanly. */
+export const FAST_DRAFT_ENTRY_FILE = '_colatex_draft_entry.tex';
+export const DEFAULT_COMPILE_TIMEOUT_MS = 120_000;
+export const MAX_TEX_OUTPUT_BYTES = 2 * 1024 * 1024;
 
 export interface CompilerRunInput {
   workDir: string;
@@ -129,13 +134,17 @@ function countLeafPageObjects(text: string): number {
   return pageMatches ? pageMatches.length : 0;
 }
 
+const MAX_OBJSTM_INFLATE_BYTES = 16 * 1024 * 1024;
+const MAX_TOTAL_OBJSTM_INFLATE_BYTES = 32 * 1024 * 1024;
+
 function inflateObjStmStreams(pdfBuffer: Buffer): string[] {
   const inflatedTexts: string[] = [];
+  let totalInflatedBytes = 0;
   const streamToken = Buffer.from('stream');
   const endstreamToken = Buffer.from('endstream');
   let searchOffset = 0;
 
-  while (searchOffset < pdfBuffer.length) {
+  while (searchOffset < pdfBuffer.length && totalInflatedBytes < MAX_TOTAL_OBJSTM_INFLATE_BYTES) {
     const streamIdx = pdfBuffer.indexOf(streamToken, searchOffset);
     if (streamIdx === -1) break;
 
@@ -172,15 +181,22 @@ function inflateObjStmStreams(pdfBuffer: Buffer): string[] {
       if (dataEnd > dataStart && pdfBuffer[dataEnd - 1] === 0x0d) dataEnd -= 1;
 
       const rawSlice = pdfBuffer.subarray(dataStart, dataEnd);
+      const remainingBudget = Math.min(
+        MAX_OBJSTM_INFLATE_BYTES,
+        MAX_TOTAL_OBJSTM_INFLATE_BYTES - totalInflatedBytes,
+      );
+      if (remainingBudget <= 0) break;
       try {
-        const inflated = zlib.inflateSync(rawSlice);
+        const inflated = zlib.inflateSync(rawSlice, { maxOutputLength: remainingBudget });
+        totalInflatedBytes += inflated.length;
         inflatedTexts.push(inflated.toString('latin1'));
       } catch {
         try {
-          const inflated = zlib.inflateRawSync(rawSlice);
+          const inflated = zlib.inflateRawSync(rawSlice, { maxOutputLength: remainingBudget });
+          totalInflatedBytes += inflated.length;
           inflatedTexts.push(inflated.toString('latin1'));
         } catch {
-          // Non-zlib or unreadable stream; ignore cleanly
+          // Non-zlib, oversized, or unreadable stream; ignore cleanly
         }
       }
     }
@@ -303,7 +319,11 @@ function isIgnoredBuildInputFile(relPath: string): boolean {
   const parts = norm.split('/');
   if (parts.some((p) => HASH_IGNORED_DIRS.has(p))) return true;
   const baseName = parts[parts.length - 1];
-  if (baseName === FAST_DRAFT_ENTRY_FILE || baseName.startsWith('.colatex-tmp-')) {
+  if (
+    baseName === FAST_DRAFT_ENTRY_FILE ||
+    baseName === '.colatex-draft-entry.tex' ||
+    baseName.startsWith('.colatex-tmp-')
+  ) {
     return true;
   }
   if (norm.endsWith('.synctex.gz') || norm.endsWith('.run.xml') || baseName.includes('.synctex')) {
@@ -372,9 +392,69 @@ export async function computeLocalBuildInputHash(params: {
   return hash.digest('hex');
 }
 
+const UNSAFE_TEX_PATH_CHARS_RE = /[\0\r\n\\{}%#$~^]/;
+const SAFE_TEX_SEGMENT_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+
+/**
+ * Strictly validate a relative `.tex` entrypoint path (no CLI flag injection via leading `-`,
+ * no path traversal `..`, no TeX control characters, no absolute paths, must end with `.tex`).
+ */
+export function validateRootTexPath(workDir: string, rootTex: string): string {
+  if (typeof rootTex !== 'string' || !rootTex.trim()) {
+    throw new Error('Invalid rootTex: path must be a non-empty relative .tex file.');
+  }
+  const trimmed = rootTex.trim();
+  if (UNSAFE_TEX_PATH_CHARS_RE.test(trimmed)) {
+    throw new Error(`Invalid rootTex "${rootTex}": contains disallowed TeX/control characters.`);
+  }
+  if (trimmed.startsWith('/') || trimmed.startsWith('-')) {
+    throw new Error(`Invalid rootTex "${rootTex}": must be a relative path not starting with "-" or "/".`);
+  }
+  const cleaned = trimmed.replace(/^(?:\.\/)+/, '');
+  if (!cleaned || cleaned.startsWith('/') || cleaned.startsWith('-') || cleaned.includes('//')) {
+    throw new Error(`Invalid rootTex "${rootTex}": malformed relative path.`);
+  }
+  if (!cleaned.toLowerCase().endsWith('.tex')) {
+    throw new Error(`Invalid rootTex "${rootTex}": must end with ".tex".`);
+  }
+  const segments = cleaned.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg.startsWith('-') || !SAFE_TEX_SEGMENT_RE.test(seg)) {
+      throw new Error(`Invalid rootTex "${rootTex}": disallowed path segment "${seg}".`);
+    }
+  }
+  if (isForbiddenProjectFilePath(cleaned)) {
+    throw new Error(`Invalid rootTex "${rootTex}": forbidden filename.`);
+  }
+  resolveSafeProjectPath(workDir, cleaned);
+  return cleaned;
+}
+
+function formatSafeTexEntryArg(rootTex: string): string {
+  if (typeof rootTex !== 'string' || !rootTex.trim()) {
+    throw new Error('Invalid rootTex: empty entrypoint.');
+  }
+  const trimmed = rootTex.trim();
+  if (UNSAFE_TEX_PATH_CHARS_RE.test(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('-')) {
+    throw new Error(`Invalid rootTex "${rootTex}": disallowed path.`);
+  }
+  const cleaned = trimmed.replace(/^(?:\.\/)+/, '');
+  if (!cleaned || cleaned.startsWith('/') || cleaned.startsWith('-') || cleaned.includes('//')) {
+    throw new Error(`Invalid rootTex "${rootTex}": malformed relative path.`);
+  }
+  for (const seg of cleaned.split('/')) {
+    if (!seg || seg === '.' || seg === '..' || seg.startsWith('-') || !SAFE_TEX_SEGMENT_RE.test(seg)) {
+      throw new Error(`Invalid rootTex "${rootTex}": disallowed path segment "${seg}".`);
+    }
+  }
+  return `./${cleaned}`;
+}
+
 /**
  * Build exact CLI command & arguments for a local TeX engine.
  * Enforces `-no-shell-escape` by default; enables `-shell-escape` only when `shellEscape === true`.
+ * - Always passes `-norc` to `latexmk` so project `.latexmkrc` files cannot execute Perl code.
+ * - Prefixes relative `rootTex` with `./` to prevent CLI flag injection.
  * - For `tectonic`, always passes `--keep-intermediates` so `.aux`/`.bbl` persist across builds,
  *   and passes `--reruns 0` in `fastDraft` mode.
  * - For `latexmk` in `fastDraft` mode, runs a single direct pass (`pdflatex`/`xelatex`/`lualatex`).
@@ -395,6 +475,7 @@ export function buildTexCommand(params: {
     shellEscape,
     fastDraft = false,
   } = params;
+  const entryArg = formatSafeTexEntryArg(rootTex);
 
   if (selectedBinary === 'latexmk') {
     if (fastDraft) {
@@ -407,7 +488,7 @@ export function buildTexCommand(params: {
           '-recorder',
           shellEscape ? '-shell-escape' : '-no-shell-escape',
           `-output-directory=${outDir}`,
-          rootTex,
+          entryArg,
         ],
         resolvedEngine: texFlavor,
       };
@@ -421,13 +502,14 @@ export function buildTexCommand(params: {
           : '-pdf';
     const args = [
       modeFlag,
+      '-norc',
       '-synctex=1',
       '-file-line-error',
       '-interaction=nonstopmode',
       '-recorder',
       shellEscape ? '-shell-escape' : '-no-shell-escape',
       `-outdir=${outDir}`,
-      rootTex,
+      entryArg,
     ];
     return {
       command: 'latexmk',
@@ -440,10 +522,11 @@ export function buildTexCommand(params: {
     const args = [
       '-X',
       'compile',
-      rootTex,
+      entryArg,
       '--synctex',
       '--keep-logs',
       '--keep-intermediates',
+      ...(!shellEscape ? ['--untrusted'] : []),
       ...(fastDraft ? ['--reruns', '0'] : []),
       '--outdir',
       outDir,
@@ -463,7 +546,7 @@ export function buildTexCommand(params: {
     '-recorder',
     shellEscape ? '-shell-escape' : '-no-shell-escape',
     `-output-directory=${outDir}`,
-    rootTex,
+    entryArg,
   ];
   return {
     command: selectedBinary,
@@ -474,14 +557,23 @@ export function buildTexCommand(params: {
 
 /**
  * Real TeX child-process driver supporting `latexmk`, `pdflatex`, `xelatex`, `lualatex`,
- * and `tectonic` with graceful engine-missing diagnostics and AbortSignal cancellation.
+ * and `tectonic` with graceful engine-missing diagnostics, hardened TeX sandbox env
+ * (`openin_any=p`, `openout_any=p`, `shell_escape=f`), compile timeout, output caps,
+ * and AbortSignal cancellation.
  */
 export class NativeTexDriver implements CompilerDriver {
   private cachedEnv: EnvironmentStatus | null = null;
   private readonly envChecker: () => Promise<EnvironmentStatus>;
+  private readonly timeoutMs: number;
+  private readonly maxOutputBytes: number;
 
-  constructor(envChecker: () => Promise<EnvironmentStatus> = () => checkEnvironment()) {
+  constructor(
+    envChecker: () => Promise<EnvironmentStatus> = () => checkEnvironment(),
+    opts?: { timeoutMs?: number; maxOutputBytes?: number },
+  ) {
     this.envChecker = envChecker;
+    this.timeoutMs = opts?.timeoutMs ?? DEFAULT_COMPILE_TIMEOUT_MS;
+    this.maxOutputBytes = opts?.maxOutputBytes ?? MAX_TEX_OUTPUT_BYTES;
   }
 
   private async getEnv(): Promise<EnvironmentStatus> {
@@ -508,26 +600,22 @@ export class NativeTexDriver implements CompilerDriver {
       if (env.tools.latexmk.available && env.tools.xelatex.available) {
         return { ok: true, selectedBinary: 'latexmk', texFlavor: 'xelatex' };
       }
-      if (env.tools.latexmk.available && env.tools.lualatex.available) {
-        return { ok: true, selectedBinary: 'latexmk', texFlavor: 'lualatex' };
-      }
       if (env.tools.pdflatex.available) {
         return { ok: true, selectedBinary: 'pdflatex', texFlavor: 'pdflatex' };
-      }
-      if (env.tools.tectonic.available) {
-        return { ok: true, selectedBinary: 'tectonic', texFlavor: 'pdflatex' };
       }
       if (env.tools.xelatex.available) {
         return { ok: true, selectedBinary: 'xelatex', texFlavor: 'xelatex' };
       }
-      if (env.tools.lualatex.available) {
-        return { ok: true, selectedBinary: 'lualatex', texFlavor: 'lualatex' };
+      if (env.tools.tectonic.available) {
+        return { ok: true, selectedBinary: 'tectonic', texFlavor: 'pdflatex' };
       }
+      // Never auto-select lualatex (Lua io.open/os.getenv can bypass kpathsea openin_any=p);
+      // require explicit `--engine lualatex` opt-in.
       return {
         ok: false,
         fallbackEngine: 'pdflatex',
         message:
-          'No local TeX engine found in PATH (checked latexmk, pdflatex, xelatex, lualatex, tectonic). Install TeX Live, MiKTeX, or Tectonic to enable local PDF compilation.',
+          'No local TeX engine found in PATH (checked latexmk, pdflatex, xelatex, tectonic). Install TeX Live, MiKTeX, or Tectonic (or pass `--engine lualatex` explicitly) to enable local PDF compilation.',
       };
     }
 
@@ -593,24 +681,24 @@ export class NativeTexDriver implements CompilerDriver {
       };
     }
 
+    const validatedRootTex = validateRootTexPath(input.workDir, input.rootTex);
     const useFastDraft = Boolean(input.fastDraft);
     const canSinglePassFlavor =
       resolved.selectedBinary !== 'latexmk' || env.tools[resolved.texFlavor]?.available;
 
-    let entryTex = input.rootTex;
+    let entryTex = validatedRootTex;
     let draftEntryPath: string | null = null;
     if (useFastDraft) {
-      const normalizedRoot = input.rootTex.replace(/\\/g, '/').replace(/^\.\//, '');
       draftEntryPath = path.join(input.workDir, FAST_DRAFT_ENTRY_FILE);
       await fs.writeFile(
         draftEntryPath,
-        `\\PassOptionsToPackage{draft}{graphicx}\n\\input{${normalizedRoot}}\n`,
+        `\\PassOptionsToPackage{draft}{graphicx}\n\\input{${validatedRootTex}}\n`,
         'utf8',
       );
       entryTex = FAST_DRAFT_ENTRY_FILE;
 
       // Seed draft .aux/.bbl from full build if missing so single-pass draft resolves refs/cites
-      const origStem = rootTexStem(input.rootTex);
+      const origStem = rootTexStem(validatedRootTex);
       const draftStem = rootTexStem(entryTex);
       for (const ext of ['.aux', '.bbl'] as const) {
         const src = path.join(input.outDir, `${origStem}${ext}`);
@@ -648,13 +736,51 @@ export class NativeTexDriver implements CompilerDriver {
         if (!extraPathDirs.includes(d)) extraPathDirs.push(d);
       }
     }
-    const childEnv: NodeJS.ProcessEnv =
+    const basePath =
       extraPathDirs.length > 0
-        ? {
-            ...process.env,
-            PATH: `${extraPathDirs.join(path.delimiter)}${process.env.PATH ? `${path.delimiter}${process.env.PATH}` : ''}`,
-          }
-        : process.env;
+        ? `${extraPathDirs.join(path.delimiter)}${process.env.PATH ? `${path.delimiter}${process.env.PATH}` : ''}`
+        : process.env.PATH;
+
+    // Scrub TeX subprocess env to a minimal safe allowlist so secrets (COLATEX_TOKEN,
+    // COLATEX_AGENT_TOKEN, COLATEX_DAEMON_PAIRING, cloud keys, etc.) are never exposed to TeX.
+    // Preserves XDG_CACHE_HOME for Tectonic's downloaded bundle cache and enforces kpathsea + Tectonic sandboxing.
+    const childEnv: NodeJS.ProcessEnv = {};
+    const ALLOWED_ENV_KEYS = new Set([
+      'HOME',
+      'USER',
+      'LOGNAME',
+      'LANG',
+      'TMPDIR',
+      'TMP',
+      'TEMP',
+      'XDG_CACHE_HOME',
+      'SYSTEMROOT',
+      'COMSPEC',
+      'PATHEXT',
+      'USERPROFILE',
+      'LOCALAPPDATA',
+    ]);
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value === undefined) continue;
+      if (ALLOWED_ENV_KEYS.has(key) || key.startsWith('LC_') || key.startsWith('TEXMF')) {
+        childEnv[key] = value;
+      }
+    }
+    if (basePath !== undefined) {
+      childEnv.PATH = basePath;
+    }
+    if (!childEnv.LANG) {
+      childEnv.LANG = 'C.UTF-8';
+    }
+    if (!childEnv.XDG_CACHE_HOME) {
+      childEnv.XDG_CACHE_HOME = path.join(os.homedir(), '.cache');
+    }
+    childEnv.openin_any = 'p';
+    childEnv.openout_any = 'p';
+    if (!input.shellEscape) {
+      childEnv.shell_escape = 'f';
+      childEnv.TECTONIC_UNTRUSTED_MODE = '1';
+    }
 
     try {
       if (input.signal.aborted) {
@@ -674,9 +800,10 @@ export class NativeTexDriver implements CompilerDriver {
         };
       }
 
-      const { exitCode, cancelled, stdout, stderr, spawnError } = await new Promise<{
+      const { exitCode, cancelled, timedOut, stdout, stderr, spawnError } = await new Promise<{
         exitCode: number | null;
         cancelled: boolean;
+        timedOut: boolean;
         stdout: string;
         stderr: string;
         spawnError?: NodeJS.ErrnoException;
@@ -690,18 +817,47 @@ export class NativeTexDriver implements CompilerDriver {
 
         let outBuf = '';
         let errBuf = '';
+        let outBytes = 0;
+        let errBytes = 0;
+        let outTruncated = false;
+        let errTruncated = false;
         let wasCancelled = false;
+        let didTimeout = false;
         let killTimer: NodeJS.Timeout | null = null;
+        let compileTimer: NodeJS.Timeout | null = null;
 
         child.stdout?.on('data', (chunk: Buffer) => {
+          if (outTruncated) return;
+          if (outBytes + chunk.length > this.maxOutputBytes) {
+            const remaining = Math.max(0, this.maxOutputBytes - outBytes);
+            if (remaining > 0) {
+              outBuf += chunk.subarray(0, remaining).toString('utf8');
+            }
+            outBuf += '\n[colatex: stdout truncated after output cap]\n';
+            outBytes = this.maxOutputBytes;
+            outTruncated = true;
+            return;
+          }
+          outBytes += chunk.length;
           outBuf += chunk.toString('utf8');
         });
         child.stderr?.on('data', (chunk: Buffer) => {
+          if (errTruncated) return;
+          if (errBytes + chunk.length > this.maxOutputBytes) {
+            const remaining = Math.max(0, this.maxOutputBytes - errBytes);
+            if (remaining > 0) {
+              errBuf += chunk.subarray(0, remaining).toString('utf8');
+            }
+            errBuf += '\n[colatex: stderr truncated after output cap]\n';
+            errBytes = this.maxOutputBytes;
+            errTruncated = true;
+            return;
+          }
+          errBytes += chunk.length;
           errBuf += chunk.toString('utf8');
         });
 
-        const terminateChild = () => {
-          wasCancelled = true;
+        const killChildGroup = () => {
           try {
             if (process.platform !== 'win32' && child.pid) {
               process.kill(-child.pid, 'SIGTERM');
@@ -715,28 +871,55 @@ export class NativeTexDriver implements CompilerDriver {
               // already exited
             }
           }
-          killTimer = setTimeout(() => {
-            try {
-              if (process.platform !== 'win32' && child.pid) {
-                process.kill(-child.pid, 'SIGKILL');
-              } else {
-                child.kill('SIGKILL');
+          if (!killTimer) {
+            killTimer = setTimeout(() => {
+              try {
+                if (process.platform !== 'win32' && child.pid) {
+                  process.kill(-child.pid, 'SIGKILL');
+                } else {
+                  child.kill('SIGKILL');
+                }
+              } catch {
+                // already exited
               }
-            } catch {
-              // already exited
-            }
-          }, 1500);
-          killTimer.unref();
+            }, 1500);
+            killTimer.unref();
+          }
+        };
+
+        const terminateChild = () => {
+          wasCancelled = true;
+          killChildGroup();
         };
 
         input.signal.addEventListener('abort', terminateChild, { once: true });
 
-        child.on('error', (err: NodeJS.ErrnoException) => {
+        if (this.timeoutMs > 0) {
+          compileTimer = setTimeout(() => {
+            didTimeout = true;
+            killChildGroup();
+          }, this.timeoutMs);
+          compileTimer.unref();
+        }
+
+        const clearTimers = () => {
           input.signal.removeEventListener('abort', terminateChild);
-          if (killTimer) clearTimeout(killTimer);
+          if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = null;
+          }
+          if (compileTimer) {
+            clearTimeout(compileTimer);
+            compileTimer = null;
+          }
+        };
+
+        child.on('error', (err: NodeJS.ErrnoException) => {
+          clearTimers();
           resolve({
             exitCode: 127,
             cancelled: wasCancelled,
+            timedOut: didTimeout,
             stdout: outBuf,
             stderr: errBuf || err.message,
             spawnError: err,
@@ -744,13 +927,15 @@ export class NativeTexDriver implements CompilerDriver {
         });
 
         child.on('close', (code) => {
-          input.signal.removeEventListener('abort', terminateChild);
-          if (killTimer) clearTimeout(killTimer);
+          clearTimers();
           resolve({
-            exitCode: code,
-            cancelled: wasCancelled,
+            exitCode: didTimeout ? 124 : code,
+            cancelled: wasCancelled && !didTimeout,
+            timedOut: didTimeout,
             stdout: outBuf,
-            stderr: errBuf,
+            stderr: didTimeout
+              ? `${errBuf}${errBuf ? '\n' : ''}TeX compilation timed out after ${Math.round(this.timeoutMs / 1000)}s.`
+              : errBuf,
           });
         });
       });
@@ -772,6 +957,23 @@ export class NativeTexDriver implements CompilerDriver {
           flsPath: null,
           engineMissing: true,
           engineMissingMessage: msg,
+        };
+      }
+
+      if (timedOut) {
+        return {
+          exitCode: 124,
+          cancelled: false,
+          resolvedEngine,
+          command,
+          args,
+          stdout,
+          stderr,
+          pdfPath: null,
+          logPath: null,
+          blgPath: null,
+          synctexPath: null,
+          flsPath: null,
         };
       }
 
@@ -878,7 +1080,7 @@ export class CompilerRunner extends EventEmitter {
     this.projectId = options.projectId;
     this.workDir = path.resolve(options.workDir);
     this.canonicalOutDir = path.resolve(options.canonicalOutDir);
-    this.rootTex = options.rootTex ?? 'main.tex';
+    this.rootTex = validateRootTexPath(this.workDir, options.rootTex ?? 'main.tex');
     this.engine = options.engine ?? 'auto';
     this.shellEscape = options.shellEscape ?? false;
     this.debounceMs = options.debounceMs ?? COMPILE_DEBOUNCE_MS;
@@ -960,7 +1162,9 @@ export class CompilerRunner extends EventEmitter {
     fastDraft?: boolean;
   }): Promise<LocalCompileReport> {
     if (opts?.rootTex) {
-      this.rootTex = opts.rootTex;
+      this.rootTex = validateRootTexPath(this.workDir, opts.rootTex);
+    } else {
+      this.rootTex = validateRootTexPath(this.workDir, this.rootTex);
     }
 
     if (this.debounceTimer) {
@@ -1078,7 +1282,7 @@ export class CompilerRunner extends EventEmitter {
   }): Promise<LocalCompileReport> {
     const resolvedWorkDir = path.resolve(params.previewWorkDir);
     const resolvedOutDir = path.resolve(params.previewOutDir);
-    const rootTex = params.rootTex ?? this.rootTex;
+    const rootTex = validateRootTexPath(resolvedWorkDir, params.rootTex ?? this.rootTex);
     const fastDraft = Boolean(params.fastDraft);
     const cacheKey = `proposal:${params.proposalId}`;
 

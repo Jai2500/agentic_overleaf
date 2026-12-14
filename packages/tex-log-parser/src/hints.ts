@@ -65,7 +65,7 @@ export function classifyTexDiagnostic(
     return { code: 'undefined_control_sequence', hint };
   }
 
-  const missingFile = message.match(/File [`']([^`']+)[`'] not found/i);
+  const missingFile = message.match(/File [`']([^`']{1,512})[`'] not found/i);
   if (missingFile) {
     const fname = missingFile[1];
     const hint = fname.endsWith('.sty')
@@ -74,7 +74,7 @@ export function classifyTexDiagnostic(
     return { code: 'missing_file', hint };
   }
 
-  const undefEnv = message.match(/Environment ([\w*]+) undefined/i);
+  const undefEnv = message.match(/Environment ([\w*]{1,128}) undefined/i);
   if (undefEnv) {
     return {
       code: 'undefined_environment',
@@ -110,15 +110,15 @@ export function classifyTexDiagnostic(
     };
   }
 
-  if (/\\begin\{([^}]+)\} on input line \d+ ended by \\end\{([^}]+)\}/i.test(message)) {
+  if (/\\begin\{([^}]{1,512})\} on input line \d+ ended by \\end\{([^}]{1,512})\}/i.test(message)) {
     return {
       code: 'mismatched_environment',
       hint: 'Ensure every \\begin{env} is closed by the matching \\end{env} in proper nesting order.',
     };
   }
 
-  if (/Citation [`']([^`']+)[`'].*undefined/i.test(message)) {
-    const key = message.match(/Citation [`']([^`']+)[`']/i)?.[1];
+  if (/Citation [`']([^`']{1,256})[`'][^\n]{0,120}undefined/i.test(message)) {
+    const key = message.match(/Citation [`']([^`']{1,256})[`']/i)?.[1];
     return {
       code: 'undefined_citation',
       hint: key
@@ -127,8 +127,8 @@ export function classifyTexDiagnostic(
     };
   }
 
-  if (/Reference [`']([^`']+)[`'].*undefined/i.test(message)) {
-    const key = message.match(/Reference [`']([^`']+)[`']/i)?.[1];
+  if (/Reference [`']([^`']{1,256})[`'][^\n]{0,120}undefined/i.test(message)) {
+    const key = message.match(/Reference [`']([^`']{1,256})[`']/i)?.[1];
     return {
       code: 'undefined_reference',
       hint: key
@@ -137,7 +137,7 @@ export function classifyTexDiagnostic(
     };
   }
 
-  if (/Label [`']([^`']+)[`'] multiply defined/i.test(message)) {
+  if (/Label [`']([^`']{1,512})[`'] multiply defined/i.test(message)) {
     return {
       code: 'duplicate_label',
       hint: 'Rename one of the duplicate \\label{...} definitions so cross-references resolve unambiguously.',
