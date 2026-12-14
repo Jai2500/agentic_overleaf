@@ -897,4 +897,144 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
     expect(body2.page_count).toBe(2);
     expect(maxConcurrentCompiles).toBe(1);
   });
+
+  it('materializes isolated proposal.proposed_assets (upsert & delete) into previewWorkDir without them being on main', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-prop-assets-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const obsoleteBytes = Buffer.from('OLD_CANONICAL_PNG');
+    const obsoleteSha = crypto.createHash('sha256').update(obsoleteBytes).digest('hex');
+    const proposedFigBytes = Buffer.from('ISOLATED_PROPOSED_PNG_NOT_ON_MAIN');
+    const proposedFigSha = crypto.createHash('sha256').update(proposedFigBytes).digest('hex');
+
+    const hubClient = new HubClient({
+      hubUrl: 'http://127.0.0.1:1',
+      projectId: 'prj_iso',
+      fetchImpl: (async (input: string | URL | Request) => {
+        const u =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (u.includes('/manifest')) {
+          return new Response(
+            JSON.stringify({
+              project: {
+                id: 'prj_iso',
+                name: 'Isolated Assets Paper',
+                root_tex_file_id: 'fil_main',
+                default_engine: 'pdflatex',
+                git_repo_path: 'repos/prj_iso.git',
+                head_revision_id: 'rev_1',
+                policy: {},
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+              files: [
+                {
+                  id: 'fil_main',
+                  project_id: 'prj_iso',
+                  path: 'main.tex',
+                  kind: 'text',
+                  mime_type: 'text/x-tex',
+                  yjs_doc_key: 'prj_iso:file:fil_main',
+                  blob_sha256: null,
+                  size_bytes: 20,
+                  deleted_at: null,
+                  updated_at: new Date().toISOString(),
+                },
+                {
+                  id: 'fil_old',
+                  project_id: 'prj_iso',
+                  path: 'figures/obsolete.png',
+                  kind: 'binary',
+                  mime_type: 'image/png',
+                  yjs_doc_key: null,
+                  blob_sha256: obsoleteSha,
+                  size_bytes: obsoleteBytes.length,
+                  deleted_at: null,
+                  updated_at: new Date().toISOString(),
+                },
+              ],
+              principals: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (u.includes('/files/main.tex')) {
+          return new Response(JSON.stringify({ path: 'main.tex', content: '% base main\n' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (u.endsWith(`/blobs/${obsoleteSha}`)) {
+          return new Response(obsoleteBytes, { status: 200 });
+        }
+        if (u.endsWith(`/blobs/${proposedFigSha}`)) {
+          return new Response(proposedFigBytes, { status: 200 });
+        }
+        if (u.endsWith('/proposals/prp_iso_1')) {
+          return new Response(
+            JSON.stringify({
+              id: 'prp_iso_1',
+              project_id: 'prj_iso',
+              title: 'Add isolated proposed figure',
+              rationale: 'Tests proposed_assets preview materialization',
+              git_ref: 'refs/proposals/prp_iso_1',
+              files_touched: ['main.tex', 'figures/proposed.png', 'figures/obsolete.png'],
+              files: {
+                'main.tex': {
+                  base: '% base main\n',
+                  proposed: '\\includegraphics{figures/proposed.png}\n',
+                  current: '% base main\n',
+                },
+              },
+              proposed_assets: [
+                {
+                  path: 'figures/proposed.png',
+                  blob_sha256: proposedFigSha,
+                  mime_type: 'image/png',
+                  size_bytes: proposedFigBytes.length,
+                  action: 'upsert',
+                },
+                {
+                  path: 'figures/obsolete.png',
+                  blob_sha256: obsoleteSha,
+                  mime_type: 'image/png',
+                  size_bytes: obsoleteBytes.length,
+                  action: 'delete',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const mirror = new ProjectMirror({
+      hub: hubClient,
+      cacheRoot: path.join(tmp, 'cache'),
+      connectYjs: false,
+    });
+    await mirror.start();
+
+    const { previewWorkDir } = await mirror.materializeProposal('prp_iso_1');
+
+    // Proposed figure IS materialized & hardlinked into previewWorkDir, while NOT polluting canonical workDir!
+    expect(await fs.readFile(path.join(previewWorkDir, 'figures/proposed.png'))).toEqual(
+      proposedFigBytes,
+    );
+    await expect(
+      fs.access(path.join(mirror.paths.workDir, 'figures/proposed.png')),
+    ).rejects.toThrow();
+
+    // Deleted proposed asset is removed from previewWorkDir while canonical workDir retains it!
+    await expect(fs.access(path.join(previewWorkDir, 'figures/obsolete.png'))).rejects.toThrow();
+    expect(await fs.readFile(path.join(mirror.paths.workDir, 'figures/obsolete.png'))).toEqual(
+      obsoleteBytes,
+    );
+  });
 });

@@ -200,7 +200,18 @@ export function createBoundMcpServer(
               .optional(),
           }),
         )
-        .min(1),
+        .default([]),
+      assets: z
+        .array(
+          z.object({
+            path: z.string().min(1),
+            blob_sha256: z.string().regex(/^[a-f0-9]{64}$/i),
+            mime_type: z.string().min(1),
+            size_bytes: z.number().int().nonnegative(),
+            action: z.enum(['upsert', 'delete']).default('upsert'),
+          }),
+        )
+        .optional(),
       idempotency_key: z.string().optional(),
     },
     async (args) => {
@@ -215,7 +226,8 @@ export function createBoundMcpServer(
           linked_discussion_id: args.linked_discussion_id,
           linked_comment_id: args.linked_comment_id,
           supersedes_proposal_ids: args.supersedes_proposal_ids ?? [],
-          edits: args.edits,
+          edits: args.edits ?? [],
+          assets: args.assets,
           idempotency_key: args.idempotency_key,
         });
         return jsonToolResult({
@@ -263,6 +275,17 @@ export function createBoundMcpServer(
           }),
         )
         .optional(),
+      assets: z
+        .array(
+          z.object({
+            path: z.string().min(1),
+            blob_sha256: z.string().regex(/^[a-f0-9]{64}$/i),
+            mime_type: z.string().min(1),
+            size_bytes: z.number().int().nonnegative(),
+            action: z.enum(['upsert', 'delete']).default('upsert'),
+          }),
+        )
+        .optional(),
       idempotency_key: z.string().optional(),
     },
     async (args) => {
@@ -274,6 +297,7 @@ export function createBoundMcpServer(
           rebase_to_latest: args.rebase_to_latest,
           status: args.status,
           edits: args.edits,
+          assets: args.assets,
           idempotency_key: args.idempotency_key,
         });
         return jsonToolResult({

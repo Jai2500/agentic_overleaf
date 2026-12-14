@@ -608,6 +608,7 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     const uploadedBlobs: Array<{ sha256: string; mimeType: string; size: number }> = [];
     const registeredFiles: Array<Record<string, unknown>> = [];
     const proposalEdits: Array<Array<{ path: string }>> = [];
+    const proposalAssetsSent: Array<Array<{ path: string; blob_sha256: string; mime_type: string; action: string }>> = [];
 
     const mockHub = http.createServer(async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -723,8 +724,10 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
           title: string;
           rationale: string;
           edits: Array<{ path: string }>;
+          assets?: Array<{ path: string; blob_sha256: string; mime_type: string; action: string }>;
         };
         proposalEdits.push(body.edits);
+        proposalAssetsSent.push(body.assets ?? []);
         res.writeHead(201, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -817,13 +820,31 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       rationale: 'Includes generated ablation PDF and PNG curve for Section 4.',
     });
 
-    // Root main.pdf ignored, existing.png unchanged (not re-uploaded), new ablation.pdf & plot.png uploaded!
+    // Root main.pdf ignored, existing.png unchanged (not re-uploaded), new ablation.pdf & plot.png uploaded
+    // as isolated `proposed_assets` inside POST /proposals WITHOUT calling POST /files onto canonical `main`!
     expect(propRes.skipped).toBe(false);
     expect(propRes.changedFiles).toEqual(['main.tex']);
     expect(propRes.uploadedAssets).toEqual(['figures/ablation.pdf', 'figures/plot.png']);
     expect(proposalEdits[0].map((e) => e.path)).toEqual(['main.tex']);
     expect(uploadedBlobs.map((b) => b.mimeType)).toEqual(['application/pdf', 'image/png']);
-    expect(registeredFiles.map((f) => f.path)).toEqual(['figures/ablation.pdf', 'figures/plot.png']);
+    expect(registeredFiles).toHaveLength(0);
+    expect(proposalAssetsSent[0].map((a) => ({ path: a.path, mime_type: a.mime_type, action: a.action }))).toEqual([
+      { path: 'figures/ablation.pdf', mime_type: 'application/pdf', action: 'upsert' },
+      { path: 'figures/plot.png', mime_type: 'image/png', action: 'upsert' },
+    ]);
+
+    // `.base-blobs.json` remains strictly canonical `main` while `.last-proposed-blobs.json` tracks proposed blobs
+    const baseBlobsJson = JSON.parse(
+      await fs.readFile(path.join(wsDir, '.colatex/.base-blobs.json'), 'utf8'),
+    ) as Record<string, string>;
+    const lastProposedBlobsJson = JSON.parse(
+      await fs.readFile(path.join(wsDir, '.colatex/.last-proposed-blobs.json'), 'utf8'),
+    ) as Record<string, string>;
+    expect(Object.keys(baseBlobsJson)).toEqual(['figures/existing.png']);
+    expect(Object.keys(lastProposedBlobsJson).sort()).toEqual([
+      'figures/ablation.pdf',
+      'figures/plot.png',
+    ]);
 
     // Running `colatex upload` from outside the workspace directory pushes external plot cleanly
     const externalPlotPath = path.join(tmp, 'loss_curve.pdf');

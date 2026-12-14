@@ -30,6 +30,7 @@ import {
   type ProjectManifestResponse,
   type PromoteCommentRequest,
   type Proposal,
+  type ProposalAsset,
   type ProposalFileEditInput,
   type ProposalHunk,
   type PublishCompileReportRequest,
@@ -1444,9 +1445,17 @@ export class DomainKernel {
 
     const refreshed = this.sqlite.getProposalById(projectId, proposalId) ?? proposal;
     const currentFiles = this.crdt.readAllCanonicalTextFiles(projectId);
+    const assetPaths = new Set((refreshed.proposed_assets ?? []).map((a) => a.path));
+    const binaryPaths = new Set(
+      this.sqlite
+        .listDocumentFiles(projectId, false)
+        .filter((f) => f.kind === 'binary')
+        .map((f) => f.path),
+    );
     const files: Record<string, { base: string; proposed: string; current: string }> = {};
 
     for (const filePath of refreshed.files_touched) {
+      if (assetPaths.has(filePath) || binaryPaths.has(filePath)) continue;
       const base = (await this.git.readFileAtCommit(projectId, refreshed.base_commit_oid, filePath)) ?? '';
       const proposed =
         (await this.git.readFileAtCommit(projectId, refreshed.head_commit_oid, filePath)) ?? '';
@@ -1459,8 +1468,48 @@ export class DomainKernel {
 
     return {
       ...refreshed,
+      proposed_assets: refreshed.proposed_assets ?? [],
       conflicts,
       files,
+    };
+  }
+
+  private async normalizeAndValidateProposedAssets(
+    rawAssets: ProposalAsset[] | undefined,
+  ): Promise<{ assets: ProposalAsset[]; buffers: Map<string, Buffer> }> {
+    const byPath = new Map<string, ProposalAsset>();
+    const buffers = new Map<string, Buffer>();
+
+    for (const asset of rawAssets ?? []) {
+      const cleanPath = normalizeRelativePath(asset.path);
+      const action = asset.action ?? 'upsert';
+      const normalized: ProposalAsset = {
+        path: cleanPath,
+        blob_sha256: asset.blob_sha256.toLowerCase(),
+        mime_type: asset.mime_type,
+        size_bytes: asset.size_bytes,
+        action,
+      };
+      if (action === 'upsert') {
+        const buf = await this.blobs.get(normalized.blob_sha256);
+        if (!buf) {
+          throw new AppError(
+            404,
+            'blob_not_found',
+            `Blob ${normalized.blob_sha256} for proposed asset '${cleanPath}' not found`,
+            { path: cleanPath, blob_sha256: normalized.blob_sha256 },
+          );
+        }
+        buffers.set(cleanPath, buf);
+      } else {
+        buffers.delete(cleanPath);
+      }
+      byPath.set(cleanPath, normalized);
+    }
+
+    return {
+      assets: Array.from(byPath.values()),
+      buffers,
     };
   }
 
@@ -1481,17 +1530,35 @@ export class DomainKernel {
     // Validate mandatory rationale (`422`)
     this.middleware.assertRationalePresent(ctx, projectId, req.rationale);
 
-    const touchedPaths = req.edits.map((e) => normalizeRelativePath(e.path));
+    const edits = req.edits ?? [];
+    const rawAssets = req.assets ?? [];
+    if (edits.length === 0 && rawAssets.length === 0) {
+      throw new AppError(
+        400,
+        'invalid_proposal_edit',
+        'Proposal must include at least one file edit or proposed asset',
+      );
+    }
+
+    const textTouchedPaths = edits.map((e) => normalizeRelativePath(e.path));
+    const assetTouchedPaths = rawAssets.map((a) => normalizeRelativePath(a.path));
+    const allTouchedPaths = Array.from(new Set([...textTouchedPaths, ...assetTouchedPaths]));
+
     const { project } = this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'proposer',
       isWrite: true,
-      paths: touchedPaths,
+      paths: allTouchedPaths,
       action: 'proposal.create',
       targetType: 'proposal',
     });
 
     // Enforce max_open_proposals cap (default 5 per agent)
     this.middleware.assertOpenProposalCap(ctx, project);
+
+    // Validate all proposed binary asset blobs exist in BlobStore before committing proposal ref
+    const { assets: proposedAssets, buffers: assetBuffers } =
+      await this.normalizeAndValidateProposedAssets(rawAssets);
+    const assetPathSet = new Set(proposedAssets.map((a) => a.path));
 
     // Ensure canonical live CRDT is materialized in Git before branching
     const snapAuthor =
@@ -1515,17 +1582,34 @@ export class DomainKernel {
       baseRev = found;
     }
 
-    const baseFiles = await this.git.readAllTextFilesAtCommit(projectId, baseRev.git_commit_oid);
+    const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
+    const fileByPath = new Map(activeFiles.map((f) => [f.path, f]));
+    const binaryPathSet = new Set([
+      ...activeFiles.filter((f) => f.kind === 'binary').map((f) => f.path),
+      ...assetPathSet,
+    ]);
+
+    const rawBaseFiles = await this.git.readAllTextFilesAtCommit(projectId, baseRev.git_commit_oid);
+    const baseFiles: Record<string, string> = {};
+    for (const [p, content] of Object.entries(rawBaseFiles)) {
+      if (!binaryPathSet.has(p)) {
+        baseFiles[p] = content;
+      }
+    }
     const proposedFiles: Record<string, string> = { ...baseFiles };
 
-    for (const edit of req.edits) {
+    for (const edit of edits) {
       const cleanPath = normalizeRelativePath(edit.path);
       const baseText = baseFiles[cleanPath] ?? '';
       proposedFiles[cleanPath] = applyFileEditSpec(baseText, { ...edit, path: cleanPath });
     }
 
-    // Diff oscillation guard: reject re-submitting content hash matching an already rejected proposal
-    const contentHash = normalizeContentHash(proposedFiles);
+    // Diff oscillation guard: include both text edits and proposed asset digests in contentHash
+    const hashInputs: Record<string, string> = { ...proposedFiles };
+    for (const asset of proposedAssets) {
+      hashInputs[`__asset__:${asset.path}`] = `${asset.action}:${asset.blob_sha256}`;
+    }
+    const contentHash = normalizeContentHash(hashInputs);
     if (ctx.principal.kind === 'agent') {
       const priorRejected = this.sqlite.findRejectedProposalByContentHash(projectId, contentHash);
       if (priorRejected) {
@@ -1544,14 +1628,21 @@ export class DomainKernel {
     const proposalId = createPrefixedId('prp');
     const gitRef = proposalGitRef(proposalId);
 
-    // Build tree preserving binary files from base commit + updated text files
+    // Build proposal Git tree: text files + canonical binary blobs + isolated proposed_assets
+    // (NEVER inserting proposed_assets into canonical document_files!)
     const treeInput: Record<string, string | Buffer> = { ...proposedFiles };
-    const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
-    const fileByPath = new Map(activeFiles.map((f) => [f.path, f]));
     for (const f of activeFiles) {
       if (f.kind === 'binary' && f.blob_sha256) {
         const blobData = await this.blobs.get(f.blob_sha256);
         if (blobData) treeInput[f.path] = blobData;
+      }
+    }
+    for (const asset of proposedAssets) {
+      if (asset.action === 'upsert') {
+        const buf = assetBuffers.get(asset.path);
+        if (buf) treeInput[asset.path] = buf;
+      } else if (asset.action === 'delete') {
+        delete treeInput[asset.path];
       }
     }
 
@@ -1605,7 +1696,8 @@ export class DomainKernel {
       merged_by_principal_id: null,
       linked_discussion_id: req.linked_discussion_id ?? null,
       linked_comment_id: req.linked_comment_id ?? null,
-      files_touched: Array.from(new Set(touchedPaths)),
+      files_touched: allTouchedPaths,
+      proposed_assets: proposedAssets,
       content_hash: contentHash,
       created_at: now,
       updated_at: now,
@@ -1613,9 +1705,10 @@ export class DomainKernel {
 
     this.sqlite.insertProposal(proposal);
 
-    // Compute and store proposal hunks with CRDT relative anchors
+    // Compute and store proposal hunks for text files with CRDT relative anchors
     const hunks: ProposalHunk[] = [];
-    for (const filePath of proposal.files_touched) {
+    for (const filePath of Array.from(new Set(textTouchedPaths))) {
+      if (assetPathSet.has(filePath)) continue;
       const docFile = fileByPath.get(filePath);
       const fileId = docFile?.id ?? filePath;
       const fileHunks = computeSimpleFileHunks(
@@ -1650,6 +1743,7 @@ export class DomainKernel {
     this.middleware.logAudit(ctx, projectId, 'proposal.create', 'proposal', proposalId, {
       title: proposal.title,
       files_touched: proposal.files_touched,
+      proposed_assets: proposedAssets.map((a) => ({ path: a.path, action: a.action })),
       mergeability: finalProposal.mergeability,
       visibility: finalProposal.visibility,
     });
@@ -1664,6 +1758,7 @@ export class DomainKernel {
         mergeability: finalProposal.mergeability,
         visibility: finalProposal.visibility,
         files_touched: finalProposal.files_touched,
+        proposed_assets: finalProposal.proposed_assets ?? [],
       },
     });
 
@@ -1699,7 +1794,10 @@ export class DomainKernel {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
 
-    const touchedPaths = req.edits?.map((e) => normalizeRelativePath(e.path)) ?? [];
+    const editPaths = req.edits?.map((e) => normalizeRelativePath(e.path)) ?? [];
+    const assetPaths = req.assets?.map((a) => normalizeRelativePath(a.path)) ?? [];
+    const touchedPaths = Array.from(new Set([...editPaths, ...assetPaths]));
+
     this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'proposer',
       isWrite: true,
@@ -1731,6 +1829,7 @@ export class DomainKernel {
     let nextHeadOid = existing.head_commit_oid;
     let nextRevisionNum = existing.revision_number;
     let nextFilesTouched = existing.files_touched;
+    let nextProposedAssets: ProposalAsset[] = existing.proposed_assets ?? [];
     let nextBadges = existing.verification_badges;
     let nextContentHash = existing.content_hash;
 
@@ -1749,14 +1848,38 @@ export class DomainKernel {
       nextBaseOid = liveHead.git_commit_oid;
     }
 
-    if (req.edits && req.edits.length > 0) {
-      const baseFiles = await this.git.readAllTextFilesAtCommit(projectId, nextBaseOid);
-      const prevProposedFiles = req.rebase_to_latest
+    const hasEdits = Boolean(req.edits && req.edits.length > 0);
+    const hasAssets = Boolean(req.assets && req.assets.length > 0);
+
+    if (hasEdits || hasAssets) {
+      const mergedAssetList = [...nextProposedAssets, ...(req.assets ?? [])];
+      const { assets: validatedAssets, buffers: assetBuffers } =
+        await this.normalizeAndValidateProposedAssets(mergedAssetList);
+      nextProposedAssets = validatedAssets;
+      const assetPathSet = new Set(nextProposedAssets.map((a) => a.path));
+
+      const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
+      const fileByPath = new Map(activeFiles.map((f) => [f.path, f]));
+      const binaryPathSet = new Set([
+        ...activeFiles.filter((f) => f.kind === 'binary').map((f) => f.path),
+        ...assetPathSet,
+      ]);
+
+      const rawBaseFiles = await this.git.readAllTextFilesAtCommit(projectId, nextBaseOid);
+      const baseFiles: Record<string, string> = {};
+      for (const [p, c] of Object.entries(rawBaseFiles)) {
+        if (!binaryPathSet.has(p)) baseFiles[p] = c;
+      }
+
+      const rawPrevFiles = req.rebase_to_latest
         ? baseFiles
         : await this.git.readAllTextFilesAtCommit(projectId, existing.head_commit_oid);
-      const updatedFiles: Record<string, string> = { ...prevProposedFiles };
+      const updatedFiles: Record<string, string> = {};
+      for (const [p, c] of Object.entries(rawPrevFiles)) {
+        if (!binaryPathSet.has(p)) updatedFiles[p] = c;
+      }
 
-      for (const edit of req.edits) {
+      for (const edit of req.edits ?? []) {
         const cleanPath = normalizeRelativePath(edit.path);
         updatedFiles[cleanPath] = applyFileEditSpec(updatedFiles[cleanPath] ?? '', {
           ...edit,
@@ -1764,8 +1887,29 @@ export class DomainKernel {
         });
       }
 
-      nextContentHash = normalizeContentHash(updatedFiles);
-      const treeOid = await this.git.writeTreeFromFiles(projectId, updatedFiles);
+      const hashInputs: Record<string, string> = { ...updatedFiles };
+      for (const asset of nextProposedAssets) {
+        hashInputs[`__asset__:${asset.path}`] = `${asset.action}:${asset.blob_sha256}`;
+      }
+      nextContentHash = normalizeContentHash(hashInputs);
+
+      const treeInput: Record<string, string | Buffer> = { ...updatedFiles };
+      for (const f of activeFiles) {
+        if (f.kind === 'binary' && f.blob_sha256) {
+          const blobData = await this.blobs.get(f.blob_sha256);
+          if (blobData) treeInput[f.path] = blobData;
+        }
+      }
+      for (const asset of nextProposedAssets) {
+        if (asset.action === 'upsert') {
+          const buf = assetBuffers.get(asset.path);
+          if (buf) treeInput[asset.path] = buf;
+        } else if (asset.action === 'delete') {
+          delete treeInput[asset.path];
+        }
+      }
+
+      const treeOid = await this.git.writeTreeFromFiles(projectId, treeInput);
       nextRevisionNum = existing.revision_number + 1;
       const nextRationale = req.rationale_append
         ? `${existing.rationale}\n\n[v${nextRevisionNum}] ${req.rationale_append}`
@@ -1784,10 +1928,9 @@ export class DomainKernel {
       nextFilesTouched = Array.from(new Set([...existing.files_touched, ...touchedPaths]));
       nextBadges = computeVerificationBadges(baseFiles, updatedFiles, null);
 
-      const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
-      const fileByPath = new Map(activeFiles.map((f) => [f.path, f]));
       const hunks: ProposalHunk[] = [];
       for (const filePath of nextFilesTouched) {
+        if (binaryPathSet.has(filePath)) continue;
         const docFile = fileByPath.get(filePath);
         hunks.push(
           ...computeSimpleFileHunks(
@@ -1815,6 +1958,7 @@ export class DomainKernel {
       head_commit_oid: nextHeadOid,
       status: req.status ?? existing.status,
       files_touched: nextFilesTouched,
+      proposed_assets: nextProposedAssets,
       verification_badges: nextBadges,
       content_hash: nextContentHash,
     })!;

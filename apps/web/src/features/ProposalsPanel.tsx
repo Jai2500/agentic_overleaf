@@ -15,6 +15,7 @@ import {
   FileText,
   Layers,
   ScanEye,
+  ExternalLink,
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';
@@ -116,6 +117,8 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const setInspectedProposalId = useWorkspaceStore((s) => s.setInspectedProposalId);
   const setClashResolverProposalId = useWorkspaceStore((s) => s.setClashResolverProposalId);
   const setProposalPreview = useWorkspaceStore((s) => s.setProposalPreview);
+  const openProposalFileTab = useWorkspaceStore((s) => s.openProposalFileTab);
+  const closeProposalTabsForProposal = useWorkspaceStore((s) => s.closeProposalTabsForProposal);
   const daemon = useWorkspaceStore((s) => s.daemon);
 
   const updateVisibility = useUpdateProposalVisibility(projectId);
@@ -170,6 +173,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
       if (inspectedProposalId === proposal.id) {
         setInspectedProposalId(null);
       }
+      closeProposalTabsForProposal(proposal.id);
     } catch (err) {
       // If server reports 409 conflict, open 3-Way Clash Resolver immediately
       const msg = err instanceof Error ? err.message : 'Merge failed';
@@ -191,6 +195,9 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
           reason: requestRevision ? 'Please revise and re-submit.' : 'Rejected during review.',
         },
       });
+      if (!requestRevision) {
+        closeProposalTabsForProposal(proposalId);
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Action failed');
     }
@@ -378,42 +385,66 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                 {/* InkSync Verification Badges */}
                 <VerificationPillRow badges={proposal.verification_badges} />
 
-                {/* Files touched with unmistakable NEW / DEL / MOD badges */}
+                {/* Clickable Files & Figures touched (1-click Virtual Proposal Preview Tabs) */}
                 {fileChanges.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
                     <FileText className="w-3 h-3 text-gray-400 shrink-0" />
                     {fileChanges.map((fc) => {
                       const badgeCls =
                         fc.changeKind === 'added'
-                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
                           : fc.changeKind === 'deleted'
-                            ? 'bg-red-50 text-red-700 border-red-200'
-                            : 'bg-gray-100 text-gray-700 border-gray-200';
+                            ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                            : fc.kind === 'asset'
+                              ? 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                              : 'bg-gray-100 text-gray-700 border-gray-200 hover:bg-gray-200/70';
                       const pillLabel =
-                        fc.changeKind === 'added'
-                          ? 'NEW'
-                          : fc.changeKind === 'deleted'
-                            ? 'DEL'
-                            : 'MOD';
+                        fc.kind === 'asset'
+                          ? fc.changeKind === 'added'
+                            ? 'NEW FIG'
+                            : fc.changeKind === 'deleted'
+                              ? 'DEL FIG'
+                              : 'UPD FIG'
+                          : fc.changeKind === 'added'
+                            ? 'NEW'
+                            : fc.changeKind === 'deleted'
+                              ? 'DEL'
+                              : 'MOD';
                       const countText =
-                        fc.changeKind === 'added' && fc.addedLines > 0
-                          ? `+${fc.addedLines}`
-                          : fc.changeKind === 'deleted' && fc.deletedLines > 0
-                            ? `-${fc.deletedLines}`
-                            : fc.addedLines > 0 || fc.deletedLines > 0
-                              ? `+${fc.addedLines}/-${fc.deletedLines}`
-                              : '';
+                        fc.kind === 'asset'
+                          ? ''
+                          : fc.changeKind === 'added' && fc.addedLines > 0
+                            ? `+${fc.addedLines}`
+                            : fc.changeKind === 'deleted' && fc.deletedLines > 0
+                              ? `-${fc.deletedLines}`
+                              : fc.addedLines > 0 || fc.deletedLines > 0
+                                ? `+${fc.addedLines}/-${fc.deletedLines}`
+                                : '';
                       return (
-                        <span
+                        <button
                           key={fc.path}
-                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${badgeCls}`}
+                          type="button"
+                          onClick={() =>
+                            openProposalFileTab({
+                              id: `prop:${proposal.id}:${fc.path}`,
+                              proposalId: proposal.id,
+                              proposalTitle: proposal.title,
+                              filePath: fc.path,
+                              kind: fc.kind,
+                              changeKind: fc.changeKind,
+                              asset: fc.asset,
+                            })
+                          }
+                          title="Open full read-only preview tab in editor"
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border transition-colors cursor-pointer ${badgeCls}`}
                         >
                           <span className="font-sans text-[9px] font-bold tracking-wide">
                             {pillLabel}
                           </span>
                           <span>{fc.path}</span>
                           {countText && <span className="opacity-75">{countText}</span>}
-                        </span>
+                          <ExternalLink className="w-2.5 h-2.5 opacity-60 shrink-0" />
+                        </button>
                       );
                     })}
                   </div>
@@ -477,7 +508,27 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                                     </span>
                                   )}
                                 </span>
-                                <span className="shrink-0">{hunk.status}</span>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openProposalFileTab({
+                                        id: `prop:${proposal.id}:${hunk.file_path}`,
+                                        proposalId: proposal.id,
+                                        proposalTitle: proposal.title,
+                                        filePath: hunk.file_path,
+                                        kind: fileInfo?.kind ?? 'text',
+                                        changeKind: fileInfo?.changeKind ?? 'modified',
+                                        asset: fileInfo?.asset,
+                                      })
+                                    }
+                                    className="font-sans text-[10px] font-medium text-indigo-700 hover:underline inline-flex items-center gap-0.5"
+                                  >
+                                    <ExternalLink className="w-2.5 h-2.5" />
+                                    Open Full Tab
+                                  </button>
+                                  <span>{hunk.status}</span>
+                                </div>
                               </div>
                               {!hasDiffChanges ? (
                                 <div className="px-2.5 py-2 text-[11px] text-gray-500 bg-white font-sans">

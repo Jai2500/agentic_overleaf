@@ -14,11 +14,17 @@ import {
   Play,
   Minus,
   Plus,
+  PanelLeft,
+  PanelBottom,
+  PanelRight,
+  PictureInPicture2,
 } from 'lucide-react';
 import {
   TERMINAL_FONT_MAX,
   TERMINAL_FONT_MIN,
   TERMINAL_HEIGHT_DEFAULT,
+  TERMINAL_SIDE_WIDTH_DEFAULT,
+  type TerminalDockMode,
   useWorkspaceStore,
 } from '../stores/workspaceStore';
 import { useResolvedTheme } from '../stores/useResolvedTheme';
@@ -101,9 +107,16 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
   const daemon = useWorkspaceStore((s) => s.daemon);
   const terminalDrawerOpen = useWorkspaceStore((s) => s.terminalDrawerOpen);
   const terminalDrawerHeight = useWorkspaceStore((s) => s.terminalDrawerHeight);
+  const terminalDock = useWorkspaceStore((s) => s.terminalDock);
+  const terminalSideWidth = useWorkspaceStore((s) => s.terminalSideWidth);
+  const terminalFloatRect = useWorkspaceStore((s) => s.terminalFloatRect);
   const terminalFontSize = useWorkspaceStore((s) => s.terminalFontSize);
   const setTerminalDrawerOpen = useWorkspaceStore((s) => s.setTerminalDrawerOpen);
   const setTerminalDrawerHeight = useWorkspaceStore((s) => s.setTerminalDrawerHeight);
+  const setTerminalDock = useWorkspaceStore((s) => s.setTerminalDock);
+  const setTerminalSideWidth = useWorkspaceStore((s) => s.setTerminalSideWidth);
+  const setTerminalFloatRect = useWorkspaceStore((s) => s.setTerminalFloatRect);
+  const resetTerminalFloatRect = useWorkspaceStore((s) => s.resetTerminalFloatRect);
   const setTerminalFontSize = useWorkspaceStore((s) => s.setTerminalFontSize);
   const resetTerminalFontSize = useWorkspaceStore((s) => s.resetTerminalFontSize);
   const { activeTheme } = useResolvedTheme();
@@ -112,7 +125,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
   const termRef = useRef<XTerm | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const dragStartYRef = useRef<number | null>(null);
+  const dragStartPosRef = useRef<{ x: number; y: number } | null>(null);
 
   const [connStatus, setConnStatus] = useState<'idle' | 'connecting' | 'connected' | 'exited' | 'error'>('idle');
   const [readyMeta, setReadyMeta] = useState<TerminalReadyMeta | null>(null);
@@ -185,14 +198,9 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
       webglAddon = null;
     }
 
-    // Allow Ctrl+` inside xterm.js to toggle the terminal closed cleanly without sending bytes to bash
+    // Prevent xterm.js from sending bytes on Ctrl+` (App.tsx capture listener handles the single toggle)
     term.attachCustomKeyEventHandler((ev) => {
       if (isTerminalToggleShortcut(ev)) {
-        if (ev.type === 'keydown') {
-          ev.preventDefault();
-          ev.stopPropagation();
-          useWorkspaceStore.getState().setTerminalDrawerOpen(false);
-        }
         return false;
       }
       return true;
@@ -306,7 +314,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionActive, daemon.daemonUrl, daemon.pairingToken, sessionNonce]);
 
-  // Refit and focus terminal immediately whenever drawer toggles back open
+  // Refit and focus terminal immediately whenever drawer toggles open or switches dock mode
   useEffect(() => {
     if (!terminalDrawerOpen || !sessionActive) return;
     const frame = requestAnimationFrame(() => {
@@ -327,7 +335,18 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
       term.focus();
     });
     return () => cancelAnimationFrame(frame);
-  }, [terminalDrawerOpen, sessionActive]);
+  }, [terminalDrawerOpen, sessionActive, terminalDock]);
+
+  // Keep floating window inside viewport if the browser window is resized
+  useEffect(() => {
+    if (terminalDock !== 'float') return;
+    const handleWindowResize = () => {
+      const current = useWorkspaceStore.getState().terminalFloatRect;
+      setTerminalFloatRect(current);
+    };
+    window.addEventListener('resize', handleWindowResize);
+    return () => window.removeEventListener('resize', handleWindowResize);
+  }, [terminalDock, setTerminalFloatRect]);
 
   // Live-sync xterm theme & independent terminal font size without restarting the shell
   useEffect(() => {
@@ -370,57 +389,93 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
   if (!terminalDrawerOpen && !sessionActive) return null;
 
   const enableCmd = buildDaemonTerminalLaunchCommand(projectId, undefined, daemon.pairingToken);
+  const isSideDocked = terminalDock === 'left' || terminalDock === 'right';
+  const isFloating = terminalDock === 'float';
+  const isNarrowLayout =
+    isSideDocked || (isFloating && terminalFloatRect.width < 600);
+  const showClearButton =
+    !isSideDocked || terminalSideWidth >= 340;
+
+  const sectionStyle: React.CSSProperties =
+    terminalDock === 'bottom'
+      ? { height: `${terminalDrawerHeight}px` }
+      : isSideDocked
+        ? { width: `${terminalSideWidth}px` }
+        : {
+            left: `${terminalFloatRect.x}px`,
+            top: `${terminalFloatRect.y}px`,
+            width: `${terminalFloatRect.width}px`,
+            height: `${terminalFloatRect.height}px`,
+          };
+
+  const dockContainerClass =
+    terminalDock === 'bottom'
+      ? 'order-2 flex flex-col border-t border-gray-200 bg-white shrink-0 relative z-10'
+      : terminalDock === 'left'
+        ? 'order-first h-full flex flex-col border-r border-gray-200 bg-white shrink-0 relative z-10'
+        : terminalDock === 'right'
+          ? 'order-last h-full flex flex-col border-l border-gray-200 bg-white shrink-0 relative z-10'
+          : 'fixed z-40 flex flex-col rounded-xl shadow-2xl border border-gray-300 bg-white overflow-hidden';
+
+  const dockOptions: Array<{
+    mode: TerminalDockMode;
+    label: string;
+    icon: React.ReactNode;
+  }> = [
+    { mode: 'left', label: 'Dock Left', icon: <PanelLeft className="w-3 h-3" /> },
+    { mode: 'bottom', label: 'Dock Bottom', icon: <PanelBottom className="w-3 h-3" /> },
+    { mode: 'right', label: 'Dock Right', icon: <PanelRight className="w-3 h-3" /> },
+    { mode: 'float', label: 'Float Window', icon: <PictureInPicture2 className="w-3 h-3" /> },
+  ];
 
   return (
     <section
-      style={{ height: `${terminalDrawerHeight}px` }}
+      style={sectionStyle}
       aria-label="Local Agent Terminal Drawer"
-      className={
-        terminalDrawerOpen
-          ? 'flex flex-col border-t border-gray-200 bg-white shrink-0 relative z-10'
-          : 'hidden'
-      }
+      data-terminal-dock={terminalDock}
+      className={terminalDrawerOpen ? dockContainerClass : 'hidden'}
     >
-      {/* Top Horizontal Drag Handle */}
+      {/* Terminal Header Bar (also acts as drag handle in Float mode) */}
       <div
-        role="separator"
-        aria-orientation="horizontal"
-        aria-label="Resize local terminal drawer"
-        title="Drag to resize terminal height (double-click to reset)"
         onPointerDown={(e) => {
-          if (e.button !== 0) return;
+          if (!isFloating || e.button !== 0) return;
+          if ((e.target as HTMLElement).closest('button')) return;
           e.preventDefault();
           e.currentTarget.setPointerCapture(e.pointerId);
-          dragStartYRef.current = e.clientY;
+          dragStartPosRef.current = { x: e.clientX, y: e.clientY };
         }}
         onPointerMove={(e) => {
-          if (dragStartYRef.current === null) return;
-          const dy = e.clientY - dragStartYRef.current;
-          if (dy !== 0) {
-            dragStartYRef.current = e.clientY;
-            setTerminalDrawerHeight(useWorkspaceStore.getState().terminalDrawerHeight - dy);
+          if (!isFloating || !dragStartPosRef.current) return;
+          const dx = e.clientX - dragStartPosRef.current.x;
+          const dy = e.clientY - dragStartPosRef.current.y;
+          if (dx !== 0 || dy !== 0) {
+            dragStartPosRef.current = { x: e.clientX, y: e.clientY };
+            const cur = useWorkspaceStore.getState().terminalFloatRect;
+            setTerminalFloatRect({ x: cur.x + dx, y: cur.y + dy });
           }
         }}
         onPointerUp={(e) => {
-          if (dragStartYRef.current === null) return;
+          if (!isFloating || !dragStartPosRef.current) return;
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
-          dragStartYRef.current = null;
+          dragStartPosRef.current = null;
         }}
-        onDoubleClick={() => setTerminalDrawerHeight(TERMINAL_HEIGHT_DEFAULT)}
-        className="h-1.5 w-full cursor-row-resize hover:bg-indigo-500/20 transition-colors shrink-0"
-      />
-
-      {/* Terminal Header Bar */}
-      <div className="h-8 px-3 border-b border-gray-200 bg-[#FBFBFC] flex items-center justify-between gap-2 text-xs shrink-0 select-none">
-        <div className="flex items-center gap-2 min-w-0">
+        className={`h-8 ${isNarrowLayout ? 'px-2' : 'px-3'} border-b border-gray-200 bg-[#FBFBFC] flex items-center justify-between gap-1.5 text-xs shrink-0 select-none ${
+          isFloating ? 'cursor-grab active:cursor-grabbing' : ''
+        }`}
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
           <TerminalIcon className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-          <span className="font-semibold text-gray-800 shrink-0">Local Terminal</span>
-          <kbd className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-white border border-gray-200 font-mono text-[10px] text-gray-500 shrink-0">
-            Ctrl+`
-          </kbd>
-          {sessionActive && readyMeta && (
+          <span className="font-semibold text-gray-800 truncate">
+            {isNarrowLayout ? 'Terminal' : 'Local Terminal'}
+          </span>
+          {!isNarrowLayout && (
+            <kbd className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-white border border-gray-200 font-mono text-[10px] text-gray-500 shrink-0">
+              Ctrl+`
+            </kbd>
+          )}
+          {!isNarrowLayout && sessionActive && readyMeta && (
             <>
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
                 {readyMeta.pty ? 'PTY' : 'PIPE'} · {readyMeta.shell.split('/').pop()}
@@ -433,17 +488,17 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
               </span>
             </>
           )}
-          {exitInfo && (
-            <span className="text-[10px] font-mono text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+          {!isNarrowLayout && exitInfo && (
+            <span className="text-[10px] font-mono text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded shrink-0">
               {exitInfo}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* Quick-Launch Agent CLI Pills */}
-          {sessionActive && connStatus === 'connected' && (
-            <div className="hidden lg:flex items-center gap-1 pr-2 mr-1 border-r border-gray-200">
+        <div className="flex items-center gap-1 shrink-0">
+          {/* Quick-Launch Agent CLI Pills (hidden when docked narrow so header never overflows) */}
+          {!isNarrowLayout && sessionActive && connStatus === 'connected' && (
+            <div className="hidden lg:flex items-center gap-1 pr-2 mr-0.5 border-r border-gray-200">
               {QUICK_LAUNCH_COMMANDS.map((item) => (
                 <button
                   key={item.label}
@@ -459,15 +514,43 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
             </div>
           )}
 
+          {/* Dock Position Switcher: Left | Bottom | Right | Float */}
+          <div
+            className="inline-flex items-center rounded border border-gray-200 bg-gray-100/70 p-0.5 mr-0.5"
+            role="group"
+            aria-label="Terminal dock position"
+          >
+            {dockOptions.map((opt) => {
+              const active = terminalDock === opt.mode;
+              return (
+                <button
+                  key={opt.mode}
+                  type="button"
+                  onClick={() => setTerminalDock(opt.mode)}
+                  aria-label={opt.label}
+                  aria-pressed={active}
+                  title={opt.label}
+                  className={`p-0.5 rounded transition-colors ${
+                    active
+                      ? 'bg-white text-indigo-600 shadow-2xs'
+                      : 'text-gray-500 hover:text-gray-800 hover:bg-gray-200/60'
+                  }`}
+                >
+                  {opt.icon}
+                </button>
+              );
+            })}
+          </div>
+
           {sessionActive && (
             <>
               {/* Independent Terminal Zoom Controls */}
-              <div className="inline-flex items-center gap-0.5 pr-1.5 mr-0.5 border-r border-gray-200">
+              <div className="inline-flex items-center gap-0.5 pr-1 mr-0.5 border-r border-gray-200">
                 <button
                   type="button"
                   disabled={terminalFontSize <= TERMINAL_FONT_MIN}
                   onClick={() => setTerminalFontSize(terminalFontSize - 1)}
-                  className="p-1 rounded hover:bg-gray-200/70 disabled:opacity-35 text-gray-500 hover:text-gray-800"
+                  className="p-0.5 rounded hover:bg-gray-200/70 disabled:opacity-35 text-gray-500 hover:text-gray-800"
                   title="Zoom out terminal"
                   aria-label="Zoom out terminal"
                 >
@@ -476,16 +559,16 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
                 <button
                   type="button"
                   onClick={resetTerminalFontSize}
-                  className="px-1 py-0.5 rounded hover:bg-gray-200/70 font-mono text-[10px] text-gray-600 hover:text-gray-900"
+                  className="px-0.5 py-0.5 rounded hover:bg-gray-200/70 font-mono text-[10px] text-gray-600 hover:text-gray-900"
                   title="Reset terminal zoom (13px)"
                 >
-                  {terminalFontSize}px
+                  {terminalFontSize}{isNarrowLayout ? '' : 'px'}
                 </button>
                 <button
                   type="button"
                   disabled={terminalFontSize >= TERMINAL_FONT_MAX}
                   onClick={() => setTerminalFontSize(terminalFontSize + 1)}
-                  className="p-1 rounded hover:bg-gray-200/70 disabled:opacity-35 text-gray-500 hover:text-gray-800"
+                  className="p-0.5 rounded hover:bg-gray-200/70 disabled:opacity-35 text-gray-500 hover:text-gray-800"
                   title="Zoom in terminal"
                   aria-label="Zoom in terminal"
                 >
@@ -493,22 +576,26 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => termRef.current?.clear()}
-                className="p-1 rounded hover:bg-gray-200/70 text-gray-500 hover:text-gray-800"
-                title="Clear terminal"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+              {showClearButton && (
+                <button
+                  type="button"
+                  onClick={() => termRef.current?.clear()}
+                  className="p-1 rounded hover:bg-gray-200/70 text-gray-500 hover:text-gray-800"
+                  title="Clear terminal"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSessionNonce((n) => n + 1)}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-gray-200/70 text-[11px] text-gray-600 hover:text-gray-900"
+                className="inline-flex items-center gap-1 p-1 rounded hover:bg-gray-200/70 text-[11px] text-gray-600 hover:text-gray-900"
                 title="Restart terminal session"
               >
                 <RefreshCw className="w-3 h-3" />
-                {connStatus === 'exited' || connStatus === 'error' ? 'Restart' : ''}
+                {!isNarrowLayout && (connStatus === 'exited' || connStatus === 'error')
+                  ? 'Restart'
+                  : ''}
               </button>
             </>
           )}
@@ -524,7 +611,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
         </div>
       </div>
 
-      {/* Terminal Body or Opt-In Helper Card */}
+      {/* Terminal Body or Opt-In Helper Card — stays at fixed child index across all 4 dock modes! */}
       {!sessionActive ? (
         <div className="flex-1 overflow-auto p-4 flex items-center justify-center bg-[#F8F9FA]">
           <div className="max-w-xl w-full bg-white rounded-xl border border-gray-200 p-4 space-y-2.5 shadow-2xs">
@@ -564,6 +651,149 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
           style={{ backgroundColor: activeTheme.colors.editorBg }}
         >
           <div ref={containerRef} className="w-full h-full" />
+        </div>
+      )}
+
+      {/* Dock-Specific Resize Handles (rendered after body so containerRef never remounts) */}
+      {terminalDock === 'bottom' && (
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize local terminal height"
+          title="Drag to resize terminal height (double-click to reset)"
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragStartPosRef.current = { x: e.clientX, y: e.clientY };
+          }}
+          onPointerMove={(e) => {
+            if (!dragStartPosRef.current) return;
+            const dy = e.clientY - dragStartPosRef.current.y;
+            if (dy !== 0) {
+              dragStartPosRef.current = { x: e.clientX, y: e.clientY };
+              setTerminalDrawerHeight(useWorkspaceStore.getState().terminalDrawerHeight - dy);
+            }
+          }}
+          onPointerUp={(e) => {
+            if (!dragStartPosRef.current) return;
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+            dragStartPosRef.current = null;
+          }}
+          onDoubleClick={() => setTerminalDrawerHeight(TERMINAL_HEIGHT_DEFAULT)}
+          className="absolute top-0 left-0 right-0 h-1.5 cursor-row-resize hover:bg-indigo-500/25 transition-colors z-20"
+        />
+      )}
+
+      {terminalDock === 'left' && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize left-docked terminal width"
+          title="Drag to resize terminal width (double-click to reset)"
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragStartPosRef.current = { x: e.clientX, y: e.clientY };
+          }}
+          onPointerMove={(e) => {
+            if (!dragStartPosRef.current) return;
+            const dx = e.clientX - dragStartPosRef.current.x;
+            if (dx !== 0) {
+              dragStartPosRef.current = { x: e.clientX, y: e.clientY };
+              setTerminalSideWidth(useWorkspaceStore.getState().terminalSideWidth + dx);
+            }
+          }}
+          onPointerUp={(e) => {
+            if (!dragStartPosRef.current) return;
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+            dragStartPosRef.current = null;
+          }}
+          onDoubleClick={() => setTerminalSideWidth(TERMINAL_SIDE_WIDTH_DEFAULT)}
+          className="absolute top-0 bottom-0 right-0 w-1.5 cursor-col-resize hover:bg-indigo-500/25 transition-colors z-20"
+        />
+      )}
+
+      {terminalDock === 'right' && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize right-docked terminal width"
+          title="Drag to resize terminal width (double-click to reset)"
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragStartPosRef.current = { x: e.clientX, y: e.clientY };
+          }}
+          onPointerMove={(e) => {
+            if (!dragStartPosRef.current) return;
+            const dx = e.clientX - dragStartPosRef.current.x;
+            if (dx !== 0) {
+              dragStartPosRef.current = { x: e.clientX, y: e.clientY };
+              setTerminalSideWidth(useWorkspaceStore.getState().terminalSideWidth - dx);
+            }
+          }}
+          onPointerUp={(e) => {
+            if (!dragStartPosRef.current) return;
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+            dragStartPosRef.current = null;
+          }}
+          onDoubleClick={() => setTerminalSideWidth(TERMINAL_SIDE_WIDTH_DEFAULT)}
+          className="absolute top-0 bottom-0 left-0 w-1.5 cursor-col-resize hover:bg-indigo-500/25 transition-colors z-20"
+        />
+      )}
+
+      {terminalDock === 'float' && (
+        <div
+          role="separator"
+          aria-label="Resize floating terminal window"
+          title="Drag corner to resize floating terminal (double-click to reset)"
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragStartPosRef.current = { x: e.clientX, y: e.clientY };
+          }}
+          onPointerMove={(e) => {
+            if (!dragStartPosRef.current) return;
+            const dx = e.clientX - dragStartPosRef.current.x;
+            const dy = e.clientY - dragStartPosRef.current.y;
+            if (dx !== 0 || dy !== 0) {
+              dragStartPosRef.current = { x: e.clientX, y: e.clientY };
+              const cur = useWorkspaceStore.getState().terminalFloatRect;
+              setTerminalFloatRect({
+                width: cur.width + dx,
+                height: cur.height + dy,
+              });
+            }
+          }}
+          onPointerUp={(e) => {
+            if (!dragStartPosRef.current) return;
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+            dragStartPosRef.current = null;
+          }}
+          onDoubleClick={() => resetTerminalFloatRect()}
+          className="absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize z-20 flex items-end justify-end p-0.5 text-gray-400 hover:text-indigo-500"
+        >
+          <svg viewBox="0 0 10 10" className="w-2.5 h-2.5" aria-hidden="true">
+            <path
+              d="M9 1L1 9M9 5L5 9"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+          </svg>
         </div>
       )}
     </section>

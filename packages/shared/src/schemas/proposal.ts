@@ -137,6 +137,15 @@ export const ClashGroupSchema = z.object({
 });
 export type ClashGroup = z.infer<typeof ClashGroupSchema>;
 
+export const ProposalAssetSchema = z.object({
+  path: z.string().min(1),
+  blob_sha256: z.string().regex(/^[a-f0-9]{64}$/i),
+  mime_type: z.string().min(1),
+  size_bytes: z.number().int().nonnegative(),
+  action: z.enum(['upsert', 'delete']).default('upsert'),
+});
+export type ProposalAsset = z.infer<typeof ProposalAssetSchema>;
+
 export const ProposalSchema = z.object({
   id: z.string().min(1),
   project_id: z.string().min(1),
@@ -163,6 +172,7 @@ export const ProposalSchema = z.object({
   linked_comment_id: z.string().nullable().optional(),
   files_touched: z.array(z.string()).default([]),
   hunks: z.array(ProposalHunkSchema).optional(),
+  proposed_assets: z.array(ProposalAssetSchema).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
 });

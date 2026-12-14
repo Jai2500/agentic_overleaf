@@ -9,7 +9,9 @@ import {
   CreateProposalRequestSchema,
   DiscussionThreadSchema,
   PrincipalSchema,
+  ProposalAssetSchema,
   ProposalSchema,
+  UpdateProposalRequestSchema,
   capabilityAtLeast,
   createPrefixedId,
   fileDocKey,
@@ -122,5 +124,62 @@ describe('@colatex/shared schemas & permissions', () => {
     expect(thread.stage).toBe('open_qa');
     expect(thread.max_agent_turns_without_human).toBe(6);
     expect(thread.max_turns_per_agent_per_round).toBe(2);
+  });
+
+  it('validates ProposalAssetSchema and asset-only Create/UpdateProposalRequest', () => {
+    const sha = 'a'.repeat(64);
+    const asset = ProposalAssetSchema.parse({
+      path: 'figures/loss_curve.pdf',
+      blob_sha256: sha,
+      mime_type: 'application/pdf',
+      size_bytes: 24576,
+    });
+    expect(asset.action).toBe('upsert');
+
+    // Asset-only proposal creation is valid
+    const assetOnly = CreateProposalRequestSchema.safeParse({
+      title: 'Add ablation plot',
+      rationale: 'Adds newly generated figure for Section 4.',
+      assets: [asset],
+    });
+    expect(assetOnly.success).toBe(true);
+    if (assetOnly.success) {
+      expect(assetOnly.data.edits).toEqual([]);
+      expect(assetOnly.data.assets).toHaveLength(1);
+    }
+
+    // Empty edits AND empty assets is rejected
+    const emptyBoth = CreateProposalRequestSchema.safeParse({
+      title: 'Empty proposal',
+      rationale: 'Nothing changed.',
+      edits: [],
+      assets: [],
+    });
+    expect(emptyBoth.success).toBe(false);
+
+    // UpdateProposalRequest accepts assets without edits
+    const updateReq = UpdateProposalRequestSchema.parse({
+      assets: [{ ...asset, action: 'delete' }],
+    });
+    expect(updateReq.assets?.[0].action).toBe('delete');
+
+    // ProposalSchema accepts proposed_assets
+    const prop = ProposalSchema.parse({
+      id: 'prp_020',
+      project_id: 'prj_019',
+      title: 'Add plot',
+      rationale: 'Updated figure.',
+      git_ref: proposalGitRef('prp_020'),
+      base_revision_id: 'rev_019',
+      base_commit_oid: '0123456789abcdef',
+      head_commit_oid: 'fedcba9876543210',
+      author_principal_id: 'agt_019',
+      owner_user_id: 'usr_019',
+      status: 'open',
+      proposed_assets: [asset],
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    expect(prop.proposed_assets).toHaveLength(1);
   });
 });

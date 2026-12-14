@@ -5,6 +5,7 @@ import {
   DEFAULT_DAEMON_URL,
   type CalmnessMode,
   type CompileDiagnostic,
+  type ProposalAsset,
   type SyncTeXForwardResult,
 } from '@colatex/shared';
 import type { DigestItem } from './calmness';
@@ -21,6 +22,14 @@ export type PdfViewMode = 'live' | 'proposal_preview' | 'visual_diff';
 export type DaemonStatus = 'disconnected' | 'connected' | 'compiling' | 'pna_blocked';
 export type AutocompleteAcceptKey = 'tab_and_enter' | 'tab' | 'enter';
 export type WorkspaceViewMode = 'split' | 'editor_only' | 'pdf_only';
+export type TerminalDockMode = 'left' | 'bottom' | 'right' | 'float';
+
+export interface TerminalFloatRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
 export const LEFT_PANE_MIN = 180;
 export const LEFT_PANE_MAX = 420;
@@ -37,6 +46,19 @@ export const RIGHT_DRAWER_DEFAULT = 360;
 export const TERMINAL_HEIGHT_MIN = 160;
 export const TERMINAL_HEIGHT_MAX = 560;
 export const TERMINAL_HEIGHT_DEFAULT = 260;
+
+export const TERMINAL_SIDE_WIDTH_MIN = 260;
+export const TERMINAL_SIDE_WIDTH_MAX = 720;
+export const TERMINAL_SIDE_WIDTH_DEFAULT = 380;
+
+export const TERMINAL_FLOAT_WIDTH_MIN = 320;
+export const TERMINAL_FLOAT_HEIGHT_MIN = 200;
+export const TERMINAL_FLOAT_RECT_DEFAULT: TerminalFloatRect = {
+  x: 80,
+  y: 80,
+  width: 640,
+  height: 380,
+};
 
 export const TERMINAL_FONT_MIN = 9;
 export const TERMINAL_FONT_MAX = 24;
@@ -62,6 +84,47 @@ export function clampTerminalDrawerHeight(px: number): number {
   return Math.round(Math.max(TERMINAL_HEIGHT_MIN, Math.min(TERMINAL_HEIGHT_MAX, px)));
 }
 
+export function clampTerminalSideWidth(px: number): number {
+  if (!Number.isFinite(px)) return TERMINAL_SIDE_WIDTH_DEFAULT;
+  return Math.round(Math.max(TERMINAL_SIDE_WIDTH_MIN, Math.min(TERMINAL_SIDE_WIDTH_MAX, px)));
+}
+
+export function clampTerminalFloatRect(
+  rect: Partial<TerminalFloatRect> | null | undefined,
+  viewport?: { width: number; height: number },
+): TerminalFloatRect {
+  const vw =
+    viewport?.width ??
+    (typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1440);
+  const vh =
+    viewport?.height ??
+    (typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900);
+  const margin = 8;
+  const maxWidth = Math.max(TERMINAL_FLOAT_WIDTH_MIN, vw - margin * 2);
+  const maxHeight = Math.max(TERMINAL_FLOAT_HEIGHT_MIN, vh - margin * 2);
+
+  const rawWidth = Number.isFinite(rect?.width)
+    ? (rect!.width as number)
+    : TERMINAL_FLOAT_RECT_DEFAULT.width;
+  const rawHeight = Number.isFinite(rect?.height)
+    ? (rect!.height as number)
+    : TERMINAL_FLOAT_RECT_DEFAULT.height;
+
+  const width = Math.round(Math.max(TERMINAL_FLOAT_WIDTH_MIN, Math.min(maxWidth, rawWidth)));
+  const height = Math.round(Math.max(TERMINAL_FLOAT_HEIGHT_MIN, Math.min(maxHeight, rawHeight)));
+
+  const maxX = Math.max(margin, vw - width - margin);
+  const maxY = Math.max(margin, vh - height - margin);
+
+  const rawX = Number.isFinite(rect?.x) ? (rect!.x as number) : TERMINAL_FLOAT_RECT_DEFAULT.x;
+  const rawY = Number.isFinite(rect?.y) ? (rect!.y as number) : TERMINAL_FLOAT_RECT_DEFAULT.y;
+
+  const x = Math.round(Math.max(margin, Math.min(maxX, rawX)));
+  const y = Math.round(Math.max(margin, Math.min(maxY, rawY)));
+
+  return { x, y, width, height };
+}
+
 export function clampTerminalFontSize(px: number): number {
   if (!Number.isFinite(px)) return TERMINAL_FONT_DEFAULT;
   return Math.round(Math.max(TERMINAL_FONT_MIN, Math.min(TERMINAL_FONT_MAX, px)));
@@ -72,6 +135,16 @@ export interface SyncTeXEditorTarget {
   line: number;
   column: number;
   nonce: number;
+}
+
+export interface ProposalPreviewTab {
+  id: string;
+  proposalId: string;
+  proposalTitle: string;
+  filePath: string;
+  kind: 'text' | 'asset';
+  changeKind: 'added' | 'modified' | 'deleted';
+  asset?: ProposalAsset;
 }
 
 export interface LocalDaemonState {
@@ -102,6 +175,8 @@ export interface WorkspaceStoreState {
   activeProjectId: string | null;
   activeFileId: string | null;
   openFileIds: string[];
+  openProposalTabs: ProposalPreviewTab[];
+  activeProposalTabId: string | null;
 
   // Layout panes
   viewMode: WorkspaceViewMode;
@@ -115,6 +190,9 @@ export interface WorkspaceStoreState {
   diagnosticsDrawerOpen: boolean;
   terminalDrawerOpen: boolean;
   terminalDrawerHeight: number;
+  terminalDock: TerminalDockMode;
+  terminalSideWidth: number;
+  terminalFloatRect: TerminalFloatRect;
   terminalFontSize: number;
 
   // Calmness Mode + 15s Active Typing Shield + Digest queue
@@ -152,6 +230,9 @@ export interface WorkspaceStoreState {
   setActiveProjectId: (projectId: string | null) => void;
   openFile: (fileId: string) => void;
   closeFileTab: (fileId: string) => void;
+  openProposalFileTab: (tab: ProposalPreviewTab) => void;
+  closeProposalFileTab: (tabId: string) => void;
+  closeProposalTabsForProposal: (proposalId: string) => void;
   setViewMode: (mode: WorkspaceViewMode) => void;
   setLeftPaneOpen: (open: boolean) => void;
   setLeftPaneWidth: (width: number) => void;
@@ -164,6 +245,10 @@ export interface WorkspaceStoreState {
   setDiagnosticsDrawerOpen: (open: boolean) => void;
   setTerminalDrawerOpen: (open: boolean) => void;
   setTerminalDrawerHeight: (height: number) => void;
+  setTerminalDock: (dock: TerminalDockMode) => void;
+  setTerminalSideWidth: (width: number) => void;
+  setTerminalFloatRect: (rect: Partial<TerminalFloatRect>) => void;
+  resetTerminalFloatRect: () => void;
   setTerminalFontSize: (size: number) => void;
   resetTerminalFontSize: () => void;
 
@@ -247,6 +332,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       activeProjectId: null,
       activeFileId: null,
       openFileIds: [],
+      openProposalTabs: [],
+      activeProposalTabId: null,
 
       viewMode: 'split',
       leftPaneOpen: true,
@@ -259,6 +346,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       diagnosticsDrawerOpen: false,
       terminalDrawerOpen: false,
       terminalDrawerHeight: TERMINAL_HEIGHT_DEFAULT,
+      terminalDock: 'bottom',
+      terminalSideWidth: TERMINAL_SIDE_WIDTH_DEFAULT,
+      terminalFloatRect: TERMINAL_FLOAT_RECT_DEFAULT,
       terminalFontSize: TERMINAL_FONT_DEFAULT,
 
       calmnessMode: DEFAULT_CALMNESS_MODE,
@@ -288,6 +378,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           activeProjectId: projectId,
           activeFileId: null,
           openFileIds: [],
+          openProposalTabs: [],
+          activeProposalTabId: null,
           inspectedProposalId: null,
           clashResolverProposalId: null,
           activeCommentThreadId: null,
@@ -297,6 +389,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       openFile: (fileId) =>
         set((state) => ({
           activeFileId: fileId,
+          activeProposalTabId: null,
           openFileIds: state.openFileIds.includes(fileId)
             ? state.openFileIds
             : [...state.openFileIds, fileId],
@@ -310,6 +403,48 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           return {
             openFileIds: nextTabs,
             activeFileId: nextActive,
+          };
+        }),
+
+      openProposalFileTab: (tab) =>
+        set((state) => {
+          const exists = state.openProposalTabs.some((t) => t.id === tab.id);
+          const nextTabs = exists
+            ? state.openProposalTabs.map((t) => (t.id === tab.id ? tab : t))
+            : [...state.openProposalTabs, tab];
+          return {
+            openProposalTabs: nextTabs,
+            activeProposalTabId: tab.id,
+            ...(state.viewMode === 'pdf_only'
+              ? { viewMode: 'split' as const, pdfPaneOpen: true }
+              : {}),
+          };
+        }),
+
+      closeProposalFileTab: (tabId) =>
+        set((state) => {
+          const nextTabs = state.openProposalTabs.filter((t) => t.id !== tabId);
+          const nextActive =
+            state.activeProposalTabId === tabId
+              ? (nextTabs[nextTabs.length - 1]?.id ?? null)
+              : state.activeProposalTabId;
+          return {
+            openProposalTabs: nextTabs,
+            activeProposalTabId: nextActive,
+          };
+        }),
+
+      closeProposalTabsForProposal: (proposalId) =>
+        set((state) => {
+          const nextTabs = state.openProposalTabs.filter((t) => t.proposalId !== proposalId);
+          const activeRemoved =
+            state.activeProposalTabId !== null &&
+            !nextTabs.some((t) => t.id === state.activeProposalTabId);
+          return {
+            openProposalTabs: nextTabs,
+            activeProposalTabId: activeRemoved
+              ? (nextTabs[nextTabs.length - 1]?.id ?? null)
+              : state.activeProposalTabId,
           };
         }),
 
@@ -352,6 +487,21 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       setTerminalDrawerOpen: (open) => set({ terminalDrawerOpen: open }),
       setTerminalDrawerHeight: (height) =>
         set({ terminalDrawerHeight: clampTerminalDrawerHeight(height) }),
+      setTerminalDock: (terminalDock) =>
+        set((state) => ({
+          terminalDock,
+          ...(terminalDock === 'float'
+            ? { terminalFloatRect: clampTerminalFloatRect(state.terminalFloatRect) }
+            : {}),
+        })),
+      setTerminalSideWidth: (width) =>
+        set({ terminalSideWidth: clampTerminalSideWidth(width) }),
+      setTerminalFloatRect: (rect) =>
+        set((state) => ({
+          terminalFloatRect: clampTerminalFloatRect({ ...state.terminalFloatRect, ...rect }),
+        })),
+      resetTerminalFloatRect: () =>
+        set({ terminalFloatRect: clampTerminalFloatRect(TERMINAL_FLOAT_RECT_DEFAULT) }),
       setTerminalFontSize: (size) =>
         set({ terminalFontSize: clampTerminalFontSize(size) }),
       resetTerminalFontSize: () =>
@@ -477,6 +627,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         rightDrawerWidth: state.rightDrawerWidth,
         terminalDrawerOpen: state.terminalDrawerOpen,
         terminalDrawerHeight: state.terminalDrawerHeight,
+        terminalDock: state.terminalDock,
+        terminalSideWidth: state.terminalSideWidth,
+        terminalFloatRect: state.terminalFloatRect,
         terminalFontSize: state.terminalFontSize,
         calmnessMode: state.calmnessMode,
         collapseAgentChatter: state.collapseAgentChatter,
@@ -498,6 +651,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
             : p.pdfPaneOpen === false
               ? 'editor_only'
               : current.viewMode;
+        const terminalDock: TerminalDockMode =
+          p.terminalDock === 'left' ||
+          p.terminalDock === 'bottom' ||
+          p.terminalDock === 'right' ||
+          p.terminalDock === 'float'
+            ? p.terminalDock
+            : current.terminalDock;
         return {
           ...current,
           ...p,
@@ -508,6 +668,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           rightDrawerWidth: clampRightDrawerWidth(p.rightDrawerWidth ?? current.rightDrawerWidth),
           terminalDrawerHeight: clampTerminalDrawerHeight(
             p.terminalDrawerHeight ?? current.terminalDrawerHeight,
+          ),
+          terminalDock,
+          terminalSideWidth: clampTerminalSideWidth(
+            p.terminalSideWidth ?? current.terminalSideWidth,
+          ),
+          terminalFloatRect: clampTerminalFloatRect(
+            p.terminalFloatRect ?? current.terminalFloatRect,
           ),
           terminalFontSize: clampTerminalFontSize(
             p.terminalFontSize ?? current.terminalFontSize,

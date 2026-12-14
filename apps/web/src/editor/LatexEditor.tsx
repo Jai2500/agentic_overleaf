@@ -47,6 +47,7 @@ import {
   extractMinimalOverlayHunks,
 } from '../features/lineDiff';
 import { BinaryAssetViewer } from '../components/BinaryAssetViewer';
+import { ProposalFilePreview } from '../components/ProposalFilePreview';
 import {
   buildCalmnessExtensions,
   calmnessCompartment,
@@ -127,6 +128,10 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const openFileIds = useWorkspaceStore((s) => s.openFileIds);
   const openFile = useWorkspaceStore((s) => s.openFile);
   const closeFileTab = useWorkspaceStore((s) => s.closeFileTab);
+  const openProposalTabs = useWorkspaceStore((s) => s.openProposalTabs);
+  const activeProposalTabId = useWorkspaceStore((s) => s.activeProposalTabId);
+  const openProposalFileTab = useWorkspaceStore((s) => s.openProposalFileTab);
+  const closeProposalFileTab = useWorkspaceStore((s) => s.closeProposalFileTab);
   const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
   const lastKeystrokeAt = useWorkspaceStore((s) => s.lastKeystrokeAt);
   const recordKeystroke = useWorkspaceStore((s) => s.recordKeystroke);
@@ -162,6 +167,13 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
 
   const fileMap = useMemo(() => new Map(files.map((f) => [f.id, f])), [files]);
   const activeFile = activeFileId ? fileMap.get(activeFileId) ?? null : null;
+  const activeProposalTab = useMemo(
+    () =>
+      activeProposalTabId
+        ? openProposalTabs.find((t) => t.id === activeProposalTabId) ?? null
+        : null,
+    [activeProposalTabId, openProposalTabs],
+  );
   const caps = getCalmnessCapabilities(calmnessMode);
 
   const inspectedProposal = useMemo(
@@ -238,14 +250,6 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
 
     const editorKeymap = keymap.of([
       indentWithTab,
-      {
-        key: 'Ctrl-`',
-        run: () => {
-          const store = useWorkspaceStore.getState();
-          store.setTerminalDrawerOpen(!store.terminalDrawerOpen);
-          return true;
-        },
-      },
       {
         key: 'Mod-s',
         run: () => {
@@ -552,12 +556,12 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
           {openFileIds.map((fid) => {
             const f = fileMap.get(fid);
             if (!f) return null;
-            const isActive = fid === activeFileId;
+            const isActive = !activeProposalTab && fid === activeFileId;
             return (
               <div
                 key={fid}
                 onClick={() => openFile(fid)}
-                className={`group flex items-center gap-1.5 px-2.5 py-1 rounded-t-md text-xs cursor-pointer transition-colors border-b-2 ${
+                className={`group flex items-center gap-1.5 px-2.5 py-1 rounded-t-md text-xs cursor-pointer transition-colors border-b-2 shrink-0 ${
                   isActive
                     ? 'bg-white text-gray-900 font-medium border-indigo-600'
                     : 'text-gray-500 hover:text-gray-800 border-transparent hover:bg-gray-100/70'
@@ -578,6 +582,47 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                     <X className="w-3 h-3" />
                   </button>
                 )}
+              </div>
+            );
+          })}
+
+          {/* Virtual Read-Only Proposal Preview Tabs */}
+          {openProposalTabs.map((ptab) => {
+            const isActive = activeProposalTab?.id === ptab.id;
+            const pillCls =
+              ptab.changeKind === 'added'
+                ? 'bg-emerald-100 text-emerald-800'
+                : ptab.changeKind === 'deleted'
+                  ? 'bg-red-100 text-red-700'
+                  : 'bg-indigo-100 text-indigo-800';
+            return (
+              <div
+                key={ptab.id}
+                onClick={() => openProposalFileTab(ptab)}
+                title={`Proposed preview: ${ptab.filePath} (${ptab.proposalTitle})`}
+                className={`group flex items-center gap-1.5 px-2.5 py-1 rounded-t-md text-xs cursor-pointer transition-colors border-b-2 shrink-0 ${
+                  isActive
+                    ? 'bg-white text-gray-900 font-medium border-emerald-600'
+                    : 'text-gray-600 hover:text-gray-900 border-transparent hover:bg-gray-100/70'
+                }`}
+              >
+                <span className={`px-1 py-0.2 rounded text-[9px] font-bold tracking-wide ${pillCls}`}>
+                  PROPOSED
+                </span>
+                <span className="truncate max-w-[160px] font-mono text-[11.5px]">
+                  {ptab.filePath}
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeProposalFileTab(ptab.id);
+                  }}
+                  className="p-0.5 rounded hover:bg-gray-200 text-gray-500"
+                  aria-label={`Close proposed ${ptab.filePath}`}
+                >
+                  <X className="w-3 h-3" />
+                </button>
               </div>
             );
           })}
@@ -642,26 +687,40 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                         ? 'bg-indigo-600 text-white border-indigo-600'
                         : 'bg-white text-indigo-900 border-indigo-200 hover:bg-indigo-100';
                 const label =
-                  fc.changeKind === 'added'
-                    ? `+ New file: ${fc.path}`
-                    : fc.changeKind === 'deleted'
-                      ? `- Deleted: ${fc.path}`
-                      : fc.path;
+                  fc.kind === 'asset'
+                    ? fc.changeKind === 'added'
+                      ? `+ New fig: ${fc.path}`
+                      : fc.changeKind === 'deleted'
+                        ? `- Deleted fig: ${fc.path}`
+                        : `~ Updated fig: ${fc.path}`
+                    : fc.changeKind === 'added'
+                      ? `+ New file: ${fc.path}`
+                      : fc.changeKind === 'deleted'
+                        ? `- Deleted: ${fc.path}`
+                        : fc.path;
                 return (
                   <button
                     key={fc.path}
                     type="button"
                     onClick={() => {
-                      if (existing) {
-                        openFile(existing.id);
+                      if (fc.kind === 'asset' || fc.changeKind === 'added' || !existing) {
+                        openProposalFileTab({
+                          id: `prop:${inspectedProposal.id}:${fc.path}`,
+                          proposalId: inspectedProposal.id,
+                          proposalTitle: inspectedProposal.title,
+                          filePath: fc.path,
+                          kind: fc.kind,
+                          changeKind: fc.changeKind,
+                          asset: fc.asset,
+                        });
                       } else {
-                        openDrawerTab('proposals');
+                        openFile(existing.id);
                       }
                     }}
                     title={
-                      existing
-                        ? `Switch to ${fc.path}`
-                        : `Inspect ${fc.path} diff in Proposals panel`
+                      fc.kind === 'asset' || fc.changeKind === 'added' || !existing
+                        ? `Open full read-only preview tab for ${fc.path}`
+                        : `Switch to ${fc.path}`
                     }
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border transition-colors ${chipStyle}`}
                   >
@@ -810,16 +869,30 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         </form>
       )}
 
-      {/* CodeMirror 6 Mount Area or Binary Asset Previewer */}
+      {/* Virtual Proposal File Preview (full-height read-only text or proposed figure) */}
+      {activeProposalTab && (
+        <ProposalFilePreview
+          projectId={projectId}
+          tab={activeProposalTab}
+          proposal={proposals.find((p) => p.id === activeProposalTab.proposalId) ?? null}
+        />
+      )}
+
+      {/* CodeMirror 6 Mount Area (kept mounted via `hidden` while viewing a virtual proposal tab) or Binary Asset Previewer */}
       {activeFile && activeFile.kind === 'binary' ? (
-        <BinaryAssetViewer projectId={projectId} file={activeFile} />
+        <div className={activeProposalTab ? 'hidden' : 'flex-1 flex flex-col min-h-0'}>
+          <BinaryAssetViewer projectId={projectId} file={activeFile} />
+        </div>
       ) : activeFile ? (
-        <div ref={hostRef} className="flex-1 min-h-0 overflow-hidden" />
-      ) : (
+        <div
+          ref={hostRef}
+          className={activeProposalTab ? 'hidden' : 'flex-1 min-h-0 overflow-hidden'}
+        />
+      ) : !activeProposalTab ? (
         <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-gray-500">
           <p className="text-sm font-medium text-gray-700">Select a `.tex` or `.bib` file to begin writing</p>
         </div>
-      )}
+      ) : null}
     </div>
   );
 };

@@ -971,4 +971,234 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
       unsubscribe();
     }
   });
+
+  it('isolates proposed binary assets on refs/proposals/<id> until merge, leaves main clean on reject, and promotes/deletes on merge', async () => {
+    const { pid, aliceToken, agentAToken, agentBToken } = await setupProjectWithAgents();
+
+    // 1. Proposer uploads a PNG blob
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 42, 43, 44]);
+    const uploadRes = await apiJson<{ sha256: string; size_bytes: number }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/blobs`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: pngBytes,
+        headers: { 'Content-Type': 'image/png' },
+      },
+    );
+    expect(uploadRes.status).toBe(201);
+
+    // 2. Missing blob SHA-256 is rejected with 404 blob_not_found
+    const missingBlobProp = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Missing blob test',
+          rationale: 'Should fail because blob does not exist',
+          assets: [
+            {
+              path: 'figures/missing.png',
+              blob_sha256: '0'.repeat(64),
+              mime_type: 'image/png',
+              size_bytes: 12,
+              action: 'upsert',
+            },
+          ],
+        },
+      },
+    );
+    expect(missingBlobProp.status).toBe(404);
+    expect(missingBlobProp.data.error.code).toBe('blob_not_found');
+
+    // 3. Create an asset-only proposal to test REJECT leaves manifest completely clean
+    const propToReject = await apiJson<{
+      proposal: { id: string; files_touched: string[]; proposed_assets: Array<{ path: string }> };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agentBToken,
+      body: {
+        title: 'Add proposed figure (to be rejected)',
+        rationale: 'Attaching draft plot as isolated proposed asset',
+        assets: [
+          {
+            path: 'figures/rejected.png',
+            blob_sha256: uploadRes.data.sha256,
+            mime_type: 'image/png',
+            size_bytes: uploadRes.data.size_bytes,
+            action: 'upsert',
+          },
+        ],
+      },
+    });
+    expect(propToReject.status).toBe(201);
+    expect(propToReject.data.proposal.files_touched).toContain('figures/rejected.png');
+    expect(propToReject.data.proposal.proposed_assets).toHaveLength(1);
+
+    // Verify canonical manifest does NOT list figures/rejected.png
+    const manifestBeforeReject = await apiJson<{ files: Array<{ path: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: aliceToken },
+    );
+    expect(manifestBeforeReject.data.files.map((f) => f.path)).not.toContain('figures/rejected.png');
+
+    await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${propToReject.data.proposal.id}/reject`,
+      { method: 'POST', token: aliceToken, body: { reason: 'Not needed' } },
+    );
+    const manifestAfterReject = await apiJson<{ files: Array<{ path: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: aliceToken },
+    );
+    expect(manifestAfterReject.data.files.map((f) => f.path)).not.toContain('figures/rejected.png');
+
+    // 4. Create proposal with proposed_assets `figures/proposed.png` + verify isolation before merge
+    const propMerge = await apiJson<{
+      proposal: {
+        id: string;
+        head_commit_oid: string;
+        files_touched: string[];
+        proposed_assets: Array<{ path: string; blob_sha256: string; action: string }>;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agentAToken,
+      body: {
+        title: 'Add proposed curve figure',
+        rationale: 'Adds loss curve plot isolated inside proposal until human acceptance',
+        assets: [
+          {
+            path: 'figures/proposed.png',
+            blob_sha256: uploadRes.data.sha256,
+            mime_type: 'image/png',
+            size_bytes: uploadRes.data.size_bytes,
+            action: 'upsert',
+          },
+        ],
+      },
+    });
+    expect(propMerge.status).toBe(201);
+    const propId = propMerge.data.proposal.id;
+
+    // Canonical manifest still does NOT contain figures/proposed.png
+    const manifestBeforeMerge = await apiJson<{ files: Array<{ path: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: aliceToken },
+    );
+    expect(manifestBeforeMerge.data.files.map((f) => f.path)).not.toContain('figures/proposed.png');
+
+    // Proposal detail DOES list proposed_assets and files_touched, and proposal Git commit contains the asset
+    const detail = await apiJson<{
+      proposal: {
+        files_touched: string[];
+        proposed_assets: Array<{ path: string; blob_sha256: string }>;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${propId}`, { token: aliceToken });
+    expect(detail.status).toBe(200);
+    expect(detail.data.proposal.files_touched).toContain('figures/proposed.png');
+    expect(detail.data.proposal.proposed_assets).toHaveLength(1);
+    expect(detail.data.proposal.proposed_assets[0].blob_sha256).toBe(uploadRes.data.sha256);
+
+    const proposalTreePaths = await harness.server.git.listTreePaths(
+      pid,
+      propMerge.data.proposal.head_commit_oid,
+    );
+    expect(proposalTreePaths).toContain('figures/proposed.png');
+
+    // 5. Merge proposal -> promotes figures/proposed.png into manifest, emits file.created, and writes into main Git commit!
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = harness.server.eventBus.subscribe(pid, (ev) => {
+      events.push({ type: ev.type, payload: ev.payload });
+    });
+
+    try {
+      const merged = await apiJson<{
+        proposal: { status: string };
+        revision: { git_commit_oid: string };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${propId}/merge`, {
+        method: 'POST',
+        token: aliceToken,
+        body: {},
+      });
+      expect(merged.status).toBe(200);
+      expect(merged.data.proposal.status).toBe('merged');
+
+      const manifestAfterMerge = await apiJson<{
+        files: Array<{ path: string; kind: string; blob_sha256: string | null }>;
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/manifest`, { token: aliceToken });
+      const promotedFile = manifestAfterMerge.data.files.find(
+        (f) => f.path === 'figures/proposed.png',
+      );
+      expect(promotedFile).toBeDefined();
+      expect(promotedFile?.kind).toBe('binary');
+      expect(promotedFile?.blob_sha256).toBe(uploadRes.data.sha256);
+
+      const fileCreatedEv = events.find(
+        (e) => e.type === 'file.created' && e.payload.path === 'figures/proposed.png',
+      );
+      expect(fileCreatedEv).toBeDefined();
+      expect(fileCreatedEv?.payload.proposal_id).toBe(propId);
+
+      const mainTreePaths = await harness.server.git.listTreePaths(
+        pid,
+        merged.data.revision.git_commit_oid,
+      );
+      expect(mainTreePaths).toContain('figures/proposed.png');
+
+      // 6. Propose deleting figures/proposed.png -> stays on main until merged, then soft-deleted + emits file.deleted
+      const delProp = await apiJson<{ proposal: { id: string } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/proposals`,
+        {
+          method: 'POST',
+          token: agentAToken,
+          body: {
+            title: 'Remove obsolete plot',
+            rationale: 'Superseded by table',
+            assets: [
+              {
+                path: 'figures/proposed.png',
+                blob_sha256: uploadRes.data.sha256,
+                mime_type: 'image/png',
+                size_bytes: uploadRes.data.size_bytes,
+                action: 'delete',
+              },
+            ],
+          },
+        },
+      );
+      expect(delProp.status).toBe(201);
+
+      const delMerged = await apiJson<{ revision: { git_commit_oid: string } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/proposals/${delProp.data.proposal.id}/merge`,
+        { method: 'POST', token: aliceToken, body: {} },
+      );
+      expect(delMerged.status).toBe(200);
+
+      const manifestAfterDel = await apiJson<{ files: Array<{ path: string }> }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/manifest`,
+        { token: aliceToken },
+      );
+      expect(manifestAfterDel.data.files.map((f) => f.path)).not.toContain('figures/proposed.png');
+      expect(
+        events.some((e) => e.type === 'file.deleted' && e.payload.path === 'figures/proposed.png'),
+      ).toBe(true);
+      const mainTreeAfterDel = await harness.server.git.listTreePaths(
+        pid,
+        delMerged.data.revision.git_commit_oid,
+      );
+      expect(mainTreeAfterDel).not.toContain('figures/proposed.png');
+    } finally {
+      unsubscribe();
+    }
+  });
 });

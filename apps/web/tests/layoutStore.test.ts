@@ -9,9 +9,16 @@ import {
   RIGHT_DRAWER_DEFAULT,
   RIGHT_DRAWER_MAX,
   RIGHT_DRAWER_MIN,
+  TERMINAL_FLOAT_HEIGHT_MIN,
+  TERMINAL_FLOAT_WIDTH_MIN,
+  TERMINAL_SIDE_WIDTH_DEFAULT,
+  TERMINAL_SIDE_WIDTH_MAX,
+  TERMINAL_SIDE_WIDTH_MIN,
   clampLeftPaneWidth,
   clampPdfSplitPercent,
   clampRightDrawerWidth,
+  clampTerminalFloatRect,
+  clampTerminalSideWidth,
   useWorkspaceStore,
 } from '../src/stores/workspaceStore';
 
@@ -165,5 +172,172 @@ describe('Resizable Workspace Panes & View Modes Store', () => {
     expect(rehydrated.leftPaneWidth).toBe(LEFT_PANE_MAX);
     expect(rehydrated.pdfSplitPercent).toBe(PDF_SPLIT_MIN);
     expect(rehydrated.rightDrawerWidth).toBe(RIGHT_DRAWER_MIN);
+  });
+
+  it('manages virtual proposal preview tabs (dedupe, pdf_only -> split, openFile handoff, close by tab or proposal)', () => {
+    const store = useWorkspaceStore.getState();
+    // Clean slate
+    store.closeProposalTabsForProposal('prp_1');
+    store.closeProposalTabsForProposal('prp_2');
+    store.setViewMode('pdf_only');
+    store.openFile('file_main');
+
+    store.openProposalFileTab({
+      id: 'proposal:prp_1:results.tex',
+      proposalId: 'prp_1',
+      proposalTitle: 'Add results section',
+      filePath: 'results.tex',
+      kind: 'text',
+      changeKind: 'added',
+    });
+
+    let state = useWorkspaceStore.getState();
+    expect(state.viewMode).toBe('split');
+    expect(state.pdfPaneOpen).toBe(true);
+    expect(state.activeProposalTabId).toBe('proposal:prp_1:results.tex');
+    expect(state.openProposalTabs).toHaveLength(1);
+
+    // Opening the same tab id dedupes and updates metadata
+    store.openProposalFileTab({
+      id: 'proposal:prp_1:results.tex',
+      proposalId: 'prp_1',
+      proposalTitle: 'Add results section (v2)',
+      filePath: 'results.tex',
+      kind: 'text',
+      changeKind: 'added',
+    });
+    state = useWorkspaceStore.getState();
+    expect(state.openProposalTabs).toHaveLength(1);
+    expect(state.openProposalTabs[0].proposalTitle).toBe('Add results section (v2)');
+
+    // Opening a proposed figure tab alongside it
+    store.openProposalFileTab({
+      id: 'proposal:prp_1:figures/plot.png',
+      proposalId: 'prp_1',
+      proposalTitle: 'Add results section (v2)',
+      filePath: 'figures/plot.png',
+      kind: 'asset',
+      changeKind: 'added',
+      asset: {
+        path: 'figures/plot.png',
+        blob_sha256: 'd'.repeat(64),
+        mime_type: 'image/png',
+        size_bytes: 9001,
+        action: 'upsert',
+      },
+    });
+    store.openProposalFileTab({
+      id: 'proposal:prp_2:intro.tex',
+      proposalId: 'prp_2',
+      proposalTitle: 'Tighten intro',
+      filePath: 'intro.tex',
+      kind: 'text',
+      changeKind: 'modified',
+    });
+
+    state = useWorkspaceStore.getState();
+    expect(state.openProposalTabs).toHaveLength(3);
+    expect(state.activeProposalTabId).toBe('proposal:prp_2:intro.tex');
+
+    // Selecting a canonical file clears activeProposalTabId without closing virtual tabs
+    store.openFile('file_main');
+    state = useWorkspaceStore.getState();
+    expect(state.activeFileId).toBe('file_main');
+    expect(state.activeProposalTabId).toBeNull();
+    expect(state.openProposalTabs).toHaveLength(3);
+
+    // Closing a single virtual tab removes only that tab
+    store.closeProposalFileTab('proposal:prp_1:results.tex');
+    state = useWorkspaceStore.getState();
+    expect(state.openProposalTabs.map((t) => t.id)).toEqual([
+      'proposal:prp_1:figures/plot.png',
+      'proposal:prp_2:intro.tex',
+    ]);
+
+    // Closing all tabs for prp_1 removes remaining prp_1 tab and preserves prp_2
+    store.openProposalFileTab({
+      id: 'proposal:prp_1:figures/plot.png',
+      proposalId: 'prp_1',
+      proposalTitle: 'Add results section (v2)',
+      filePath: 'figures/plot.png',
+      kind: 'asset',
+      changeKind: 'added',
+    });
+    expect(useWorkspaceStore.getState().activeProposalTabId).toBe('proposal:prp_1:figures/plot.png');
+
+    store.closeProposalTabsForProposal('prp_1');
+    state = useWorkspaceStore.getState();
+    expect(state.openProposalTabs.map((t) => t.id)).toEqual(['proposal:prp_2:intro.tex']);
+    expect(state.activeProposalTabId).toBe('proposal:prp_2:intro.tex');
+
+    // Clean up remaining test tab -> activeProposalTabId clears to null
+    store.closeProposalTabsForProposal('prp_2');
+    state = useWorkspaceStore.getState();
+    expect(state.openProposalTabs).toHaveLength(0);
+    expect(state.activeProposalTabId).toBeNull();
+  });
+
+  it('clamps, persists, and rehydrates terminalDock (left/bottom/right/float), terminalSideWidth, and terminalFloatRect', async () => {
+    const memoryStorage = createMemoryStorage();
+    (globalThis as { localStorage?: Storage }).localStorage = memoryStorage;
+
+    expect(clampTerminalSideWidth(120)).toBe(TERMINAL_SIDE_WIDTH_MIN);
+    expect(clampTerminalSideWidth(1200)).toBe(TERMINAL_SIDE_WIDTH_MAX);
+    expect(clampTerminalSideWidth(Number.NaN)).toBe(TERMINAL_SIDE_WIDTH_DEFAULT);
+
+    const clampedRect = clampTerminalFloatRect(
+      { x: -50, y: 2000, width: 100, height: 90 },
+      { width: 1000, height: 700 },
+    );
+    expect(clampedRect.width).toBe(TERMINAL_FLOAT_WIDTH_MIN);
+    expect(clampedRect.height).toBe(TERMINAL_FLOAT_HEIGHT_MIN);
+    expect(clampedRect.x).toBe(8);
+    expect(clampedRect.y).toBe(700 - TERMINAL_FLOAT_HEIGHT_MIN - 8);
+
+    const store = useWorkspaceStore.getState();
+    store.setTerminalDock('right');
+    store.setTerminalSideWidth(460);
+    store.setTerminalDock('float');
+    store.setTerminalFloatRect({ x: 140, y: 120, width: 680, height: 420 });
+
+    const raw = memoryStorage.getItem('colatex-workspace-v1');
+    expect(raw).not.toBeNull();
+    const parsed = JSON.parse(raw!) as {
+      state: {
+        terminalDock: string;
+        terminalSideWidth: number;
+        terminalFloatRect: { x: number; y: number; width: number; height: number };
+      };
+    };
+    expect(parsed.state.terminalDock).toBe('float');
+    expect(parsed.state.terminalSideWidth).toBe(460);
+    expect(parsed.state.terminalFloatRect).toEqual({ x: 140, y: 120, width: 680, height: 420 });
+
+    // Rehydrate out-of-range + valid dock values from localStorage
+    memoryStorage.setItem(
+      'colatex-workspace-v1',
+      JSON.stringify({
+        state: {
+          terminalDock: 'left',
+          terminalSideWidth: 9999,
+          terminalFloatRect: { x: -20, y: -10, width: 100, height: 50 },
+        },
+        version: 0,
+      }),
+    );
+
+    await useWorkspaceStore.persist.rehydrate();
+    const rehydrated = useWorkspaceStore.getState();
+    expect(rehydrated.terminalDock).toBe('left');
+    expect(rehydrated.terminalSideWidth).toBe(TERMINAL_SIDE_WIDTH_MAX);
+    expect(rehydrated.terminalFloatRect.width).toBe(TERMINAL_FLOAT_WIDTH_MIN);
+    expect(rehydrated.terminalFloatRect.height).toBe(TERMINAL_FLOAT_HEIGHT_MIN);
+    expect(rehydrated.terminalFloatRect.x).toBe(8);
+    expect(rehydrated.terminalFloatRect.y).toBe(8);
+
+    // Reset back to default bottom dock for clean test isolation
+    store.setTerminalDock('bottom');
+    store.setTerminalSideWidth(TERMINAL_SIDE_WIDTH_DEFAULT);
+    store.resetTerminalFloatRect();
   });
 });

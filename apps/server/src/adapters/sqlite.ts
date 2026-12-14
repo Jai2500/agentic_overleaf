@@ -24,6 +24,7 @@ import {
   type ProjectMember,
   type ProjectPolicy,
   type Proposal,
+  type ProposalAsset,
   type ProposalHunk,
   type Revision,
   type SoftLease,
@@ -182,6 +183,7 @@ CREATE TABLE IF NOT EXISTS proposals (
   linked_discussion_id TEXT,
   linked_comment_id TEXT,
   files_touched_json TEXT NOT NULL DEFAULT '[]',
+  proposed_assets_json TEXT NOT NULL DEFAULT '[]',
   content_hash TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -384,6 +386,18 @@ export class SqliteStore {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.db.exec(SCHEMA_SQL);
+    this.runMigrations();
+  }
+
+  private runMigrations(): void {
+    const proposalCols = this.db.prepare(`PRAGMA table_info(proposals)`).all() as Array<{
+      name: string;
+    }>;
+    if (!proposalCols.some((c) => c.name === 'proposed_assets_json')) {
+      this.db.exec(
+        `ALTER TABLE proposals ADD COLUMN proposed_assets_json TEXT NOT NULL DEFAULT '[]'`,
+      );
+    }
   }
 
   close(): void {
@@ -899,6 +913,7 @@ export class SqliteStore {
       linked_discussion_id: (row.linked_discussion_id as string | null) ?? null,
       linked_comment_id: (row.linked_comment_id as string | null) ?? null,
       files_touched: safeParseJson<string[]>(row.files_touched_json as string, []),
+      proposed_assets: safeParseJson<ProposalAsset[]>(row.proposed_assets_json as string, []),
       content_hash: (row.content_hash as string | null) ?? null,
       created_at: row.created_at as string,
       updated_at: row.updated_at as string,
@@ -912,8 +927,8 @@ export class SqliteStore {
          (id, project_id, title, rationale, description_md, git_ref, revision_number, base_revision_id, base_commit_oid, head_commit_oid,
           author_principal_id, owner_user_id, visibility, status, mergeability, verification_badges_json, evaluated_against_head_oid,
           supersedes_proposal_ids_json, superseded_by_proposal_id, merged_revision_id, merged_by_principal_id,
-          linked_discussion_id, linked_comment_id, files_touched_json, content_hash, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          linked_discussion_id, linked_comment_id, files_touched_json, proposed_assets_json, content_hash, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         p.id,
@@ -940,6 +955,7 @@ export class SqliteStore {
         p.linked_discussion_id ?? null,
         p.linked_comment_id ?? null,
         JSON.stringify(p.files_touched),
+        JSON.stringify(p.proposed_assets ?? []),
         p.content_hash,
         p.created_at,
         p.updated_at,
@@ -1024,6 +1040,7 @@ export class SqliteStore {
         | 'merged_revision_id'
         | 'merged_by_principal_id'
         | 'files_touched'
+        | 'proposed_assets'
         | 'content_hash'
         | 'updated_at'
       >
@@ -1039,7 +1056,7 @@ export class SqliteStore {
            visibility = ?, status = ?, mergeability = ?, verification_badges_json = ?,
            evaluated_against_head_oid = ?, superseded_by_proposal_id = ?,
            merged_revision_id = ?, merged_by_principal_id = ?, files_touched_json = ?,
-           content_hash = ?, updated_at = ?
+           proposed_assets_json = ?, content_hash = ?, updated_at = ?
          WHERE project_id = ? AND id = ?`,
       )
       .run(
@@ -1067,6 +1084,7 @@ export class SqliteStore {
           ? patch.merged_by_principal_id
           : existing.merged_by_principal_id,
         JSON.stringify(patch.files_touched ?? existing.files_touched),
+        JSON.stringify(patch.proposed_assets ?? existing.proposed_assets ?? []),
         patch.content_hash !== undefined ? patch.content_hash : existing.content_hash,
         patch.updated_at ?? new Date().toISOString(),
         projectId,

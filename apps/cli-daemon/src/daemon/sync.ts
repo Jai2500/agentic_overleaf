@@ -12,6 +12,7 @@ import {
   type DocumentFile,
   type ProjectManifestResponse,
   type Proposal,
+  type ProposalAsset,
   type UpdateProposalRequest,
   YJS_WS_PATH,
   fileDocKey,
@@ -48,6 +49,7 @@ export type HubProposalFileEntry =
 export interface HubProposalDetail extends Proposal {
   files?: Record<string, HubProposalFileEntry>;
   file_contents?: Record<string, HubProposalFileEntry>;
+  proposed_assets?: ProposalAsset[];
 }
 
 function extractProposedFileContent(entry: HubProposalFileEntry | unknown): string | null {
@@ -647,32 +649,47 @@ export class ProjectMirror {
     }
 
     const proposal = await this.hub.getProposal(proposalId);
+    const proposedAssets = proposal.proposed_assets ?? [];
+    const proposedAssetPaths = new Set<string>(proposedAssets.map((a) => a.path));
+
     const directFiles = proposal.files ?? proposal.file_contents;
+    let wroteTextFromDirect = false;
     if (directFiles && Object.keys(directFiles).length > 0) {
-      let wroteAny = false;
       for (const [relPath, entry] of Object.entries(directFiles)) {
+        if (proposedAssetPaths.has(relPath)) continue;
         const content = extractProposedFileContent(entry);
         if (content === null) continue;
         const dst = resolveSafeProjectPath(previewWorkDir, relPath);
         await atomicWriteFile(dst, content);
-        wroteAny = true;
-      }
-      if (wroteAny) {
-        return { previewWorkDir, previewOutDir };
+        wroteTextFromDirect = true;
       }
     }
 
-    const touchedPaths = new Set<string>(proposal.files_touched ?? []);
-    if (proposal.hunks) {
-      for (const hunk of proposal.hunks) {
-        if (hunk.file_path) touchedPaths.add(hunk.file_path);
+    if (!wroteTextFromDirect) {
+      const touchedPaths = new Set<string>(proposal.files_touched ?? []);
+      if (proposal.hunks) {
+        for (const hunk of proposal.hunks) {
+          if (hunk.file_path) touchedPaths.add(hunk.file_path);
+        }
+      }
+
+      for (const relPath of touchedPaths) {
+        if (proposedAssetPaths.has(relPath)) continue;
+        const fetched = await this.hub.getFile(relPath, { proposalId });
+        const dst = resolveSafeProjectPath(previewWorkDir, relPath);
+        await atomicWriteFile(dst, fetched.content);
       }
     }
 
-    for (const relPath of touchedPaths) {
-      const fetched = await this.hub.getFile(relPath, { proposalId });
-      const dst = resolveSafeProjectPath(previewWorkDir, relPath);
-      await atomicWriteFile(dst, fetched.content);
+    // 3. Materialize isolated proposed binary assets (`proposed_assets`) into previewWorkDir
+    //    so PDF Preview / Visual Diff / `colatex check` compile with figures not yet on `main`.
+    for (const asset of proposedAssets) {
+      if (asset.action === 'delete') {
+        const dst = resolveSafeProjectPath(previewWorkDir, asset.path);
+        await fs.rm(dst, { force: true });
+      } else {
+        await this.ensureHardlinkedBlob(asset.blob_sha256, previewWorkDir, asset.path);
+      }
     }
 
     return { previewWorkDir, previewOutDir };

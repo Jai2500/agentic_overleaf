@@ -562,22 +562,28 @@ export class MergeEngine {
 
     const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
     const fileIdByPath = new Map(activeFiles.map((f) => [f.path, f.id]));
+    const binaryAssetPaths = new Set([
+      ...activeFiles.filter((f) => f.kind === 'binary').map((f) => f.path),
+      ...(proposal.proposed_assets ?? []).map((a) => a.path),
+    ]);
 
     const resolvedFiles: Record<string, string> = {};
     const conflicts: ConflictHunk[] = [];
 
     if (stage1.clean) {
-      // Read merged touched files directly from Stage-1 tree
+      // Read merged touched text files directly from Stage-1 tree (skipping binary assets)
       for (const filePath of proposal.files_touched) {
+        if (binaryAssetPaths.has(filePath)) continue;
         const mergedContent = await this.git.readFileAtCommit(projectId, stage1.treeOid, filePath);
         if (mergedContent !== null) {
           resolvedFiles[filePath] = mergedContent;
         }
       }
     } else {
-      // Stage 2: LaTeX-aware semantic 3-way merge on every conflicted file
+      // Stage 2: LaTeX-aware semantic 3-way merge on every conflicted text file
       const allPaths = new Set([...proposal.files_touched, ...stage1.conflictedPaths]);
       for (const filePath of allPaths) {
+        if (binaryAssetPaths.has(filePath)) continue;
         const baseText =
           (await this.git.readFileAtCommit(projectId, proposal.base_commit_oid, filePath)) ?? '';
         const oursText =
@@ -825,6 +831,86 @@ export class MergeEngine {
               proposal_id: proposal.id,
             },
           });
+        }
+      }
+
+      // 1b. Promote isolated proposed binary assets into canonical `document_files` on merge ONLY
+      const proposedAssets = proposal.proposed_assets ?? [];
+      if (proposedAssets.length > 0) {
+        const now = new Date().toISOString();
+        for (const asset of proposedAssets) {
+          const existingBin = this.sqlite.getActiveDocumentFileByPath(projectId, asset.path);
+          if (asset.action === 'delete') {
+            if (existingBin) {
+              this.sqlite.updateDocumentFile(projectId, existingBin.id, {
+                deleted_at: now,
+                updated_at: now,
+              });
+              this.crdt.syncManifestDoc(projectId);
+              this.eventBus.publish({
+                projectId,
+                type: 'file.deleted',
+                actorPrincipalId: ctx.principal.id,
+                payload: {
+                  file_id: existingBin.id,
+                  path: existingBin.path,
+                  proposal_id: proposal.id,
+                },
+              });
+            }
+          } else {
+            // action === 'upsert'
+            if (existingBin && existingBin.kind === 'binary') {
+              const updatedBin = this.sqlite.updateDocumentFile(projectId, existingBin.id, {
+                mime_type: asset.mime_type,
+                blob_sha256: asset.blob_sha256,
+                size_bytes: asset.size_bytes,
+                updated_at: now,
+              })!;
+              this.crdt.syncManifestDoc(projectId);
+              this.eventBus.publish({
+                projectId,
+                type: 'file.created',
+                actorPrincipalId: ctx.principal.id,
+                payload: {
+                  file_id: updatedBin.id,
+                  path: updatedBin.path,
+                  kind: 'binary',
+                  blob_sha256: updatedBin.blob_sha256,
+                  updated: true,
+                  proposal_id: proposal.id,
+                },
+              });
+            } else if (!existingBin) {
+              const newAssetId = createPrefixedId('fil');
+              const newAssetFile = {
+                id: newAssetId,
+                project_id: projectId,
+                path: asset.path,
+                kind: 'binary' as const,
+                mime_type: asset.mime_type,
+                yjs_doc_key: null,
+                blob_sha256: asset.blob_sha256,
+                size_bytes: asset.size_bytes,
+                deleted_at: null,
+                updated_at: now,
+              };
+              this.sqlite.insertDocumentFile(newAssetFile);
+              this.crdt.syncManifestDoc(projectId);
+              this.eventBus.publish({
+                projectId,
+                type: 'file.created',
+                actorPrincipalId: ctx.principal.id,
+                payload: {
+                  file_id: newAssetFile.id,
+                  path: newAssetFile.path,
+                  kind: 'binary',
+                  blob_sha256: newAssetFile.blob_sha256,
+                  proposal_id: proposal.id,
+                },
+              });
+            }
+          }
         }
       }
 

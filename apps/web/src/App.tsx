@@ -73,6 +73,7 @@ const ProjectWorkspace: React.FC<{
   const setClashResolverProposalId = useWorkspaceStore((s) => s.setClashResolverProposalId);
   const provenanceModalOpen = useWorkspaceStore((s) => s.provenanceModalOpen);
   const setProvenanceModalOpen = useWorkspaceStore((s) => s.setProvenanceModalOpen);
+  const terminalDock = useWorkspaceStore((s) => s.terminalDock);
   const daemon = useWorkspaceStore((s) => s.daemon);
 
   // Domain 2: Collaboration & VCS Queries + SSE
@@ -111,10 +112,12 @@ const ProjectWorkspace: React.FC<{
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTerminalToggleShortcut(e)) {
         e.preventDefault();
+        e.stopPropagation();
         const store = useWorkspaceStore.getState();
         store.setTerminalDrawerOpen(!store.terminalDrawerOpen);
       } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
+        e.stopPropagation();
         void triggerLocalCompileFromStore();
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
@@ -125,8 +128,8 @@ const ProjectWorkspace: React.FC<{
         setCalmnessMode(current === 'focus' ? 'co_writing' : 'focus');
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [setCalmnessMode]);
 
   const manifest = manifestQuery.data;
@@ -210,9 +213,15 @@ const ProjectWorkspace: React.FC<{
         onQuickCheckpoint={() => void handleQuickCheckpoint()}
       />
 
-      {/* 3-Pane Resizable Core + Collapsible Right Activity Rail */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
-        {leftPaneOpen && (
+      {/* Workspace + Single-Instance Dockable / Floating Local Terminal Container */}
+      <div
+        className={`flex-1 flex min-h-0 overflow-hidden ${
+          terminalDock === 'left' || terminalDock === 'right' ? 'flex-row' : 'flex-col'
+        }`}
+      >
+        {/* 3-Pane Resizable Core + Collapsible Right Activity Rail */}
+        <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden order-1">
+          {leftPaneOpen && (
           <>
             <LeftNavPane
               projectId={projectId}
@@ -300,22 +309,23 @@ const ProjectWorkspace: React.FC<{
           </div>
         </main>
 
-        <ActivityRail
-          project={manifest.project}
-          currentPrincipal={currentPrincipal}
-          principals={principals}
-          principalsById={principalsById}
-          files={files}
-          proposals={proposals}
-          comments={comments}
-          discussions={discussions}
-          revisions={revisions}
-          activeCollaboratorCount={presenceUsers.filter((u) => u.kind === 'human').length}
-        />
-      </div>
+          <ActivityRail
+            project={manifest.project}
+            currentPrincipal={currentPrincipal}
+            principals={principals}
+            principalsById={principalsById}
+            files={files}
+            proposals={proposals}
+            comments={comments}
+            discussions={discussions}
+            revisions={revisions}
+            activeCollaboratorCount={presenceUsers.filter((u) => u.kind === 'human').length}
+          />
+        </div>
 
-      {/* Opt-In Embedded Local Agent Terminal Drawer */}
-      <LocalTerminalDrawer projectId={projectId} />
+        {/* Single-Instance Dockable / Floating Local Agent Terminal (never unmounts on dock switch) */}
+        <LocalTerminalDrawer projectId={projectId} />
+      </div>
 
       {/* Calm Status Footer */}
       <footer className="h-6 bg-white border-t border-gray-200 px-3 flex items-center justify-between text-[11px] text-gray-500 shrink-0 select-none">

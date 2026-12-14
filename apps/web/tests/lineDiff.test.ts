@@ -162,9 +162,126 @@ describe('LCS Line-Level Proposal Diff & Minimal Overlay Spans', () => {
     );
 
     expect(changes).toEqual([
-      { path: 'main.tex', changeKind: 'modified', addedLines: 1, deletedLines: 1 },
-      { path: 'method.tex', changeKind: 'added', addedLines: 3, deletedLines: 0 },
-      { path: 'old.tex', changeKind: 'deleted', addedLines: 0, deletedLines: 2 },
+      { path: 'main.tex', kind: 'text', changeKind: 'modified', addedLines: 1, deletedLines: 1 },
+      { path: 'method.tex', kind: 'text', changeKind: 'added', addedLines: 3, deletedLines: 0 },
+      { path: 'old.tex', kind: 'text', changeKind: 'deleted', addedLines: 0, deletedLines: 2 },
+    ]);
+  });
+
+  it('classifies isolated proposed_assets (NEW FIG, UPD FIG, DEL FIG) alongside text hunks', () => {
+    const existing = new Set(['main.tex', 'figures/arch.png', 'figures/legacy.pdf']);
+    const changes = classifyProposalFileChanges(
+      {
+        status: 'open',
+        files_touched: ['main.tex', 'results.tex', 'figures/new_plot.png', 'figures/arch.png', 'figures/legacy.pdf'],
+        hunks: [
+          {
+            id: 'h1',
+            proposal_id: 'prp_2',
+            file_id: 'f1',
+            file_path: 'main.tex',
+            section_path: null,
+            unit_kind: 'line',
+            base_start_relpos: null,
+            base_end_relpos: null,
+            start_line: 12,
+            end_line: 12,
+            base_text: '% figure todo',
+            proposed_text: '\\includegraphics{figures/new_plot.png}',
+            canonical_text_at_eval: null,
+            status: 'clean',
+            syntax_risk: 'none',
+          },
+          {
+            id: 'h2',
+            proposal_id: 'prp_2',
+            file_id: 'f_results',
+            file_path: 'results.tex',
+            section_path: null,
+            unit_kind: 'line',
+            base_start_relpos: null,
+            base_end_relpos: null,
+            start_line: 1,
+            end_line: 2,
+            base_text: '',
+            proposed_text: '\\section{Results}\nSee Figure~\\ref{fig:plot}.',
+            canonical_text_at_eval: null,
+            status: 'clean',
+            syntax_risk: 'none',
+          },
+        ],
+        proposed_assets: [
+          {
+            path: 'figures/new_plot.png',
+            blob_sha256: 'a'.repeat(64),
+            mime_type: 'image/png',
+            size_bytes: 12345,
+            action: 'upsert',
+          },
+          {
+            path: 'figures/arch.png',
+            blob_sha256: 'b'.repeat(64),
+            mime_type: 'image/png',
+            size_bytes: 23456,
+            action: 'upsert',
+          },
+          {
+            path: 'figures/legacy.pdf',
+            blob_sha256: 'c'.repeat(64),
+            mime_type: 'application/pdf',
+            size_bytes: 4096,
+            action: 'delete',
+          },
+        ],
+      },
+      existing,
+    );
+
+    expect(changes).toEqual([
+      { path: 'main.tex', kind: 'text', changeKind: 'modified', addedLines: 1, deletedLines: 1 },
+      { path: 'results.tex', kind: 'text', changeKind: 'added', addedLines: 2, deletedLines: 0 },
+      {
+        path: 'figures/new_plot.png',
+        kind: 'asset',
+        changeKind: 'added',
+        addedLines: 0,
+        deletedLines: 0,
+        asset: {
+          path: 'figures/new_plot.png',
+          blob_sha256: 'a'.repeat(64),
+          mime_type: 'image/png',
+          size_bytes: 12345,
+          action: 'upsert',
+        },
+      },
+      {
+        path: 'figures/arch.png',
+        kind: 'asset',
+        changeKind: 'modified',
+        addedLines: 0,
+        deletedLines: 0,
+        asset: {
+          path: 'figures/arch.png',
+          blob_sha256: 'b'.repeat(64),
+          mime_type: 'image/png',
+          size_bytes: 23456,
+          action: 'upsert',
+        },
+      },
+      {
+        path: 'figures/legacy.pdf',
+        kind: 'asset',
+        changeKind: 'deleted',
+        addedLines: 0,
+        deletedLines: 0,
+        asset: {
+          path: 'figures/legacy.pdf',
+          blob_sha256: 'c'.repeat(64),
+          mime_type: 'application/pdf',
+          size_bytes: 4096,
+          action: 'delete',
+        },
+      },
     ]);
   });
 });

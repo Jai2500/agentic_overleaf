@@ -13,6 +13,7 @@ import {
   type DiscussionThread,
   type DocumentFile,
   type Proposal,
+  type ProposalAsset,
   type ProposalEditHunkInput,
   type ProposalFileEditInput,
 } from '@colatex/shared';
@@ -30,6 +31,7 @@ const LAST_PROPOSED_DIR_NAME = '.last-proposed';
 const WORKSPACE_META_FILE = 'workspace.json';
 const WORKSPACE_TOKEN_FILE = 'token';
 const BASE_BLOBS_FILE = '.base-blobs.json';
+const LAST_PROPOSED_BLOBS_FILE = '.last-proposed-blobs.json';
 
 const TERMINAL_PROPOSAL_STATUSES = new Set<Proposal['status']>([
   'merged',
@@ -289,9 +291,9 @@ export function isIgnoredWorkspacePath(relativePath: string, rootTex = 'main.tex
   return IGNORED_WORKSPACE_EXTENSIONS.has(ext);
 }
 
-async function readBaseBlobsMap(sidecarDir: string): Promise<Record<string, string>> {
+async function readBlobsMapFile(filePath: string): Promise<Record<string, string>> {
   try {
-    const raw = await fs.readFile(path.join(sidecarDir, BASE_BLOBS_FILE), 'utf8');
+    const raw = await fs.readFile(filePath, 'utf8');
     const parsed = JSON.parse(raw) as unknown;
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Record<string, string>;
@@ -302,14 +304,33 @@ async function readBaseBlobsMap(sidecarDir: string): Promise<Record<string, stri
   return {};
 }
 
+async function writeBlobsMapFile(
+  filePath: string,
+  map: Record<string, string>,
+): Promise<void> {
+  await atomicWriteFile(filePath, `${JSON.stringify(map, null, 2)}\n`);
+}
+
+async function readBaseBlobsMap(sidecarDir: string): Promise<Record<string, string>> {
+  return readBlobsMapFile(path.join(sidecarDir, BASE_BLOBS_FILE));
+}
+
 async function writeBaseBlobsMap(
   sidecarDir: string,
   map: Record<string, string>,
 ): Promise<void> {
-  await atomicWriteFile(
-    path.join(sidecarDir, BASE_BLOBS_FILE),
-    `${JSON.stringify(map, null, 2)}\n`,
-  );
+  await writeBlobsMapFile(path.join(sidecarDir, BASE_BLOBS_FILE), map);
+}
+
+async function readLastProposedBlobsMap(sidecarDir: string): Promise<Record<string, string>> {
+  return readBlobsMapFile(path.join(sidecarDir, LAST_PROPOSED_BLOBS_FILE));
+}
+
+async function writeLastProposedBlobsMap(
+  sidecarDir: string,
+  map: Record<string, string>,
+): Promise<void> {
+  await writeBlobsMapFile(path.join(sidecarDir, LAST_PROPOSED_BLOBS_FILE), map);
 }
 
 /**
@@ -479,9 +500,9 @@ function formatAgentsMarkdown(params: {
     '```',
     '*(Safely pulls & 3-way rebases onto the latest `main`, clears merged/terminal active proposals, refreshes all `.colatex/` sidecars, and records any overlapping conflicts in `.colatex/CONFLICTS.md` without overwriting your local edits.)*',
     '',
-    '### 4. Generate & Upload Figures / Plots (`.png`, `.jpg`, `.svg`, `.eps`, Vector `.pdf`)',
-    '- Save generated plots anywhere in the workspace (e.g. `figures/ablation.pdf` or `figures/loss.png`) and run `propose --dir . ...` — new/updated figure assets are automatically uploaded to content-addressed Hub storage and registered alongside your `.tex` proposal! (The compiled root output `' + compiledRootPdfPath(params.rootTex) + '` is automatically ignored.)',
-    '- Or upload a plot directly from outside this directory:',
+    '### 4. Generate & Propose Figures / Plots (`.png`, `.jpg`, `.svg`, `.eps`, Vector `.pdf`)',
+    '- Save generated plots anywhere in the workspace (e.g. `figures/ablation.pdf` or `figures/loss.png`) and run `propose --dir . ...` — new/updated figure assets are uploaded to content-addressed blob storage and attached as **isolated proposed assets** inside your Proposal (never polluting canonical `main` before review!). They are immediately viewable pre-merge via **PDF Preview**, **Visual Diff**, full-size virtual preview tabs, and `check --dir .`, and are promoted to `main` only when a human clicks **Accept**. (The compiled root output `' + compiledRootPdfPath(params.rootTex) + '` is automatically ignored.)',
+    '- For an explicit direct canonical upload outside a Proposal, you can also run:',
     '```bash',
     `${params.cliCommand} upload --dir . /path/to/plot.pdf --as figures/plot.pdf`,
     '```',
@@ -1694,6 +1715,7 @@ export async function syncWorkspace(
 
   if (clearedTerminalProposalId && conflictedFiles.length === 0) {
     await fs.rm(lastProposedDir, { recursive: true, force: true }).catch(() => undefined);
+    await fs.rm(path.join(sidecarDir, LAST_PROPOSED_BLOBS_FILE), { force: true }).catch(() => undefined);
   }
 
   const now = new Date().toISOString();
@@ -2052,36 +2074,62 @@ export async function proposeWorkspace(
     }
   }
 
-  // 1. Detect and upload any newly added or modified binary figure assets (`.png`, `.svg`, vector `.pdf`, etc.)
-  const baseBlobs = await readBaseBlobsMap(sidecarDir);
-  const assetPaths = await listWorkspaceBinaryAssets(resolvedDir, metadata.root_tex);
-  const uploadedAssets: string[] = [];
+  // 1. Detect new/modified binary figure assets and upload blobs ONLY (never registering onto canonical `main`!)
+  const collectProposedAssets = async (): Promise<{
+    assets: ProposalAsset[];
+    uploadedPaths: string[];
+    proposedBlobsMap: Record<string, string>;
+  }> => {
+    const baseBlobs = await readBaseBlobsMap(sidecarDir);
+    const prevProposedBlobs = await readLastProposedBlobsMap(sidecarDir);
+    const assetPaths = await listWorkspaceBinaryAssets(resolvedDir, metadata.root_tex);
+    const assets: ProposalAsset[] = [];
+    const uploadedPaths: string[] = [];
+    const proposedBlobsMap: Record<string, string> = {};
 
-  for (const relPath of assetPaths) {
-    const absPath = resolveSafeProjectPath(resolvedDir, relPath);
-    const bytes = await fs.readFile(absPath);
-    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
-    if (baseBlobs[relPath]?.toLowerCase() === sha256) {
-      continue;
+    for (const relPath of assetPaths) {
+      const absPath = resolveSafeProjectPath(resolvedDir, relPath);
+      const bytes = await fs.readFile(absPath);
+      const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+      if (baseBlobs[relPath]?.toLowerCase() === sha256) {
+        continue;
+      }
+      const mimeType = inferAssetMimeType(relPath);
+      let finalSha = sha256;
+      let finalMime = mimeType;
+      let finalSize = bytes.byteLength;
+
+      // Upload to content-addressed blob storage (never mutating canonical document_files)
+      if (prevProposedBlobs[relPath]?.toLowerCase() !== sha256) {
+        const uploaded = await hub.uploadBlob(bytes, mimeType);
+        finalSha = uploaded.sha256;
+        finalMime = uploaded.mime_type;
+        finalSize = uploaded.size_bytes;
+      }
+
+      assets.push({
+        path: relPath,
+        blob_sha256: finalSha,
+        mime_type: finalMime,
+        size_bytes: finalSize,
+        action: 'upsert',
+      });
+      uploadedPaths.push(relPath);
+      proposedBlobsMap[relPath] = finalSha.toLowerCase();
     }
-    const mimeType = inferAssetMimeType(relPath);
-    const uploaded = await hub.uploadBlob(bytes, mimeType);
-    await hub.registerBinaryFile(relPath, uploaded.sha256, uploaded.mime_type, uploaded.size_bytes);
-    baseBlobs[relPath] = uploaded.sha256.toLowerCase();
-    uploadedAssets.push(relPath);
-  }
 
-  if (uploadedAssets.length > 0) {
-    await writeBaseBlobsMap(sidecarDir, baseBlobs);
-  }
+    return { assets, uploadedPaths, proposedBlobsMap };
+  };
+
+  let assetBatch = await collectProposedAssets();
 
   // 2. Diff editable text files against `.colatex/.base/`
   let diff = await diffWorkspace(resolvedDir);
-  if (diff.edits.length === 0) {
+  if (diff.edits.length === 0 && assetBatch.assets.length === 0) {
     return {
-      skipped: uploadedAssets.length === 0,
+      skipped: true,
       changedFiles: [],
-      uploadedAssets,
+      uploadedAssets: [],
       ...(rebasedFromTerminalProposalId ? { rebasedFromTerminalProposalId } : {}),
     };
   }
@@ -2103,6 +2151,7 @@ export async function proposeWorkspace(
       ...(metadata.base_revision_id ? { base_revision_id: metadata.base_revision_id } : {}),
       supersedes_proposal_ids: [],
       edits: diff.edits,
+      ...(assetBatch.assets.length > 0 ? { assets: assetBatch.assets } : {}),
       idempotency_key: crypto.randomUUID(),
     });
   };
@@ -2115,7 +2164,8 @@ export async function proposeWorkspace(
       proposal = await hub.updateProposal(targetProposalId, {
         ...(options.title ? { title: options.title } : {}),
         ...(options.rationale ? { rationale_append: options.rationale } : {}),
-        edits: diff.edits,
+        ...(diff.edits.length > 0 ? { edits: diff.edits } : {}),
+        ...(assetBatch.assets.length > 0 ? { assets: assetBatch.assets } : {}),
         idempotency_key: crypto.randomUUID(),
       });
       action = 'updated';
@@ -2129,12 +2179,13 @@ export async function proposeWorkspace(
       }
       // Proposal became terminal concurrently -> auto-rebase & create fresh proposal cleanly
       await autoRebaseFromTerminal(targetProposalId);
+      assetBatch = await collectProposedAssets();
       diff = await diffWorkspace(resolvedDir);
-      if (diff.edits.length === 0) {
+      if (diff.edits.length === 0 && assetBatch.assets.length === 0) {
         return {
-          skipped: uploadedAssets.length === 0,
+          skipped: true,
           changedFiles: [],
-          uploadedAssets,
+          uploadedAssets: [],
           rebasedFromTerminalProposalId,
         };
       }
@@ -2146,13 +2197,14 @@ export async function proposeWorkspace(
     action = 'created';
   }
 
-  // Snapshot proposed text files into `.colatex/.last-proposed/` so post-merge auto-rebases
-  // preserve both human edits and subsequent round-2 agent edits cleanly!
+  // Snapshot proposed text files & proposed blob hashes (keep `.base-blobs.json` strictly on canonical `main`!)
   await fs.rm(lastProposedDir, { recursive: true, force: true }).catch(() => undefined);
   for (const changed of diff.changedFiles) {
     const snapPath = resolveSafeProjectPath(lastProposedDir, changed.path);
     await atomicWriteFile(snapPath, normalizeLineEndings(changed.currentContent));
   }
+  await writeLastProposedBlobsMap(sidecarDir, assetBatch.proposedBlobsMap);
+  const uploadedAssets = assetBatch.uploadedPaths;
 
   // Persist active proposal ID and refresh sidecars
   const now = new Date().toISOString();

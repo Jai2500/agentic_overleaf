@@ -35,6 +35,7 @@ import {
 } from './project.js';
 import {
   HunkResolutionActionSchema,
+  ProposalAssetSchema,
   ProposalStatusSchema,
   ProposalVisibilitySchema,
 } from './proposal.js';
@@ -163,25 +164,35 @@ export const ProposalFileEditInputSchema = z.object({
 });
 export type ProposalFileEditInput = z.infer<typeof ProposalFileEditInputSchema>;
 
-export const CreateProposalRequestSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-  rationale: z.string().trim().min(1, 'Proposal rationale is mandatory').max(4000),
-  description_md: z.string().max(10000).default(''),
-  base_revision_id: z.string().min(1).optional(),
-  visibility: ProposalVisibilitySchema.optional(),
-  linked_discussion_id: z.string().min(1).optional(),
-  linked_comment_id: z.string().min(1).optional(),
-  supersedes_proposal_ids: z.array(z.string().min(1)).default([]),
-  edits: z.array(ProposalFileEditInputSchema).min(1),
-  idempotency_key: z.string().min(1).max(128).optional(),
-});
+export const CreateProposalRequestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(200),
+    rationale: z.string().trim().min(1, 'Proposal rationale is mandatory').max(4000),
+    description_md: z.string().max(10000).default(''),
+    base_revision_id: z.string().min(1).optional(),
+    visibility: ProposalVisibilitySchema.optional(),
+    linked_discussion_id: z.string().min(1).optional(),
+    linked_comment_id: z.string().min(1).optional(),
+    supersedes_proposal_ids: z.array(z.string().min(1)).default([]),
+    edits: z.array(ProposalFileEditInputSchema).default([]),
+    assets: z.array(ProposalAssetSchema).optional(),
+    idempotency_key: z.string().min(1).max(128).optional(),
+  })
+  .refine(
+    (data) => data.edits.length > 0 || (data.assets !== undefined && data.assets.length > 0),
+    {
+      message: 'Proposal must include at least one file edit or proposed asset',
+      path: ['edits'],
+    },
+  );
 export type CreateProposalRequest = z.infer<typeof CreateProposalRequestSchema>;
 
 export const UpdateProposalRequestSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   rationale_append: z.string().trim().min(1).max(2000).optional(),
   rebase_to_latest: z.boolean().optional(),
-  edits: z.array(ProposalFileEditInputSchema).min(1).optional(),
+  edits: z.array(ProposalFileEditInputSchema).optional(),
+  assets: z.array(ProposalAssetSchema).optional(),
   status: z.enum(['draft', 'open', 'withdrawn']).optional(),
   idempotency_key: z.string().min(1).max(128).optional(),
 });

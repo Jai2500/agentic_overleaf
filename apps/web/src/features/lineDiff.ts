@@ -1,13 +1,15 @@
-import type { Proposal } from '@colatex/shared';
+import type { Proposal, ProposalAsset } from '@colatex/shared';
 import type { ProposalOverlayHunk } from '../editor/extensions';
 
 export type ProposalFileChangeKind = 'added' | 'deleted' | 'modified';
 
 export interface ProposalFileChangeSummary {
   path: string;
+  kind: 'text' | 'asset';
   changeKind: ProposalFileChangeKind;
   addedLines: number;
   deletedLines: number;
+  asset?: ProposalAsset;
 }
 
 export interface DiffLine {
@@ -337,11 +339,11 @@ export function extractMinimalOverlayHunks(
 }
 
 /**
- * Classifies each file touched by a Proposal as `'added'` (NEW), `'deleted'` (DEL),
- * or `'modified'` (MOD) along with exact line addition/deletion counts.
+ * Classifies each file and binary asset touched by a Proposal as `'added'` (`NEW` / `NEW FIG`),
+ * `'deleted'` (`DEL` / `DEL FIG`), or `'modified'` (`MOD` / `UPD FIG`) along with exact line counts.
  */
 export function classifyProposalFileChanges(
-  proposal: Pick<Proposal, 'status' | 'files_touched' | 'hunks'>,
+  proposal: Pick<Proposal, 'status' | 'files_touched' | 'hunks' | 'proposed_assets'>,
   existingFilePaths: ReadonlySet<string>,
 ): ProposalFileChangeSummary[] {
   const orderedPaths: string[] = [];
@@ -353,12 +355,38 @@ export function classifyProposalFileChanges(
     }
   };
 
+  const assetsByPath = new Map<string, ProposalAsset>();
+  for (const asset of proposal.proposed_assets ?? []) {
+    assetsByPath.set(asset.path, asset);
+  }
+
   for (const fp of proposal.files_touched) addPath(fp);
   for (const h of proposal.hunks ?? []) addPath(h.file_path);
+  for (const asset of proposal.proposed_assets ?? []) addPath(asset.path);
 
   const isProposalOpen = proposal.status === 'open' || proposal.status === 'draft';
 
   return orderedPaths.map((path) => {
+    const asset = assetsByPath.get(path);
+    if (asset) {
+      const changeKind: ProposalFileChangeKind =
+        asset.action === 'delete'
+          ? 'deleted'
+          : isProposalOpen && !existingFilePaths.has(path)
+            ? 'added'
+            : !existingFilePaths.has(path)
+              ? 'added'
+              : 'modified';
+      return {
+        path,
+        kind: 'asset',
+        changeKind,
+        addedLines: 0,
+        deletedLines: 0,
+        asset,
+      };
+    }
+
     const fileHunks = (proposal.hunks ?? []).filter((h) => h.file_path === path);
     let addedLines = 0;
     let deletedLines = 0;
@@ -397,6 +425,7 @@ export function classifyProposalFileChanges(
 
     return {
       path,
+      kind: 'text',
       changeKind,
       addedLines,
       deletedLines,
