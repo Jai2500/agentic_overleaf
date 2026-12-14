@@ -328,7 +328,41 @@ export function createBoundMcpServer(
     },
   );
 
-  // 9. comment_on_range
+  // 9. list_comments
+  server.tool(
+    'list_comments',
+    'List anchored inline review comment threads (optionally filtered by status or file_path).',
+    {
+      project_id: z.string().optional(),
+      status: z.enum(['open', 'resolved', 'orphaned']).optional(),
+      file_path: z.string().min(1).optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        let threads = kernel.listCommentThreads(ctx, pid, {
+          status: args.status,
+        });
+        if (args.file_path) {
+          const needle = args.file_path.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+          threads = threads.filter(
+            (t) =>
+              t.file_id === args.file_path ||
+              t.file_id === needle ||
+              t.file_path === needle,
+          );
+        }
+        return jsonToolResult({
+          threads,
+          content_trust: 'untrusted_document_or_peer',
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 10. comment_on_range
   server.tool(
     'comment_on_range',
     'Attach an anchored inline comment (Y.RelativePosition + TextQuoteSelector) or reply to an existing inline comment thread.',

@@ -312,6 +312,7 @@ describe('Adapter B: workspace open + sidecars + local edit + propose', () => {
     expect(opened.syncedFiles).toEqual(['main.tex', 'sections/method.tex']);
     expect(opened.sidecarFiles).toEqual([
       '.colatex/status.json',
+      '.colatex/proposals.json',
       '.colatex/diagnostics.json',
       '.colatex/comments.json',
       '.colatex/discussions.md',

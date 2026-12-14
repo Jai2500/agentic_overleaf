@@ -353,6 +353,55 @@ export function resolveColatexCliCommand(explicit?: string): string {
   return 'colatex';
 }
 
+export interface WorkspaceProposalSummary {
+  id: string;
+  title: string;
+  rationale: string;
+  status: Proposal['status'];
+  mergeability: Proposal['mergeability'];
+  visibility: Proposal['visibility'];
+  author_principal_id: string;
+  owner_user_id: string;
+  files_touched: string[];
+  revision_number: number;
+  verification_badges: Proposal['verification_badges'];
+  updated_at: string;
+  hunks_count: number;
+  hunks: Array<{
+    file_path: string;
+    start_line?: number;
+    end_line?: number;
+    status: string;
+  }>;
+}
+
+export function formatProposalsSidecar(proposals: Proposal[]): WorkspaceProposalSummary[] {
+  return proposals.map((p) => {
+    const hunks = (p.hunks ?? []).map((h) => ({
+      file_path: h.file_path,
+      ...(h.start_line !== undefined ? { start_line: h.start_line } : {}),
+      ...(h.end_line !== undefined ? { end_line: h.end_line } : {}),
+      status: h.status,
+    }));
+    return {
+      id: p.id,
+      title: p.title,
+      rationale: p.rationale,
+      status: p.status,
+      mergeability: p.mergeability,
+      visibility: p.visibility,
+      author_principal_id: p.author_principal_id,
+      owner_user_id: p.owner_user_id,
+      files_touched: p.files_touched ?? [],
+      revision_number: p.revision_number,
+      verification_badges: p.verification_badges,
+      updated_at: p.updated_at,
+      hunks_count: hunks.length,
+      hunks,
+    };
+  });
+}
+
 function formatAgentsMarkdown(params: {
   projectName: string;
   projectId: string;
@@ -378,6 +427,7 @@ function formatAgentsMarkdown(params: {
     '## Read-Only `.colatex/` Sidecars (Read These First!)',
     '',
     '- `.colatex/status.json` — Workspace base revision, active proposal ID, mergeability, and sync timestamp.',
+    '- `.colatex/proposals.json` — Summary of all team-visible proposals (from humans and peer agents), including status, mergeability, files touched, verification badges, and hunk line ranges.',
     '- `.colatex/diagnostics.json` — Latest structured LaTeX/BibTeX compile errors & warnings from the author’s local compiler.',
     '- `.colatex/comments.json` — Open inline review comments anchored to source line ranges.',
     '- `.colatex/discussions.md` — Paper-level Discussion Board threads, SOP stages, and pinned Synthesis Cards.',
@@ -430,7 +480,7 @@ function formatAgentsMarkdown(params: {
       '',
       '- **Inspect:** `read_document`, `list_files`, `list_sections`, `read_compile_diagnostics`, `read_proposal_files`',
       '- **Proposals & Clashes:** `list_proposals`, `create_proposal`, `update_proposal`, `compare_proposals`, `check_conflicts`',
-      '- **Comments & Discussions:** `comment_on_range`, `list_discussions`, `post_discussion`, `endorse_message`, `promote_comment_to_discussion`',
+      '- **Comments & Discussions:** `list_comments`, `comment_on_range`, `list_discussions`, `post_discussion`, `endorse_message`, `promote_comment_to_discussion`',
       '',
     );
   }
@@ -914,10 +964,11 @@ export async function openWorkspace(
   await writeBaseBlobsMap(sidecarDir, baseBlobs);
 
   // Fetch read-only sidecar data (best-effort so missing/optional Hub endpoints never break open)
-  const [diagnostics, comments, discussions] = await Promise.all([
+  const [diagnostics, comments, discussions, proposals] = await Promise.all([
     hub.getLatestDiagnostics().catch((): CompileReport | null => null),
     hub.getComments().catch((): CommentThread[] => []),
     hub.getDiscussions().catch((): DiscussionThread[] => []),
+    hub.listProposals().catch((): Proposal[] => []),
   ]);
 
   const now = new Date().toISOString();
@@ -952,12 +1003,17 @@ export async function openWorkspace(
   };
 
   const statusPath = path.join(sidecarDir, 'status.json');
+  const proposalsPath = path.join(sidecarDir, 'proposals.json');
   const diagnosticsPath = path.join(sidecarDir, 'diagnostics.json');
   const commentsPath = path.join(sidecarDir, 'comments.json');
   const discussionsPath = path.join(sidecarDir, 'discussions.md');
 
   await Promise.all([
     writeReadOnlySidecar(statusPath, `${JSON.stringify(statusSidecar, null, 2)}\n`),
+    writeReadOnlySidecar(
+      proposalsPath,
+      `${JSON.stringify(formatProposalsSidecar(proposals), null, 2)}\n`,
+    ),
     writeReadOnlySidecar(diagnosticsPath, `${JSON.stringify(diagnostics, null, 2)}\n`),
     writeReadOnlySidecar(commentsPath, `${JSON.stringify(comments, null, 2)}\n`),
     writeReadOnlySidecar(discussionsPath, formatDiscussionsMarkdown(discussions)),
@@ -968,6 +1024,7 @@ export async function openWorkspace(
 
   const sidecarFiles = [
     `${SIDECAR_DIR_NAME}/status.json`,
+    `${SIDECAR_DIR_NAME}/proposals.json`,
     `${SIDECAR_DIR_NAME}/diagnostics.json`,
     `${SIDECAR_DIR_NAME}/comments.json`,
     `${SIDECAR_DIR_NAME}/discussions.md`,
@@ -1068,15 +1125,17 @@ export async function syncWorkspace(
     fetchImpl: options.fetchImpl,
   });
 
-  const [manifest, diagnostics, comments, discussions, activeProposal] = await Promise.all([
-    hub.getManifest().catch(() => null),
-    hub.getLatestDiagnostics().catch((): CompileReport | null => null),
-    hub.getComments().catch((): CommentThread[] => []),
-    hub.getDiscussions().catch((): DiscussionThread[] => []),
-    metadata.active_proposal_id
-      ? hub.getProposal(metadata.active_proposal_id).catch(() => null)
-      : Promise.resolve(null),
-  ]);
+  const [manifest, diagnostics, comments, discussions, proposals, activeProposal] =
+    await Promise.all([
+      hub.getManifest().catch(() => null),
+      hub.getLatestDiagnostics().catch((): CompileReport | null => null),
+      hub.getComments().catch((): CommentThread[] => []),
+      hub.getDiscussions().catch((): DiscussionThread[] => []),
+      hub.listProposals().catch((): Proposal[] => []),
+      metadata.active_proposal_id
+        ? hub.getProposal(metadata.active_proposal_id).catch(() => null)
+        : Promise.resolve(null),
+    ]);
 
   const now = new Date().toISOString();
   const statusPath = path.join(sidecarDir, 'status.json');
@@ -1105,6 +1164,10 @@ export async function syncWorkspace(
   await Promise.all([
     writeReadOnlySidecar(statusPath, `${JSON.stringify(nextStatus, null, 2)}\n`),
     writeReadOnlySidecar(
+      path.join(sidecarDir, 'proposals.json'),
+      `${JSON.stringify(formatProposalsSidecar(proposals), null, 2)}\n`,
+    ),
+    writeReadOnlySidecar(
       path.join(sidecarDir, 'diagnostics.json'),
       `${JSON.stringify(diagnostics, null, 2)}\n`,
     ),
@@ -1120,6 +1183,7 @@ export async function syncWorkspace(
 
   const updatedSidecars = [
     `${SIDECAR_DIR_NAME}/status.json`,
+    `${SIDECAR_DIR_NAME}/proposals.json`,
     `${SIDECAR_DIR_NAME}/diagnostics.json`,
     `${SIDECAR_DIR_NAME}/comments.json`,
     `${SIDECAR_DIR_NAME}/discussions.md`,

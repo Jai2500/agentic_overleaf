@@ -117,6 +117,7 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
         'compare_proposals',
         'create_proposal',
         'endorse_message',
+        'list_comments',
         'list_discussions',
         'list_files',
         'list_proposals',
@@ -250,6 +251,45 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
     });
     const cmtPayload = parseToolJson<{ thread_id: string }>(cmtCall.body);
     expect(cmtPayload.thread_id).toMatch(/^thr_/);
+
+    // list_comments (observer+): returns created comment thread and filters by status / file_path
+    const listCmtAll = await mcpCall(pid, obsToken, 'tools/call', {
+      name: 'list_comments',
+      arguments: {},
+    });
+    expect(listCmtAll.body.result?.isError).not.toBe(true);
+    const allCmtPayload = parseToolJson<{
+      threads: Array<{ thread_id: string; file_path?: string; status: string }>;
+      content_trust: string;
+    }>(listCmtAll.body);
+    expect(allCmtPayload.content_trust).toBe('untrusted_document_or_peer');
+    expect(allCmtPayload.threads.map((t) => t.thread_id)).toContain(cmtPayload.thread_id);
+
+    const listCmtFiltered = await mcpCall(pid, obsToken, 'tools/call', {
+      name: 'list_comments',
+      arguments: { status: 'open', file_path: 'main.tex' },
+    });
+    expect(
+      parseToolJson<{ threads: Array<{ thread_id: string }> }>(listCmtFiltered.body).threads.map(
+        (t) => t.thread_id,
+      ),
+    ).toContain(cmtPayload.thread_id);
+
+    const listCmtOtherFile = await mcpCall(pid, obsToken, 'tools/call', {
+      name: 'list_comments',
+      arguments: { file_path: 'refs.bib' },
+    });
+    expect(
+      parseToolJson<{ threads: Array<{ thread_id: string }> }>(listCmtOtherFile.body).threads,
+    ).toHaveLength(0);
+
+    const listCmtResolved = await mcpCall(pid, obsToken, 'tools/call', {
+      name: 'list_comments',
+      arguments: { status: 'resolved' },
+    });
+    expect(
+      parseToolJson<{ threads: Array<{ thread_id: string }> }>(listCmtResolved.body).threads,
+    ).toHaveLength(0);
 
     const promoteCall = await mcpCall(pid, propToken, 'tools/call', {
       name: 'promote_comment_to_discussion',

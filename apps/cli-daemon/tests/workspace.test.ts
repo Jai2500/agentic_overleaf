@@ -132,6 +132,75 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
         return;
       }
 
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/proposals') {
+        const list = [
+          {
+            id: 'prp_peer_1',
+            project_id: 'prj_self',
+            title: 'Peer agent intro tweak',
+            rationale: 'Tightens abstract wording.',
+            description_md: '',
+            git_ref: 'refs/proposals/prp_peer_1',
+            revision_number: 1,
+            base_revision_id: 'rev_base_1',
+            base_commit_oid: '1111111aaaaaaa',
+            head_commit_oid: '3333333ccccccc',
+            author_principal_id: 'agt_peer',
+            owner_user_id: 'usr_bob',
+            visibility: 'team_visible',
+            status: 'open',
+            mergeability: 'clean',
+            verification_badges: {
+              compile_status: 'pass',
+              ref_integrity: 'ok',
+              novel_claim_flags: [],
+            },
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: ['main.tex'],
+            hunks: [
+              {
+                id: 'hnk_peer_1',
+                proposal_id: 'prp_peer_1',
+                file_id: 'fil_main',
+                file_path: 'main.tex',
+                section_path: null,
+                unit_kind: 'sentence',
+                base_start_relpos: null,
+                base_end_relpos: null,
+                start_line: 3,
+                end_line: 3,
+                base_text: 'Hello world.',
+                proposed_text: 'Hello peer world.',
+                canonical_text_at_eval: null,
+                status: 'clean',
+                syntax_risk: 'none',
+              },
+            ],
+            created_at: '2026-12-14T00:05:00.000Z',
+            updated_at: '2026-12-14T00:05:00.000Z',
+          },
+        ];
+        if (diagnosticsVersion >= 2) {
+          list.push({
+            ...list[0],
+            id: 'prp_self_1',
+            title: 'Polish intro',
+            rationale: 'Improves clarity in opening sentence.',
+            author_principal_id: 'agt_claude',
+            owner_user_id: 'usr_alice',
+            mergeability: proposalConflicted ? 'conflicted' : 'clean',
+            updated_at: '2026-12-14T00:12:00.000Z',
+          });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ proposals: list }));
+        return;
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/discussions') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -309,8 +378,29 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     expect(agentsMd).toContain('propose --dir .');
     expect(agentsMd).toContain('check --dir .');
     expect(agentsMd).toContain('workspace sync --dir .');
+    expect(agentsMd).toContain('.colatex/proposals.json');
+    expect(agentsMd).toContain('list_comments');
     expect(agentsMd).toContain('@all');
     expect(agentsMd).not.toContain(secretToken);
+
+    // Verify `.colatex/proposals.json` sidecar written on openWorkspace()
+    const initialProposalsSidecar = JSON.parse(
+      await fs.readFile(path.join(wsDir, '.colatex/proposals.json'), 'utf8'),
+    ) as Array<{
+      id: string;
+      author_principal_id: string;
+      hunks_count: number;
+      hunks: Array<{ file_path: string; start_line?: number; end_line?: number }>;
+    }>;
+    expect(initialProposalsSidecar).toHaveLength(1);
+    expect(initialProposalsSidecar[0].id).toBe('prp_peer_1');
+    expect(initialProposalsSidecar[0].author_principal_id).toBe('agt_peer');
+    expect(initialProposalsSidecar[0].hunks_count).toBe(1);
+    expect(initialProposalsSidecar[0].hunks[0]).toMatchObject({
+      file_path: 'main.tex',
+      start_line: 3,
+      end_line: 3,
+    });
 
     expect(claudeMd.startsWith('@AGENTS.md')).toBe(true);
     expect(claudeMd).toContain('propose --dir .');
@@ -380,7 +470,14 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       const syncRes = await syncWorkspace({ dir: wsDir });
       expect(syncRes.projectId).toBe('prj_self');
       expect(syncRes.hasConflicts).toBe(true);
+      expect(syncRes.updatedSidecars).toContain('.colatex/proposals.json');
       expect(syncRes.updatedSidecars).toContain('.colatex/CONFLICTS.md');
+
+      const refreshedProposals = JSON.parse(
+        await fs.readFile(path.join(wsDir, '.colatex/proposals.json'), 'utf8'),
+      ) as Array<{ id: string; mergeability: string }>;
+      expect(refreshedProposals.map((p) => p.id)).toEqual(['prp_peer_1', 'prp_self_1']);
+      expect(refreshedProposals[1].mergeability).toBe('conflicted');
 
       // Local uncommitted edit was NOT clobbered
       expect(await fs.readFile(path.join(wsDir, 'main.tex'), 'utf8')).toBe(localUncommitted);
