@@ -11,7 +11,13 @@ export { SqliteStore } from './adapters/sqlite.js';
 export { LocalBlobStore, type BlobStore } from './adapters/blobs.js';
 export { BareGitStore } from './adapters/git.js';
 export { RealtimeEventBus } from './adapters/eventBus.js';
-export { CrdtManager, YJS_TEXT_FIELD, YJS_MANIFEST_MAP_FIELD } from './crdt/hocuspocus.js';
+export {
+  CrdtManager,
+  YJS_TEXT_FIELD,
+  YJS_MANIFEST_MAP_FIELD,
+  YJS_TRACK_CHANGES_FIELD,
+  type TrackChangeSummary,
+} from './crdt/hocuspocus.js';
 export { AuthService, SESSION_COOKIE_NAME, type AuthContext } from './middleware/auth.js';
 export { MiddlewarePipeline, matchGlob, isPathAllowedByScope } from './middleware/guardrails.js';
 export { MergeEngine, computeVerificationBadges } from './vcs/merge.js';

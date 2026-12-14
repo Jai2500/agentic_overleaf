@@ -266,6 +266,15 @@ export function registerApiRoutes(app: FastifyInstance, kernel: DomainKernel): v
     },
   );
 
+  app.get<{ Params: { projectId: string }; Querystring: { file_path?: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/track-changes`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const track_changes = kernel.listTrackChanges(ctx, req.params.projectId, req.query.file_path);
+      return { track_changes };
+    },
+  );
+
   // ---- Files & Blobs ----
   app.get<{ Params: { projectId: string } }>(
     `${API_BASE_PATH}/projects/:projectId/files`,

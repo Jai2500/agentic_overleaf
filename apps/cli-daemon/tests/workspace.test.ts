@@ -132,6 +132,50 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
         return;
       }
 
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/track-changes') {
+        const trackChanges = [
+          {
+            id: 'tc_1',
+            kind: 'replace',
+            file_id: 'fil_main',
+            file_path: 'main.tex',
+            line: 3,
+            from: 40,
+            to: 52,
+            deleted_text: 'Hello world.',
+            inserted_text: 'Hello CoLaTeX world.',
+            author_principal_id: 'usr_alice',
+            author_name: 'Alice',
+            author_color: '#10b981',
+            created_at: '2026-12-14T00:04:00.000Z',
+            updated_at: '2026-12-14T00:04:00.000Z',
+            context_excerpt: 'Hello world.',
+          },
+        ];
+        if (diagnosticsVersion >= 2) {
+          trackChanges.push({
+            id: 'tc_2',
+            kind: 'insert',
+            file_id: 'fil_main',
+            file_path: 'main.tex',
+            line: 3,
+            from: 52,
+            to: 52,
+            deleted_text: '',
+            inserted_text: ' We evaluate 5 seeds.',
+            author_principal_id: 'usr_bob',
+            author_name: 'Bob',
+            author_color: '#3b82f6',
+            created_at: '2026-12-14T00:11:30.000Z',
+            updated_at: '2026-12-14T00:11:30.000Z',
+            context_excerpt: 'Hello world.',
+          });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ track_changes: trackChanges }));
+        return;
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_self/proposals') {
         const list = [
           {
@@ -425,9 +469,35 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     expect(agentsMd).toContain('check --dir .');
     expect(agentsMd).toContain('workspace sync --dir .');
     expect(agentsMd).toContain('.colatex/proposals.json');
+    expect(agentsMd).toContain('.colatex/track-changes.json');
     expect(agentsMd).toContain('list_comments');
+    expect(agentsMd).toContain('list_track_changes');
     expect(agentsMd).toContain('@all');
     expect(agentsMd).not.toContain(secretToken);
+
+    // Verify `.colatex/track-changes.json` sidecar written on openWorkspace()
+    expect(opened.sidecarFiles).toContain('.colatex/track-changes.json');
+    const initialTrackChangesSidecar = JSON.parse(
+      await fs.readFile(path.join(wsDir, '.colatex/track-changes.json'), 'utf8'),
+    ) as Array<{
+      id: string;
+      kind: string;
+      file_path: string;
+      line: number;
+      deleted_text: string;
+      inserted_text: string;
+      author_name: string;
+    }>;
+    expect(initialTrackChangesSidecar).toHaveLength(1);
+    expect(initialTrackChangesSidecar[0]).toMatchObject({
+      id: 'tc_1',
+      kind: 'replace',
+      file_path: 'main.tex',
+      line: 3,
+      deleted_text: 'Hello world.',
+      inserted_text: 'Hello CoLaTeX world.',
+      author_name: 'Alice',
+    });
 
     // Verify `.colatex/proposals.json` sidecar written on openWorkspace()
     const initialProposalsSidecar = JSON.parse(
@@ -517,7 +587,19 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       expect(syncRes.projectId).toBe('prj_self');
       expect(syncRes.hasConflicts).toBe(true);
       expect(syncRes.updatedSidecars).toContain('.colatex/proposals.json');
+      expect(syncRes.updatedSidecars).toContain('.colatex/track-changes.json');
       expect(syncRes.updatedSidecars).toContain('.colatex/CONFLICTS.md');
+
+      const refreshedTrackChanges = JSON.parse(
+        await fs.readFile(path.join(wsDir, '.colatex/track-changes.json'), 'utf8'),
+      ) as Array<{ id: string; kind: string; inserted_text: string; author_name: string }>;
+      expect(refreshedTrackChanges.map((tc) => tc.id)).toEqual(['tc_1', 'tc_2']);
+      expect(refreshedTrackChanges[1]).toMatchObject({
+        id: 'tc_2',
+        kind: 'insert',
+        inserted_text: ' We evaluate 5 seeds.',
+        author_name: 'Bob',
+      });
 
       const refreshedProposals = JSON.parse(
         await fs.readFile(path.join(wsDir, '.colatex/proposals.json'), 'utf8'),

@@ -52,6 +52,24 @@ export interface HubProposalDetail extends Proposal {
   proposed_assets?: ProposalAsset[];
 }
 
+export interface HubTrackChange {
+  id: string;
+  kind: 'insert' | 'delete' | 'replace';
+  file_id: string;
+  file_path: string;
+  line: number;
+  from: number;
+  to: number;
+  deleted_text: string;
+  inserted_text: string;
+  author_principal_id: string;
+  author_name: string;
+  author_color: string;
+  created_at: string;
+  updated_at: string;
+  context_excerpt?: string;
+}
+
 function extractProposedFileContent(entry: HubProposalFileEntry | unknown): string | null {
   if (typeof entry === 'string') return entry;
   if (entry && typeof entry === 'object' && 'proposed' in entry) {
@@ -321,6 +339,27 @@ export class HubClient {
     );
     if (Array.isArray(raw)) return raw;
     return raw.threads ?? raw.comments ?? [];
+  }
+
+  async getTrackChanges(opts?: { filePath?: string }): Promise<HubTrackChange[]> {
+    const url = new URL(`${this.projectApiBase}/track-changes`);
+    if (opts?.filePath) {
+      url.searchParams.set('file_path', opts.filePath);
+    }
+    const res = await this.fetchImpl(url.toString(), {
+      method: 'GET',
+      headers: this.buildHeaders(),
+    });
+    if (res.status === 404) return [];
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Hub API GET track-changes failed (${res.status}): ${text}`);
+    }
+    const raw = (await res.json()) as
+      | HubTrackChange[]
+      | { track_changes?: HubTrackChange[] };
+    if (Array.isArray(raw)) return raw;
+    return raw.track_changes ?? [];
   }
 
   async getDiscussions(): Promise<DiscussionThread[]> {

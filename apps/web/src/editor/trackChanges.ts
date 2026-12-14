@@ -516,3 +516,69 @@ export function rejectAllTrackedChanges(ydoc: Y.Doc): number {
 
   return keys.length;
 }
+
+export interface BuiltProposedTextResult {
+  proposedText: string;
+  appliedIds: string[];
+  count: number;
+}
+
+/**
+ * Applies all (or selected) tracked changes from `Y.Map('trackChanges')` onto a plain string copy
+ * of `canonicalText` in descending offset order (`from` desc, then `to` desc), WITHOUT mutating
+ * `Y.Text('content')`. Used for 1-click "Promote Track Changes → Proposal".
+ */
+export function buildProposedTextFromTrackedChanges(
+  canonicalText: string,
+  ydoc: Y.Doc,
+  ytext: Y.Text,
+  changeIds?: string[],
+): BuiltProposedTextResult {
+  const filterSet = changeIds ? new Set(changeIds) : null;
+  const resolved = listResolvedTrackedChanges(ydoc, ytext).filter((item) =>
+    filterSet ? filterSet.has(item.id) : true,
+  );
+
+  const sortedDesc = [...resolved].sort((a, b) => {
+    if (b.from !== a.from) return b.from - a.from;
+    if (b.to !== a.to) return b.to - a.to;
+    return b.createdAt.localeCompare(a.createdAt);
+  });
+
+  let proposedText = canonicalText;
+  const appliedIds: string[] = [];
+
+  for (const item of sortedDesc) {
+    const start = clampOffset(item.from, proposedText.length);
+    const end = clampOffset(Math.max(item.from, item.to), proposedText.length);
+    proposedText =
+      proposedText.slice(0, start) + item.insertedText + proposedText.slice(end);
+    appliedIds.push(item.id);
+  }
+
+  return {
+    proposedText,
+    appliedIds,
+    count: appliedIds.length,
+  };
+}
+
+/**
+ * Atomically removes a specific set of promoted tracked change IDs from `Y.Map('trackChanges')`.
+ */
+export function removeTrackedChangesByIds(ydoc: Y.Doc, changeIds: string[]): number {
+  if (changeIds.length === 0) return 0;
+  const map = getTrackChangesMap(ydoc);
+  let removed = 0;
+
+  ydoc.transact(() => {
+    for (const id of changeIds) {
+      if (map.has(id)) {
+        map.delete(id);
+        removed += 1;
+      }
+    }
+  }, 'track-changes-promote-clear');
+
+  return removed;
+}

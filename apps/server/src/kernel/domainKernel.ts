@@ -58,7 +58,7 @@ import type {
   ProposalInternal,
   SqliteStore,
 } from '../adapters/sqlite.js';
-import type { CrdtManager } from '../crdt/hocuspocus.js';
+import type { CrdtManager, TrackChangeSummary } from '../crdt/hocuspocus.js';
 import { AppError } from '../errors.js';
 import {
   normalizeInviteCode,
@@ -850,6 +850,18 @@ export class DomainKernel {
       throw new AppError(404, 'blob_not_found', `Blob ${sha256} not found`);
     }
     return data;
+  }
+
+  listTrackChanges(
+    ctx: AuthContext,
+    projectId: string,
+    filePath?: string,
+  ): TrackChangeSummary[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'track_changes.list',
+    });
+    return this.crdt.listTrackChanges(projectId, filePath);
   }
 
   listSections(

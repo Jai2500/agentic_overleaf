@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import * as Y from 'yjs';
+import { fileDocKey } from '@colatex/shared';
+import { YJS_TEXT_FIELD, YJS_TRACK_CHANGES_FIELD } from '../src/crdt/hocuspocus.js';
 import { apiJson, startTestServer, type TestHarness } from './helpers.js';
 
 interface JsonRpcResponse {
@@ -122,6 +125,7 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
         'list_files',
         'list_proposals',
         'list_sections',
+        'list_track_changes',
         'post_discussion',
         'promote_comment_to_discussion',
         'read_compile_diagnostics',
@@ -338,6 +342,117 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
       arguments: {},
     });
     expect(diagCall.body.result?.isError).not.toBe(true);
+
+    // 6b. list_track_changes via REST & MCP (resolving real Y.Map('trackChanges') record)
+    const manifestRes = await apiJson<{ files: Array<{ id: string; path: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: alice.data.token },
+    );
+    const mainFile = manifestRes.data.files.find((f) => f.path === 'main.tex')!;
+    const targetPhrase = 'Modern transformer architectures';
+    const docKey = fileDocKey(pid, mainFile.id);
+    const nowIso = new Date().toISOString();
+
+    harness.server.crdt.withDoc(
+      docKey,
+      (doc) => {
+        const ytext = doc.getText(YJS_TEXT_FIELD);
+        const content = ytext.toString();
+        const fromOffset = content.indexOf(targetPhrase);
+        expect(fromOffset).toBeGreaterThan(0);
+        const toOffset = fromOffset + targetPhrase.length;
+
+        const fromRel = Y.createRelativePositionFromTypeIndex(ytext, fromOffset);
+        const toRel = Y.createRelativePositionFromTypeIndex(ytext, toOffset);
+        const trackMap = doc.getMap(YJS_TRACK_CHANGES_FIELD);
+        trackMap.set('tc_demo_1', {
+          id: 'tc_demo_1',
+          kind: 'replace',
+          fileId: mainFile.id,
+          filePath: 'main.tex',
+          fromRelPosJson: JSON.stringify(Y.relativePositionToJSON(fromRel)),
+          toRelPosJson: JSON.stringify(Y.relativePositionToJSON(toRel)),
+          deletedText: targetPhrase,
+          insertedText: 'State-of-the-art neural architectures',
+          authorPrincipalId: alice.data.principal.id,
+          authorName: 'Alice Chen',
+          authorColor: '#2563eb',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      },
+      true,
+    );
+
+    // Verify REST GET /api/v1/projects/:id/track-changes
+    const restTc = await apiJson<{
+      track_changes: Array<{
+        id: string;
+        kind: string;
+        file_id: string;
+        file_path: string;
+        line: number;
+        from: number;
+        to: number;
+        deleted_text: string;
+        inserted_text: string;
+        author_principal_id: string;
+        author_name: string;
+        author_color: string;
+        context_excerpt: string;
+      }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/track-changes`, { token: obsToken });
+    expect(restTc.status).toBe(200);
+    expect(restTc.data.track_changes).toHaveLength(1);
+    const tc = restTc.data.track_changes[0];
+    expect(tc.id).toBe('tc_demo_1');
+    expect(tc.kind).toBe('replace');
+    expect(tc.file_id).toBe(mainFile.id);
+    expect(tc.file_path).toBe('main.tex');
+    expect(tc.line).toBeGreaterThan(1);
+    expect(tc.to - tc.from).toBe(targetPhrase.length);
+    expect(tc.deleted_text).toBe(targetPhrase);
+    expect(tc.inserted_text).toBe('State-of-the-art neural architectures');
+    expect(tc.author_principal_id).toBe(alice.data.principal.id);
+    expect(tc.author_name).toBe('Alice Chen');
+    expect(tc.author_color).toBe('#2563eb');
+    expect(tc.context_excerpt).toContain(targetPhrase);
+
+    // Verify REST ?file_path= filter
+    const restTcFilteredEmpty = await apiJson<{ track_changes: unknown[] }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/track-changes?file_path=refs.bib`,
+      { token: obsToken },
+    );
+    expect(restTcFilteredEmpty.status).toBe(200);
+    expect(restTcFilteredEmpty.data.track_changes).toHaveLength(0);
+
+    // Verify MCP list_track_changes (observer+)
+    const mcpTcCall = await mcpCall(pid, obsToken, 'tools/call', {
+      name: 'list_track_changes',
+      arguments: { file_path: 'main.tex' },
+    });
+    expect(mcpTcCall.body.result?.isError).not.toBe(true);
+    const mcpTcPayload = parseToolJson<{
+      track_changes: Array<{
+        id: string;
+        line: number;
+        deleted_text: string;
+        inserted_text: string;
+        author_name: string;
+      }>;
+      content_trust: string;
+    }>(mcpTcCall.body);
+    expect(mcpTcPayload.content_trust).toBe('untrusted_document_or_peer');
+    expect(mcpTcPayload.track_changes).toHaveLength(1);
+    expect(mcpTcPayload.track_changes[0].id).toBe('tc_demo_1');
+    expect(mcpTcPayload.track_changes[0].line).toBe(tc.line);
+    expect(mcpTcPayload.track_changes[0].deleted_text).toBe(targetPhrase);
+    expect(mcpTcPayload.track_changes[0].inserted_text).toBe(
+      'State-of-the-art neural architectures',
+    );
+    expect(mcpTcPayload.track_changes[0].author_name).toBe('Alice Chen');
 
     // 7. Verify Unified Middleware Guardrails apply identically over MCP!
     // Observer agent denied create_proposal (403)

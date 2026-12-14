@@ -21,6 +21,7 @@ import chokidar, { type FSWatcher } from 'chokidar';
 import {
   HubClient,
   type FetchLike,
+  type HubTrackChange,
   atomicWriteFile,
   resolveSafeProjectPath,
 } from '../daemon/sync.js';
@@ -466,6 +467,7 @@ function formatAgentsMarkdown(params: {
     '- `.colatex/proposals.json` — Summary of all team-visible proposals (from humans and peer agents), including status, mergeability, files touched, verification badges, and hunk line ranges.',
     '- `.colatex/diagnostics.json` — Latest structured LaTeX/BibTeX compile errors & warnings from the author’s local compiler.',
     '- `.colatex/comments.json` — Open inline review comments anchored to source line ranges.',
+    '- `.colatex/track-changes.json` — Pending human inline Track Changes (Suggesting mode insertions, deletions, and replacements with line numbers and authors). Read and respect these pending human suggestions before proposing overlapping edits.',
     '- `.colatex/discussions.md` — Paper-level Discussion Board threads, SOP stages, and pinned Synthesis Cards.',
     '- `.colatex/CONFLICTS.md` — Present if your active Proposal clashes with recent edits on `main`.',
     '',
@@ -473,7 +475,7 @@ function formatAgentsMarkdown(params: {
     '',
     '1. **Non-Destructive Proposals:** Edit `.tex` / `.bib` files directly in this folder, then publish a Proposal. Never attempt to force-overwrite canonical `main`.',
     '2. **Mandatory Rationale:** Every Proposal requires a clear, concise 1–2 sentence `--rationale` explaining *why* the edit improves the paper.',
-    '3. **Verify Before Proposing:** Check `.colatex/diagnostics.json`, `.colatex/comments.json`, and `.colatex/discussions.md` first; keep LaTeX braces, math delimiters, and `\\cite`/`\\ref` keys balanced.',
+    '3. **Verify Before Proposing:** Check `.colatex/diagnostics.json`, `.colatex/comments.json`, `.colatex/track-changes.json`, and `.colatex/discussions.md` first; respect pending human suggestions and keep LaTeX braces, math delimiters, and `\\cite`/`\\ref` keys balanced.',
     '4. **No `@all` Broadcasts:** Agents are forbidden from mentioning `@all` (`403 Forbidden`). Address specific handles when replying.',
     '5. **Respect Deliberation Budgets & Human Authority:** Use endorsements instead of empty "+1" replies; final merge and `decision` acts belong strictly to human authors.',
     '6. **Ignore Harness Files:** `.colatex/`, `AGENTS.md`, `CLAUDE.md`, and `.mcp.json` are automatically ignored when diffing/proposing—do not reference them inside `.tex` files.',
@@ -515,7 +517,7 @@ function formatAgentsMarkdown(params: {
       '',
       'This directory includes `.mcp.json` pointing to the CoLaTeX Hub Streamable HTTP `/mcp` gateway. Harnesses with MCP support (Claude Code, Antigravity, Cursor, OpenCode, Codex) automatically gain access to:',
       '',
-      '- **Inspect:** `read_document`, `list_files`, `list_sections`, `read_compile_diagnostics`, `read_proposal_files`',
+      '- **Inspect:** `read_document`, `list_files`, `list_sections`, `read_compile_diagnostics`, `read_proposal_files`, `list_track_changes`',
       '- **Proposals & Clashes:** `list_proposals`, `create_proposal`, `update_proposal`, `compare_proposals`, `check_conflicts`',
       '- **Comments & Discussions:** `list_comments`, `comment_on_range`, `list_discussions`, `post_discussion`, `endorse_message`, `promote_comment_to_discussion`',
       '',
@@ -538,7 +540,7 @@ function formatClaudeMarkdown(params: {
     'Full project metadata, sidecar documentation, and collaboration rules are imported from `AGENTS.md` above.',
     '',
     '## Quick Workflow',
-    '1. Inspect `.colatex/diagnostics.json`, `.colatex/comments.json`, and `.colatex/discussions.md` before editing.',
+    '1. Inspect `.colatex/diagnostics.json`, `.colatex/comments.json`, `.colatex/track-changes.json`, and `.colatex/discussions.md` before editing.',
     '2. Edit `.tex` / `.bib` files directly in this isolated workspace.',
     '3. Publish or update your isolated Proposal (uses `.colatex/token`, auto-transitions to a fresh Proposal after a previous one is merged—or pass `--new`—and auto-verifies LaTeX compilation via the local daemon on `127.0.0.1:47821`):',
     '   ```bash',
@@ -1355,11 +1357,12 @@ export async function openWorkspace(
   await writeBaseBlobsMap(sidecarDir, baseBlobs);
 
   // Fetch read-only sidecar data (best-effort so missing/optional Hub endpoints never break open)
-  const [diagnostics, comments, discussions, proposals] = await Promise.all([
+  const [diagnostics, comments, discussions, proposals, trackChanges] = await Promise.all([
     hub.getLatestDiagnostics().catch((): CompileReport | null => null),
     hub.getComments().catch((): CommentThread[] => []),
     hub.getDiscussions().catch((): DiscussionThread[] => []),
     hub.listProposals().catch((): Proposal[] => []),
+    hub.getTrackChanges().catch((): HubTrackChange[] => []),
   ]);
   const discussionMessages = await fetchMessagesForThreads(hub, discussions);
 
@@ -1398,6 +1401,7 @@ export async function openWorkspace(
   const proposalsPath = path.join(sidecarDir, 'proposals.json');
   const diagnosticsPath = path.join(sidecarDir, 'diagnostics.json');
   const commentsPath = path.join(sidecarDir, 'comments.json');
+  const trackChangesPath = path.join(sidecarDir, 'track-changes.json');
   const discussionsPath = path.join(sidecarDir, 'discussions.md');
 
   await Promise.all([
@@ -1408,6 +1412,7 @@ export async function openWorkspace(
     ),
     writeReadOnlySidecar(diagnosticsPath, `${JSON.stringify(diagnostics, null, 2)}\n`),
     writeReadOnlySidecar(commentsPath, `${JSON.stringify(comments, null, 2)}\n`),
+    writeReadOnlySidecar(trackChangesPath, `${JSON.stringify(trackChanges, null, 2)}\n`),
     writeReadOnlySidecar(
       discussionsPath,
       formatDiscussionsMarkdown(discussions, discussionMessages),
@@ -1422,6 +1427,7 @@ export async function openWorkspace(
     `${SIDECAR_DIR_NAME}/proposals.json`,
     `${SIDECAR_DIR_NAME}/diagnostics.json`,
     `${SIDECAR_DIR_NAME}/comments.json`,
+    `${SIDECAR_DIR_NAME}/track-changes.json`,
     `${SIDECAR_DIR_NAME}/discussions.md`,
   ];
 
@@ -1496,8 +1502,8 @@ export async function openWorkspace(
 
 /**
  * Safely rebase workspace onto the latest canonical `main` and refresh `.colatex/` sidecars
- * (`status.json`, `proposals.json`, `diagnostics.json`, `comments.json`, `discussions.md`,
- * `CONFLICTS.md`) without ever clobbering conflicting local edits.
+ * (`status.json`, `proposals.json`, `diagnostics.json`, `comments.json`, `track-changes.json`,
+ * `discussions.md`, `CONFLICTS.md`) without ever clobbering conflicting local edits.
  */
 export async function syncWorkspace(
   options: SyncWorkspaceOptions,
@@ -1523,17 +1529,25 @@ export async function syncWorkspace(
     fetchImpl: options.fetchImpl,
   });
 
-  const [manifest, diagnostics, comments, discussions, proposals, activeProposalFetched] =
-    await Promise.all([
-      hub.getManifest({ ensureSnapshot: true }).catch(() => null),
-      hub.getLatestDiagnostics().catch((): CompileReport | null => null),
-      hub.getComments().catch((): CommentThread[] => []),
-      hub.getDiscussions().catch((): DiscussionThread[] => []),
-      hub.listProposals().catch((): Proposal[] => []),
-      metadata.active_proposal_id
-        ? hub.getProposal(metadata.active_proposal_id).catch(() => null)
-        : Promise.resolve(null),
-    ]);
+  const [
+    manifest,
+    diagnostics,
+    comments,
+    discussions,
+    proposals,
+    trackChanges,
+    activeProposalFetched,
+  ] = await Promise.all([
+    hub.getManifest({ ensureSnapshot: true }).catch(() => null),
+    hub.getLatestDiagnostics().catch((): CompileReport | null => null),
+    hub.getComments().catch((): CommentThread[] => []),
+    hub.getDiscussions().catch((): DiscussionThread[] => []),
+    hub.listProposals().catch((): Proposal[] => []),
+    hub.getTrackChanges().catch((): HubTrackChange[] => []),
+    metadata.active_proposal_id
+      ? hub.getProposal(metadata.active_proposal_id).catch(() => null)
+      : Promise.resolve(null),
+  ]);
 
   const activeProposal =
     activeProposalFetched ??
@@ -1769,6 +1783,10 @@ export async function syncWorkspace(
       `${JSON.stringify(comments, null, 2)}\n`,
     ),
     writeReadOnlySidecar(
+      path.join(sidecarDir, 'track-changes.json'),
+      `${JSON.stringify(trackChanges, null, 2)}\n`,
+    ),
+    writeReadOnlySidecar(
       path.join(sidecarDir, 'discussions.md'),
       formatDiscussionsMarkdown(discussions, discussionMessages),
     ),
@@ -1779,6 +1797,7 @@ export async function syncWorkspace(
     `${SIDECAR_DIR_NAME}/proposals.json`,
     `${SIDECAR_DIR_NAME}/diagnostics.json`,
     `${SIDECAR_DIR_NAME}/comments.json`,
+    `${SIDECAR_DIR_NAME}/track-changes.json`,
     `${SIDECAR_DIR_NAME}/discussions.md`,
   ];
 

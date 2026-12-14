@@ -26,6 +26,7 @@ import type { DocumentFile, Principal, Proposal, VerificationBadges } from '@col
 import type { ProjectYjsManager } from '../stores/yjsManager';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import {
+  useCreateProposal,
   useMergeProposal,
   useRejectProposal,
   useUpdateProposalVisibility,
@@ -34,7 +35,9 @@ import { buildProposalPreview } from '../api/daemon';
 import { PrincipalBadge } from '../components/PrincipalBadge';
 import {
   acceptTrackedChange,
+  buildProposedTextFromTrackedChanges,
   rejectTrackedChange,
+  removeTrackedChangesByIds,
   type ResolvedTrackedChange,
 } from '../editor/trackChanges';
 import { computeAlignedCardPositions } from './alignedLayout';
@@ -155,6 +158,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
   const daemon = useWorkspaceStore((s) => s.daemon);
 
+  const createProposal = useCreateProposal(projectId);
   const updateVisibility = useUpdateProposalVisibility(projectId);
   const mergeProposal = useMergeProposal(projectId);
   const rejectProposal = useRejectProposal(projectId);
@@ -166,6 +170,9 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const [revisingProposalId, setRevisingProposalId] = useState<string | null>(null);
   const [revisionReason, setRevisionReason] = useState('');
+  const [promoteTcOpen, setPromoteTcOpen] = useState(false);
+  const [promoteTcTitle, setPromoteTcTitle] = useState('');
+  const [promoteTcRationale, setPromoteTcRationale] = useState('');
 
   const existingFilePaths = useMemo(
     () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
@@ -268,6 +275,55 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     const managed = yjsManager.getOrOpenFileDoc(activeFileId);
     rejectTrackedChange(managed.ydoc, change.id);
     if (activeTrackedChangeId === change.id) setActiveTrackedChangeId(null);
+  };
+
+  const openPromoteTrackedChanges = () => {
+    if (!activeFile || visibleTrackedChanges.length === 0) return;
+    const count = visibleTrackedChanges.length;
+    setPromoteTcTitle(
+      `Promote ${count} tracked change${count === 1 ? '' : 's'} in ${activeFile.path}`,
+    );
+    setPromoteTcRationale(
+      `Promoted ${count} inline editorial suggestion${count === 1 ? '' : 's'} for PDF preview & review.`,
+    );
+    setActionError(null);
+    setPromoteTcOpen(true);
+  };
+
+  const handlePromoteTrackedChanges = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!yjsManager || !activeFile || !promoteTcTitle.trim() || !promoteTcRationale.trim()) return;
+    setActionError(null);
+    const managed = yjsManager.getOrOpenFileDoc(activeFile.id);
+    const built = buildProposedTextFromTrackedChanges(
+      managed.ytext.toString(),
+      managed.ydoc,
+      managed.ytext,
+    );
+    if (built.count === 0) {
+      setPromoteTcOpen(false);
+      return;
+    }
+    try {
+      const created = await createProposal.mutateAsync({
+        title: promoteTcTitle.trim(),
+        rationale: promoteTcRationale.trim(),
+        description_md: '',
+        supersedes_proposal_ids: [],
+        edits: [
+          {
+            path: activeFile.path,
+            new_content: built.proposedText,
+          },
+        ],
+      });
+      removeTrackedChangesByIds(managed.ydoc, built.appliedIds);
+      setActiveTrackedChangeId(null);
+      setPromoteTcOpen(false);
+      setInspectedProposalId(created.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to promote tracked changes');
+    }
   };
 
   const stagedCount = proposals.filter(
@@ -1052,6 +1108,88 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
           <button type="button" onClick={() => setActionError(null)}>
             <X className="w-3 h-3" />
           </button>
+        </div>
+      )}
+
+      {/* Quick Promote Track Changes → Proposal Banner & Inline Composer */}
+      {visibleTrackedChanges.length > 0 && activeFile && (
+        <div
+          style={{
+            backgroundColor: 'var(--cx-surface-subtle)',
+            borderColor: 'var(--cx-border-strong)',
+          }}
+          className="px-3 py-2 border-b space-y-2 shrink-0"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10.5px] font-semibold text-emerald-700">
+              {visibleTrackedChanges.length} tracked change
+              {visibleTrackedChanges.length === 1 ? '' : 's'} in{' '}
+              <code className="font-mono">{activeFile.path}</code>
+            </span>
+            <button
+              type="button"
+              onClick={() => (promoteTcOpen ? setPromoteTcOpen(false) : openPromoteTrackedChanges())}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-600 text-white text-[10.5px] font-medium hover:bg-indigo-700 shrink-0"
+              title="Promote tracked changes to a reviewable Proposal"
+            >
+              <GitPullRequest className="w-3 h-3" />
+              → Proposal
+            </button>
+          </div>
+
+          {promoteTcOpen && (
+            <form
+              onSubmit={(e) => void handlePromoteTrackedChanges(e)}
+              className="space-y-2 pt-1"
+            >
+              <input
+                value={promoteTcTitle}
+                onChange={(e) => setPromoteTcTitle(e.target.value)}
+                placeholder="Proposal title"
+                required
+                style={{
+                  backgroundColor: 'var(--cx-surface)',
+                  borderColor: 'var(--cx-border-strong)',
+                  color: 'var(--cx-text)',
+                }}
+                className="w-full rounded-md border px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/60"
+              />
+              <textarea
+                value={promoteTcRationale}
+                onChange={(e) => setPromoteTcRationale(e.target.value)}
+                placeholder="Rationale (required)"
+                rows={2}
+                required
+                style={{
+                  backgroundColor: 'var(--cx-surface)',
+                  borderColor: 'var(--cx-border-strong)',
+                  color: 'var(--cx-text)',
+                }}
+                className="w-full rounded-md border px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/60"
+              />
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setPromoteTcOpen(false)}
+                  className="px-2 py-1 text-[11px] text-gray-600 hover:text-gray-900"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    !promoteTcTitle.trim() ||
+                    !promoteTcRationale.trim() ||
+                    createProposal.isPending
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  <GitPullRequest className="w-3 h-3" />
+                  {createProposal.isPending ? 'Promoting...' : 'Promote to Proposal'}
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       )}
 

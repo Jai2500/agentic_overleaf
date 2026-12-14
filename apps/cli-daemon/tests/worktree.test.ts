@@ -315,8 +315,15 @@ describe('Adapter B: workspace open + sidecars + local edit + propose', () => {
       '.colatex/proposals.json',
       '.colatex/diagnostics.json',
       '.colatex/comments.json',
+      '.colatex/track-changes.json',
       '.colatex/discussions.md',
     ]);
+
+    // Verify 404 on /track-changes degrades cleanly to an empty array sidecar
+    const trackChangesSidecar = JSON.parse(
+      await fs.readFile(path.join(wsDir, '.colatex/track-changes.json'), 'utf8'),
+    );
+    expect(trackChangesSidecar).toEqual([]);
 
     // Verify sidecars content & read-only mode
     const diagSidecar = JSON.parse(

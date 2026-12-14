@@ -22,6 +22,41 @@ import type { MiddlewarePipeline } from '../middleware/guardrails.js';
 
 export const YJS_TEXT_FIELD = 'content';
 export const YJS_MANIFEST_MAP_FIELD = 'files';
+export const YJS_TRACK_CHANGES_FIELD = 'trackChanges';
+
+export interface TrackChangeSummary {
+  id: string;
+  kind: 'insert' | 'delete' | 'replace';
+  file_id: string;
+  file_path: string;
+  line: number;
+  from: number;
+  to: number;
+  deleted_text: string;
+  inserted_text: string;
+  author_principal_id: string;
+  author_name: string;
+  author_color: string;
+  created_at: string;
+  updated_at: string;
+  context_excerpt: string;
+}
+
+interface RawTrackedChangeRecord {
+  id?: unknown;
+  kind?: unknown;
+  fileId?: unknown;
+  filePath?: unknown;
+  fromRelPosJson?: unknown;
+  toRelPosJson?: unknown;
+  deletedText?: unknown;
+  insertedText?: unknown;
+  authorPrincipalId?: unknown;
+  authorName?: unknown;
+  authorColor?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
 
 export interface MinimalDeltaOriginMeta {
   kind: 'proposal_merge' | 'revision_restore' | 'seed';
@@ -479,6 +514,106 @@ export class CrdtManager {
       },
       true,
     );
+  }
+
+  /**
+   * Read pending human CRDT Track Changes (`Y.Map('trackChanges')`) across active text files
+   * for `projectId` (optionally filtered by normalized `filterFilePath`).
+   */
+  listTrackChanges(projectId: string, filterFilePath?: string): TrackChangeSummary[] {
+    const normalizedFilter = filterFilePath
+      ? filterFilePath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '')
+      : null;
+
+    const activeTextFiles = this.sqlite
+      .listDocumentFiles(projectId, false)
+      .filter((f) => f.kind === 'text')
+      .filter((f) =>
+        normalizedFilter ? f.path === normalizedFilter || f.id === filterFilePath : true,
+      );
+
+    const results: TrackChangeSummary[] = [];
+
+    for (const file of activeTextFiles) {
+      const key = fileDocKey(projectId, file.id);
+      const fileChanges = this.withDoc(
+        key,
+        (doc) => {
+          const map = doc.getMap<RawTrackedChangeRecord>(YJS_TRACK_CHANGES_FIELD);
+          if (map.size === 0) return [];
+          const ytext = doc.getText(YJS_TEXT_FIELD);
+          const text = ytext.toString();
+          const docLen = text.length;
+          const entries: TrackChangeSummary[] = [];
+
+          const decodeRelOffset = (relJson: unknown): number | null => {
+            if (typeof relJson !== 'string' || !relJson) return null;
+            try {
+              const parsed = JSON.parse(relJson);
+              const rel = Y.createRelativePositionFromJSON(parsed);
+              const abs = Y.createAbsolutePositionFromRelativePosition(rel, doc);
+              return abs ? abs.index : null;
+            } catch {
+              return null;
+            }
+          };
+
+          map.forEach((raw) => {
+            if (!raw || typeof raw.id !== 'string') return;
+            const kind =
+              raw.kind === 'insert' || raw.kind === 'delete' || raw.kind === 'replace'
+                ? raw.kind
+                : null;
+            if (!kind) return;
+
+            const rawFrom = decodeRelOffset(raw.fromRelPosJson);
+            const rawTo = decodeRelOffset(raw.toRelPosJson);
+            if (rawFrom === null || rawTo === null) return;
+
+            const from = Math.max(0, Math.min(docLen, Math.min(rawFrom, rawTo)));
+            const to = Math.max(0, Math.min(docLen, Math.max(rawFrom, rawTo)));
+
+            let line = 1;
+            for (let i = 0; i < from; i += 1) {
+              if (text.charCodeAt(i) === 10) line += 1;
+            }
+
+            const excerptStart = Math.max(0, from - 40);
+            const excerptEnd = Math.min(docLen, to + 40);
+            const contextExcerpt = text.slice(excerptStart, excerptEnd);
+
+            entries.push({
+              id: raw.id,
+              kind,
+              file_id: file.id,
+              file_path: file.path,
+              line,
+              from,
+              to,
+              deleted_text: typeof raw.deletedText === 'string' ? raw.deletedText : '',
+              inserted_text: typeof raw.insertedText === 'string' ? raw.insertedText : '',
+              author_principal_id:
+                typeof raw.authorPrincipalId === 'string' ? raw.authorPrincipalId : '',
+              author_name: typeof raw.authorName === 'string' ? raw.authorName : '',
+              author_color: typeof raw.authorColor === 'string' ? raw.authorColor : '',
+              created_at: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+              updated_at: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+              context_excerpt: contextExcerpt,
+            });
+          });
+
+          return entries;
+        },
+        false,
+      );
+
+      results.push(...fileChanges);
+    }
+
+    results.sort(
+      (a, b) => a.file_path.localeCompare(b.file_path) || a.line - b.line || a.from - b.from,
+    );
+    return results;
   }
 
   /**

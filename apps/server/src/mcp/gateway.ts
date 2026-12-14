@@ -386,7 +386,29 @@ export function createBoundMcpServer(
     },
   );
 
-  // 10. comment_on_range
+  // 10. list_track_changes
+  server.tool(
+    'list_track_changes',
+    'List pending human inline Track Changes (Suggesting mode edits) anchored in live Yjs documents, with resolved line numbers, deleted/inserted text, and author metadata.',
+    {
+      project_id: z.string().optional(),
+      file_path: z.string().min(1).optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const track_changes = kernel.listTrackChanges(ctx, pid, args.file_path);
+        return jsonToolResult({
+          track_changes,
+          content_trust: 'untrusted_document_or_peer',
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 11. comment_on_range
   server.tool(
     'comment_on_range',
     'Attach an anchored inline comment (Y.RelativePosition + TextQuoteSelector) or reply to an existing inline comment thread.',

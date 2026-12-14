@@ -3,12 +3,14 @@ import * as Y from 'yjs';
 import {
   acceptAllTrackedChanges,
   acceptTrackedChange,
+  buildProposedTextFromTrackedChanges,
   listResolvedTrackedChanges,
   recordTrackedDeletion,
   recordTrackedInsertion,
   recordTrackedReplacement,
   rejectAllTrackedChanges,
   rejectTrackedChange,
+  removeTrackedChangesByIds,
   resolveTrackedChangePositions,
 } from '../src/editor/trackChanges';
 
@@ -172,5 +174,56 @@ describe('CRDT Human Track Changes (Suggesting Mode)', () => {
     expect(rejectAllTrackedChanges(ydoc)).toBe(2);
     expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(0);
     expect(ytext.toString()).toBe('\\section{New Header}\nLine 1\nSecond Line\nLine 3 (done)\n');
+  });
+
+  it('buildProposedTextFromTrackedChanges produces exact proposedText across inserts, deletes, and replacements without mutating Y.Text', () => {
+    const initial = 'Alpha old word Beta remove_me Gamma.';
+    const { ydoc, ytext } = createDoc(initial);
+
+    // 1. Insert at start
+    const cInsert = recordTrackedInsertion(ydoc, ytext, 0, '[START] ', ALICE, FILE_META)!;
+    // 2. Replace "old word" -> "new phrase"
+    const repStart = initial.indexOf('old word');
+    const cReplace = recordTrackedReplacement(
+      ydoc,
+      ytext,
+      repStart,
+      repStart + 'old word'.length,
+      'new phrase',
+      BOB,
+      FILE_META,
+    )!;
+    // 3. Delete "remove_me "
+    const delStart = initial.indexOf('remove_me ');
+    const cDelete = recordTrackedDeletion(
+      ydoc,
+      ytext,
+      delStart,
+      delStart + 'remove_me '.length,
+      ALICE,
+      FILE_META,
+    ).record!;
+
+    const builtAll = buildProposedTextFromTrackedChanges(initial, ydoc, ytext);
+    expect(builtAll.count).toBe(3);
+    expect(builtAll.appliedIds).toHaveLength(3);
+    expect(builtAll.proposedText).toBe('[START] Alpha new phrase Beta Gamma.');
+    // Canonical Y.Text MUST remain 100% untouched!
+    expect(ytext.toString()).toBe(initial);
+
+    // Selective promotion using explicit changeIds only applies chosen changes
+    const builtSubset = buildProposedTextFromTrackedChanges(initial, ydoc, ytext, [
+      cInsert.id,
+      cReplace.id,
+    ]);
+    expect(builtSubset.count).toBe(2);
+    expect(builtSubset.proposedText).toBe('[START] Alpha new phrase Beta remove_me Gamma.');
+    expect(ytext.toString()).toBe(initial);
+
+    // removeTrackedChangesByIds clears only the promoted subset
+    expect(removeTrackedChangesByIds(ydoc, builtSubset.appliedIds)).toBe(2);
+    const remaining = listResolvedTrackedChanges(ydoc, ytext);
+    expect(remaining.map((r) => r.id)).toEqual([cDelete.id]);
+    expect(ytext.toString()).toBe(initial);
   });
 });
