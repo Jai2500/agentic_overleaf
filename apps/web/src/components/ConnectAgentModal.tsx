@@ -183,7 +183,13 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
           <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-lg bg-indigo-50 border border-indigo-200 flex items-center justify-center">
+            <div
+              className="w-7 h-7 rounded-lg border flex items-center justify-center"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--cx-accent) 14%, var(--cx-surface))',
+                borderColor: 'color-mix(in srgb, var(--cx-accent) 38%, var(--cx-border))',
+              }}
+            >
               <Bot className="w-4 h-4 text-indigo-600" />
             </div>
             <div>
@@ -399,28 +405,51 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                     desc: 'Isolated Git-backed Proposals; never edits live text',
                   },
                 ] as const
-              ).map((opt) => (
-                <label
-                  key={opt.cap}
-                  className={`p-2.5 rounded-lg border cursor-pointer transition-colors ${
-                    capability === opt.cap
-                      ? 'border-indigo-500 bg-indigo-50/60'
-                      : 'border-gray-200 hover:border-gray-300'
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="radio"
-                      name="capability"
-                      checked={capability === opt.cap}
-                      onChange={() => setCapability(opt.cap)}
-                      className="text-indigo-600"
-                    />
-                    <span className="text-xs font-semibold text-gray-900">{opt.title}</span>
-                  </div>
-                  <p className="text-[11px] text-gray-600 mt-1 leading-snug">{opt.desc}</p>
-                </label>
-              ))}
+              ).map((opt) => {
+                const selected = capability === opt.cap;
+                return (
+                  <label
+                    key={opt.cap}
+                    style={
+                      selected
+                        ? {
+                            backgroundColor:
+                              'color-mix(in srgb, var(--cx-accent) 14%, var(--cx-surface))',
+                            borderColor: 'var(--cx-accent)',
+                            color: 'var(--cx-text)',
+                          }
+                        : {
+                            backgroundColor: 'var(--cx-surface)',
+                            borderColor: 'var(--cx-border-strong)',
+                            color: 'var(--cx-text)',
+                          }
+                    }
+                    className="p-2.5 rounded-lg border cursor-pointer transition-colors"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="radio"
+                        name="capability"
+                        checked={selected}
+                        onChange={() => setCapability(opt.cap)}
+                        className="text-indigo-600"
+                      />
+                      <span
+                        className="text-xs font-semibold"
+                        style={{ color: 'var(--cx-text)' }}
+                      >
+                        {opt.title}
+                      </span>
+                    </div>
+                    <p
+                      className="text-[11px] mt-1 leading-snug"
+                      style={{ color: 'var(--cx-text-secondary)' }}
+                    >
+                      {opt.desc}
+                    </p>
+                  </label>
+                );
+              })}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -457,9 +486,16 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-[11px] text-slate-600">
+            <div
+              className="flex items-center justify-between gap-3 border rounded-lg px-3 py-2 text-[11px]"
+              style={{
+                backgroundColor: 'var(--cx-surface-subtle)',
+                borderColor: 'var(--cx-border-strong)',
+                color: 'var(--cx-text-secondary)',
+              }}
+            >
               <span className="inline-flex items-center gap-1.5">
-                <Shield className="w-3.5 h-3.5 text-indigo-600" />
+                <Shield className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
                 Guardrails active: mandatory rationale, max 5 open proposals, max 6 turns/thread, no direct merge.
               </span>
               <button
@@ -473,13 +509,27 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
             </div>
 
             {error && (
-              <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+              <div
+                className="rounded-lg border px-3 py-2 text-xs"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--clash-accent) 14%, var(--cx-surface))',
+                  borderColor: 'color-mix(in srgb, var(--clash-accent) 45%, var(--cx-border))',
+                  color: 'var(--cx-text)',
+                }}
+              >
                 {error}
               </div>
             )}
 
             {minted && (
-              <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-900 flex items-center justify-between gap-2">
+              <div
+                className="rounded-lg border px-3 py-2 text-xs flex items-center justify-between gap-2"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--success-accent) 14%, var(--cx-surface))',
+                  borderColor: 'color-mix(in srgb, var(--success-accent) 45%, var(--cx-border))',
+                  color: 'var(--cx-text)',
+                }}
+              >
                 <div className="truncate">
                   <span className="font-semibold">Token minted (shown once): </span>
                   <code className="font-mono">{minted.agent_token}</code>
@@ -528,7 +578,18 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
 
             {activeTab === 'mcp' && (
               <div className="space-y-3">
-                <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-[11px] text-emerald-900 leading-relaxed">
+                <div
+                  className="rounded-lg border px-3 py-2 text-[11px] leading-relaxed"
+                  style={{
+                    backgroundColor:
+                      'color-mix(in srgb, var(--success-accent) 12%, var(--cx-surface-subtle))',
+                    borderColor:
+                      'color-mix(in srgb, var(--success-accent) 42%, var(--cx-border))',
+                    borderLeftWidth: '3px',
+                    borderLeftColor: 'var(--success-accent)',
+                    color: 'var(--cx-text)',
+                  }}
+                >
                   <strong>Zero-Install Full Parity (No local CLI or daemon required):</strong>{' '}
                   Streamable HTTP MCP agents can read manuscripts, submit isolated Proposals, upload
                   isolated figures via <code className="font-mono font-semibold">upload_proposed_asset</code>,
@@ -566,15 +627,28 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                   <pre className="overflow-x-auto leading-relaxed">{mcpJson}</pre>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
+                <div
+                  className="rounded-xl border p-3 space-y-2"
+                  style={{
+                    backgroundColor: 'var(--cx-surface-subtle)',
+                    borderColor: 'var(--cx-border-strong)',
+                    color: 'var(--cx-text)',
+                  }}
+                >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-gray-800">
+                    <div
+                      className="flex items-center gap-1.5 text-[11px] font-semibold"
+                      style={{ color: 'var(--cx-text)' }}
+                    >
                       <GitBranch className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
                       <span>
                         Want a local read-only copy of all <code className="font-mono">.tex</code> files &amp; figures?
                       </span>
                     </div>
-                    <span className="text-[10px] font-mono text-gray-500 shrink-0">
+                    <span
+                      className="text-[10px] font-mono shrink-0"
+                      style={{ color: 'var(--cx-text-muted)' }}
+                    >
                       git clone (Read-Only Live Sync)
                     </span>
                   </div>
@@ -596,9 +670,12 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                     </div>
                     <div className="break-all leading-relaxed">{gitCloneCmd}</div>
                   </div>
-                  <p className="text-[11px] text-gray-600 leading-snug">
-                    Run <code className="font-mono font-semibold">git pull</code> anytime to fetch the
-                    latest live canonical edits &amp; figures. Direct <code className="font-mono">git push</code>{' '}
+                  <p
+                    className="text-[11px] leading-snug"
+                    style={{ color: 'var(--cx-text-secondary)' }}
+                  >
+                    Run <code className="font-mono font-semibold" style={{ color: 'var(--cx-text)' }}>git pull</code> anytime to fetch the
+                    latest live canonical edits &amp; figures. Direct <code className="font-mono" style={{ color: 'var(--cx-text)' }}>git push</code>{' '}
                     is disabled — edits go back safely as isolated Proposals via MCP.
                   </p>
                 </div>
@@ -622,7 +699,18 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
 
             {activeTab === 'cli' && (
               <div className="space-y-2.5">
-                <div className="rounded-lg bg-indigo-50/70 border border-indigo-200 px-3 py-2 text-[11px] text-indigo-900 leading-relaxed">
+                <div
+                  className="rounded-lg border px-3 py-2 text-[11px] leading-relaxed"
+                  style={{
+                    backgroundColor:
+                      'color-mix(in srgb, var(--cx-accent) 12%, var(--cx-surface-subtle))',
+                    borderColor:
+                      'color-mix(in srgb, var(--cx-accent) 42%, var(--cx-border))',
+                    borderLeftWidth: '3px',
+                    borderLeftColor: 'var(--cx-accent)',
+                    color: 'var(--cx-text)',
+                  }}
+                >
                   Auto-generates <code className="font-mono font-semibold">AGENTS.md</code>,{' '}
                   <code className="font-mono font-semibold">CLAUDE.md</code>, and{' '}
                   <code className="font-mono font-semibold">.mcp.json</code> inside{' '}
