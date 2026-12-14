@@ -12,8 +12,12 @@ import {
   Check,
   ShieldCheck,
   Play,
+  Minus,
+  Plus,
 } from 'lucide-react';
 import {
+  TERMINAL_FONT_MAX,
+  TERMINAL_FONT_MIN,
   TERMINAL_HEIGHT_DEFAULT,
   useWorkspaceStore,
 } from '../stores/workspaceStore';
@@ -97,9 +101,12 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
   const daemon = useWorkspaceStore((s) => s.daemon);
   const terminalDrawerOpen = useWorkspaceStore((s) => s.terminalDrawerOpen);
   const terminalDrawerHeight = useWorkspaceStore((s) => s.terminalDrawerHeight);
+  const terminalFontSize = useWorkspaceStore((s) => s.terminalFontSize);
   const setTerminalDrawerOpen = useWorkspaceStore((s) => s.setTerminalDrawerOpen);
   const setTerminalDrawerHeight = useWorkspaceStore((s) => s.setTerminalDrawerHeight);
-  const { activeTheme, config: themeConfig } = useResolvedTheme();
+  const setTerminalFontSize = useWorkspaceStore((s) => s.setTerminalFontSize);
+  const resetTerminalFontSize = useWorkspaceStore((s) => s.resetTerminalFontSize);
+  const { activeTheme } = useResolvedTheme();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<XTerm | null>(null);
@@ -142,7 +149,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
 
     const term = new XTerm({
       fontFamily: TERMINAL_FONT_FAMILY,
-      fontSize: Math.max(11, Math.min(16, themeConfig.editorFontSize)),
+      fontSize: terminalFontSize,
       fontWeight: '400',
       fontWeightBold: '600',
       lineHeight: 1.25,
@@ -322,13 +329,13 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
     return () => cancelAnimationFrame(frame);
   }, [terminalDrawerOpen, sessionActive]);
 
-  // Live-sync xterm theme & font size with active CoLaTeX theme without restarting the shell
+  // Live-sync xterm theme & independent terminal font size without restarting the shell
   useEffect(() => {
     const term = termRef.current;
     const container = containerRef.current;
     if (!term) return;
     term.options.theme = buildXtermTheme(activeTheme);
-    term.options.fontSize = Math.max(11, Math.min(16, themeConfig.editorFontSize));
+    term.options.fontSize = terminalFontSize;
     if (container && container.clientWidth > 0 && container.clientHeight > 0) {
       try {
         fitAddonRef.current?.fit();
@@ -339,7 +346,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
         // ignore
       }
     }
-  }, [activeTheme, themeConfig.editorFontSize]);
+  }, [activeTheme, terminalFontSize]);
 
   const sendCommand = useCallback((cmd: string) => {
     const ws = wsRef.current;
@@ -454,6 +461,38 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
 
           {sessionActive && (
             <>
+              {/* Independent Terminal Zoom Controls */}
+              <div className="inline-flex items-center gap-0.5 pr-1.5 mr-0.5 border-r border-gray-200">
+                <button
+                  type="button"
+                  disabled={terminalFontSize <= TERMINAL_FONT_MIN}
+                  onClick={() => setTerminalFontSize(terminalFontSize - 1)}
+                  className="p-1 rounded hover:bg-gray-200/70 disabled:opacity-35 text-gray-500 hover:text-gray-800"
+                  title="Zoom out terminal"
+                  aria-label="Zoom out terminal"
+                >
+                  <Minus className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={resetTerminalFontSize}
+                  className="px-1 py-0.5 rounded hover:bg-gray-200/70 font-mono text-[10px] text-gray-600 hover:text-gray-900"
+                  title="Reset terminal zoom (13px)"
+                >
+                  {terminalFontSize}px
+                </button>
+                <button
+                  type="button"
+                  disabled={terminalFontSize >= TERMINAL_FONT_MAX}
+                  onClick={() => setTerminalFontSize(terminalFontSize + 1)}
+                  className="p-1 rounded hover:bg-gray-200/70 disabled:opacity-35 text-gray-500 hover:text-gray-800"
+                  title="Zoom in terminal"
+                  aria-label="Zoom in terminal"
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+              </div>
+
               <button
                 type="button"
                 onClick={() => termRef.current?.clear()}

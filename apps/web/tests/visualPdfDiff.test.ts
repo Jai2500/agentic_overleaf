@@ -10,10 +10,14 @@ import {
   healthResponseToDaemonPatch,
 } from '../src/api/daemon';
 import {
+  TERMINAL_FONT_DEFAULT,
+  TERMINAL_FONT_MAX,
+  TERMINAL_FONT_MIN,
   TERMINAL_HEIGHT_DEFAULT,
   TERMINAL_HEIGHT_MAX,
   TERMINAL_HEIGHT_MIN,
   clampTerminalDrawerHeight,
+  clampTerminalFontSize,
   useWorkspaceStore,
 } from '../src/stores/workspaceStore';
 
@@ -150,5 +154,24 @@ describe('Rendered Visual PDF Diff & Opt-In Local Terminal State', () => {
     expect(
       isTerminalToggleShortcut({ ctrlKey: true, altKey: true, metaKey: false, code: 'Backquote', key: '`' }),
     ).toBe(false);
+  });
+
+  it('clamps, resets, and persists independent terminalFontSize in workspaceStore', () => {
+    expect(clampTerminalFontSize(4)).toBe(TERMINAL_FONT_MIN);
+    expect(clampTerminalFontSize(40)).toBe(TERMINAL_FONT_MAX);
+    expect(clampTerminalFontSize(Number.NaN)).toBe(TERMINAL_FONT_DEFAULT);
+
+    const store = useWorkspaceStore.getState();
+    store.resetTerminalFontSize();
+    expect(useWorkspaceStore.getState().terminalFontSize).toBe(TERMINAL_FONT_DEFAULT);
+
+    store.setTerminalFontSize(17);
+    expect(useWorkspaceStore.getState().terminalFontSize).toBe(17);
+
+    store.setTerminalFontSize(2);
+    expect(useWorkspaceStore.getState().terminalFontSize).toBe(TERMINAL_FONT_MIN);
+
+    store.resetTerminalFontSize();
+    expect(useWorkspaceStore.getState().terminalFontSize).toBe(TERMINAL_FONT_DEFAULT);
   });
 });

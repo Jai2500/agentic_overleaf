@@ -38,6 +38,10 @@ export const TERMINAL_HEIGHT_MIN = 160;
 export const TERMINAL_HEIGHT_MAX = 560;
 export const TERMINAL_HEIGHT_DEFAULT = 260;
 
+export const TERMINAL_FONT_MIN = 9;
+export const TERMINAL_FONT_MAX = 24;
+export const TERMINAL_FONT_DEFAULT = 13;
+
 export function clampLeftPaneWidth(px: number): number {
   if (!Number.isFinite(px)) return LEFT_PANE_DEFAULT;
   return Math.round(Math.max(LEFT_PANE_MIN, Math.min(LEFT_PANE_MAX, px)));
@@ -56,6 +60,11 @@ export function clampRightDrawerWidth(px: number): number {
 export function clampTerminalDrawerHeight(px: number): number {
   if (!Number.isFinite(px)) return TERMINAL_HEIGHT_DEFAULT;
   return Math.round(Math.max(TERMINAL_HEIGHT_MIN, Math.min(TERMINAL_HEIGHT_MAX, px)));
+}
+
+export function clampTerminalFontSize(px: number): number {
+  if (!Number.isFinite(px)) return TERMINAL_FONT_DEFAULT;
+  return Math.round(Math.max(TERMINAL_FONT_MIN, Math.min(TERMINAL_FONT_MAX, px)));
 }
 
 export interface SyncTeXEditorTarget {
@@ -106,6 +115,7 @@ export interface WorkspaceStoreState {
   diagnosticsDrawerOpen: boolean;
   terminalDrawerOpen: boolean;
   terminalDrawerHeight: number;
+  terminalFontSize: number;
 
   // Calmness Mode + 15s Active Typing Shield + Digest queue
   calmnessMode: CalmnessMode;
@@ -154,6 +164,8 @@ export interface WorkspaceStoreState {
   setDiagnosticsDrawerOpen: (open: boolean) => void;
   setTerminalDrawerOpen: (open: boolean) => void;
   setTerminalDrawerHeight: (height: number) => void;
+  setTerminalFontSize: (size: number) => void;
+  resetTerminalFontSize: () => void;
 
   setCalmnessMode: (mode: CalmnessMode) => void;
   recordKeystroke: (timestamp?: number) => void;
@@ -247,6 +259,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       diagnosticsDrawerOpen: false,
       terminalDrawerOpen: false,
       terminalDrawerHeight: TERMINAL_HEIGHT_DEFAULT,
+      terminalFontSize: TERMINAL_FONT_DEFAULT,
 
       calmnessMode: DEFAULT_CALMNESS_MODE,
       lastKeystrokeAt: null,
@@ -339,6 +352,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       setTerminalDrawerOpen: (open) => set({ terminalDrawerOpen: open }),
       setTerminalDrawerHeight: (height) =>
         set({ terminalDrawerHeight: clampTerminalDrawerHeight(height) }),
+      setTerminalFontSize: (size) =>
+        set({ terminalFontSize: clampTerminalFontSize(size) }),
+      resetTerminalFontSize: () =>
+        set({ terminalFontSize: TERMINAL_FONT_DEFAULT }),
 
       setCalmnessMode: (mode) =>
         set((state) => ({
@@ -460,6 +477,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         rightDrawerWidth: state.rightDrawerWidth,
         terminalDrawerOpen: state.terminalDrawerOpen,
         terminalDrawerHeight: state.terminalDrawerHeight,
+        terminalFontSize: state.terminalFontSize,
         calmnessMode: state.calmnessMode,
         collapseAgentChatter: state.collapseAgentChatter,
         theme: state.theme,
@@ -490,6 +508,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           rightDrawerWidth: clampRightDrawerWidth(p.rightDrawerWidth ?? current.rightDrawerWidth),
           terminalDrawerHeight: clampTerminalDrawerHeight(
             p.terminalDrawerHeight ?? current.terminalDrawerHeight,
+          ),
+          terminalFontSize: clampTerminalFontSize(
+            p.terminalFontSize ?? current.terminalFontSize,
           ),
           theme: {
             ...current.theme,
