@@ -802,6 +802,8 @@ export function createBoundMcpServer(
     {
       project_id: z.string().optional(),
       proposal_id: z.string().min(1),
+      force: z.boolean().optional(),
+      fast_draft: z.boolean().optional(),
     },
     async (args) => {
       try {
@@ -813,7 +815,10 @@ export function createBoundMcpServer(
             'Hub server-side compilation is disabled or unavailable.',
           );
         }
-        const res = await serverCompiler.compileProposal(ctx, pid, args.proposal_id);
+        const res = await serverCompiler.compileProposal(ctx, pid, args.proposal_id, {
+          force: args.force,
+          fastDraft: args.fast_draft,
+        });
         return jsonToolResult({
           build_id: res.build_id,
           status: res.report.status,
@@ -823,6 +828,7 @@ export function createBoundMcpServer(
           page_count_delta: res.report.page_count_delta ?? null,
           diagnostics: res.report.diagnostics,
           pdf_url: res.pdf_url,
+          cached: res.cached,
         });
       } catch (err) {
         return errorToolResult(err);

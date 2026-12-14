@@ -85,6 +85,12 @@ export interface HubCompileResultResponse {
   build_id: string;
   report: CompileReport;
   pdf_url: string;
+  cached?: boolean;
+}
+
+export interface HubCompileOptions {
+  force?: boolean;
+  fastDraft?: boolean;
 }
 
 export interface ProposalConflictReport {
@@ -945,13 +951,19 @@ export const apiClient = {
 
   async triggerHubCompile(
     projectId: string,
-    fetchImpl?: typeof fetch,
+    optsOrFetch?: HubCompileOptions | typeof fetch,
+    fetchImplArg?: typeof fetch,
   ): Promise<HubCompileResultResponse> {
+    const opts = typeof optsOrFetch === 'function' ? undefined : optsOrFetch;
+    const fetchImpl = typeof optsOrFetch === 'function' ? optsOrFetch : fetchImplArg;
+    const body: Record<string, unknown> = {};
+    if (opts?.force !== undefined) body.force = opts.force;
+    if (opts?.fastDraft !== undefined) body.fast_draft = opts.fastDraft;
     return apiRequest<HubCompileResultResponse>(
       buildProjectUrl(projectId, '/compile'),
       {
         method: 'POST',
-        body: {},
+        body,
         fetchImpl,
       },
     );
@@ -960,13 +972,19 @@ export const apiClient = {
   async triggerHubProposalCompile(
     projectId: string,
     proposalId: string,
-    fetchImpl?: typeof fetch,
+    optsOrFetch?: HubCompileOptions | typeof fetch,
+    fetchImplArg?: typeof fetch,
   ): Promise<HubCompileResultResponse> {
+    const opts = typeof optsOrFetch === 'function' ? undefined : optsOrFetch;
+    const fetchImpl = typeof optsOrFetch === 'function' ? optsOrFetch : fetchImplArg;
+    const body: Record<string, unknown> = {};
+    if (opts?.force !== undefined) body.force = opts.force;
+    if (opts?.fastDraft !== undefined) body.fast_draft = opts.fastDraft;
     return apiRequest<HubCompileResultResponse>(
       buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}/compile`),
       {
         method: 'POST',
-        body: {},
+        body,
         fetchImpl,
       },
     );

@@ -162,11 +162,13 @@ export interface LocalDaemonState {
   activeBuildId: string | null;
   lastCompileStatus: 'idle' | 'compiling' | 'success' | 'warnings' | 'failed';
   lastCompileMs: number | null;
+  lastCompileCached: boolean;
   pageCount: number | null;
   pageBudgetLimit: number | null;
   stageLabel: string | null;
   diagnostics: CompileDiagnostic[];
   autoCompile: boolean;
+  fastDraft: boolean;
   localOnlyBuild: boolean;
   pdfViewMode: PdfViewMode;
   previewingProposalId: string | null;
@@ -321,11 +323,13 @@ const initialDaemonState: LocalDaemonState = {
   activeBuildId: null,
   lastCompileStatus: 'idle',
   lastCompileMs: null,
+  lastCompileCached: false,
   pageCount: null,
   pageBudgetLimit: null,
   stageLabel: null,
   diagnostics: [],
   autoCompile: false,
+  fastDraft: false,
   localOnlyBuild: false,
   pdfViewMode: 'live',
   previewingProposalId: null,
@@ -704,6 +708,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           daemonUrl: state.daemon.daemonUrl,
           pairingToken: state.daemon.pairingToken,
           autoCompile: state.daemon.autoCompile,
+          fastDraft: state.daemon.fastDraft,
           localOnlyBuild: state.daemon.localOnlyBuild,
           pageBudgetLimit: state.daemon.pageBudgetLimit,
         },

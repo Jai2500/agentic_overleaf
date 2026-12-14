@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   KeyedBuildQueue,
   buildSecureTexArgs,
+  computeBuildInputHash,
   resolveContainedPath,
   validateBuildId,
   type ServerCompileRunner,
@@ -590,5 +591,258 @@ describe('Hub Server Fallback Compiler & MCP Full Parity', () => {
       'figures/plot.png',
       'figures/plot2.png',
     ]);
+  });
+
+  it('caches unchanged builds by SHA-256 inputHash, bypasses on force/edit/fast_draft, preserves unchanged binary mtime with zero blob re-reads, and sets Tectonic/latexmk fastDraft args', async () => {
+    // 1. Verify buildSecureTexArgs flags for Tectonic & latexmk (normal vs fastDraft)
+    const tectonicNormal = buildSecureTexArgs(
+      {
+        binary: 'tectonic',
+        commandPath: 'tectonic',
+        resolvedEngine: 'tectonic',
+        flavor: 'pdflatex',
+        binDir: null,
+        version: '0.15',
+      },
+      '/tmp/out',
+      'main.tex',
+    );
+    expect(tectonicNormal).toContain('--keep-intermediates');
+    expect(tectonicNormal).not.toContain('--reruns');
+
+    const tectonicFast = buildSecureTexArgs(
+      {
+        binary: 'tectonic',
+        commandPath: 'tectonic',
+        resolvedEngine: 'tectonic',
+        flavor: 'pdflatex',
+        binDir: null,
+        version: '0.15',
+      },
+      '/tmp/out',
+      '.colatex-draft-entry.tex',
+      { fastDraft: true },
+    );
+    expect(tectonicFast).toContain('--keep-intermediates');
+    expect(tectonicFast).toContain('--reruns');
+    expect(tectonicFast).toContain('0');
+
+    const latexmkFast = buildSecureTexArgs(
+      {
+        binary: 'latexmk',
+        commandPath: 'latexmk',
+        resolvedEngine: 'pdflatex',
+        flavor: 'pdflatex',
+        binDir: null,
+        version: '4.80',
+      },
+      '/tmp/out',
+      '.colatex-draft-entry.tex',
+      { fastDraft: true },
+    );
+    expect(latexmkFast).toContain('-no-shell-escape');
+    expect(latexmkFast).toContain('-output-directory=/tmp/out');
+    expect(latexmkFast).not.toContain('-pdf');
+
+    // 2. Pure computeBuildInputHash sensitivity
+    const baseHash = computeBuildInputHash({
+      engine: 'tectonic:tectonic:pdflatex',
+      rootTex: 'main.tex',
+      fastDraft: false,
+      textFiles: { 'main.tex': 'hello' },
+      binaryHashes: { 'fig.png': 'aaaa' },
+    });
+    expect(
+      computeBuildInputHash({
+        engine: 'tectonic:tectonic:pdflatex',
+        rootTex: 'main.tex',
+        fastDraft: true,
+        textFiles: { 'main.tex': 'hello' },
+        binaryHashes: { 'fig.png': 'aaaa' },
+      }),
+    ).not.toBe(baseHash);
+    expect(
+      computeBuildInputHash({
+        engine: 'tectonic:tectonic:pdflatex',
+        rootTex: 'main.tex',
+        fastDraft: false,
+        textFiles: { 'main.tex': 'hellO' },
+        binaryHashes: { 'fig.png': 'aaaa' },
+      }),
+    ).not.toBe(baseHash);
+
+    // 3. End-to-end cache hit, force bypass, fast_draft wrapper, and zero-I/O binary mtime preservation
+    let runnerCalls = 0;
+    let sawDraftWrapperContent: string | null = null;
+    let lastWorkDir = '';
+
+    const mockRunner: ServerCompileRunner = async (input) => {
+      runnerCalls += 1;
+      lastWorkDir = input.workDir;
+      await fs.mkdir(input.outDir, { recursive: true });
+      if (input.fastDraft && input.entryTex) {
+        sawDraftWrapperContent = await fs.readFile(path.join(input.workDir, input.entryTex), 'utf8');
+      }
+      const stem = path.posix.parse(input.entryTex ?? input.rootTex).name;
+      const pdfPath = path.join(input.outDir, `${stem}.pdf`);
+      const logPath = path.join(input.outDir, `${stem}.log`);
+      await fs.writeFile(pdfPath, makeMinimalPdf(2));
+      await fs.writeFile(logPath, `Output written on ${stem}.pdf (2 pages).\n`, 'utf8');
+      return {
+        exitCode: 0,
+        timedOut: false,
+        stdout: `Output written on ${stem}.pdf (2 pages).`,
+        stderr: '',
+        pdfPath,
+        logPath,
+        blgPath: null,
+        synctexPath: null,
+      };
+    };
+
+    const harness = await startTestServer({
+      serverCompile: 'auto',
+      compileRunner: mockRunner,
+    });
+    activeHarnesses.push(harness);
+
+    const alice = await apiJson<{ token: string }>(harness.baseUrl, '/api/v1/auth/session', {
+      method: 'POST',
+      body: { handle: 'alice', display_name: 'Alice Chen' },
+    });
+    const token = alice.data.token;
+
+    const proj = await apiJson<{ project: { id: string } }>(harness.baseUrl, '/api/v1/projects', {
+      method: 'POST',
+      token,
+      body: { name: 'Cache & Draft Paper' },
+    });
+    const pid = proj.data.project.id;
+
+    // Upload a binary figure into canonical project files
+    const figBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4, 5, 6, 7, 8]);
+    const uploadRes = await apiJson<{ sha256: string; size_bytes: number }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/blobs`,
+      {
+        method: 'POST',
+        token,
+        headers: { 'Content-Type': 'image/png' },
+        body: figBytes,
+      },
+    );
+    expect(uploadRes.status).toBe(201);
+    const figSha = uploadRes.data.sha256;
+
+    const createFigRes = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/files`, {
+      method: 'POST',
+      token,
+      body: {
+        path: 'figures/heavy.png',
+        kind: 'binary',
+        mime_type: 'image/png',
+        blob_sha256: figSha,
+        size_bytes: figBytes.length,
+      },
+    });
+    expect(createFigRes.status).toBe(201);
+
+    // Spy on blobs.get to verify unchanged binaries are NOT re-read after initial materialization
+    let blobGetCallsForFig = 0;
+    const origBlobGet = harness.server.blobs.get.bind(harness.server.blobs);
+    harness.server.blobs.get = async (sha: string) => {
+      if (sha.toLowerCase() === figSha.toLowerCase()) {
+        blobGetCallsForFig += 1;
+      }
+      return origBlobGet(sha);
+    };
+
+    // Compile #1 -> cache miss, runs compileRunner once, materializes figures/heavy.png once
+    const c1 = await apiJson<{ build_id: string; cached: boolean }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/compile`,
+      { method: 'POST', token },
+    );
+    expect(c1.status).toBe(200);
+    expect(c1.data.cached).toBe(false);
+    expect(runnerCalls).toBe(1);
+    expect(blobGetCallsForFig).toBe(1);
+
+    const materializedFigPath = path.join(lastWorkDir, 'figures', 'heavy.png');
+    const figStat1 = await fs.stat(materializedFigPath);
+
+    // Compile #2 (unchanged inputs) -> cache hit! Zero runner invocation, zero blob read!
+    const c2 = await apiJson<{ build_id: string; cached: boolean; report: { duration_ms: number } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/compile`,
+      { method: 'POST', token },
+    );
+    expect(c2.status).toBe(200);
+    expect(c2.data.cached).toBe(true);
+    expect(c2.data.build_id).toBe(c1.data.build_id);
+    expect(c2.data.report.duration_ms).toBe(0);
+    expect(runnerCalls).toBe(1);
+    expect(blobGetCallsForFig).toBe(1);
+
+    // Compile #3 with force: true -> bypasses cache and runs compileRunner again, still zero blob re-read!
+    const c3 = await apiJson<{ build_id: string; cached: boolean }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/compile`,
+      { method: 'POST', token, body: { force: true } },
+    );
+    expect(c3.status).toBe(200);
+    expect(c3.data.cached).toBe(false);
+    expect(c3.data.build_id).not.toBe(c1.data.build_id);
+    expect(runnerCalls).toBe(2);
+    expect(blobGetCallsForFig).toBe(1);
+
+    // Compile #4 with fast_draft: true -> distinct inputHash -> invokes runner with temporary draft wrapper and cleans it up!
+    const c4 = await apiJson<{ build_id: string; cached: boolean }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/compile`,
+      { method: 'POST', token, body: { fast_draft: true } },
+    );
+    expect(c4.status).toBe(200);
+    expect(c4.data.cached).toBe(false);
+    expect(runnerCalls).toBe(3);
+    expect(sawDraftWrapperContent).toContain('\\PassOptionsToPackage{draft}{graphicx}');
+    expect(sawDraftWrapperContent).toContain('\\input{main.tex}');
+    expect(existsSync(path.join(lastWorkDir, '.colatex-draft-entry.tex'))).toBe(false);
+
+    // Repeating fast_draft: true hits the fast_draft cache!
+    const c4Cached = await apiJson<{ build_id: string; cached: boolean }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/compile`,
+      { method: 'POST', token, body: { fast_draft: true } },
+    );
+    expect(c4Cached.data.cached).toBe(true);
+    expect(c4Cached.data.build_id).toBe(c4.data.build_id);
+    expect(runnerCalls).toBe(3);
+
+    // Wait briefly, edit 1 byte in main.tex -> cache miss, runs compile #5, preserves figures/heavy.png mtime with 0 blob re-reads!
+    await new Promise((r) => setTimeout(r, 20));
+    const manifest = await apiJson<{ files: Array<{ id: string; path: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token },
+    );
+    const mainFile = manifest.data.files.find((f) => f.path === 'main.tex')!;
+    const currentMain = harness.server.crdt.getFileText(pid, mainFile.id);
+    harness.server.crdt.applyMinimalDeltaMerge(pid, mainFile.id, `${currentMain}% 1-byte edit\n`, {
+      kind: 'test_edit',
+    });
+
+    const c5 = await apiJson<{ build_id: string; cached: boolean }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/compile`,
+      { method: 'POST', token },
+    );
+    expect(c5.status).toBe(200);
+    expect(c5.data.cached).toBe(false);
+    expect(runnerCalls).toBe(4);
+    expect(blobGetCallsForFig).toBe(1);
+
+    const figStat2 = await fs.stat(materializedFigPath);
+    expect(figStat2.mtimeMs).toBe(figStat1.mtimeMs);
   });
 });

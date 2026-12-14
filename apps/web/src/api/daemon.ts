@@ -53,7 +53,14 @@ export interface DaemonEventMessage {
   terminal_cwd?: string | null;
   stage?: string;
   report?: CompileReport | null;
+  cached?: boolean;
   error?: string;
+}
+
+export interface CompileTriggerOptions {
+  force?: boolean;
+  fastDraft?: boolean;
+  fetchImpl?: typeof fetch;
 }
 
 export function normalizeDaemonUrl(url: string): string {
@@ -315,18 +322,29 @@ export async function setDaemonAutoCompile(
 
 /**
  * Triggers a compile using current Zustand compiler state (`local_daemon` OR `hub_server`).
- * Used by Ctrl+S / Cmd+S, the Recompile button, and SSE `proposal.merged` events.
+ * Used by Ctrl+S / Cmd+S, the Recompile button (Shift+Click for `force: true`), Fast Draft toggle,
+ * and SSE `proposal.merged` events.
  */
-export async function triggerLocalCompileFromStore(): Promise<void> {
+export async function triggerLocalCompileFromStore(opts?: {
+  force?: boolean;
+  fastDraft?: boolean;
+}): Promise<void> {
   const store = useWorkspaceStore.getState();
   const { daemon, updateDaemon, activeProjectId } = store;
   if (daemon.status === 'disconnected' || daemon.status === 'pna_blocked') {
     return;
   }
   const isHub = daemon.compileBackend === 'hub_server';
+  const effectiveFastDraft = opts?.fastDraft ?? daemon.fastDraft;
+  const effectiveForce = opts?.force ?? false;
+  const compileOpts: CompileTriggerOptions = {
+    force: effectiveForce,
+    fastDraft: effectiveFastDraft,
+  };
   updateDaemon({
     status: 'compiling',
     lastCompileStatus: 'compiling',
+    lastCompileCached: false,
     stageLabel: isHub ? 'Hub compiling...' : 'Building...',
   });
   try {
@@ -339,11 +357,13 @@ export async function triggerLocalCompileFromStore(): Promise<void> {
         daemon.previewingProposalId,
         daemon.pairingToken,
         activeProjectId ?? undefined,
+        compileOpts,
       );
       updateDaemon({
         status: 'connected',
         lastCompileStatus: report.status,
         lastCompileMs: report.duration_ms,
+        lastCompileCached: Boolean(report.cached),
         pageCount: report.page_count,
         proposalPreviewBuildId: report.build_id || String(Date.now()),
         proposalPreviewPageDelta: report.page_count_delta ?? null,
@@ -355,7 +375,10 @@ export async function triggerLocalCompileFromStore(): Promise<void> {
       if (!activeProjectId) {
         throw new Error('No active project selected');
       }
-      const res = await apiClient.triggerHubCompile(activeProjectId);
+      const res = await apiClient.triggerHubCompile(activeProjectId, {
+        force: effectiveForce,
+        fastDraft: effectiveFastDraft,
+      });
       const latest = useWorkspaceStore.getState().daemon;
       updateDaemon({
         status: 'connected',
@@ -363,13 +386,14 @@ export async function triggerLocalCompileFromStore(): Promise<void> {
         activeBuildId: res.build_id || res.report?.build_id || latest.activeBuildId,
         lastCompileStatus: res.report?.status ?? 'success',
         lastCompileMs: res.report?.duration_ms ?? latest.lastCompileMs,
+        lastCompileCached: Boolean(res.cached),
         pageCount: res.report?.page_count ?? latest.pageCount,
         diagnostics: res.report?.diagnostics ?? latest.diagnostics,
         stageLabel: null,
         lastError: null,
       });
     } else {
-      const res = await triggerDaemonBuild(daemon.daemonUrl, daemon.pairingToken);
+      const res = await triggerDaemonBuild(daemon.daemonUrl, daemon.pairingToken, compileOpts);
       const latest = useWorkspaceStore.getState().daemon;
       updateDaemon({
         status: 'connected',
@@ -377,6 +401,7 @@ export async function triggerLocalCompileFromStore(): Promise<void> {
         activeBuildId: res.build_id ?? res.report?.build_id ?? latest.activeBuildId,
         lastCompileStatus: res.report?.status ?? 'success',
         lastCompileMs: res.report?.duration_ms ?? latest.lastCompileMs,
+        lastCompileCached: Boolean(res.cached),
         pageCount: res.report?.page_count ?? latest.pageCount,
         diagnostics: res.report?.diagnostics ?? latest.diagnostics,
         stageLabel: null,
@@ -387,6 +412,7 @@ export async function triggerLocalCompileFromStore(): Promise<void> {
     updateDaemon({
       status: 'connected',
       lastCompileStatus: 'failed',
+      lastCompileCached: false,
       stageLabel: null,
       lastError: err instanceof Error ? err.message : 'Compile failed',
     });
@@ -498,8 +524,16 @@ export async function probeDaemonHealth(
 export async function triggerDaemonBuild(
   daemonUrl: string,
   pairingToken?: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<{ build_id?: string; report?: CompileReport }> {
+  optsOrFetch?: CompileTriggerOptions | typeof fetch,
+  fetchImplArg?: typeof fetch,
+): Promise<{ build_id?: string; report?: CompileReport; cached?: boolean }> {
+  const opts = typeof optsOrFetch === 'function' ? undefined : optsOrFetch;
+  const fetchImpl =
+    typeof optsOrFetch === 'function' ? optsOrFetch : (fetchImplArg ?? opts?.fetchImpl ?? fetch);
+  const body: Record<string, unknown> = {};
+  if (opts?.force !== undefined) body.force = opts.force;
+  if (opts?.fastDraft !== undefined) body.fast_draft = opts.fastDraft;
+
   const base = normalizeDaemonUrl(daemonUrl);
   const res = await fetchImpl(`${base}/builds/trigger`, {
     method: 'POST',
@@ -507,7 +541,7 @@ export async function triggerDaemonBuild(
       ...buildDaemonHeaders(pairingToken),
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({}),
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     throw new Error(`Daemon build trigger failed (${res.status})`);
@@ -515,19 +549,22 @@ export async function triggerDaemonBuild(
   const data = (await res.json()) as {
     build_id?: string;
     report?: CompileReport;
+    cached?: boolean;
   } & Partial<CompileReport>;
 
-  // Normalize both wrapped `{ build_id, report }` and bare `CompileReport` payloads
+  // Normalize both wrapped `{ build_id, report, cached }` and bare `CompileReport` payloads
   const isBareReport =
     !data.report &&
     typeof data.build_id === 'string' &&
     typeof data.status === 'string' &&
     Array.isArray(data.diagnostics);
 
-  const report: CompileReport | undefined = data.report ?? (isBareReport ? (data as CompileReport) : undefined);
+  const report: CompileReport | undefined =
+    data.report ?? (isBareReport ? (data as CompileReport) : undefined);
   return {
     build_id: data.build_id ?? report?.build_id,
     report,
+    cached: Boolean(data.cached),
   };
 }
 
@@ -535,35 +572,62 @@ export async function buildProposalPreview(
   daemonUrl: string,
   proposalId: string,
   pairingToken?: string,
-  projectId?: string,
-): Promise<CompileReport> {
+  projectIdOrOpts?: string | (CompileTriggerOptions & { projectId?: string }),
+  optsArg?: CompileTriggerOptions,
+): Promise<CompileReport & { cached?: boolean }> {
   const state = useWorkspaceStore.getState();
+  const projectId =
+    typeof projectIdOrOpts === 'string' ? projectIdOrOpts : projectIdOrOpts?.projectId;
+  const opts = typeof projectIdOrOpts === 'string' ? optsArg : (projectIdOrOpts ?? optsArg);
+  const effectiveFastDraft = opts?.fastDraft ?? state.daemon.fastDraft;
+  const effectiveForce = opts?.force;
+  const fetchImpl = opts?.fetchImpl ?? fetch;
+
   if (state.daemon.compileBackend === 'hub_server') {
     const pid = projectId ?? state.activeProjectId;
     if (!pid) {
       throw new Error('No active project for Hub proposal preview compile');
     }
-    const res = await apiClient.triggerHubProposalCompile(pid, proposalId);
+    const res = await apiClient.triggerHubProposalCompile(
+      pid,
+      proposalId,
+      {
+        ...(effectiveForce !== undefined ? { force: effectiveForce } : {}),
+        fastDraft: effectiveFastDraft,
+      },
+      opts?.fetchImpl,
+    );
     return {
       ...res.report,
       build_id: res.build_id || res.report.build_id,
+      cached: Boolean(res.cached),
     };
   }
 
+  const body: Record<string, unknown> = { fast_draft: effectiveFastDraft };
+  if (effectiveForce !== undefined) body.force = effectiveForce;
+
   const base = normalizeDaemonUrl(daemonUrl);
-  const res = await fetch(`${base}/builds/proposal/${encodeURIComponent(proposalId)}`, {
+  const res = await fetchImpl(`${base}/builds/proposal/${encodeURIComponent(proposalId)}`, {
     method: 'POST',
     headers: {
       ...buildDaemonHeaders(pairingToken),
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({}),
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     throw new Error(`Proposal preview build failed (${res.status})`);
   }
-  const data = (await res.json()) as { report?: CompileReport } & Partial<CompileReport>;
-  return (data.report ?? data) as CompileReport;
+  const data = (await res.json()) as {
+    report?: CompileReport;
+    cached?: boolean;
+  } & Partial<CompileReport>;
+  const report = (data.report ?? data) as CompileReport;
+  return {
+    ...report,
+    cached: Boolean(data.cached),
+  };
 }
 
 export async function synctexForward(
@@ -667,6 +731,7 @@ function applyDaemonEventMessage(
     updateDaemon({
       status: 'compiling',
       lastCompileStatus: 'compiling',
+      lastCompileCached: false,
       stageLabel: msg.stage ?? 'Compiling...',
     });
   } else if (
@@ -688,6 +753,8 @@ function applyDaemonEventMessage(
         ? (report?.build_id ?? msg.build_id ?? currentDaemon.activeBuildId)
         : currentDaemon.activeBuildId,
       lastCompileMs: report?.duration_ms ?? null,
+      lastCompileCached:
+        typeof msg.cached === 'boolean' ? msg.cached : currentDaemon.lastCompileCached,
       pageCount: isCanonical ? (report?.page_count ?? null) : currentDaemon.pageCount,
       diagnostics: report?.diagnostics ?? [],
       stageLabel: null,

@@ -20,6 +20,7 @@ import {
   ChevronUp,
   ChevronDown,
   Lock,
+  Zap,
 } from 'lucide-react';
 import type { CompileDiagnostic, Principal, SyncTeXRect } from '@colatex/shared';
 import { useWorkspaceStore } from '../stores/workspaceStore';
@@ -905,8 +906,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     [jumpToEditorLine, projectId],
   );
 
-  const handleRecompile = async () => {
-    await triggerLocalCompileFromStore();
+  const handleRecompile = async (e?: React.MouseEvent) => {
+    await triggerLocalCompileFromStore({ force: Boolean(e?.shiftKey) });
+  };
+
+  const handleToggleFastDraft = () => {
+    const next = !daemon.fastDraft;
+    updateDaemon({ fastDraft: next });
+    if (!daemonOffline) {
+      void triggerLocalCompileFromStore({ fastDraft: next });
+    }
   };
 
   const handleToggleAutoCompile = async (next: boolean) => {
@@ -985,14 +994,39 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => void handleRecompile()}
+            onClick={(e) => void handleRecompile(e)}
             disabled={daemonOffline || daemon.status === 'compiling'}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 font-medium transition-colors"
-            title="Recompile local TeX PDF (Ctrl+S / Cmd+S)"
+            title="Recompile PDF (Cmd/Ctrl+S · Shift+Click to force fresh rebuild)"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${daemon.status === 'compiling' ? 'animate-spin' : ''}`} />
             Recompile
           </button>
+
+          <button
+            type="button"
+            onClick={handleToggleFastDraft}
+            disabled={daemonOffline}
+            aria-pressed={daemon.fastDraft}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] transition-colors disabled:opacity-40 ${
+              daemon.fastDraft
+                ? 'bg-amber-50 border-amber-300 text-amber-800 font-medium'
+                : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+            }`}
+            title="Fast Draft mode: single-pass compile with placeholder figure boxes (~2–3× faster while writing). Turn off for final full-quality PDF."
+          >
+            <Zap className="w-3 h-3" />
+            Fast
+          </button>
+
+          {!daemonOffline && daemon.status !== 'compiling' && daemon.lastCompileCached && (
+            <span
+              className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-mono font-medium text-emerald-800"
+              title="Reused identical content-addressed PDF build from cache (Shift+Click Recompile to force fresh rebuild)"
+            >
+              Cached · {daemon.lastCompileMs ?? 0}ms
+            </span>
+          )}
 
           {daemon.compileBackend === 'hub_server' ? (
             <span

@@ -1177,4 +1177,149 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
 
     abortCtrl.abort();
   });
+
+  it('supports POST /build, POST /builds/trigger, and POST /builds/proposal/:id with force & fast_draft options and cached response flag', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-daemon-cache-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const workDir = path.join(tmp, 'work');
+    const outDir = path.join(tmp, 'build', 'canonical');
+    const propWorkDir = path.join(tmp, 'previews', 'prp_fast');
+    const propOutDir = path.join(tmp, 'build', 'previews', 'prp_fast');
+    await fs.mkdir(workDir, { recursive: true });
+    await fs.mkdir(propWorkDir, { recursive: true });
+    await fs.writeFile(path.join(workDir, 'main.tex'), '\\documentclass{article}\n\\begin{document}Hi\\end{document}\n');
+    await fs.writeFile(path.join(propWorkDir, 'main.tex'), '\\documentclass{article}\n\\begin{document}Prop\\end{document}\n');
+
+    const observedRuns: Array<{ fastDraft: boolean; outDir: string }> = [];
+    const mockDriver: CompilerDriver = {
+      async run(input: CompilerRunInput): Promise<CompilerRunOutput> {
+        observedRuns.push({ fastDraft: Boolean(input.fastDraft), outDir: input.outDir });
+        await fs.mkdir(input.outDir, { recursive: true });
+        const pdfPath = path.join(input.outDir, input.fastDraft ? '.colatex-draft-entry.pdf' : 'main.pdf');
+        await fs.writeFile(pdfPath, createPdf(2));
+        return {
+          exitCode: 0,
+          cancelled: false,
+          resolvedEngine: 'pdflatex',
+          command: 'pdflatex',
+          args: [],
+          stdout: '',
+          stderr: '',
+          pdfPath,
+          logPath: null,
+          blgPath: null,
+          synctexPath: null,
+          flsPath: null,
+        };
+      },
+    };
+
+    const compiler = new CompilerRunner({
+      projectId: 'prj_fast',
+      workDir,
+      canonicalOutDir: outDir,
+      engine: 'pdflatex',
+      driver: mockDriver,
+    });
+
+    const daemon = new DaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      projectId: 'prj_fast',
+      compiler,
+      materializeProposal: async () => ({
+        previewWorkDir: propWorkDir,
+        previewOutDir: propOutDir,
+      }),
+    });
+    const started = await daemon.start();
+    cleanups.push(async () => {
+      compiler.dispose();
+      await daemon.stop();
+    });
+
+    // 1. Cold POST /build
+    const r1 = (await (
+      await fetch(`${started.url}/build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { build_id: string; cached: boolean; report: { build_id: string } };
+    expect(r1.cached).toBe(false);
+    expect(r1.report.build_id).toBe(r1.build_id);
+    expect(observedRuns).toHaveLength(1);
+    expect(observedRuns[0].fastDraft).toBe(false);
+
+    // 2. Cached POST /builds/trigger (unchanged inputs)
+    const r2 = (await (
+      await fetch(`${started.url}/builds/trigger`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { build_id: string; cached: boolean };
+    expect(r2.cached).toBe(true);
+    expect(r2.build_id).toBe(r1.build_id);
+    expect(observedRuns).toHaveLength(1);
+
+    // 3. POST /build with force: true bypasses cache
+    const r3 = (await (
+      await fetch(`${started.url}/build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+      })
+    ).json()) as { build_id: string; cached: boolean };
+    expect(r3.cached).toBe(false);
+    expect(observedRuns).toHaveLength(2);
+
+    // 4. POST /build with fast_draft: true runs fastDraft and caches on repeat
+    const r4 = (await (
+      await fetch(`${started.url}/build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fast_draft: true }),
+      })
+    ).json()) as { build_id: string; cached: boolean };
+    expect(r4.cached).toBe(false);
+    expect(observedRuns).toHaveLength(3);
+    expect(observedRuns[2].fastDraft).toBe(true);
+
+    const r5 = (await (
+      await fetch(`${started.url}/build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fast_draft: true }),
+      })
+    ).json()) as { build_id: string; cached: boolean };
+    expect(r5.cached).toBe(true);
+    expect(r5.build_id).toBe(r4.build_id);
+    expect(observedRuns).toHaveLength(3);
+
+    // 5. POST /builds/proposal/:id forwards fast_draft & caches on repeat
+    const p1 = (await (
+      await fetch(`${started.url}/builds/proposal/prp_fast`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fast_draft: true }),
+      })
+    ).json()) as { build_id: string; cached: boolean; report: { build_id: string } };
+    expect(p1.cached).toBe(false);
+    expect(p1.report.build_id).toBe(p1.build_id);
+    expect(observedRuns).toHaveLength(4);
+    expect(observedRuns[3].fastDraft).toBe(true);
+
+    const p2 = (await (
+      await fetch(`${started.url}/builds/proposal/prp_fast`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fast_draft: true }),
+      })
+    ).json()) as { build_id: string; cached: boolean };
+    expect(p2.cached).toBe(true);
+    expect(p2.build_id).toBe(p1.build_id);
+    expect(observedRuns).toHaveLength(4);
+  });
 });

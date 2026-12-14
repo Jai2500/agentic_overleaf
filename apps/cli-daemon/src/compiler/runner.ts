@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -24,12 +25,15 @@ export type LocalEngineChoice =
   | 'lualatex'
   | 'tectonic';
 
+export const FAST_DRAFT_ENTRY_FILE = '.colatex-draft-entry.tex';
+
 export interface CompilerRunInput {
   workDir: string;
   outDir: string;
   rootTex: string;
   engine: LocalEngineChoice;
   shellEscape: boolean;
+  fastDraft?: boolean;
   signal: AbortSignal;
 }
 
@@ -61,8 +65,12 @@ export interface StoredBuildRecord {
   synctex: SyncTeXIndex | null;
   outDir: string;
   workDir: string;
+  inputHash?: string;
+  fastDraft?: boolean;
   createdAtMs: number;
 }
+
+export type LocalCompileReport = CompileReport & { cached: boolean };
 
 export interface BuildLifecycleEvent {
   type: 'building' | 'succeeded' | 'failed' | 'cancelled';
@@ -268,9 +276,108 @@ function rootTexStem(rootTex: string): string {
   return parsed.name || 'main';
 }
 
+const HASH_IGNORED_DIRS = new Set(['build', '.colatex', '.git', 'node_modules']);
+const HASH_IGNORED_EXTENSIONS = new Set([
+  '.aux',
+  '.log',
+  '.fls',
+  '.fdb_latexmk',
+  '.synctex',
+  '.out',
+  '.toc',
+  '.lof',
+  '.lot',
+  '.bbl',
+  '.blg',
+  '.bcf',
+  '.nav',
+  '.snm',
+  '.vrb',
+  '.dvi',
+  '.xdv',
+]);
+
+function isIgnoredBuildInputFile(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!norm) return true;
+  const parts = norm.split('/');
+  if (parts.some((p) => HASH_IGNORED_DIRS.has(p))) return true;
+  const baseName = parts[parts.length - 1];
+  if (baseName === FAST_DRAFT_ENTRY_FILE || baseName.startsWith('.colatex-tmp-')) {
+    return true;
+  }
+  if (norm.endsWith('.synctex.gz') || norm.endsWith('.run.xml') || baseName.includes('.synctex')) {
+    return true;
+  }
+  const ext = path.posix.extname(baseName).toLowerCase();
+  return HASH_IGNORED_EXTENSIONS.has(ext);
+}
+
+/**
+ * Compute a deterministic SHA-256 content hash of all compile inputs for a local build
+ * (`engine`, `fastDraft`, `rootTex`, and all non-build source/asset files inside `workDir`).
+ */
+export async function computeLocalBuildInputHash(params: {
+  engine: string;
+  rootTex: string;
+  fastDraft?: boolean;
+  workDir: string;
+}): Promise<string> {
+  const rootDir = path.resolve(params.workDir);
+  const relFiles: string[] = [];
+
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (HASH_IGNORED_DIRS.has(entry.name)) continue;
+        await walk(path.join(dir, entry.name), rel);
+      } else if (entry.isFile()) {
+        if (isIgnoredBuildInputFile(rel)) continue;
+        relFiles.push(rel);
+      }
+    }
+  };
+
+  await walk(rootDir, '');
+  relFiles.sort();
+
+  const fileDigests = await Promise.all(
+    relFiles.map(async (rel) => {
+      const abs = path.join(rootDir, ...rel.split('/'));
+      try {
+        const bytes = await fs.readFile(abs);
+        const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+        return `${rel}\0${digest}`;
+      } catch {
+        return `${rel}\0missing`;
+      }
+    }),
+  );
+
+  const hash = crypto.createHash('sha256');
+  hash.update(`engine:${params.engine}\n`);
+  hash.update(`rootTex:${params.rootTex.replace(/\\/g, '/').replace(/^\.\//, '')}\n`);
+  hash.update(`fastDraft:${params.fastDraft ? '1' : '0'}\n`);
+  for (const entry of fileDigests) {
+    hash.update(entry);
+    hash.update('\n');
+  }
+  return hash.digest('hex');
+}
+
 /**
  * Build exact CLI command & arguments for a local TeX engine.
  * Enforces `-no-shell-escape` by default; enables `-shell-escape` only when `shellEscape === true`.
+ * - For `tectonic`, always passes `--keep-intermediates` so `.aux`/`.bbl` persist across builds,
+ *   and passes `--reruns 0` in `fastDraft` mode.
+ * - For `latexmk` in `fastDraft` mode, runs a single direct pass (`pdflatex`/`xelatex`/`lualatex`).
  */
 export function buildTexCommand(params: {
   selectedBinary: 'latexmk' | 'pdflatex' | 'xelatex' | 'lualatex' | 'tectonic';
@@ -278,10 +385,34 @@ export function buildTexCommand(params: {
   outDir: string;
   rootTex: string;
   shellEscape: boolean;
+  fastDraft?: boolean;
 }): { command: string; args: string[]; resolvedEngine: CompileEngine } {
-  const { selectedBinary, texFlavor = 'pdflatex', outDir, rootTex, shellEscape } = params;
+  const {
+    selectedBinary,
+    texFlavor = 'pdflatex',
+    outDir,
+    rootTex,
+    shellEscape,
+    fastDraft = false,
+  } = params;
 
   if (selectedBinary === 'latexmk') {
+    if (fastDraft) {
+      return {
+        command: texFlavor,
+        args: [
+          '-synctex=1',
+          '-file-line-error',
+          '-interaction=nonstopmode',
+          '-recorder',
+          shellEscape ? '-shell-escape' : '-no-shell-escape',
+          `-output-directory=${outDir}`,
+          rootTex,
+        ],
+        resolvedEngine: texFlavor,
+      };
+    }
+
     const modeFlag =
       texFlavor === 'xelatex'
         ? '-xelatex'
@@ -312,6 +443,8 @@ export function buildTexCommand(params: {
       rootTex,
       '--synctex',
       '--keep-logs',
+      '--keep-intermediates',
+      ...(fastDraft ? ['--reruns', '0'] : []),
       '--outdir',
       outDir,
     ];
@@ -460,18 +593,53 @@ export class NativeTexDriver implements CompilerDriver {
       };
     }
 
+    const useFastDraft = Boolean(input.fastDraft);
+    const canSinglePassFlavor =
+      resolved.selectedBinary !== 'latexmk' || env.tools[resolved.texFlavor]?.available;
+
+    let entryTex = input.rootTex;
+    let draftEntryPath: string | null = null;
+    if (useFastDraft) {
+      const normalizedRoot = input.rootTex.replace(/\\/g, '/').replace(/^\.\//, '');
+      draftEntryPath = path.join(input.workDir, FAST_DRAFT_ENTRY_FILE);
+      await fs.writeFile(
+        draftEntryPath,
+        `\\PassOptionsToPackage{draft}{graphicx}\n\\input{${normalizedRoot}}\n`,
+        'utf8',
+      );
+      entryTex = FAST_DRAFT_ENTRY_FILE;
+
+      // Seed draft .aux/.bbl from full build if missing so single-pass draft resolves refs/cites
+      const origStem = rootTexStem(input.rootTex);
+      const draftStem = rootTexStem(entryTex);
+      for (const ext of ['.aux', '.bbl'] as const) {
+        const src = path.join(input.outDir, `${origStem}${ext}`);
+        const dst = path.join(input.outDir, `${draftStem}${ext}`);
+        if ((await fileExists(src)) && !(await fileExists(dst))) {
+          await fs.copyFile(src, dst).catch(() => undefined);
+        }
+      }
+    }
+
     const { command, args, resolvedEngine } = buildTexCommand({
       selectedBinary: resolved.selectedBinary,
       texFlavor: resolved.texFlavor,
       outDir: input.outDir,
-      rootTex: input.rootTex,
+      rootTex: entryTex,
       shellEscape: input.shellEscape,
+      fastDraft: useFastDraft && canSinglePassFlavor,
     });
 
-    const resolvedExecutable = env.tools[resolved.selectedBinary]?.path || command;
+    const executableToolKey = command as keyof EnvironmentStatus['tools'];
+    const resolvedExecutable =
+      env.tools[executableToolKey]?.path || env.tools[resolved.selectedBinary]?.path || command;
     const extraPathDirs: string[] = [];
+    if (env.tools[executableToolKey]?.path) {
+      extraPathDirs.push(path.dirname(env.tools[executableToolKey].path!));
+    }
     if (env.tools[resolved.selectedBinary]?.path) {
-      extraPathDirs.push(path.dirname(env.tools[resolved.selectedBinary].path!));
+      const d = path.dirname(env.tools[resolved.selectedBinary].path!);
+      if (!extraPathDirs.includes(d)) extraPathDirs.push(d);
     }
     for (const helper of ['pdflatex', 'xelatex', 'lualatex', 'biber', 'bibtex', 'tectonic'] as const) {
       const p = env.tools[helper]?.path;
@@ -488,155 +656,161 @@ export class NativeTexDriver implements CompilerDriver {
           }
         : process.env;
 
-    if (input.signal.aborted) {
-      return {
-        exitCode: null,
-        cancelled: true,
-        resolvedEngine,
-        command: resolvedExecutable,
-        args,
-        stdout: '',
-        stderr: '',
-        pdfPath: null,
-        logPath: null,
-        blgPath: null,
-        synctexPath: null,
-        flsPath: null,
-      };
-    }
+    try {
+      if (input.signal.aborted) {
+        return {
+          exitCode: null,
+          cancelled: true,
+          resolvedEngine,
+          command: resolvedExecutable,
+          args,
+          stdout: '',
+          stderr: '',
+          pdfPath: null,
+          logPath: null,
+          blgPath: null,
+          synctexPath: null,
+          flsPath: null,
+        };
+      }
 
-    const { exitCode, cancelled, stdout, stderr, spawnError } = await new Promise<{
-      exitCode: number | null;
-      cancelled: boolean;
-      stdout: string;
-      stderr: string;
-      spawnError?: NodeJS.ErrnoException;
-    }>((resolve) => {
-      const child = spawn(resolvedExecutable, args, {
-        cwd: input.workDir,
-        env: childEnv,
-        detached: process.platform !== 'win32',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      const { exitCode, cancelled, stdout, stderr, spawnError } = await new Promise<{
+        exitCode: number | null;
+        cancelled: boolean;
+        stdout: string;
+        stderr: string;
+        spawnError?: NodeJS.ErrnoException;
+      }>((resolve) => {
+        const child = spawn(resolvedExecutable, args, {
+          cwd: input.workDir,
+          env: childEnv,
+          detached: process.platform !== 'win32',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
 
-      let outBuf = '';
-      let errBuf = '';
-      let wasCancelled = false;
-      let killTimer: NodeJS.Timeout | null = null;
+        let outBuf = '';
+        let errBuf = '';
+        let wasCancelled = false;
+        let killTimer: NodeJS.Timeout | null = null;
 
-      child.stdout?.on('data', (chunk: Buffer) => {
-        outBuf += chunk.toString('utf8');
-      });
-      child.stderr?.on('data', (chunk: Buffer) => {
-        errBuf += chunk.toString('utf8');
-      });
+        child.stdout?.on('data', (chunk: Buffer) => {
+          outBuf += chunk.toString('utf8');
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          errBuf += chunk.toString('utf8');
+        });
 
-      const terminateChild = () => {
-        wasCancelled = true;
-        try {
-          if (process.platform !== 'win32' && child.pid) {
-            process.kill(-child.pid, 'SIGTERM');
-          } else {
-            child.kill('SIGTERM');
-          }
-        } catch {
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            // already exited
-          }
-        }
-        killTimer = setTimeout(() => {
+        const terminateChild = () => {
+          wasCancelled = true;
           try {
             if (process.platform !== 'win32' && child.pid) {
-              process.kill(-child.pid, 'SIGKILL');
+              process.kill(-child.pid, 'SIGTERM');
             } else {
-              child.kill('SIGKILL');
+              child.kill('SIGTERM');
             }
           } catch {
-            // already exited
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // already exited
+            }
           }
-        }, 1500);
-        killTimer.unref();
-      };
+          killTimer = setTimeout(() => {
+            try {
+              if (process.platform !== 'win32' && child.pid) {
+                process.kill(-child.pid, 'SIGKILL');
+              } else {
+                child.kill('SIGKILL');
+              }
+            } catch {
+              // already exited
+            }
+          }, 1500);
+          killTimer.unref();
+        };
 
-      input.signal.addEventListener('abort', terminateChild, { once: true });
+        input.signal.addEventListener('abort', terminateChild, { once: true });
 
-      child.on('error', (err: NodeJS.ErrnoException) => {
-        input.signal.removeEventListener('abort', terminateChild);
-        if (killTimer) clearTimeout(killTimer);
-        resolve({
+        child.on('error', (err: NodeJS.ErrnoException) => {
+          input.signal.removeEventListener('abort', terminateChild);
+          if (killTimer) clearTimeout(killTimer);
+          resolve({
+            exitCode: 127,
+            cancelled: wasCancelled,
+            stdout: outBuf,
+            stderr: errBuf || err.message,
+            spawnError: err,
+          });
+        });
+
+        child.on('close', (code) => {
+          input.signal.removeEventListener('abort', terminateChild);
+          if (killTimer) clearTimeout(killTimer);
+          resolve({
+            exitCode: code,
+            cancelled: wasCancelled,
+            stdout: outBuf,
+            stderr: errBuf,
+          });
+        });
+      });
+
+      if (spawnError?.code === 'ENOENT') {
+        const msg = `TeX command "${command}" could not be executed (ENOENT). Ensure it is installed and on PATH.`;
+        return {
           exitCode: 127,
-          cancelled: wasCancelled,
-          stdout: outBuf,
-          stderr: errBuf || err.message,
-          spawnError: err,
-        });
-      });
+          cancelled: false,
+          resolvedEngine,
+          command,
+          args,
+          stdout,
+          stderr: msg,
+          pdfPath: null,
+          logPath: null,
+          blgPath: null,
+          synctexPath: null,
+          flsPath: null,
+          engineMissing: true,
+          engineMissingMessage: msg,
+        };
+      }
 
-      child.on('close', (code) => {
-        input.signal.removeEventListener('abort', terminateChild);
-        if (killTimer) clearTimeout(killTimer);
-        resolve({
-          exitCode: code,
-          cancelled: wasCancelled,
-          stdout: outBuf,
-          stderr: errBuf,
-        });
-      });
-    });
+      const stem = rootTexStem(entryTex);
+      const pdfCandidate = path.join(input.outDir, `${stem}.pdf`);
+      const logCandidate = path.join(input.outDir, `${stem}.log`);
+      const blgCandidate = path.join(input.outDir, `${stem}.blg`);
+      const synctexGzCandidate = path.join(input.outDir, `${stem}.synctex.gz`);
+      const synctexRawCandidate = path.join(input.outDir, `${stem}.synctex`);
+      const flsCandidate = path.join(input.outDir, `${stem}.fls`);
 
-    if (spawnError?.code === 'ENOENT') {
-      const msg = `TeX command "${command}" could not be executed (ENOENT). Ensure it is installed and on PATH.`;
+      const [hasPdf, hasLog, hasBlg, hasSynctexGz, hasSynctexRaw, hasFls] = await Promise.all([
+        fileExists(pdfCandidate),
+        fileExists(logCandidate),
+        fileExists(blgCandidate),
+        fileExists(synctexGzCandidate),
+        fileExists(synctexRawCandidate),
+        fileExists(flsCandidate),
+      ]);
+
       return {
-        exitCode: 127,
-        cancelled: false,
+        exitCode,
+        cancelled,
         resolvedEngine,
         command,
         args,
         stdout,
-        stderr: msg,
-        pdfPath: null,
-        logPath: null,
-        blgPath: null,
-        synctexPath: null,
-        flsPath: null,
-        engineMissing: true,
-        engineMissingMessage: msg,
+        stderr,
+        pdfPath: hasPdf ? pdfCandidate : null,
+        logPath: hasLog ? logCandidate : null,
+        blgPath: hasBlg ? blgCandidate : null,
+        synctexPath: hasSynctexGz ? synctexGzCandidate : hasSynctexRaw ? synctexRawCandidate : null,
+        flsPath: hasFls ? flsCandidate : null,
       };
+    } finally {
+      if (draftEntryPath) {
+        await fs.rm(draftEntryPath, { force: true }).catch(() => undefined);
+      }
     }
-
-    const stem = rootTexStem(input.rootTex);
-    const pdfCandidate = path.join(input.outDir, `${stem}.pdf`);
-    const logCandidate = path.join(input.outDir, `${stem}.log`);
-    const blgCandidate = path.join(input.outDir, `${stem}.blg`);
-    const synctexGzCandidate = path.join(input.outDir, `${stem}.synctex.gz`);
-    const synctexRawCandidate = path.join(input.outDir, `${stem}.synctex`);
-    const flsCandidate = path.join(input.outDir, `${stem}.fls`);
-
-    const [hasPdf, hasLog, hasBlg, hasSynctexGz, hasSynctexRaw, hasFls] = await Promise.all([
-      fileExists(pdfCandidate),
-      fileExists(logCandidate),
-      fileExists(blgCandidate),
-      fileExists(synctexGzCandidate),
-      fileExists(synctexRawCandidate),
-      fileExists(flsCandidate),
-    ]);
-
-    return {
-      exitCode,
-      cancelled,
-      resolvedEngine,
-      command,
-      args,
-      stdout,
-      stderr,
-      pdfPath: hasPdf ? pdfCandidate : null,
-      logPath: hasLog ? logCandidate : null,
-      blgPath: hasBlg ? blgCandidate : null,
-      synctexPath: hasSynctexGz ? synctexGzCandidate : hasSynctexRaw ? synctexRawCandidate : null,
-      flsPath: hasFls ? flsCandidate : null,
-    };
   }
 }
 
@@ -694,6 +868,10 @@ export class CompilerRunner extends EventEmitter {
   private latestCanonicalBuildId: string | null = null;
   private readonly buildsById = new Map<string, StoredBuildRecord>();
   private readonly proposalBuildsById = new Map<string, StoredBuildRecord>();
+  private readonly buildCacheByTarget = new Map<
+    string,
+    { inputHash: string; record: StoredBuildRecord }
+  >();
 
   constructor(options: CompilerRunnerOptions) {
     super();
@@ -773,11 +951,14 @@ export class CompilerRunner extends EventEmitter {
 
   /**
    * Immediately run a canonical build (cancelling any pending debounce or in-flight canonical build).
+   * Returns a cached result immediately (`cached: true`) when `force !== true` and inputs + PDF match.
    */
   async triggerCanonicalBuild(opts?: {
     rootTex?: string;
     revisionOid?: string;
-  }): Promise<CompileReport> {
+    force?: boolean;
+    fastDraft?: boolean;
+  }): Promise<LocalCompileReport> {
     if (opts?.rootTex) {
       this.rootTex = opts.rootTex;
     }
@@ -785,6 +966,28 @@ export class CompilerRunner extends EventEmitter {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+
+    const fastDraft = Boolean(opts?.fastDraft);
+    const inputHash = await computeLocalBuildInputHash({
+      engine: this.engine,
+      rootTex: this.rootTex,
+      fastDraft,
+      workDir: this.workDir,
+    });
+
+    if (!opts?.force && !this.activeAbort) {
+      const cachedEntry = this.buildCacheByTarget.get('canonical');
+      if (
+        cachedEntry &&
+        cachedEntry.inputHash === inputHash &&
+        cachedEntry.record.pdfPath &&
+        (await fileExists(cachedEntry.record.pdfPath))
+      ) {
+        this.latestCanonicalBuildId = cachedEntry.record.buildId;
+        this.buildsById.set(cachedEntry.record.buildId, cachedEntry.record);
+        return { ...cachedEntry.record.report, cached: true };
+      }
     }
 
     if (this.activeAbort) {
@@ -809,6 +1012,8 @@ export class CompilerRunner extends EventEmitter {
       signal: abortController.signal,
       isCanonical: true,
       generation,
+      fastDraft,
+      inputHash,
     });
 
     this.activeCanonicalPromise = runPromise;
@@ -819,13 +1024,13 @@ export class CompilerRunner extends EventEmitter {
     }
 
     if (report) {
-      return report;
+      return { ...report, cached: false };
     }
 
     // If cancelled, wait for the newer canonical build if one superseded us, or return a cancelled failure report
     if (this.activeCanonicalPromise && this.activeCanonicalPromise !== runPromise) {
       const next = await this.activeCanonicalPromise;
-      if (next) return next;
+      if (next) return { ...next, cached: false };
     }
 
     return {
@@ -853,21 +1058,68 @@ export class CompilerRunner extends EventEmitter {
       ],
       compiled_by_principal_id: this.compiledByPrincipalId,
       created_at: new Date().toISOString(),
+      cached: false,
     };
   }
 
   /**
    * Build an isolated proposal preview in `previewOutDir`, reusing `.aux`/`.bbl` from
    * `canonicalOutDir`, and compute `base_build_id` + `page_count_delta`.
+   * Returns a cached result immediately (`cached: true`) when `force !== true` and inputs + PDF match.
    */
   async compileProposalPreview(params: {
     proposalId: string;
     previewWorkDir: string;
     previewOutDir: string;
     rootTex?: string;
+    force?: boolean;
+    fastDraft?: boolean;
     signal?: AbortSignal;
-  }): Promise<CompileReport> {
-    await seedPreviewBuildCache(this.canonicalOutDir, params.previewOutDir);
+  }): Promise<LocalCompileReport> {
+    const resolvedWorkDir = path.resolve(params.previewWorkDir);
+    const resolvedOutDir = path.resolve(params.previewOutDir);
+    const rootTex = params.rootTex ?? this.rootTex;
+    const fastDraft = Boolean(params.fastDraft);
+    const cacheKey = `proposal:${params.proposalId}`;
+
+    const inputHash = await computeLocalBuildInputHash({
+      engine: this.engine,
+      rootTex,
+      fastDraft,
+      workDir: resolvedWorkDir,
+    });
+
+    if (!params.force) {
+      const cachedEntry = this.buildCacheByTarget.get(cacheKey);
+      if (
+        cachedEntry &&
+        cachedEntry.inputHash === inputHash &&
+        cachedEntry.record.pdfPath &&
+        (await fileExists(cachedEntry.record.pdfPath))
+      ) {
+        const baseBuild = this.getLatestCanonicalBuild();
+        const baseBuildId = baseBuild?.buildId ?? null;
+        const pageCount = cachedEntry.record.report.page_count;
+        const pageCountDelta =
+          pageCount !== null &&
+          baseBuild?.report.page_count !== null &&
+          baseBuild?.report.page_count !== undefined
+            ? pageCount - baseBuild.report.page_count
+            : null;
+        const report: CompileReport = {
+          ...cachedEntry.record.report,
+          base_build_id: baseBuildId,
+          page_count_delta: pageCountDelta,
+        };
+        this.proposalBuildsById.set(params.proposalId, {
+          ...cachedEntry.record,
+          report,
+        });
+        return { ...report, cached: true };
+      }
+    }
+
+    await seedPreviewBuildCache(this.canonicalOutDir, resolvedOutDir);
 
     const abortController = new AbortController();
     const onExternalAbort = () => abortController.abort();
@@ -879,18 +1131,20 @@ export class CompilerRunner extends EventEmitter {
         proposal_id: params.proposalId,
       };
       const report = await this.executeBuild({
-        workDir: path.resolve(params.previewWorkDir),
-        outDir: path.resolve(params.previewOutDir),
-        rootTex: params.rootTex ?? this.rootTex,
+        workDir: resolvedWorkDir,
+        outDir: resolvedOutDir,
+        rootTex,
         target,
         signal: abortController.signal,
         isCanonical: false,
+        fastDraft,
+        inputHash,
       });
 
       if (!report) {
         throw new Error(`Proposal preview build for ${params.proposalId} was cancelled`);
       }
-      return report;
+      return { ...report, cached: false };
     } finally {
       params.signal?.removeEventListener('abort', onExternalAbort);
     }
@@ -918,6 +1172,8 @@ export class CompilerRunner extends EventEmitter {
     signal: AbortSignal;
     isCanonical: boolean;
     generation?: number;
+    fastDraft?: boolean;
+    inputHash?: string;
   }): Promise<CompileReport | null> {
     const buildId = createPrefixedId('bld');
     const startedAt = Date.now();
@@ -936,6 +1192,7 @@ export class CompilerRunner extends EventEmitter {
       rootTex: params.rootTex,
       engine: this.engine,
       shellEscape: this.shellEscape,
+      fastDraft: Boolean(params.fastDraft),
       signal: params.signal,
     });
 
@@ -1098,14 +1355,25 @@ export class CompilerRunner extends EventEmitter {
       synctex,
       outDir: params.outDir,
       workDir: params.workDir,
+      inputHash: params.inputHash,
+      fastDraft: Boolean(params.fastDraft),
       createdAtMs: Date.now(),
     };
 
     this.buildsById.set(buildId, record);
     if (params.isCanonical) {
       this.latestCanonicalBuildId = buildId;
+      if (params.inputHash && status !== 'failed' && runResult.pdfPath) {
+        this.buildCacheByTarget.set('canonical', { inputHash: params.inputHash, record });
+      }
     } else if (params.target.kind === 'proposal') {
       this.proposalBuildsById.set(params.target.proposal_id, record);
+      if (params.inputHash && status !== 'failed' && runResult.pdfPath) {
+        this.buildCacheByTarget.set(`proposal:${params.target.proposal_id}`, {
+          inputHash: params.inputHash,
+          record,
+        });
+      }
     }
 
     // Keep memory bounded to last 30 builds

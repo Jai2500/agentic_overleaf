@@ -469,7 +469,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                   ? daemon.stageLabel ?? 'Compiling...'
                   : errorCount > 0
                     ? `${errorCount} Error${errorCount === 1 ? '' : 's'}`
-                    : `${daemon.compileBackend === 'hub_server' ? 'Hub' : 'Local'} · ${daemon.engineName}${daemon.lastCompileMs ? ` · ${(daemon.lastCompileMs / 1000).toFixed(1)}s` : ''}${daemon.pageCount ? ` · ${daemon.pageCount}p` : ''}`}
+                    : `${daemon.compileBackend === 'hub_server' ? 'Hub' : 'Local'} · ${daemon.engineName}${daemon.lastCompileCached ? ` · Cached · ${daemon.lastCompileMs ?? 0}ms` : daemon.lastCompileMs !== null ? ` · ${(daemon.lastCompileMs / 1000).toFixed(1)}s` : ''}${daemon.pageCount ? ` · ${daemon.pageCount}p` : ''}`}
           </span>
         </button>
 

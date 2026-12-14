@@ -39,6 +39,8 @@ export interface ServerCompileRunnerInput {
   workDir: string;
   outDir: string;
   rootTex: string;
+  entryTex?: string;
+  fastDraft?: boolean;
   engine: DiscoveredTexEngine;
   timeoutMs: number;
 }
@@ -76,17 +78,68 @@ export interface ServerCompileStatus {
   active_jobs: number;
 }
 
+export interface ServerCompileOptions {
+  force?: boolean;
+  fastDraft?: boolean;
+}
+
 export interface ServerCompileResult {
   build_id: string;
   report: CompileReport;
   pdf_url: string;
+  cached: boolean;
 }
 
-const MAX_RETAINED_BUILDS_PER_PROJECT = 12;
+export interface CachedBuildEntry {
+  build_id: string;
+  report: CompileReport;
+  pdf_url: string;
+  cached_at: string;
+}
+
+const MAX_RETAINED_BUILDS_PER_PROJECT = 20;
 const DEFAULT_MAX_CONCURRENT_COMPILES = 2;
 const DEFAULT_COMPILE_TIMEOUT_MS = 60_000;
 const BUILD_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
-const MANIFEST_FILENAME = '.colatex-materialized.json';
+const MANIFEST_FILENAME = '.colatex-manifest.json';
+const LEGACY_MANIFEST_FILENAME = '.colatex-materialized.json';
+const CACHE_INDEX_FILENAME = 'cache-index.json';
+const DRAFT_ENTRY_FILENAME = '.colatex-draft-entry.tex';
+const MATERIALIZE_CONCURRENCY = 8;
+
+function sha256Text(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/**
+ * Pure deterministic SHA-256 hash of all compile inputs (engine, fastDraft, rootTex,
+ * text file hashes, and binary blob hashes). Used for O(1) content-addressable build cache hits
+ * without touching binary blobs on disk.
+ */
+export function computeBuildInputHash(params: {
+  engine: string;
+  rootTex: string;
+  fastDraft: boolean;
+  textFiles: Record<string, string>;
+  binaryHashes: Record<string, string>;
+}): string {
+  const hash = createHash('sha256');
+  hash.update(`engine:${params.engine}\0`);
+  hash.update(`fastDraft:${params.fastDraft ? '1' : '0'}\0`);
+  hash.update(`rootTex:${params.rootTex}\0`);
+
+  const textPaths = Object.keys(params.textFiles).sort();
+  for (const relPath of textPaths) {
+    hash.update(`T:${relPath}\0${sha256Text(params.textFiles[relPath])}\0`);
+  }
+
+  const binPaths = Object.keys(params.binaryHashes).sort();
+  for (const relPath of binPaths) {
+    hash.update(`B:${relPath}\0${params.binaryHashes[relPath].toLowerCase()}\0`);
+  }
+
+  return hash.digest('hex');
+}
 
 // ============================================================================
 // Concurrency-Safe Per-Key Serialized + Trailing-Coalescing Queue & Semaphore
@@ -722,8 +775,21 @@ export function buildSecureTexArgs(
   engine: DiscoveredTexEngine,
   outDir: string,
   rootTex: string,
+  opts?: { fastDraft?: boolean },
 ): string[] {
+  const fastDraft = Boolean(opts?.fastDraft);
+
   if (engine.binary === 'latexmk') {
+    if (fastDraft) {
+      return [
+        '-synctex=1',
+        '-file-line-error',
+        '-interaction=nonstopmode',
+        '-no-shell-escape',
+        `-output-directory=${outDir}`,
+        rootTex,
+      ];
+    }
     const modeFlag =
       engine.flavor === 'xelatex'
         ? '-xelatex'
@@ -743,7 +809,19 @@ export function buildSecureTexArgs(
   }
 
   if (engine.binary === 'tectonic') {
-    return ['-X', 'compile', rootTex, '--synctex', '--keep-logs', '--outdir', outDir];
+    const args = [
+      '-X',
+      'compile',
+      rootTex,
+      '--synctex',
+      '--keep-logs',
+      '--keep-intermediates',
+    ];
+    if (fastDraft) {
+      args.push('--reruns', '0');
+    }
+    args.push('--outdir', outDir);
+    return args;
   }
 
   return [
@@ -762,10 +840,18 @@ function rootTexStem(rootTex: string): string {
   return parsed.name || 'main';
 }
 
+function resolveDirectFlavorCommand(engine: DiscoveredTexEngine): string {
+  if (engine.binDir) {
+    const candidate = path.join(engine.binDir, engine.flavor);
+    if (existsSync(candidate)) return candidate;
+  }
+  return engine.flavor;
+}
+
 export const defaultServerCompileRunner: ServerCompileRunner = async (input) => {
-  const { workDir, outDir, rootTex, engine, timeoutMs } = input;
+  const { workDir, outDir, rootTex, entryTex = rootTex, fastDraft = false, engine, timeoutMs } =
+    input;
   await fs.mkdir(outDir, { recursive: true });
-  const args = buildSecureTexArgs(engine, outDir, rootTex);
 
   const childEnv: NodeJS.ProcessEnv = { ...process.env };
   if (engine.binDir) {
@@ -776,58 +862,87 @@ export const defaultServerCompileRunner: ServerCompileRunner = async (input) => 
     }
   }
 
-  let stdout = '';
-  let stderr = '';
-  let timedOut = false;
+  const spawnTex = (command: string, args: string[]) =>
+    new Promise<{ exitCode: number; timedOut: boolean; stdout: string; stderr: string; enoent: boolean }>(
+      (resolve) => {
+        let stdout = '';
+        let stderr = '';
+        let timedOut = false;
+        let enoent = false;
 
-  const exitCode = await new Promise<number>((resolve) => {
-    const child = spawn(engine.commandPath, args, {
-      cwd: workDir,
-      env: childEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+        const child = spawn(command, args, {
+          cwd: workDir,
+          env: childEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
 
-    const maxCapture = 512 * 1024;
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (stdout.length < maxCapture) stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (stderr.length < maxCapture) stderr += chunk.toString('utf8');
-    });
+        const maxCapture = 512 * 1024;
+        child.stdout.on('data', (chunk: Buffer) => {
+          if (stdout.length < maxCapture) stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          if (stderr.length < maxCapture) stderr += chunk.toString('utf8');
+        });
 
-    let killEscalation: NodeJS.Timeout | null = null;
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-      killEscalation = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // already exited
-        }
-      }, 2_000);
-      killEscalation.unref?.();
-    }, timeoutMs);
-    timeoutTimer.unref?.();
+        let killEscalation: NodeJS.Timeout | null = null;
+        const timeoutTimer = setTimeout(() => {
+          timedOut = true;
+          child.kill('SIGTERM');
+          killEscalation = setTimeout(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // already exited
+            }
+          }, 2_000);
+          killEscalation.unref?.();
+        }, timeoutMs);
+        timeoutTimer.unref?.();
 
-    const cleanupTimers = () => {
-      clearTimeout(timeoutTimer);
-      if (killEscalation) clearTimeout(killEscalation);
-    };
+        const cleanupTimers = () => {
+          clearTimeout(timeoutTimer);
+          if (killEscalation) clearTimeout(killEscalation);
+        };
 
-    child.on('error', (err) => {
-      cleanupTimers();
-      stderr += `\nFailed to spawn TeX engine '${engine.commandPath}': ${err.message}`;
-      resolve(1);
-    });
+        child.on('error', (err) => {
+          cleanupTimers();
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+            enoent = true;
+          }
+          stderr += `\nFailed to spawn TeX engine '${command}': ${err.message}`;
+          resolve({ exitCode: 1, timedOut, stdout, stderr, enoent });
+        });
 
-    child.on('close', (code) => {
-      cleanupTimers();
-      resolve(typeof code === 'number' ? code : timedOut ? 124 : 1);
-    });
-  });
+        child.on('close', (code) => {
+          cleanupTimers();
+          resolve({
+            exitCode: typeof code === 'number' ? code : timedOut ? 124 : 1,
+            timedOut,
+            stdout,
+            stderr,
+            enoent,
+          });
+        });
+      },
+    );
 
-  const stem = rootTexStem(rootTex);
+  let runCommand = engine.commandPath;
+  let runArgs = buildSecureTexArgs(engine, outDir, entryTex, { fastDraft });
+  if (engine.binary === 'latexmk' && fastDraft) {
+    runCommand = resolveDirectFlavorCommand(engine);
+  }
+
+  let procResult = await spawnTex(runCommand, runArgs);
+  if (procResult.enoent && engine.binary === 'latexmk' && fastDraft) {
+    // Fallback cleanly to latexmk if the direct flavor binary was unavailable
+    runCommand = engine.commandPath;
+    runArgs = buildSecureTexArgs(engine, outDir, entryTex, { fastDraft: false });
+    procResult = await spawnTex(runCommand, runArgs);
+  }
+
+  const { exitCode, timedOut, stdout, stderr } = procResult;
+
+  const stem = rootTexStem(entryTex);
   const candidatePdf = path.join(outDir, `${stem}.pdf`);
   const candidateLog = path.join(outDir, `${stem}.log`);
   const candidateBlg = path.join(outDir, `${stem}.blg`);
@@ -868,6 +983,7 @@ export class ServerCompiler {
   private initialized = false;
   private readonly activeCanonicalBuildByProject = new Map<string, string>();
   private readonly synctexCache = new Map<string, ServerSyncTeXIndex>();
+  private readonly buildCacheByProject = new Map<string, Map<string, CachedBuildEntry>>();
 
   constructor(kernel: DomainKernel, config: ServerCompilerConfig) {
     this.kernel = kernel;
@@ -957,6 +1073,48 @@ export class ServerCompiler {
     return path.join(this.getProjectBuildsDir(projectId), `${safeBuildId}.synctex.gz`);
   }
 
+  private getProjectCacheIndexPath(projectId: string): string {
+    return resolveContainedPath(this.cacheRootDir, `${projectId}/${CACHE_INDEX_FILENAME}`);
+  }
+
+  private async getProjectBuildCache(projectId: string): Promise<Map<string, CachedBuildEntry>> {
+    let cache = this.buildCacheByProject.get(projectId);
+    if (cache) return cache;
+
+    cache = new Map<string, CachedBuildEntry>();
+    const indexPath = this.getProjectCacheIndexPath(projectId);
+    try {
+      const raw = await fs.readFile(indexPath, 'utf8');
+      const parsed = JSON.parse(raw) as Record<string, CachedBuildEntry>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [hash, entry] of Object.entries(parsed)) {
+          if (entry && typeof entry.build_id === 'string' && typeof entry.pdf_url === 'string') {
+            cache.set(hash, entry);
+          }
+        }
+      }
+    } catch {
+      // Cache index does not exist yet
+    }
+    this.buildCacheByProject.set(projectId, cache);
+    return cache;
+  }
+
+  private async persistProjectBuildCache(
+    projectId: string,
+    cache: Map<string, CachedBuildEntry>,
+  ): Promise<void> {
+    const indexPath = this.getProjectCacheIndexPath(projectId);
+    await fs.mkdir(path.dirname(indexPath), { recursive: true });
+    const obj: Record<string, CachedBuildEntry> = {};
+    for (const [hash, entry] of cache.entries()) {
+      obj[hash] = entry;
+    }
+    const tmpPath = `${indexPath}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(obj, null, 2), 'utf8');
+    await fs.rename(tmpPath, indexPath);
+  }
+
   private resolveActiveBuildId(projectId: string, latestCanonical: CompileReport | null): string | null {
     const cached = this.activeCanonicalBuildByProject.get(projectId);
     if (cached && existsSync(this.getBuildPdfFilePath(projectId, cached))) {
@@ -1021,67 +1179,117 @@ export class ServerCompiler {
   private async materializeWorkspace(
     workDir: string,
     textFiles: Record<string, string>,
-    binaryFiles: Map<string, Buffer>,
+    binaryHashes: Record<string, string>,
   ): Promise<void> {
     await fs.mkdir(workDir, { recursive: true });
     const outDir = path.join(workDir, 'build');
     await fs.mkdir(outDir, { recursive: true });
 
     const manifestPath = path.join(workDir, MANIFEST_FILENAME);
-    let previousFiles: string[] = [];
-    try {
-      const raw = await fs.readFile(manifestPath, 'utf8');
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) {
-        previousFiles = parsed.filter((x): x is string => typeof x === 'string');
+    const legacyManifestPath = path.join(workDir, LEGACY_MANIFEST_FILENAME);
+    const prevHashes: Record<string, string> = {};
+
+    const readManifestFile = async (p: string): Promise<boolean> => {
+      try {
+        const raw = await fs.readFile(p, 'utf8');
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          // Graceful migration from legacy `string[]` manifest format
+          for (const item of parsed) {
+            if (typeof item === 'string') prevHashes[item] = '';
+          }
+          return true;
+        }
+        if (parsed && typeof parsed === 'object') {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof v === 'string') prevHashes[k] = v;
+          }
+          return true;
+        }
+      } catch {
+        return false;
       }
-    } catch {
-      previousFiles = [];
+      return false;
+    };
+
+    if (!(await readManifestFile(manifestPath))) {
+      await readManifestFile(legacyManifestPath);
     }
 
-    const desiredPaths = new Set<string>();
-    const writes: Array<{ relPath: string; content: Buffer }> = [];
+    const desiredHashes: Record<string, string> = {};
+    const pendingWrites: Array<{
+      relPath: string;
+      target: string;
+      kind: 'text' | 'binary';
+      text?: string;
+      blobSha?: string;
+    }> = [];
 
     for (const [relPath, text] of Object.entries(textFiles)) {
-      // Validate strict sandbox containment before touching disk
-      resolveContainedPath(workDir, relPath);
-      desiredPaths.add(relPath);
-      writes.push({ relPath, content: Buffer.from(text, 'utf8') });
+      const target = resolveContainedPath(workDir, relPath);
+      const hash = sha256Text(text);
+      desiredHashes[relPath] = hash;
+      if (prevHashes[relPath] === hash && existsSync(target)) {
+        // Zero-I/O skip: unchanged text file preserves mtime for incremental TeX builds
+        continue;
+      }
+      pendingWrites.push({ relPath, target, kind: 'text', text });
     }
-    for (const [relPath, buf] of binaryFiles.entries()) {
-      resolveContainedPath(workDir, relPath);
-      desiredPaths.add(relPath);
-      writes.push({ relPath, content: buf });
+
+    for (const [relPath, blobSha] of Object.entries(binaryHashes)) {
+      const target = resolveContainedPath(workDir, relPath);
+      const normalizedSha = blobSha.toLowerCase();
+      desiredHashes[relPath] = normalizedSha;
+      if (prevHashes[relPath] === normalizedSha && existsSync(target)) {
+        // Zero-I/O skip: never reads unchanged binary blob from BlobStore and preserves mtime!
+        continue;
+      }
+      pendingWrites.push({ relPath, target, kind: 'binary', blobSha: normalizedSha });
     }
 
     // Remove previously materialized source files that were deleted, without touching `build/` cache
-    for (const oldRel of previousFiles) {
-      if (desiredPaths.has(oldRel)) continue;
-      try {
-        const target = resolveContainedPath(workDir, oldRel);
-        await fs.rm(target, { force: true });
-      } catch {
-        // ignore stale/unsafe old entry
-      }
+    const removals: string[] = [];
+    for (const oldRel of Object.keys(prevHashes)) {
+      if (Object.prototype.hasOwnProperty.call(desiredHashes, oldRel)) continue;
+      removals.push(oldRel);
+    }
+    if (removals.length > 0) {
+      await Promise.all(
+        removals.map(async (oldRel) => {
+          try {
+            const target = resolveContainedPath(workDir, oldRel);
+            await fs.rm(target, { force: true });
+          } catch {
+            // ignore stale/unsafe old entry
+          }
+        }),
+      );
     }
 
-    // Write only changed files to preserve mtime for incremental TeX builds
-    for (const item of writes) {
-      const target = resolveContainedPath(workDir, item.relPath);
-      await fs.mkdir(path.dirname(target), { recursive: true });
-      let unchanged = false;
-      try {
-        const existing = await fs.readFile(target);
-        if (existing.equals(item.content)) unchanged = true;
-      } catch {
-        unchanged = false;
-      }
-      if (!unchanged) {
-        await fs.writeFile(target, item.content);
-      }
+    // Write only genuinely changed files concurrently with bounded parallelism
+    for (let i = 0; i < pendingWrites.length; i += MATERIALIZE_CONCURRENCY) {
+      const batch = pendingWrites.slice(i, i + MATERIALIZE_CONCURRENCY);
+      await Promise.all(
+        batch.map(async (item) => {
+          await fs.mkdir(path.dirname(item.target), { recursive: true });
+          if (item.kind === 'text') {
+            await fs.writeFile(item.target, Buffer.from(item.text ?? '', 'utf8'));
+          } else if (item.blobSha) {
+            const buf = await this.kernel.blobs.get(item.blobSha);
+            if (buf) {
+              await fs.writeFile(item.target, buf);
+            } else {
+              delete desiredHashes[item.relPath];
+            }
+          }
+        }),
+      );
     }
 
-    await fs.writeFile(manifestPath, JSON.stringify(Array.from(desiredPaths).sort()), 'utf8');
+    await fs.writeFile(manifestPath, JSON.stringify(desiredHashes, null, 2), 'utf8');
+    if (existsSync(legacyManifestPath)) {
+      await fs.rm(legacyManifestPath, { force: true }).catch(() => {});
+    }
   }
 
   private async persistImmutableArtifacts(
@@ -1149,12 +1357,28 @@ export class ServerCompiler {
     // Sort newest first; keep the latest N builds
     pdfBuilds.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const toRemove = pdfBuilds.slice(MAX_RETAINED_BUILDS_PER_PROJECT);
+    const removedIds = new Set<string>();
     for (const item of toRemove) {
+      removedIds.add(item.buildId);
       this.synctexCache.delete(`${projectId}:${item.buildId}`);
       await fs.rm(path.join(buildsDir, `${item.buildId}.pdf`), { force: true }).catch(() => {});
       await fs
         .rm(path.join(buildsDir, `${item.buildId}.synctex.gz`), { force: true })
         .catch(() => {});
+    }
+
+    if (removedIds.size > 0) {
+      const cache = await this.getProjectBuildCache(projectId);
+      let cacheMutated = false;
+      for (const [hash, entry] of cache.entries()) {
+        if (removedIds.has(entry.build_id)) {
+          cache.delete(hash);
+          cacheMutated = true;
+        }
+      }
+      if (cacheMutated) {
+        await this.persistProjectBuildCache(projectId, cache);
+      }
     }
   }
 
@@ -1171,29 +1395,94 @@ export class ServerCompiler {
     projectId: string;
     workDir: string;
     textFiles: Record<string, string>;
-    binaryFiles: Map<string, Buffer>;
+    binaryHashes: Record<string, string>;
     target: CompileReport['target'];
     engine: DiscoveredTexEngine;
     baseCanonicalReport?: CompileReport | null;
+    options?: ServerCompileOptions;
   }): Promise<ServerCompileResult> {
-    const { ctx, projectId, workDir, textFiles, binaryFiles, target, engine, baseCanonicalReport } =
-      params;
+    const {
+      ctx,
+      projectId,
+      workDir,
+      textFiles,
+      binaryHashes,
+      target,
+      engine,
+      baseCanonicalReport,
+      options,
+    } = params;
+
+    const fastDraft = Boolean(options?.fastDraft);
+    const force = Boolean(options?.force);
 
     const rootTex = this.resolveRootTexPath(projectId, textFiles);
     resolveContainedPath(workDir, rootTex);
 
-    await this.materializeWorkspace(workDir, textFiles, binaryFiles);
+    const engineKey = `${engine.binary}:${engine.resolvedEngine}:${engine.flavor}`;
+    const inputHash = computeBuildInputHash({
+      engine: engineKey,
+      rootTex,
+      fastDraft,
+      textFiles,
+      binaryHashes,
+    });
+
+    // O(1) Content-addressable build cache lookup (zero disk materialization, zero TeX spawn!)
+    const projectCache = await this.getProjectBuildCache(projectId);
+    if (!force) {
+      const cachedEntry = projectCache.get(inputHash);
+      if (cachedEntry && existsSync(this.getBuildPdfFilePath(projectId, cachedEntry.build_id))) {
+        if (target.kind === 'canonical') {
+          this.activeCanonicalBuildByProject.set(projectId, cachedEntry.build_id);
+        }
+        return {
+          build_id: cachedEntry.build_id,
+          report: {
+            ...cachedEntry.report,
+            duration_ms: 0,
+          },
+          pdf_url: cachedEntry.pdf_url,
+          cached: true,
+        };
+      }
+    }
+
+    await this.materializeWorkspace(workDir, textFiles, binaryHashes);
     const outDir = path.join(workDir, 'build');
     const buildId = createPrefixedId('bld');
     const startedAt = Date.now();
 
-    const runResult = await this.compileRunner({
-      workDir,
-      outDir,
-      rootTex,
-      engine,
-      timeoutMs: this.compileTimeoutMs,
-    });
+    const draftEntryPath = path.join(workDir, DRAFT_ENTRY_FILENAME);
+    let entryTex = rootTex;
+    if (fastDraft) {
+      const safeRootForInput = rootTex.replace(/[{}\r\n]/g, '');
+      await fs.writeFile(
+        draftEntryPath,
+        `\\PassOptionsToPackage{draft}{graphicx}\n\\input{${safeRootForInput}}\n`,
+        'utf8',
+      );
+      entryTex = DRAFT_ENTRY_FILENAME;
+    } else if (existsSync(draftEntryPath)) {
+      await fs.rm(draftEntryPath, { force: true }).catch(() => {});
+    }
+
+    let runResult: ServerCompileRunnerOutput;
+    try {
+      runResult = await this.compileRunner({
+        workDir,
+        outDir,
+        rootTex,
+        entryTex,
+        fastDraft,
+        engine,
+        timeoutMs: this.compileTimeoutMs,
+      });
+    } finally {
+      if (fastDraft) {
+        await fs.rm(draftEntryPath, { force: true }).catch(() => {});
+      }
+    }
     const durationMs = Math.max(0, Date.now() - startedAt);
 
     const { pdfSaved, pdfBuffer } = await this.persistImmutableArtifacts(
@@ -1300,14 +1589,29 @@ export class ServerCompiler {
       this.activeCanonicalBuildByProject.set(projectId, buildId);
     }
 
+    if (pdfSaved && status !== 'failed') {
+      projectCache.set(inputHash, {
+        build_id: buildId,
+        report,
+        pdf_url: pdfUrl,
+        cached_at: new Date().toISOString(),
+      });
+      await this.persistProjectBuildCache(projectId, projectCache);
+    }
+
     return {
       build_id: buildId,
       report,
       pdf_url: pdfUrl,
+      cached: false,
     };
   }
 
-  async compileCanonical(ctx: AuthContext, projectId: string): Promise<ServerCompileResult> {
+  async compileCanonical(
+    ctx: AuthContext,
+    projectId: string,
+    options?: ServerCompileOptions,
+  ): Promise<ServerCompileResult> {
     this.kernel.middleware.authorize(ctx, projectId, {
       requiredCapability: 'observer',
       action: 'compile.canonical',
@@ -1317,11 +1621,10 @@ export class ServerCompiler {
     return this.queue.enqueue(`canonical:${projectId}`, async () => {
       const workDir = resolveContainedPath(this.cacheRootDir, `${projectId}/canonical`);
       const textFiles = this.kernel.crdt.readAllCanonicalTextFiles(projectId);
-      const binaryFiles = new Map<string, Buffer>();
+      const binaryHashes: Record<string, string> = {};
       for (const f of this.kernel.sqlite.listDocumentFiles(projectId, false)) {
         if (f.kind === 'binary' && f.blob_sha256) {
-          const buf = await this.kernel.blobs.get(f.blob_sha256);
-          if (buf) binaryFiles.set(f.path, buf);
+          binaryHashes[f.path] = f.blob_sha256;
         }
       }
 
@@ -1335,12 +1638,13 @@ export class ServerCompiler {
         projectId,
         workDir,
         textFiles,
-        binaryFiles,
+        binaryHashes,
         target: {
           kind: 'canonical',
           ...(headRev?.git_commit_oid ? { revision_oid: headRev.git_commit_oid } : {}),
         },
         engine,
+        options,
       });
     });
   }
@@ -1349,6 +1653,7 @@ export class ServerCompiler {
     ctx: AuthContext,
     projectId: string,
     proposalId: string,
+    options?: ServerCompileOptions,
   ): Promise<ServerCompileResult> {
     this.kernel.middleware.authorize(ctx, projectId, {
       requiredCapability: 'observer',
@@ -1367,15 +1672,14 @@ export class ServerCompiler {
         `${projectId}/proposals/${proposal.id}`,
       );
 
-      // Start from live canonical text & binary blobs
+      // Start from live canonical text & SQLite binary hashes (zero eager blob reads!)
       const textFiles: Record<string, string> = {
         ...this.kernel.crdt.readAllCanonicalTextFiles(projectId),
       };
-      const binaryFiles = new Map<string, Buffer>();
+      const binaryHashes: Record<string, string> = {};
       for (const f of this.kernel.sqlite.listDocumentFiles(projectId, false)) {
         if (f.kind === 'binary' && f.blob_sha256) {
-          const buf = await this.kernel.blobs.get(f.blob_sha256);
-          if (buf) binaryFiles.set(f.path, buf);
+          binaryHashes[f.path] = f.blob_sha256;
         }
       }
 
@@ -1396,16 +1700,13 @@ export class ServerCompiler {
         }
       }
 
-      // Overlay proposal-isolated binary assets (upsert / delete)
+      // Overlay proposal-isolated binary asset hashes (upsert / delete)
       for (const asset of proposal.proposed_assets ?? []) {
         if (asset.action === 'delete') {
-          binaryFiles.delete(asset.path);
+          delete binaryHashes[asset.path];
           delete textFiles[asset.path];
         } else {
-          const buf = await this.kernel.blobs.get(asset.blob_sha256);
-          if (buf) {
-            binaryFiles.set(asset.path, buf);
-          }
+          binaryHashes[asset.path] = asset.blob_sha256;
         }
       }
 
@@ -1418,10 +1719,11 @@ export class ServerCompiler {
         projectId,
         workDir,
         textFiles,
-        binaryFiles,
+        binaryHashes,
         target: { kind: 'proposal', proposal_id: proposal.id },
         engine,
         baseCanonicalReport,
+        options,
       });
     });
   }

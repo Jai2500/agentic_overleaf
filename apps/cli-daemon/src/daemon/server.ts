@@ -763,21 +763,32 @@ export class DaemonServer {
         return;
       }
 
-      // 2. POST /builds/trigger
-      if (method === 'POST' && pathname === '/builds/trigger') {
+      // 2. POST /builds/trigger (and POST /build alias)
+      if (method === 'POST' && (pathname === '/builds/trigger' || pathname === '/build')) {
         const body = await readJsonBody(req);
         const rootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
         const revisionOid = typeof body.revision_oid === 'string' ? body.revision_oid : undefined;
+        const force = body.force === true;
+        const fastDraft = body.fast_draft === true;
         if (this.beforeCanonicalBuild) {
           await this.beforeCanonicalBuild();
         }
         if (url.searchParams.get('async') === 'true') {
-          void this.compiler.triggerCanonicalBuild({ rootTex, revisionOid });
+          void this.compiler.triggerCanonicalBuild({ rootTex, revisionOid, force, fastDraft });
           sendJson(res, 202, { status: 'building', project_id: this.projectId });
           return;
         }
-        const report = await this.compiler.triggerCanonicalBuild({ rootTex, revisionOid });
-        sendJson(res, 200, report);
+        const { cached, ...report } = await this.compiler.triggerCanonicalBuild({
+          rootTex,
+          revisionOid,
+          force,
+          fastDraft,
+        });
+        sendJson(res, 200, {
+          ...report,
+          report,
+          cached,
+        });
         return;
       }
 
@@ -800,8 +811,10 @@ export class DaemonServer {
             ? (body.files as Record<string, string>)
             : undefined;
         const rootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
+        const force = body.force === true;
+        const fastDraft = body.fast_draft === true;
 
-        const report = await this.runSerializedForProposal(proposalId, async () => {
+        const { cached, ...report } = await this.runSerializedForProposal(proposalId, async () => {
           const { previewWorkDir, previewOutDir } = await this.materializeProposal!(
             proposalId,
             inlineFiles,
@@ -811,9 +824,15 @@ export class DaemonServer {
             previewWorkDir,
             previewOutDir,
             rootTex,
+            force,
+            fastDraft,
           });
         });
-        sendJson(res, 200, report);
+        sendJson(res, 200, {
+          ...report,
+          report,
+          cached,
+        });
         return;
       }
 

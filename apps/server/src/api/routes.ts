@@ -45,6 +45,13 @@ const RestoreRevisionBodySchema = z.object({
   mode: z.enum(['direct', 'proposal']).default('direct'),
 });
 
+const CompileTriggerBodySchema = z
+  .object({
+    force: z.boolean().optional(),
+    fast_draft: z.boolean().optional(),
+  })
+  .optional();
+
 const FlexibleResolutionSchema = z.object({
   kind: z.enum([
     'accept_canonical',
@@ -864,7 +871,11 @@ export function registerApiRoutes(
     `${API_BASE_PATH}/projects/:projectId/compile`,
     async (req) => {
       const ctx = authenticate(req);
-      return requireServerCompiler().compileCanonical(ctx, req.params.projectId);
+      const parsed = parseBody(CompileTriggerBodySchema, req.body ?? {});
+      return requireServerCompiler().compileCanonical(ctx, req.params.projectId, {
+        force: parsed?.force,
+        fastDraft: parsed?.fast_draft,
+      });
     },
   );
 
@@ -872,10 +883,15 @@ export function registerApiRoutes(
     `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId/compile`,
     async (req) => {
       const ctx = authenticate(req);
+      const parsed = parseBody(CompileTriggerBodySchema, req.body ?? {});
       return requireServerCompiler().compileProposal(
         ctx,
         req.params.projectId,
         req.params.proposalId,
+        {
+          force: parsed?.force,
+          fastDraft: parsed?.fast_draft,
+        },
       );
     },
   );

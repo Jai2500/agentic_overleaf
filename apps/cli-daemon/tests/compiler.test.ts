@@ -8,6 +8,7 @@ import { checkEnvironment, formatEnvironmentReport } from '../src/compiler/env.j
 import {
   buildTexCommand,
   CompilerRunner,
+  computeLocalBuildInputHash,
   countPdfPages,
   NativeTexDriver,
   parseFlsDependencies,
@@ -74,9 +75,45 @@ describe('Environment detection & TeX command builder', () => {
       'paper.tex',
       '--synctex',
       '--keep-logs',
+      '--keep-intermediates',
       '--outdir',
       '/tmp/out',
     ]);
+
+    const tectonicFastCmd = buildTexCommand({
+      selectedBinary: 'tectonic',
+      outDir: '/tmp/out',
+      rootTex: '.colatex-draft-entry.tex',
+      shellEscape: false,
+      fastDraft: true,
+    });
+    expect(tectonicFastCmd.command).toBe('tectonic');
+    expect(tectonicFastCmd.args).toEqual([
+      '-X',
+      'compile',
+      '.colatex-draft-entry.tex',
+      '--synctex',
+      '--keep-logs',
+      '--keep-intermediates',
+      '--reruns',
+      '0',
+      '--outdir',
+      '/tmp/out',
+    ]);
+
+    const latexmkFastCmd = buildTexCommand({
+      selectedBinary: 'latexmk',
+      texFlavor: 'xelatex',
+      outDir: '/tmp/out',
+      rootTex: '.colatex-draft-entry.tex',
+      shellEscape: false,
+      fastDraft: true,
+    });
+    expect(latexmkFastCmd.command).toBe('xelatex');
+    expect(latexmkFastCmd.resolvedEngine).toBe('xelatex');
+    expect(latexmkFastCmd.args).toContain('-output-directory=/tmp/out');
+    expect(latexmkFastCmd.args).toContain('-no-shell-escape');
+    expect(latexmkFastCmd.args).not.toContain('-xelatex');
   });
 
   it('detects available tools and reports graceful engine-missing diagnostic when none installed', async () => {
@@ -483,6 +520,154 @@ describe('CompilerRunner debouncing, cancellation, log parsing & proposal previe
     expect(previewReport.page_count).toBe(7);
     expect(previewReport.page_count_delta).toBe(2);
     expect(previewReport.pdf_url).toBe('/builds/proposal/prp_42/output.pdf');
+    runner.dispose();
+  });
+
+  it('caches builds by SHA-256 input hash, skips redundant TeX spawns, and honors force & fastDraft', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-cache-'));
+    tempDirs.push(tmp);
+    const workDir = path.join(tmp, 'work');
+    const canonicalOutDir = path.join(tmp, 'build', 'canonical');
+    const previewWorkDir = path.join(tmp, 'previews', 'prp_cached');
+    const previewOutDir = path.join(tmp, 'build', 'previews', 'prp_cached');
+    await fs.mkdir(path.join(workDir, 'figures'), { recursive: true });
+    await fs.mkdir(path.join(workDir, 'build'), { recursive: true });
+    await fs.mkdir(path.join(workDir, '.colatex'), { recursive: true });
+    await fs.mkdir(previewWorkDir, { recursive: true });
+
+    await fs.writeFile(path.join(workDir, 'main.tex'), '\\documentclass{article}\n\\begin{document}v1\\end{document}\n');
+    await fs.writeFile(path.join(workDir, 'figures', 'plot.pdf'), Buffer.from('%PDF-1.4\nfig1\n%%EOF'));
+    await fs.writeFile(path.join(previewWorkDir, 'main.tex'), '\\documentclass{article}\n\\begin{document}prop1\\end{document}\n');
+
+    // Verify ignored artifacts do NOT change the hash
+    const hash1 = await computeLocalBuildInputHash({
+      engine: 'pdflatex',
+      rootTex: 'main.tex',
+      fastDraft: false,
+      workDir,
+    });
+    await fs.writeFile(path.join(workDir, 'main.aux'), '% transient aux\n');
+    await fs.writeFile(path.join(workDir, 'main.log'), 'transient log\n');
+    await fs.writeFile(path.join(workDir, 'main.synctex.gz'), 'gz');
+    await fs.writeFile(path.join(workDir, 'build', 'main.pdf'), '%PDF-1.4\nignored\n%%EOF');
+    await fs.writeFile(path.join(workDir, '.colatex', 'status.json'), '{}');
+    await fs.writeFile(path.join(workDir, '.colatex-draft-entry.tex'), '\\input{main.tex}\n');
+
+    const hash2 = await computeLocalBuildInputHash({
+      engine: 'pdflatex',
+      rootTex: 'main.tex',
+      fastDraft: false,
+      workDir,
+    });
+    expect(hash2).toBe(hash1);
+
+    // Toggling fastDraft produces a distinct hash
+    const hashDraft = await computeLocalBuildInputHash({
+      engine: 'pdflatex',
+      rootTex: 'main.tex',
+      fastDraft: true,
+      workDir,
+    });
+    expect(hashDraft).not.toBe(hash1);
+
+    let runCount = 0;
+    const seenFastDraftFlags: boolean[] = [];
+
+    const countingDriver: CompilerDriver = {
+      async run(input: CompilerRunInput): Promise<CompilerRunOutput> {
+        runCount += 1;
+        seenFastDraftFlags.push(Boolean(input.fastDraft));
+        await fs.mkdir(input.outDir, { recursive: true });
+        const pdfName = input.fastDraft ? '.colatex-draft-entry.pdf' : 'main.pdf';
+        const pdfPath = path.join(input.outDir, pdfName);
+        await fs.writeFile(pdfPath, createMinimalPdf(input.outDir === canonicalOutDir ? 2 : 3));
+        return {
+          exitCode: 0,
+          cancelled: false,
+          resolvedEngine: 'pdflatex',
+          command: 'pdflatex',
+          args: [],
+          stdout: '',
+          stderr: '',
+          pdfPath,
+          logPath: null,
+          blgPath: null,
+          synctexPath: null,
+          flsPath: null,
+        };
+      },
+    };
+
+    const runner = new CompilerRunner({
+      projectId: 'prj_cache',
+      workDir,
+      canonicalOutDir,
+      engine: 'pdflatex',
+      driver: countingDriver,
+    });
+
+    // 1. Cold build -> spawns driver
+    const first = await runner.triggerCanonicalBuild();
+    expect(first.cached).toBe(false);
+    expect(runCount).toBe(1);
+    expect(seenFastDraftFlags).toEqual([false]);
+
+    // 2. Identical repeat build -> instant cache hit, zero extra TeX spawns
+    const second = await runner.triggerCanonicalBuild();
+    expect(second.cached).toBe(true);
+    expect(second.build_id).toBe(first.build_id);
+    expect(runCount).toBe(1);
+
+    // 3. force: true bypasses cache
+    const forced = await runner.triggerCanonicalBuild({ force: true });
+    expect(forced.cached).toBe(false);
+    expect(forced.build_id).not.toBe(first.build_id);
+    expect(runCount).toBe(2);
+
+    // 4. fastDraft: true misses full cache, runs driver with fastDraft=true, then hits cache on repeat
+    const draft1 = await runner.triggerCanonicalBuild({ fastDraft: true });
+    expect(draft1.cached).toBe(false);
+    expect(runCount).toBe(3);
+    expect(seenFastDraftFlags[2]).toBe(true);
+
+    const draft2 = await runner.triggerCanonicalBuild({ fastDraft: true });
+    expect(draft2.cached).toBe(true);
+    expect(draft2.build_id).toBe(draft1.build_id);
+    expect(runCount).toBe(3);
+
+    // 5. Editing source invalidates cache
+    await fs.writeFile(path.join(workDir, 'main.tex'), '\\documentclass{article}\n\\begin{document}v2\\end{document}\n');
+    const afterEdit = await runner.triggerCanonicalBuild({ fastDraft: true });
+    expect(afterEdit.cached).toBe(false);
+    expect(runCount).toBe(4);
+
+    // 6. Proposal preview build caches per proposalId and honors force: true
+    const prop1 = await runner.compileProposalPreview({
+      proposalId: 'prp_cached',
+      previewWorkDir,
+      previewOutDir,
+    });
+    expect(prop1.cached).toBe(false);
+    expect(runCount).toBe(5);
+
+    const prop2 = await runner.compileProposalPreview({
+      proposalId: 'prp_cached',
+      previewWorkDir,
+      previewOutDir,
+    });
+    expect(prop2.cached).toBe(true);
+    expect(prop2.build_id).toBe(prop1.build_id);
+    expect(runCount).toBe(5);
+
+    const propForced = await runner.compileProposalPreview({
+      proposalId: 'prp_cached',
+      previewWorkDir,
+      previewOutDir,
+      force: true,
+    });
+    expect(propForced.cached).toBe(false);
+    expect(runCount).toBe(6);
+
     runner.dispose();
   });
 });
