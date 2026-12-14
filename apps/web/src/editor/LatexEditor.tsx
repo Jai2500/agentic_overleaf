@@ -239,6 +239,14 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     const editorKeymap = keymap.of([
       indentWithTab,
       {
+        key: 'Ctrl-`',
+        run: () => {
+          const store = useWorkspaceStore.getState();
+          store.setTerminalDrawerOpen(!store.terminalDrawerOpen);
+          return true;
+        },
+      },
+      {
         key: 'Mod-s',
         run: () => {
           void triggerLocalCompileFromStore();

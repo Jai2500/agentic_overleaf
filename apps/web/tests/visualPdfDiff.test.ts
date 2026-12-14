@@ -3,6 +3,7 @@ import {
   computeCanvasPixelDiff,
   createBlankWhiteRgba,
 } from '../src/pdf/visualPdfDiff';
+import { isTerminalToggleShortcut } from '../src/components/LocalTerminalDrawer';
 import {
   buildDaemonTerminalLaunchCommand,
   buildDaemonTerminalWsUrl,
@@ -127,5 +128,27 @@ describe('Rendered Visual PDF Diff & Opt-In Local Terminal State', () => {
     store.setPdfViewMode('proposal_preview');
     expect(useWorkspaceStore.getState().daemon.pdfViewMode).toBe('proposal_preview');
     store.setProposalPreview(null);
+  });
+
+  it('matches VS Code Ctrl+` / Ctrl+~ terminal toggle shortcut and rejects plain backtick or Cmd+`', () => {
+    expect(
+      isTerminalToggleShortcut({ ctrlKey: true, altKey: false, metaKey: false, code: 'Backquote', key: '`' }),
+    ).toBe(true);
+    expect(
+      isTerminalToggleShortcut({ ctrlKey: true, altKey: false, metaKey: false, key: '`' }),
+    ).toBe(true);
+    expect(
+      isTerminalToggleShortcut({ ctrlKey: true, altKey: false, metaKey: false, key: '~' }),
+    ).toBe(true);
+    // Rejects plain backtick, Cmd+`, and Ctrl+Alt+`
+    expect(
+      isTerminalToggleShortcut({ ctrlKey: false, altKey: false, metaKey: false, code: 'Backquote', key: '`' }),
+    ).toBe(false);
+    expect(
+      isTerminalToggleShortcut({ ctrlKey: false, altKey: false, metaKey: true, code: 'Backquote', key: '`' }),
+    ).toBe(false);
+    expect(
+      isTerminalToggleShortcut({ ctrlKey: true, altKey: true, metaKey: false, code: 'Backquote', key: '`' }),
+    ).toBe(false);
   });
 });

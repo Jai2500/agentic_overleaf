@@ -33,7 +33,7 @@ import { LeftNavPane } from './components/LeftNavPane';
 import { ActivityRail } from './components/ActivityRail';
 import { ConnectAgentModal } from './components/ConnectAgentModal';
 import { ResizeHandle } from './components/ResizeHandle';
-import { LocalTerminalDrawer } from './components/LocalTerminalDrawer';
+import { LocalTerminalDrawer, isTerminalToggleShortcut } from './components/LocalTerminalDrawer';
 import { LatexEditor } from './editor/LatexEditor';
 import { PdfViewer } from './pdf/PdfViewer';
 import { ClashResolverModal } from './features/ClashResolverModal';
@@ -106,10 +106,14 @@ const ProjectWorkspace: React.FC<{
     };
   }, [projectId, currentPrincipal]);
 
-  // Keyboard shortcuts: Ctrl/Cmd+S recompile on save, Calmness Mode cycle & Focus toggle
+  // Keyboard shortcuts: Ctrl+` terminal toggle, Ctrl/Cmd+S recompile on save, Calmness Mode cycle & Focus toggle
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+      if (isTerminalToggleShortcut(e)) {
+        e.preventDefault();
+        const store = useWorkspaceStore.getState();
+        store.setTerminalDrawerOpen(!store.terminalDrawerOpen);
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
         void triggerLocalCompileFromStore();
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'm') {

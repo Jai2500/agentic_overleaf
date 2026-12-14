@@ -70,6 +70,21 @@ function buildXtermTheme(theme: ThemeDefinition): ITheme {
   };
 }
 
+export function isTerminalToggleShortcut(e: {
+  ctrlKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+  code?: string;
+  key?: string;
+}): boolean {
+  return Boolean(
+    e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      (e.code === 'Backquote' || e.key === '`' || e.key === '~'),
+  );
+}
+
 interface LocalTerminalDrawerProps {
   projectId: string;
 }
@@ -120,11 +135,25 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
     term.loadAddon(fitAddon);
     term.open(container);
 
+    // Allow Ctrl+` inside xterm.js to toggle the terminal closed cleanly without sending bytes to bash
+    term.attachCustomKeyEventHandler((ev) => {
+      if (isTerminalToggleShortcut(ev)) {
+        if (ev.type === 'keydown') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          useWorkspaceStore.getState().setTerminalDrawerOpen(false);
+        }
+        return false;
+      }
+      return true;
+    });
+
     try {
       fitAddon.fit();
     } catch {
       // ignore initial fit if zero-sized
     }
+    requestAnimationFrame(() => term.focus());
 
     termRef.current = term;
     fitAddonRef.current = fitAddon;
@@ -297,6 +326,9 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
         <div className="flex items-center gap-2 min-w-0">
           <TerminalIcon className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
           <span className="font-semibold text-gray-800 shrink-0">Local Terminal</span>
+          <kbd className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-white border border-gray-200 font-mono text-[10px] text-gray-500 shrink-0">
+            Ctrl+`
+          </kbd>
           {canConnect && readyMeta && (
             <>
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">

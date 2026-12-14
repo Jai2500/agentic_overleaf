@@ -378,8 +378,8 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           }`}
           title={
             daemon.terminalEnabled
-              ? 'Toggle Local Agent Terminal (live PTY ready)'
-              : 'Local Agent Terminal (opt-in via --enable-terminal)'
+              ? 'Local Agent Terminal (Ctrl+`) — live PTY ready'
+              : 'Local Agent Terminal (Ctrl+`) — opt-in via --enable-terminal'
           }
           aria-label="Toggle local agent terminal"
         >
