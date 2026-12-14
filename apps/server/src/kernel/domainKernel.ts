@@ -53,13 +53,27 @@ import type { BareGitStore } from '../adapters/git.js';
 import type {
   DiscussionMessageInternal,
   DiscussionThreadInternal,
+  PrincipalWithAvatar,
   ProjectRowExtra,
   ProposalInternal,
   SqliteStore,
 } from '../adapters/sqlite.js';
 import type { CrdtManager } from '../crdt/hocuspocus.js';
 import { AppError } from '../errors.js';
-import type { AuthContext, AuthService } from '../middleware/auth.js';
+import {
+  sanitizeAvatarUrl,
+  type AuthContext,
+  type AuthService,
+  type RegisterAgentInput,
+} from '../middleware/auth.js';
+
+export type UpdateAgentInput = UpdateAgentRequest & {
+  display_name?: string;
+  avatar_color?: string;
+  avatar_url?: string | null;
+  harness_hint?: string | null;
+  model_hint?: string | null;
+};
 import {
   MiddlewarePipeline,
   normalizeContentHash,
@@ -1164,9 +1178,9 @@ export class DomainKernel {
   registerAgent(
     ctx: AuthContext,
     projectId: string,
-    req: RegisterAgentRequest,
+    req: RegisterAgentInput,
     serverOrigin: string,
-  ): RegisterAgentResponse {
+  ): RegisterAgentResponse & { principal: PrincipalWithAvatar } {
     this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'reviewer',
       humanOnly: true,
@@ -1180,6 +1194,8 @@ export class DomainKernel {
       handle: result.principal.handle,
       capability: result.principal.capability,
       role_tag: result.principal.role_tag,
+      avatar_color: result.principal.avatar_color,
+      avatar_url: result.principal.avatar_url ?? null,
     });
     this.eventBus.publish({
       projectId,
@@ -1190,12 +1206,14 @@ export class DomainKernel {
         handle: result.principal.handle,
         display_name: result.principal.display_name,
         capability: result.principal.capability,
+        avatar_color: result.principal.avatar_color,
+        avatar_url: result.principal.avatar_url ?? null,
       },
     });
     return result;
   }
 
-  listAgents(ctx: AuthContext, projectId: string): Principal[] {
+  listAgents(ctx: AuthContext, projectId: string): PrincipalWithAvatar[] {
     this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'observer',
       action: 'agent.list',
@@ -1207,8 +1225,8 @@ export class DomainKernel {
     ctx: AuthContext,
     projectId: string,
     agentId: string,
-    req: UpdateAgentRequest,
-  ): Principal {
+    req: UpdateAgentInput,
+  ): PrincipalWithAvatar {
     const { ownerRole } = this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'reviewer',
       humanOnly: true,
@@ -1258,7 +1276,15 @@ export class DomainKernel {
         }
       : undefined;
 
+    const nextAvatarUrl =
+      req.avatar_url !== undefined ? sanitizeAvatarUrl(req.avatar_url) : undefined;
+
     const updated = this.sqlite.updatePrincipal(agentId, {
+      display_name: req.display_name?.trim() || undefined,
+      avatar_color: req.avatar_color?.trim() || undefined,
+      avatar_url: nextAvatarUrl,
+      harness_hint: req.harness_hint,
+      model_hint: req.model_hint,
       status: req.status,
       capability: req.capability,
       role_tag: req.role_tag,
@@ -1270,15 +1296,24 @@ export class DomainKernel {
     }
 
     this.middleware.logAudit(ctx, projectId, 'agent.update', 'agent', agentId, {
+      display_name: updated.display_name,
+      avatar_color: updated.avatar_color,
+      avatar_url: updated.avatar_url ?? null,
+      harness_hint: updated.harness_hint ?? null,
       status: updated.status,
       capability: updated.capability,
     });
     this.eventBus.publish({
       projectId,
-      type: 'agent.status_changed',
+      type: 'agent.updated',
       actorPrincipalId: ctx.principal.id,
       payload: {
         agent_id: agentId,
+        display_name: updated.display_name,
+        avatar_color: updated.avatar_color,
+        avatar_url: updated.avatar_url ?? null,
+        harness_hint: updated.harness_hint ?? null,
+        role_tag: updated.role_tag ?? null,
         status: updated.status,
         capability: updated.capability,
       },

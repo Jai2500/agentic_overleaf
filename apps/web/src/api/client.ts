@@ -678,24 +678,37 @@ export const apiClient = {
   // Agents & Diagnostics
   async registerAgent(
     projectId: string,
-    input: RegisterAgentRequest,
+    input: RegisterAgentRequest & {
+      avatar_color?: string;
+      avatar_url?: string | null;
+    },
+    fetchImpl?: typeof fetch,
   ): Promise<RegisterAgentResponse> {
     return apiRequest<RegisterAgentResponse>(buildProjectUrl(projectId, '/agents'), {
       method: 'POST',
       body: input,
+      fetchImpl,
     });
   },
 
   async updateAgent(
     projectId: string,
     agentId: string,
-    input: UpdateAgentRequest,
+    input: UpdateAgentRequest & {
+      display_name?: string;
+      role_tag?: string | null;
+      harness_hint?: string | null;
+      avatar_color?: string;
+      avatar_url?: string | null;
+    },
+    fetchImpl?: typeof fetch,
   ): Promise<Principal> {
     const res = await apiRequest<unknown>(
       buildProjectUrl(projectId, `/agents/${encodeURIComponent(agentId)}`),
       {
         method: 'PATCH',
         body: input,
+        fetchImpl,
       },
     );
     return unwrapObject<Principal>(res, 'principal', 'agent');

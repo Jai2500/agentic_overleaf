@@ -26,7 +26,7 @@ export class RealtimeEventBus {
 
   publish(input: {
     projectId: string;
-    type: ProjectEventType;
+    type: ProjectEventType | 'agent.updated';
     actorPrincipalId: string;
     payload: Record<string, unknown>;
     mentions?: string[];
@@ -34,7 +34,7 @@ export class RealtimeEventBus {
     const event = this.sqlite.insertProjectEvent({
       id: createPrefixedId('evt'),
       project_id: input.projectId,
-      type: input.type,
+      type: input.type as ProjectEventType,
       actor_principal_id: input.actorPrincipalId,
       payload: input.payload,
       mentions: input.mentions ?? [],

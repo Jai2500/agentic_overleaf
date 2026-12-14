@@ -73,6 +73,19 @@ const CreateDiscussionExtendedSchema = CreateDiscussionRequestSchema.extend({
   invited_handles: z.array(z.string()).default([]),
 });
 
+const RegisterAgentExtendedSchema = RegisterAgentRequestSchema.extend({
+  avatar_color: z.string().trim().min(1).max(32).optional(),
+  avatar_url: z.string().max(65536).nullable().optional(),
+});
+
+const UpdateAgentExtendedSchema = UpdateAgentRequestSchema.extend({
+  display_name: z.string().trim().min(1).max(120).optional(),
+  avatar_color: z.string().trim().min(1).max(32).optional(),
+  avatar_url: z.string().max(65536).nullable().optional(),
+  harness_hint: z.string().max(64).nullable().optional(),
+  model_hint: z.string().max(120).nullable().optional(),
+});
+
 function parseBody<S extends z.ZodTypeAny>(schema: S, raw: unknown): z.output<S> {
   const res = schema.safeParse(raw);
   if (!res.success) {
@@ -369,7 +382,7 @@ export function registerApiRoutes(app: FastifyInstance, kernel: DomainKernel): v
     `${API_BASE_PATH}/projects/:projectId/agents`,
     async (req, reply) => {
       const ctx = authenticate(req);
-      const body = parseBody(RegisterAgentRequestSchema, req.body);
+      const body = parseBody(RegisterAgentExtendedSchema, req.body);
       const result = kernel.registerAgent(ctx, req.params.projectId, body, getRequestOrigin(req));
       return reply.code(201).send(result);
     },
@@ -387,7 +400,7 @@ export function registerApiRoutes(app: FastifyInstance, kernel: DomainKernel): v
     `${API_BASE_PATH}/projects/:projectId/agents/:agentId`,
     async (req) => {
       const ctx = authenticate(req);
-      const body = parseBody(UpdateAgentRequestSchema, req.body);
+      const body = parseBody(UpdateAgentExtendedSchema, req.body);
       const principal = kernel.updateAgent(ctx, req.params.projectId, req.params.agentId, body);
       return { principal };
     },

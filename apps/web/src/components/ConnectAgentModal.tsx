@@ -10,8 +10,15 @@ import {
   Shield,
   KeyRound,
 } from 'lucide-react';
-import type { AgentCapability, RegisterAgentResponse } from '@colatex/shared';
+import type { AgentCapability, Principal, RegisterAgentResponse } from '@colatex/shared';
 import { useRegisterAgent } from '../api/queries';
+import {
+  AGENT_COLOR_SWATCHES,
+  AGENT_EMOJI_PRESETS,
+  AGENT_HARNESS_OPTIONS,
+  PrincipalBadge,
+  type PrincipalWithAvatar,
+} from './PrincipalBadge';
 
 interface ConnectAgentModalProps {
   projectId: string;
@@ -30,11 +37,13 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
 }) => {
   const registerAgent = useRegisterAgent(projectId);
 
-  const [displayName, setDisplayName] = useState('Methods Reviewer');
-  const [handle, setHandle] = useState('methods-reviewer');
+  const [displayName, setDisplayName] = useState('Claude Co-Author');
+  const [handle, setHandle] = useState('claude-co-author');
   const [roleTag, setRoleTag] = useState('reviewer');
   const [capability, setCapability] = useState<AgentCapability>('proposer');
   const [harnessHint, setHarnessHint] = useState('claude-code');
+  const [avatarColor, setAvatarColor] = useState<string>(AGENT_COLOR_SWATCHES[0].hex);
+  const [avatarUrl, setAvatarUrl] = useState<string>('emoji:🤖');
   const [allowPaths, setAllowPaths] = useState('**');
   const [denyPaths, setDenyPaths] = useState('figures/**');
   const [activeTab, setActiveTab] = useState<HarnessTab>('mcp');
@@ -43,6 +52,35 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   if (!open) return null;
+
+  const isCustomImageUrl = /^(https?:\/\/|data:image\/)/i.test(avatarUrl.trim());
+  const previewOwner: Principal = {
+    id: 'preview_owner',
+    kind: 'human',
+    handle: 'you',
+    display_name: 'You',
+    avatar_color: '#4F46E5',
+    owner_user_id: null,
+    role_tag: null,
+    capability: null,
+    status: 'active',
+    created_at: '',
+  };
+  const previewAgent: PrincipalWithAvatar = {
+    id: 'preview_agent',
+    kind: 'agent',
+    handle: handle.trim() || 'agent',
+    display_name: displayName.trim() || 'Your Agent',
+    avatar_color: avatarColor,
+    avatar_url: avatarUrl.trim() || null,
+    owner_user_id: 'preview_owner',
+    capability,
+    role_tag: roleTag.trim() || 'reviewer',
+    harness_hint: harnessHint || null,
+    status: 'active',
+    created_at: '',
+  };
+  const previewPrincipalsById = new Map<string, Principal>([['preview_owner', previewOwner]]);
 
   const origin =
     typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8443';
@@ -82,6 +120,8 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
         role_tag: roleTag.trim() || 'reviewer',
         capability,
         harness_hint: harnessHint || null,
+        avatar_color: avatarColor,
+        avatar_url: avatarUrl.trim() || null,
         scope: {
           allow_paths: allowPaths
             .split(',')
@@ -179,14 +219,136 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                   onChange={(e) => setHarnessHint(e.target.value)}
                   className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
-                  <option value="claude-code">Claude Code</option>
-                  <option value="antigravity">Antigravity (agy)</option>
-                  <option value="codex">Codex CLI</option>
-                  <option value="opencode">OpenCode</option>
-                  <option value="cursor">Cursor</option>
-                  <option value="cli">Local CLI / Aider</option>
-                  <option value="custom">Custom Script / LangGraph</option>
+                  {AGENT_HARNESS_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
                 </select>
+              </div>
+            </div>
+
+            {/* Customizable Agent Identity: Live Badge Preview + Color Swatches + Emoji / Image URL */}
+            <div
+              style={{
+                backgroundColor: 'var(--cx-surface-subtle)',
+                borderColor: 'var(--cx-border-strong)',
+              }}
+              className="rounded-xl border p-3 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-gray-700">
+                  Agent Appearance &amp; Attribution Preview
+                </span>
+                <div
+                  style={{
+                    backgroundColor: 'var(--cx-surface)',
+                    borderColor: 'var(--cx-border)',
+                  }}
+                  className="inline-flex items-center px-2.5 py-1 rounded-lg border"
+                >
+                  <PrincipalBadge
+                    principal={previewAgent}
+                    principalsById={previewPrincipalsById}
+                    size="sm"
+                    showRole
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
+                {/* Color Swatches */}
+                <div className="space-y-1">
+                  <span className="block text-[10px] font-medium text-gray-500">Avatar Color</span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {AGENT_COLOR_SWATCHES.map((swatch) => {
+                      const active = avatarColor.toLowerCase() === swatch.hex.toLowerCase();
+                      return (
+                        <button
+                          key={swatch.hex}
+                          type="button"
+                          onClick={() => setAvatarColor(swatch.hex)}
+                          title={`${swatch.label} (${swatch.hex})`}
+                          aria-label={`Select ${swatch.label} avatar color`}
+                          aria-pressed={active}
+                          style={{ backgroundColor: swatch.hex }}
+                          className={`w-5 h-5 rounded-md transition-transform ${
+                            active
+                              ? 'ring-2 ring-offset-1 ring-gray-900 scale-110'
+                              : 'opacity-80 hover:opacity-100 hover:scale-105'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Emoji Presets */}
+                <div className="space-y-1">
+                  <span className="block text-[10px] font-medium text-gray-500">Badge Icon / Emoji</span>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {AGENT_EMOJI_PRESETS.map((emoji) => {
+                      const token = `emoji:${emoji}`;
+                      const active = avatarUrl.trim() === token;
+                      return (
+                        <button
+                          key={emoji}
+                          type="button"
+                          onClick={() => setAvatarUrl(token)}
+                          aria-label={`Use ${emoji} avatar`}
+                          aria-pressed={active}
+                          style={
+                            active
+                              ? {
+                                  borderColor: avatarColor,
+                                  backgroundColor: `color-mix(in srgb, ${avatarColor} 16%, var(--cx-surface))`,
+                                }
+                              : {
+                                  borderColor: 'var(--cx-border)',
+                                  backgroundColor: 'var(--cx-surface)',
+                                }
+                          }
+                          className="w-6 h-6 rounded-md border text-xs flex items-center justify-center transition-colors"
+                        >
+                          {emoji}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={() => setAvatarUrl('')}
+                      title="Use default harness glyph"
+                      style={
+                        !avatarUrl.trim()
+                          ? {
+                              borderColor: avatarColor,
+                              backgroundColor: `color-mix(in srgb, ${avatarColor} 16%, var(--cx-surface))`,
+                              color: avatarColor,
+                            }
+                          : {
+                              borderColor: 'var(--cx-border)',
+                              backgroundColor: 'var(--cx-surface)',
+                            }
+                      }
+                      className="px-1.5 h-6 rounded-md border text-[10px] font-medium text-gray-600"
+                    >
+                      Glyph
+                    </button>
+                  </div>
+                </div>
+
+                {/* Optional Custom Image URL */}
+                <div className="space-y-1">
+                  <label className="block text-[10px] font-medium text-gray-500">
+                    Custom Image URL <span className="opacity-70">(optional)</span>
+                  </label>
+                  <input
+                    value={isCustomImageUrl ? avatarUrl : ''}
+                    onChange={(e) => setAvatarUrl(e.target.value)}
+                    placeholder="https://... or data:image/..."
+                    className="w-full rounded-md border border-gray-300 px-2 py-1 text-[11px] font-mono bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
               </div>
             </div>
 

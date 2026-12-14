@@ -539,4 +539,116 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     expect(clobberMain.status).toBe(409);
     expect(clobberMain.data.error.code).toBe('file_already_exists');
   });
+
+  it('supports customizable agent identity (display_name, avatar_color, avatar_url, harness_hint) on register and live PATCH updates with agent.updated broadcast', async () => {
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice', display_name: 'Alice Chen' } },
+    );
+    const proj = await apiJson<{ project: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'Custom Identity Paper' } },
+    );
+    const pid = proj.data.project.id;
+
+    // Reject unsafe avatar_url schemes (e.g. javascript:)
+    const badAvatar = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          handle: 'unsafe-bot',
+          display_name: 'Unsafe Bot',
+          avatar_url: 'javascript:alert(1)',
+        },
+      },
+    );
+    expect(badAvatar.status).toBe(400);
+    expect(badAvatar.data.error.code).toBe('invalid_avatar_url');
+
+    // Register agent with custom avatar_color and emoji avatar_url
+    const reg = await apiJson<{
+      principal: {
+        id: string;
+        display_name: string;
+        avatar_color: string;
+        avatar_url: string | null;
+        harness_hint: string | null;
+        role_tag: string | null;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/agents`, {
+      method: 'POST',
+      token: alice.data.token,
+      body: {
+        handle: 'claude-coauthor',
+        display_name: 'Claude Co-Author',
+        role_tag: 'co-author',
+        capability: 'proposer',
+        harness_hint: 'claude-code',
+        avatar_color: '#D97757',
+        avatar_url: 'emoji:🤖',
+      },
+    });
+    expect(reg.status).toBe(201);
+    expect(reg.data.principal.display_name).toBe('Claude Co-Author');
+    expect(reg.data.principal.avatar_color).toBe('#D97757');
+    expect(reg.data.principal.avatar_url).toBe('emoji:🤖');
+    expect(reg.data.principal.harness_hint).toBe('claude-code');
+    const agentId = reg.data.principal.id;
+
+    // Subscribe to Event Bus and live-update identity via PATCH /agents/:agentId
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = harness.server.eventBus.subscribe(pid, (ev) => {
+      events.push({ type: ev.type, payload: ev.payload });
+    });
+
+    try {
+      const updated = await apiJson<{
+        principal: {
+          display_name: string;
+          avatar_color: string;
+          avatar_url: string | null;
+          harness_hint: string | null;
+          role_tag: string | null;
+        };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/agents/${agentId}`, {
+        method: 'PATCH',
+        token: alice.data.token,
+        body: {
+          display_name: 'Claude Methods Specialist',
+          avatar_color: '#4F46E5',
+          avatar_url: 'https://example.org/claude-avatar.png',
+          role_tag: 'reviewer',
+          harness_hint: 'antigravity',
+        },
+      });
+      expect(updated.status).toBe(200);
+      expect(updated.data.principal.display_name).toBe('Claude Methods Specialist');
+      expect(updated.data.principal.avatar_color).toBe('#4F46E5');
+      expect(updated.data.principal.avatar_url).toBe('https://example.org/claude-avatar.png');
+      expect(updated.data.principal.role_tag).toBe('reviewer');
+      expect(updated.data.principal.harness_hint).toBe('antigravity');
+
+      // Verify manifest returns the hydrated updated identity
+      const manifest = await apiJson<{
+        principals: Array<{ id: string; display_name: string; avatar_color: string; avatar_url?: string | null }>;
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/manifest`, { token: alice.data.token });
+      const found = manifest.data.principals.find((p) => p.id === agentId);
+      expect(found?.display_name).toBe('Claude Methods Specialist');
+      expect(found?.avatar_color).toBe('#4F46E5');
+      expect(found?.avatar_url).toBe('https://example.org/claude-avatar.png');
+
+      // Verify `agent.updated` was broadcast on the Event Bus
+      const ev = events.find((e) => e.type === 'agent.updated' && e.payload.agent_id === agentId);
+      expect(ev).toBeDefined();
+      expect(ev?.payload.display_name).toBe('Claude Methods Specialist');
+      expect(ev?.payload.avatar_url).toBe('https://example.org/claude-avatar.png');
+    } finally {
+      unsubscribe();
+    }
+  });
 });

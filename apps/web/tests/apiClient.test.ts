@@ -3,6 +3,7 @@ import * as Y from 'yjs';
 import type { QueryClient } from '@tanstack/react-query';
 import {
   ApiClientError,
+  apiClient,
   apiRequest,
   buildBlobUrl,
   buildProjectUrl,
@@ -11,6 +12,7 @@ import {
   unwrapList,
   unwrapObject,
 } from '../src/api/client';
+import { parseAvatarUrl } from '../src/components/PrincipalBadge';
 import { handleProjectEvent } from '../src/api/sse';
 import { queryKeys } from '../src/api/queries';
 import {
@@ -306,5 +308,72 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
     expect(invalidated).toContainEqual(queryKeys.revisions('prj_99'));
     expect(invalidated).toContainEqual(queryKeys.proposals('prj_99'));
     expect(invalidated).toContainEqual(queryKeys.clashGroups('prj_99'));
+  });
+
+  it('sends display_name, avatar_color, avatar_url, and harness_hint on updateAgent and parses avatar_url kinds', async () => {
+    let capturedUrl = '';
+    let capturedMethod = '';
+    let capturedBody: Record<string, unknown> = {};
+
+    const patchFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      capturedUrl = String(url);
+      capturedMethod = init?.method ?? '';
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          principal: {
+            id: 'agt_1',
+            kind: 'agent',
+            handle: 'claude-co-author',
+            display_name: 'Claude Opus',
+            avatar_color: '#D97757',
+            avatar_url: 'emoji:🧠',
+            harness_hint: 'claude-code',
+            role_tag: 'coauthor',
+            status: 'active',
+            created_at: new Date().toISOString(),
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const updated = await apiClient.updateAgent(
+      'prj_42',
+      'agt_1',
+      {
+        display_name: 'Claude Opus',
+        avatar_color: '#D97757',
+        avatar_url: 'emoji:🧠',
+        harness_hint: 'claude-code',
+        role_tag: 'coauthor',
+      },
+      patchFetch,
+    );
+
+    expect(capturedUrl).toBe('/api/v1/projects/prj_42/agents/agt_1');
+    expect(capturedMethod).toBe('PATCH');
+    expect(capturedBody).toEqual({
+      display_name: 'Claude Opus',
+      avatar_color: '#D97757',
+      avatar_url: 'emoji:🧠',
+      harness_hint: 'claude-code',
+      role_tag: 'coauthor',
+    });
+    expect(updated.display_name).toBe('Claude Opus');
+    expect(updated.avatar_color).toBe('#D97757');
+
+    // Avatar URL parser coverage (image URL, data URI, emoji token, fallback glyph)
+    expect(parseAvatarUrl('https://example.com/bot.png')).toEqual({
+      kind: 'image',
+      src: 'https://example.com/bot.png',
+    });
+    expect(parseAvatarUrl('data:image/png;base64,AAA')).toEqual({
+      kind: 'image',
+      src: 'data:image/png;base64,AAA',
+    });
+    expect(parseAvatarUrl('emoji:🤖')).toEqual({ kind: 'emoji', emoji: '🤖' });
+    expect(parseAvatarUrl(null)).toEqual({ kind: 'glyph' });
+    expect(parseAvatarUrl('javascript:alert(1)')).toEqual({ kind: 'glyph' });
   });
 });

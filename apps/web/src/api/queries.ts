@@ -345,7 +345,12 @@ export function useRestoreRevision(projectId: string) {
 export function useRegisterAgent(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (input: RegisterAgentRequest) => apiClient.registerAgent(projectId, input),
+    mutationFn: (
+      input: RegisterAgentRequest & {
+        avatar_color?: string;
+        avatar_url?: string | null;
+      },
+    ) => apiClient.registerAgent(projectId, input),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
     },
@@ -355,8 +360,19 @@ export function useRegisterAgent(projectId: string) {
 export function useUpdateAgent(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ agentId, input }: { agentId: string; input: UpdateAgentRequest }) =>
-      apiClient.updateAgent(projectId, agentId, input),
+    mutationFn: ({
+      agentId,
+      input,
+    }: {
+      agentId: string;
+      input: UpdateAgentRequest & {
+        display_name?: string;
+        role_tag?: string | null;
+        harness_hint?: string | null;
+        avatar_color?: string;
+        avatar_url?: string | null;
+      };
+    }) => apiClient.updateAgent(projectId, agentId, input),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
     },

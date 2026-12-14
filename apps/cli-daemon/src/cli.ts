@@ -3,6 +3,7 @@ import {
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
   DEFAULT_DAEMON_URL,
+  TOKEN_PREFIXES,
 } from '@colatex/shared';
 import { Command } from 'commander';
 import {
@@ -423,6 +424,11 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
     .option('--json', 'Output structured JSON', false)
     .action(async (cmdOpts) => {
       const token = resolveToken(cmdOpts.token);
+      if (token && !token.startsWith(TOKEN_PREFIXES.AGENT)) {
+        errOut.write(
+          'Note: this token is a human session token, so proposals will be attributed to you. To attribute edits to your agent (e.g. "Claude · You"), mint a colatex_agt_... token in Connect Agent.\n',
+        );
+      }
       const result = await openWorkspace({
         hubUrl: String(cmdOpts.hub),
         projectId: String(cmdOpts.project),

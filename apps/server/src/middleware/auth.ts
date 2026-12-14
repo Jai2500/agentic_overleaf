@@ -10,8 +10,35 @@ import {
   type RegisterAgentResponse,
   type RegisterHumanRequest,
 } from '@colatex/shared';
-import type { SqliteStore } from '../adapters/sqlite.js';
+import type { PrincipalWithAvatar, SqliteStore } from '../adapters/sqlite.js';
 import { AppError } from '../errors.js';
+
+export type RegisterAgentInput = RegisterAgentRequest & {
+  avatar_color?: string;
+  avatar_url?: string | null;
+};
+
+/**
+ * Validate optional `avatar_url`: accepts `http://`, `https://`, `data:image/`, or `emoji:<glyph>`.
+ */
+export function sanitizeAvatarUrl(raw: string | null | undefined): string | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('emoji:')
+  ) {
+    return trimmed;
+  }
+  throw new AppError(
+    400,
+    'invalid_avatar_url',
+    'avatar_url must start with http://, https://, data:image/, or emoji:',
+  );
+}
 
 export const SESSION_COOKIE_NAME = 'colatex_session';
 
@@ -137,9 +164,9 @@ export class AuthService {
   registerAgent(
     projectId: string,
     ownerPrincipal: Principal,
-    req: RegisterAgentRequest,
+    req: RegisterAgentInput,
     serverOrigin: string,
-  ): RegisterAgentResponse {
+  ): RegisterAgentResponse & { principal: PrincipalWithAvatar } {
     if (ownerPrincipal.kind !== 'human') {
       throw new AppError(403, 'human_only_action', 'Only human project members can register agents');
     }
@@ -171,7 +198,8 @@ export class AuthService {
     };
 
     const now = new Date().toISOString();
-    const agentPrincipal: Principal = {
+    const avatarUrl = sanitizeAvatarUrl(req.avatar_url);
+    const agentPrincipal: PrincipalWithAvatar = {
       id: createPrefixedId('agt'),
       kind: 'agent',
       handle: req.handle,
@@ -181,7 +209,8 @@ export class AuthService {
       capability,
       harness_hint: req.harness_hint ?? null,
       model_hint: req.model_hint ?? null,
-      avatar_color: pickAvatarColor(`agt:${projectId}:${req.handle}`),
+      avatar_color: req.avatar_color?.trim() || pickAvatarColor(`agt:${projectId}:${req.handle}`),
+      avatar_url: avatarUrl,
       status: 'active',
       scope,
       created_at: now,

@@ -1,9 +1,60 @@
-import React from 'react';
-import { Sparkles } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Bot, Sparkles } from 'lucide-react';
 import type { Principal } from '@colatex/shared';
 
+export type PrincipalWithAvatar = Principal & {
+  avatar_url?: string | null;
+};
+
+export const AGENT_COLOR_SWATCHES = [
+  { label: 'Terracotta', hex: '#D97757' },
+  { label: 'Indigo', hex: '#4F46E5' },
+  { label: 'Emerald', hex: '#059669' },
+  { label: 'Cyan', hex: '#0891B2' },
+  { label: 'Violet', hex: '#7C3AED' },
+  { label: 'Rose', hex: '#E11D48' },
+] as const;
+
+export const AGENT_EMOJI_PRESETS = ['🤖', '✨', '🔬', '📝', '🧠', '⚡'] as const;
+
+export const AGENT_HARNESS_OPTIONS = [
+  { value: 'claude-code', label: 'Claude Code' },
+  { value: 'antigravity', label: 'Antigravity (agy)' },
+  { value: 'codex', label: 'Codex CLI' },
+  { value: 'opencode', label: 'OpenCode' },
+  { value: 'cursor', label: 'Cursor' },
+  { value: 'cli', label: 'Local CLI / Aider' },
+  { value: 'custom', label: 'Custom Script / LangGraph' },
+] as const;
+
+export type ParsedAvatar =
+  | { kind: 'image'; src: string }
+  | { kind: 'emoji'; emoji: string }
+  | { kind: 'glyph' };
+
+export function parseAvatarUrl(avatarUrl?: string | null): ParsedAvatar {
+  const trimmed = avatarUrl?.trim();
+  if (!trimmed) return { kind: 'glyph' };
+  if (/^(https?:\/\/|data:image\/)/i.test(trimmed)) {
+    return { kind: 'image', src: trimmed };
+  }
+  if (trimmed.startsWith('emoji:')) {
+    const emoji = trimmed.slice('emoji:'.length).trim();
+    if (emoji) return { kind: 'emoji', emoji };
+  }
+  return { kind: 'glyph' };
+}
+
+export function getPrincipalAvatarUrl(
+  principal: Principal | null | undefined,
+): string | null {
+  if (!principal) return null;
+  const raw = (principal as PrincipalWithAvatar).avatar_url;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+}
+
 interface PrincipalBadgeProps {
-  principal?: Principal | null;
+  principal?: PrincipalWithAvatar | null;
   principalsById?: Map<string, Principal>;
   fallbackId?: string;
   size?: 'xs' | 'sm';
@@ -27,9 +78,26 @@ export const PrincipalAvatar: React.FC<{
   kind: 'human' | 'agent';
   displayName: string;
   color?: string;
+  avatarUrl?: string | null;
+  harnessHint?: string | null;
   size?: 'xs' | 'sm';
   title?: string;
-}> = ({ kind, displayName, color = '#4F46E5', size = 'sm', title }) => {
+}> = ({
+  kind,
+  displayName,
+  color = '#4F46E5',
+  avatarUrl = null,
+  harnessHint = null,
+  size = 'sm',
+  title,
+}) => {
+  const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [avatarUrl]);
+
+  const parsed = parseAvatarUrl(avatarUrl);
   const initials = displayName
     .split(/\s+/)
     .slice(0, 2)
@@ -37,14 +105,73 @@ export const PrincipalAvatar: React.FC<{
     .join('');
 
   const dim = size === 'xs' ? 'w-5 h-5 text-[9px]' : 'w-6 h-6 text-[10px]';
+  const iconDim = size === 'xs' ? 'w-3 h-3' : 'w-3.5 h-3.5';
 
   if (kind === 'agent') {
+    const tintBg = `color-mix(in srgb, ${color} 16%, var(--cx-surface, #ffffff))`;
+    const tintBorder = `color-mix(in srgb, ${color} 55%, var(--cx-border, #d1d5db))`;
+
+    if (parsed.kind === 'image' && !imgError) {
+      return (
+        <span
+          title={title ?? displayName}
+          style={{ borderColor: tintBorder, backgroundColor: tintBg }}
+          className={`inline-flex items-center justify-center ${dim} rounded-lg border overflow-hidden shrink-0`}
+        >
+          <img
+            src={parsed.src}
+            alt={displayName}
+            onError={() => setImgError(true)}
+            className="w-full h-full object-cover"
+          />
+        </span>
+      );
+    }
+
+    if (parsed.kind === 'emoji') {
+      return (
+        <span
+          title={title ?? displayName}
+          style={{ backgroundColor: tintBg, borderColor: tintBorder }}
+          className={`inline-flex items-center justify-center ${dim} rounded-lg border shrink-0 leading-none select-none ${
+            size === 'xs' ? 'text-[11px]' : 'text-[13px]'
+          }`}
+        >
+          {parsed.emoji}
+        </span>
+      );
+    }
+
+    const useSparkles =
+      !harnessHint || harnessHint === 'antigravity' || harnessHint === 'cursor';
+
     return (
       <span
         title={title ?? displayName}
-        className={`inline-flex items-center justify-center ${dim} rounded-md border border-slate-300 bg-slate-100 text-slate-700 font-semibold shrink-0 relative`}
+        style={{ backgroundColor: tintBg, borderColor: tintBorder, color }}
+        className={`inline-flex items-center justify-center ${dim} rounded-lg border font-semibold shrink-0 relative`}
       >
-        <Sparkles className={size === 'xs' ? 'w-2.5 h-2.5 text-indigo-600' : 'w-3 h-3 text-indigo-600'} />
+        {useSparkles ? (
+          <Sparkles className={iconDim} />
+        ) : (
+          <Bot className={iconDim} />
+        )}
+      </span>
+    );
+  }
+
+  if (parsed.kind === 'image' && !imgError) {
+    return (
+      <span
+        title={title ?? displayName}
+        className={`inline-flex items-center justify-center ${dim} rounded-full overflow-hidden shrink-0 ring-2 ring-white`}
+      >
+        <img
+          src={parsed.src}
+          alt={displayName}
+          onError={() => setImgError(true)}
+          className="w-full h-full object-cover"
+        />
       </span>
     );
   }
@@ -69,13 +196,18 @@ export const PrincipalBadge: React.FC<PrincipalBadgeProps> = ({
 }) => {
   const label = formatPrincipalLabel(principal, principalsById, fallbackId);
   const kind = principal?.kind ?? 'human';
+  const color = principal?.avatar_color || '#4F46E5';
+  const avatarUrl = getPrincipalAvatarUrl(principal);
+  const agentTag = principal?.harness_hint?.trim() || 'AGENT';
 
   return (
     <span className="inline-flex items-center gap-1.5 min-w-0">
       <PrincipalAvatar
         kind={kind}
         displayName={principal?.display_name ?? fallbackId ?? 'User'}
-        color={principal?.avatar_color}
+        color={color}
+        avatarUrl={avatarUrl}
+        harnessHint={principal?.harness_hint}
         size={size}
         title={label}
       />
@@ -86,8 +218,21 @@ export const PrincipalBadge: React.FC<PrincipalBadgeProps> = ({
       >
         {label}
       </span>
+      {kind === 'agent' && (
+        <span
+          style={{
+            backgroundColor: `color-mix(in srgb, ${color} 14%, var(--cx-surface, #ffffff))`,
+            borderColor: `color-mix(in srgb, ${color} 45%, var(--cx-border, #d1d5db))`,
+            color,
+          }}
+          className="shrink-0 font-mono text-[9px] font-semibold uppercase tracking-wide px-1.5 py-0.2 rounded border leading-tight"
+          title={`External Agent (${agentTag})`}
+        >
+          {agentTag}
+        </span>
+      )}
       {showRole && principal?.kind === 'agent' && principal.capability && (
-        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+        <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
           {principal.capability}
         </span>
       )}

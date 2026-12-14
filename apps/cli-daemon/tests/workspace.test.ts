@@ -1427,4 +1427,84 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     expect(conflictsMd).toContain('Human rewrote conclusion!');
     expect(conflictsMd).toContain('Agent conflicting conclusion.');
   });
+
+  it('prints a helpful stderr notice on `colatex workspace open` when given a non-agent token', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-tokwarn-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const mockHub = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname.endsWith('/manifest')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_tok',
+              name: 'Token Notice Paper',
+              root_tex_file_id: null,
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_tok.git',
+              head_revision_id: 'rev_1',
+              policy: {},
+              created_at: '2026-12-14T00:00:00.000Z',
+              updated_at: '2026-12-14T00:00:00.000Z',
+            },
+            files: [],
+            principals: [],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[]');
+    });
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const port = (mockHub.address() as AddressInfo).port;
+
+    // 1. Human session token -> emits friendly attribution notice on stderr
+    const out1 = new PassThrough();
+    const err1 = new PassThrough();
+    const errChunks1: string[] = [];
+    err1.on('data', (c) => errChunks1.push(c.toString('utf8')));
+
+    await createCliProgram({ stdout: out1, stderr: err1 }).parseAsync([
+      'node',
+      'colatex',
+      'workspace',
+      'open',
+      '--hub',
+      `http://127.0.0.1:${port}`,
+      '--project',
+      'prj_tok',
+      '--token',
+      'colatex_ses_human_token_123',
+      '--dir',
+      path.join(tmp, 'ws-human'),
+    ]);
+    expect(errChunks1.join('')).toContain('Note: this token is a human session token');
+    expect(errChunks1.join('')).toContain('colatex_agt_...');
+
+    // 2. Minted agent token -> zero warning notice
+    const out2 = new PassThrough();
+    const err2 = new PassThrough();
+    const errChunks2: string[] = [];
+    err2.on('data', (c) => errChunks2.push(c.toString('utf8')));
+
+    await createCliProgram({ stdout: out2, stderr: err2 }).parseAsync([
+      'node',
+      'colatex',
+      'workspace',
+      'open',
+      '--hub',
+      `http://127.0.0.1:${port}`,
+      '--project',
+      'prj_tok',
+      '--token',
+      'colatex_agt_agent_token_123',
+      '--dir',
+      path.join(tmp, 'ws-agent'),
+    ]);
+    expect(errChunks2.join('')).toBe('');
+  });
 });

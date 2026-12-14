@@ -6,7 +6,6 @@ import {
   Bell,
   Bot,
   Circle,
-  Sparkles,
   WifiOff,
   Check,
   Link2,
@@ -25,7 +24,7 @@ import {
   getCalmnessCapabilities,
   summarizeDigestItems,
 } from '../stores/calmness';
-import { PrincipalAvatar } from './PrincipalBadge';
+import { PrincipalAvatar, getPrincipalAvatarUrl } from './PrincipalBadge';
 import { ThemePicker } from './ThemePicker';
 
 interface TopWorkspaceBarProps {
@@ -257,7 +256,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
               <button
                 type="button"
                 onClick={() => openDrawerTab('agents')}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-300 bg-slate-50 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-300 bg-slate-50 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
                 title={activeAgents
                   .map((a) => {
                     const owner = a.owner_user_id ? principalsById.get(a.owner_user_id) : null;
@@ -265,8 +264,20 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                   })
                   .join(', ')}
               >
-                <Sparkles className="w-3 h-3 text-indigo-600" />
-                <span>{activeAgents.length}</span>
+                <span className="flex items-center -space-x-1">
+                  {activeAgents.slice(0, 3).map((agent) => (
+                    <PrincipalAvatar
+                      key={agent.id}
+                      kind="agent"
+                      displayName={agent.display_name}
+                      color={agent.avatar_color}
+                      avatarUrl={getPrincipalAvatarUrl(agent)}
+                      harnessHint={agent.harness_hint}
+                      size="xs"
+                    />
+                  ))}
+                </span>
+                <span className="px-0.5">{activeAgents.length}</span>
               </button>
             )}
           </div>

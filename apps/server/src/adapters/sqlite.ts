@@ -32,6 +32,10 @@ import {
   type VerificationBadges,
 } from '@colatex/shared';
 
+export type PrincipalWithAvatar = Principal & {
+  avatar_url?: string | null;
+};
+
 export interface SessionRecord {
   id: string;
   token_hash: string;
@@ -79,6 +83,7 @@ CREATE TABLE IF NOT EXISTS principals (
   harness_hint TEXT,
   model_hint TEXT,
   avatar_color TEXT NOT NULL,
+  avatar_url TEXT,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'revoked')),
   scope_json TEXT,
   passphrase_hash TEXT,
@@ -398,6 +403,13 @@ export class SqliteStore {
         `ALTER TABLE proposals ADD COLUMN proposed_assets_json TEXT NOT NULL DEFAULT '[]'`,
       );
     }
+
+    const principalCols = this.db.prepare(`PRAGMA table_info(principals)`).all() as Array<{
+      name: string;
+    }>;
+    if (!principalCols.some((c) => c.name === 'avatar_url')) {
+      this.db.exec(`ALTER TABLE principals ADD COLUMN avatar_url TEXT`);
+    }
   }
 
   close(): void {
@@ -406,7 +418,7 @@ export class SqliteStore {
 
   // ---- Principals ----
 
-  private mapPrincipal(row: Record<string, unknown>): Principal {
+  private mapPrincipal(row: Record<string, unknown>): PrincipalWithAvatar {
     const scope = row.scope_json
       ? safeParseJson<AgentScopeGrant | undefined>(row.scope_json as string, undefined)
       : undefined;
@@ -421,6 +433,7 @@ export class SqliteStore {
       harness_hint: (row.harness_hint as string | null) ?? null,
       model_hint: (row.model_hint as string | null) ?? null,
       avatar_color: row.avatar_color as string,
+      avatar_url: (row.avatar_url as string | null) ?? null,
       status: (row.status as Principal['status']) ?? 'active',
       ...(scope ? { scope } : {}),
       created_at: row.created_at as string,
@@ -428,14 +441,14 @@ export class SqliteStore {
   }
 
   insertPrincipal(
-    p: Principal,
+    p: PrincipalWithAvatar,
     extra?: { passphraseHash?: string | null; projectId?: string | null },
   ): void {
     this.db
       .prepare(
         `INSERT INTO principals
-         (id, kind, handle, display_name, owner_user_id, role_tag, capability, harness_hint, model_hint, avatar_color, status, scope_json, passphrase_hash, project_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, kind, handle, display_name, owner_user_id, role_tag, capability, harness_hint, model_hint, avatar_color, avatar_url, status, scope_json, passphrase_hash, project_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         p.id,
@@ -448,6 +461,7 @@ export class SqliteStore {
         p.harness_hint ?? null,
         p.model_hint ?? null,
         p.avatar_color,
+        p.avatar_url ?? null,
         p.status,
         p.scope ? JSON.stringify(p.scope) : null,
         extra?.passphraseHash ?? null,
@@ -456,14 +470,14 @@ export class SqliteStore {
       );
   }
 
-  getPrincipalById(id: string): Principal | null {
+  getPrincipalById(id: string): PrincipalWithAvatar | null {
     const row = this.db.prepare(`SELECT * FROM principals WHERE id = ?`).get(id) as
       | Record<string, unknown>
       | undefined;
     return row ? this.mapPrincipal(row) : null;
   }
 
-  getHumanByHandle(handle: string): (Principal & { passphrase_hash: string | null }) | null {
+  getHumanByHandle(handle: string): (PrincipalWithAvatar & { passphrase_hash: string | null }) | null {
     const row = this.db
       .prepare(`SELECT * FROM principals WHERE kind = 'human' AND lower(handle) = lower(?) LIMIT 1`)
       .get(handle) as Record<string, unknown> | undefined;
@@ -474,7 +488,7 @@ export class SqliteStore {
     };
   }
 
-  getAgentByProjectAndHandle(projectId: string, handle: string): Principal | null {
+  getAgentByProjectAndHandle(projectId: string, handle: string): PrincipalWithAvatar | null {
     const row = this.db
       .prepare(
         `SELECT * FROM principals WHERE kind = 'agent' AND project_id = ? AND lower(handle) = lower(?) LIMIT 1`,
@@ -483,7 +497,7 @@ export class SqliteStore {
     return row ? this.mapPrincipal(row) : null;
   }
 
-  listProjectAgents(projectId: string): Principal[] {
+  listProjectAgents(projectId: string): PrincipalWithAvatar[] {
     const rows = this.db
       .prepare(`SELECT * FROM principals WHERE kind = 'agent' AND project_id = ? ORDER BY created_at ASC`)
       .all(projectId) as Array<Record<string, unknown>>;
@@ -494,25 +508,43 @@ export class SqliteStore {
     id: string,
     patch: {
       display_name?: string;
+      avatar_color?: string;
+      avatar_url?: string | null;
+      harness_hint?: string | null;
+      model_hint?: string | null;
       status?: Principal['status'];
       capability?: Principal['capability'];
       role_tag?: string | null;
       scope?: AgentScopeGrant;
     },
-  ): Principal | null {
+  ): PrincipalWithAvatar | null {
     const existing = this.getPrincipalById(id);
     if (!existing) return null;
     const nextDisplay = patch.display_name ?? existing.display_name;
+    const nextColor = patch.avatar_color ?? existing.avatar_color;
+    const nextAvatarUrl =
+      patch.avatar_url !== undefined ? patch.avatar_url : (existing.avatar_url ?? null);
+    const nextHarness =
+      patch.harness_hint !== undefined ? patch.harness_hint : (existing.harness_hint ?? null);
+    const nextModel =
+      patch.model_hint !== undefined ? patch.model_hint : (existing.model_hint ?? null);
     const nextStatus = patch.status ?? existing.status;
     const nextCap = patch.capability !== undefined ? patch.capability : existing.capability;
     const nextRole = patch.role_tag !== undefined ? patch.role_tag : existing.role_tag;
     const nextScope = patch.scope ?? existing.scope;
     this.db
       .prepare(
-        `UPDATE principals SET display_name = ?, status = ?, capability = ?, role_tag = ?, scope_json = ? WHERE id = ?`,
+        `UPDATE principals
+         SET display_name = ?, avatar_color = ?, avatar_url = ?, harness_hint = ?, model_hint = ?,
+             status = ?, capability = ?, role_tag = ?, scope_json = ?
+         WHERE id = ?`,
       )
       .run(
         nextDisplay,
+        nextColor,
+        nextAvatarUrl,
+        nextHarness,
+        nextModel,
         nextStatus,
         nextCap,
         nextRole,
