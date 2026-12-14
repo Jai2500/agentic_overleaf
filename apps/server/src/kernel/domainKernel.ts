@@ -61,6 +61,7 @@ import type {
 import type { CrdtManager } from '../crdt/hocuspocus.js';
 import { AppError } from '../errors.js';
 import {
+  normalizeInviteCode,
   sanitizeAvatarUrl,
   type AuthContext,
   type AuthService,
@@ -418,7 +419,8 @@ export class DomainKernel {
     if (ctx.principal.kind !== 'human') {
       throw new AppError(403, 'human_only_action', 'Only human principals can join via invite code');
     }
-    const project = this.sqlite.getProjectByInviteCode(inviteCode.trim());
+    const normalized = normalizeInviteCode(inviteCode);
+    const project = this.sqlite.getProjectByInviteCode(normalized);
     if (!project) {
       throw new AppError(404, 'invalid_invite_code', 'Invite code not found');
     }
@@ -474,8 +476,13 @@ export class DomainKernel {
       ? this.sqlite.getRevisionById(projectId, project.head_revision_id)
       : null;
 
+    const projectPayload =
+      ctx.principal.kind === 'human'
+        ? project
+        : (({ invite_code: _hidden, ...rest }) => rest)(project);
+
     return {
-      project,
+      project: projectPayload,
       files,
       principals,
       ...(ctx.principal.kind === 'human' ? { invite_code: project.invite_code } : {}),

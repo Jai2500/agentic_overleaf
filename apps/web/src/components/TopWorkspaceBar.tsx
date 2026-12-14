@@ -8,7 +8,9 @@ import {
   Circle,
   WifiOff,
   Check,
+  Copy,
   Link2,
+  LogOut,
   X,
   Code2,
   Columns2,
@@ -34,6 +36,7 @@ interface TopWorkspaceBarProps {
   syncState: SyncConnectionState;
   onBackToProjects: () => void;
   onQuickCheckpoint: () => void;
+  onSignOut: () => void | Promise<void>;
 }
 
 export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
@@ -43,6 +46,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   syncState,
   onBackToProjects,
   onQuickCheckpoint,
+  onSignOut,
 }) => {
   const leftPaneOpen = useWorkspaceStore((s) => s.leftPaneOpen);
   const setLeftPaneOpen = useWorkspaceStore((s) => s.setLeftPaneOpen);
@@ -61,7 +65,9 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   const setTerminalDrawerOpen = useWorkspaceStore((s) => s.setTerminalDrawerOpen);
   const daemon = useWorkspaceStore((s) => s.daemon);
 
+  const [shareOpen, setShareOpen] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
 
   const caps = getCalmnessCapabilities(calmnessMode);
   const digestSummary = summarizeDigestItems(digestItems);
@@ -71,12 +77,29 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   const humanPresence = presenceUsers.filter((u) => u.kind === 'human');
   const principalsById = new Map(principals.map((p) => [p.id, p]));
 
-  const handleCopyInvite = async () => {
-    const url = `${window.location.origin}/?project=${encodeURIComponent(project.id)}`;
+  const inviteCode =
+    (project as Project & { invite_code?: string | null }).invite_code?.trim() || null;
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const inviteLink = inviteCode
+    ? `${origin}/?project=${encodeURIComponent(project.id)}&invite=${encodeURIComponent(inviteCode)}`
+    : `${origin}/?project=${encodeURIComponent(project.id)}`;
+
+  const handleCopyInviteLink = async () => {
     try {
-      await navigator.clipboard.writeText(url);
+      await navigator.clipboard.writeText(inviteLink);
       setCopiedInvite(true);
       setTimeout(() => setCopiedInvite(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCopyInviteCode = async () => {
+    if (!inviteCode) return;
+    try {
+      await navigator.clipboard.writeText(inviteCode);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
     } catch {
       // ignore
     }
@@ -126,19 +149,89 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           Checkpoint
         </button>
 
-        <button
-          type="button"
-          onClick={() => void handleCopyInvite()}
-          className="hidden lg:inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-gray-500 hover:bg-gray-100 hover:text-gray-800"
-          title="Copy project share URL"
-        >
-          {copiedInvite ? (
-            <Check className="w-3.5 h-3.5 text-emerald-600" />
-          ) : (
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => setShareOpen((v) => !v)}
+            className={`hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition-colors ${
+              shareOpen
+                ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200 font-medium'
+                : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800'
+            }`}
+            title="Share invite link & code with co-authors"
+          >
             <Link2 className="w-3.5 h-3.5" />
+            Share
+          </button>
+
+          {shareOpen && (
+            <div className="absolute left-0 top-full mt-2 w-80 sm:w-96 bg-white rounded-xl border border-gray-200 shadow-lg p-3.5 z-50 space-y-3 select-text">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-gray-900">Invite Co-Authors</span>
+                <button
+                  type="button"
+                  onClick={() => setShareOpen(false)}
+                  className="p-0.5 rounded text-gray-400 hover:text-gray-700"
+                  aria-label="Close share popover"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="space-y-1">
+                <span className="block text-[10px] font-medium uppercase tracking-wide text-gray-500">
+                  1-Click Invite Link
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    readOnly
+                    value={inviteLink}
+                    onFocus={(e) => e.currentTarget.select()}
+                    className="flex-1 min-w-0 rounded-md border border-gray-300 bg-gray-50 px-2 py-1 text-[11px] font-mono text-gray-800"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyInviteLink()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700 shrink-0"
+                  >
+                    {copiedInvite ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    {copiedInvite ? 'Copied' : 'Copy Link'}
+                  </button>
+                </div>
+              </div>
+
+              {inviteCode && (
+                <div className="space-y-1">
+                  <span className="block text-[10px] font-medium uppercase tracking-wide text-gray-500">
+                    Invite Code
+                  </span>
+                  <div className="flex items-center justify-between gap-2 rounded-md border border-gray-200 bg-gray-50 px-2.5 py-1.5">
+                    <code className="text-xs font-mono font-semibold text-gray-900 truncate">
+                      {inviteCode}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyInviteCode()}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-gray-300 bg-white text-[11px] text-gray-700 hover:bg-gray-100 shrink-0"
+                    >
+                      {copiedCode ? (
+                        <Check className="w-3 h-3 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      {copiedCode ? 'Copied' : 'Copy Code'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <p className="text-[11px] text-gray-500 leading-snug">
+                Share the Invite Link or <code className="font-mono">inv_...</code> code (not{' '}
+                <code className="font-mono">prj_...</code>) with collaborators.
+              </p>
+            </div>
           )}
-          {copiedInvite ? 'Copied' : 'Share'}
-        </button>
+        </div>
 
         {syncState === 'offline' && (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-[11px] text-amber-800">
@@ -401,6 +494,17 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
         </button>
 
         <ThemePicker />
+
+        {/* Compact Sign Out button */}
+        <button
+          type="button"
+          onClick={() => void onSignOut()}
+          className="p-1.5 rounded-md text-gray-500 hover:bg-gray-100 hover:text-gray-900 transition-colors"
+          title="Sign out"
+          aria-label="Sign out"
+        >
+          <LogOut className="w-4 h-4" />
+        </button>
       </div>
     </header>
   );

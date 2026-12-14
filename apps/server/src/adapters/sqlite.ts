@@ -582,6 +582,13 @@ export class SqliteStore {
     return row ?? null;
   }
 
+  revokeSessionByHash(tokenHash: string, revokedAt = new Date().toISOString()): boolean {
+    const info = this.db
+      .prepare(`UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL`)
+      .run(revokedAt, tokenHash);
+    return info.changes > 0;
+  }
+
   revokeSessionsForPrincipal(principalId: string, revokedAt: string): void {
     this.db
       .prepare(`UPDATE sessions SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL`)

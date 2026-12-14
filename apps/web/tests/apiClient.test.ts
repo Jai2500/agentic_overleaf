@@ -8,6 +8,8 @@ import {
   buildBlobUrl,
   buildProjectUrl,
   buildSseUrl,
+  extractInviteCode,
+  getAuthToken,
   setAuthToken,
   unwrapList,
   unwrapObject,
@@ -375,5 +377,63 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
     expect(parseAvatarUrl('emoji:🤖')).toEqual({ kind: 'emoji', emoji: '🤖' });
     expect(parseAvatarUrl(null)).toEqual({ kind: 'glyph' });
     expect(parseAvatarUrl('javascript:alert(1)')).toEqual({ kind: 'glyph' });
+  });
+
+  it('extractInviteCode parses bare inv_ codes and full/relative invite URLs, and signOut calls POST /auth/logout', async () => {
+    expect(extractInviteCode('  inv_abc123  ')).toBe('inv_abc123');
+    expect(
+      extractInviteCode('https://demo.trycloudflare.com/?project=prj_9&invite=inv_xyz789'),
+    ).toBe('inv_xyz789');
+    expect(extractInviteCode('/?project=prj_9&invite=inv_rel456')).toBe('inv_rel456');
+    expect(extractInviteCode('   ')).toBe('');
+
+    setAuthToken('colatex_ses_logout_test');
+    let logoutUrl = '';
+    let logoutMethod = '';
+    let logoutCredentials: RequestCredentials | undefined;
+    let logoutAuthHeader = '';
+
+    const logoutFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      logoutUrl = String(url);
+      logoutMethod = init?.method ?? '';
+      logoutCredentials = init?.credentials;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      logoutAuthHeader = headers.Authorization ?? '';
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    await apiClient.signOut(logoutFetch);
+    expect(logoutUrl).toBe('/api/v1/auth/logout');
+    expect(logoutMethod).toBe('POST');
+    expect(logoutCredentials).toBe('include');
+    expect(logoutAuthHeader).toBe('Bearer colatex_ses_logout_test');
+    expect(getAuthToken()).toBeNull();
+
+    // Also verifies joinProject normalizes a full invite URL before POSTing
+    let joinedBody: Record<string, unknown> = {};
+    const joinFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      joinedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          project: {
+            id: 'prj_9',
+            name: 'Shared Paper',
+            default_engine: 'pdflatex',
+            updated_at: new Date().toISOString(),
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const joined = await apiClient.joinProject(
+      'https://demo.trycloudflare.com/?project=prj_9&invite=inv_xyz789',
+      joinFetch,
+    );
+    expect(joinedBody).toEqual({ invite_code: 'inv_xyz789' });
+    expect(joined.id).toBe('prj_9');
   });
 });

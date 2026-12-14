@@ -8,18 +8,19 @@ import {
   FolderOpen,
   LogOut,
   Users,
+  Copy,
 } from 'lucide-react';
 import type { Principal } from '@colatex/shared';
-import { apiClient, type ProjectSummary } from '../api/client';
+import { apiClient, extractInviteCode, type ProjectSummary } from '../api/client';
 import { useCreateProject, useProjects } from '../api/queries';
 import { PrincipalAvatar } from './PrincipalBadge';
 import { ThemePicker } from './ThemePicker';
 
 interface AuthOnboardingProps {
   principal: Principal | null;
-  onAuthenticated: (principal: Principal) => void;
+  onAuthenticated: (principal: Principal, joinedProjectId?: string | null) => void;
   onSelectProject: (projectId: string) => void;
-  onSignOut: () => void;
+  onSignOut: () => void | Promise<void>;
 }
 
 function slugifyHandle(name: string): string {
@@ -61,6 +62,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [joinCode, setJoinCode] = useState(initialInvite);
   const [projectError, setProjectError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
 
   const projectsQuery = useProjects(Boolean(principal));
   const createProject = useCreateProject();
@@ -72,13 +74,14 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     setAuthError(null);
     try {
       const color = AVATAR_PALETTE[displayName.trim().length % AVATAR_PALETTE.length];
+      const extractedInvite = extractInviteCode(inviteCode);
       const res = await apiClient.createSession({
         handle: slugifyHandle(displayName.trim()),
         display_name: displayName.trim(),
-        ...(inviteCode.trim() ? { invite_code: inviteCode.trim() } : {}),
+        ...(extractedInvite ? { invite_code: extractedInvite } : {}),
         avatar_color: color,
       });
-      onAuthenticated(res.principal);
+      onAuthenticated(res.principal, res.joined_project_id ?? null);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Unable to sign in');
     } finally {
@@ -106,10 +109,11 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
   const handleJoinProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!joinCode.trim()) return;
+    const extracted = extractInviteCode(joinCode);
+    if (!extracted) return;
     setProjectError(null);
     try {
-      const project = await apiClient.joinProject(joinCode.trim());
+      const project = await apiClient.joinProject(extracted);
       setJoinCode('');
       await projectsQuery.refetch();
       onSelectProject(project.id);
@@ -119,12 +123,24 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   };
 
   const copyInviteLink = async (project: ProjectSummary) => {
-    const code = project.invite_code ?? project.id;
-    const url = `${window.location.origin}/?project=${encodeURIComponent(project.id)}&invite=${encodeURIComponent(code)}`;
+    const url = project.invite_code
+      ? `${window.location.origin}/?project=${encodeURIComponent(project.id)}&invite=${encodeURIComponent(project.invite_code)}`
+      : `${window.location.origin}/?project=${encodeURIComponent(project.id)}`;
     try {
       await navigator.clipboard.writeText(url);
       setCopiedId(project.id);
       setTimeout(() => setCopiedId(null), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const copyInviteCode = async (project: ProjectSummary) => {
+    if (!project.invite_code) return;
+    try {
+      await navigator.clipboard.writeText(project.invite_code);
+      setCopiedCodeId(project.id);
+      setTimeout(() => setCopiedCodeId(null), 2000);
     } catch {
       // ignore clipboard errors
     }
@@ -174,7 +190,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                 type="text"
                 value={inviteCode}
                 onChange={(e) => setInviteCode(e.target.value)}
-                placeholder="Paste project invite code if joining a co-author"
+                placeholder="Paste invite code (inv_...) or invite link"
                 className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
               />
             </div>
@@ -268,19 +284,39 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   key={project.id}
                   className="bg-white rounded-xl border border-gray-200 hover:border-indigo-300 transition-colors p-4 flex items-center justify-between gap-4"
                 >
-                  <button
-                    type="button"
-                    onClick={() => onSelectProject(project.id)}
-                    className="text-left min-w-0 flex-1"
-                  >
-                    <h3 className="text-sm font-semibold text-gray-900 truncate hover:text-indigo-700">
-                      {project.name}
-                    </h3>
-                    <p className="text-xs text-gray-500 mt-0.5 font-mono">
-                      {project.id} · {project.default_engine} · updated{' '}
-                      {new Date(project.updated_at).toLocaleDateString()}
-                    </p>
-                  </button>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => onSelectProject(project.id)}
+                      className="text-left min-w-0 w-full"
+                    >
+                      <h3 className="text-sm font-semibold text-gray-900 truncate hover:text-indigo-700">
+                        {project.name}
+                      </h3>
+                      <p className="text-xs text-gray-500 mt-0.5 font-mono">
+                        {project.id} · {project.default_engine} · updated{' '}
+                        {new Date(project.updated_at).toLocaleDateString()}
+                      </p>
+                    </button>
+                    {project.invite_code && (
+                      <div className="flex items-center gap-1.5 text-[11px]">
+                        <span className="text-gray-500">Invite code:</span>
+                        <button
+                          type="button"
+                          onClick={() => void copyInviteCode(project)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-gray-100 border border-gray-200 font-mono text-[10px] text-gray-800 hover:border-indigo-300"
+                          title="Copy invite code (inv_...)"
+                        >
+                          <span>{project.invite_code}</span>
+                          {copiedCodeId === project.id ? (
+                            <Check className="w-2.5 h-2.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-2.5 h-2.5 text-gray-500" />
+                          )}
+                        </button>
+                      </div>
+                    )}
+                  </div>
 
                   <div className="flex items-center gap-2 shrink-0">
                     <button
@@ -365,7 +401,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
               type="text"
               value={joinCode}
               onChange={(e) => setJoinCode(e.target.value)}
-              placeholder="Paste invite code or project ID"
+              placeholder="Paste invite code (inv_...) or invite link"
               className="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500"
             />
             <button

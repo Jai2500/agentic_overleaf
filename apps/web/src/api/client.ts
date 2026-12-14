@@ -288,15 +288,52 @@ export function buildBlobUrl(projectId: string, sha256: string): string {
   return buildProjectUrl(projectId, `/blobs/${encodeURIComponent(sha256)}`);
 }
 
+/**
+ * Extracts a bare `inv_...` invite code from either a raw code or a full/relative
+ * invite URL such as `https://example.trycloudflare.com/?project=prj_1&invite=inv_abc`.
+ */
+export function extractInviteCode(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = trimmed.includes('://')
+      ? new URL(trimmed)
+      : trimmed.startsWith('/') || trimmed.startsWith('?')
+        ? new URL(trimmed, 'http://localhost')
+        : null;
+    const fromParam = parsed?.searchParams.get('invite')?.trim();
+    if (fromParam) return fromParam;
+  } catch {
+    // fall through to regex check
+  }
+  const match = trimmed.match(/(?:^|[?&])invite=([^&#\s]+)/i);
+  if (match?.[1]) {
+    try {
+      return decodeURIComponent(match[1]).trim();
+    } catch {
+      return match[1].trim();
+    }
+  }
+  return trimmed;
+}
+
 // ---- High-level Typed API Client ----
 
 export const apiClient = {
   // Auth
-  async createSession(input: RegisterHumanRequest): Promise<AuthSessionResponse> {
-    const res = await apiRequest<AuthSessionResponse>(`${API_BASE_PATH}/auth/session`, {
-      method: 'POST',
-      body: input,
-    });
+  async createSession(
+    input: RegisterHumanRequest,
+  ): Promise<AuthSessionResponse & { joined_project_id?: string | null }> {
+    const normalizedInput: RegisterHumanRequest = input.invite_code
+      ? { ...input, invite_code: extractInviteCode(input.invite_code) }
+      : input;
+    const res = await apiRequest<AuthSessionResponse & { joined_project_id?: string | null }>(
+      `${API_BASE_PATH}/auth/session`,
+      {
+        method: 'POST',
+        body: normalizedInput,
+      },
+    );
     if (res.token) {
       setAuthToken(res.token);
     }
@@ -309,8 +346,17 @@ export const apiClient = {
     return { principal };
   },
 
-  signOut(): void {
-    setAuthToken(null);
+  async signOut(fetchImpl?: typeof fetch): Promise<void> {
+    try {
+      await apiRequest<unknown>(`${API_BASE_PATH}/auth/logout`, {
+        method: 'POST',
+        fetchImpl,
+      });
+    } catch {
+      // Always clear local token even if server is unreachable or already signed out
+    } finally {
+      setAuthToken(null);
+    }
   },
 
   // Projects
@@ -327,10 +373,12 @@ export const apiClient = {
     return unwrapObject<ProjectSummary>(res, 'project');
   },
 
-  async joinProject(inviteCode: string): Promise<ProjectSummary> {
+  async joinProject(inviteCode: string, fetchImpl?: typeof fetch): Promise<ProjectSummary> {
+    const normalized = extractInviteCode(inviteCode);
     const res = await apiRequest<unknown>(`${API_BASE_PATH}/projects/join`, {
       method: 'POST',
-      body: { invite_code: inviteCode },
+      body: { invite_code: normalized },
+      fetchImpl,
     });
     return unwrapObject<ProjectSummary>(res, 'project');
   },

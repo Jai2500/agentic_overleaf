@@ -2,8 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Columns2 } from 'lucide-react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { Principal } from '@colatex/shared';
-import { apiClient } from './api/client';
+import { apiClient, extractInviteCode } from './api/client';
 import {
+  queryKeys,
   useComments,
   useCreateRevision,
   useCurrentPrincipal,
@@ -48,11 +49,23 @@ const queryClient = new QueryClient({
   },
 });
 
+function stripProjectInviteParams(): void {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has('project') && !url.searchParams.has('invite')) return;
+  url.searchParams.delete('project');
+  url.searchParams.delete('invite');
+  const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+  window.history.replaceState({}, '', nextUrl || '/');
+}
+
 const ProjectWorkspace: React.FC<{
   projectId: string;
   currentPrincipal: Principal;
   onBackToProjects: () => void;
-}> = ({ projectId, currentPrincipal, onBackToProjects }) => {
+  onSelectProject: (projectId: string) => void;
+  onSignOut: () => void | Promise<void>;
+}> = ({ projectId, currentPrincipal, onBackToProjects, onSelectProject, onSignOut }) => {
   const leftPaneOpen = useWorkspaceStore((s) => s.leftPaneOpen);
   const leftPaneWidth = useWorkspaceStore((s) => s.leftPaneWidth);
   const setLeftPaneWidth = useWorkspaceStore((s) => s.setLeftPaneWidth);
@@ -93,6 +106,9 @@ const ProjectWorkspace: React.FC<{
   const [syncState, setSyncState] = useState<SyncConnectionState>('connecting');
   const [presenceUsers, setPresenceUsers] = useState<AwarenessPresenceUser[]>([]);
   const [activeText, setActiveText] = useState('');
+  const [fallbackInvite, setFallbackInvite] = useState('');
+  const [fallbackJoinError, setFallbackJoinError] = useState<string | null>(null);
+  const [fallbackJoining, setFallbackJoining] = useState(false);
 
   useEffect(() => {
     const manager = new ProjectYjsManager(projectId, currentPrincipal);
@@ -179,6 +195,30 @@ const ProjectWorkspace: React.FC<{
     });
   };
 
+  const handleFallbackJoin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = extractInviteCode(fallbackInvite);
+    if (!code) return;
+    setFallbackJoining(true);
+    setFallbackJoinError(null);
+    try {
+      const joined = await apiClient.joinProject(code);
+      setFallbackInvite('');
+      stripProjectInviteParams();
+      await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.manifest(joined.id) });
+      if (joined.id !== projectId) {
+        onSelectProject(joined.id);
+      } else {
+        await manifestQuery.refetch();
+      }
+    } catch (err) {
+      setFallbackJoinError(err instanceof Error ? err.message : 'Invalid invite code');
+    } finally {
+      setFallbackJoining(false);
+    }
+  };
+
   if (manifestQuery.isLoading) {
     return (
       <div className="h-screen flex items-center justify-center text-sm text-gray-500">
@@ -189,15 +229,58 @@ const ProjectWorkspace: React.FC<{
 
   if (manifestQuery.isError || !manifest) {
     return (
-      <div className="h-screen flex flex-col items-center justify-center gap-3 p-6 text-center">
-        <p className="text-sm font-medium text-gray-800">Unable to load project workspace.</p>
-        <button
-          type="button"
-          onClick={onBackToProjects}
-          className="px-4 py-2 rounded-lg bg-gray-900 text-white text-xs font-medium"
-        >
-          Back to Projects
-        </button>
+      <div className="h-screen flex items-center justify-center bg-[#F8F9FA] p-6">
+        <div className="w-full max-w-md bg-white rounded-2xl border border-gray-200 shadow-xs p-6 space-y-4">
+          <div className="space-y-1 text-center">
+            <p className="text-sm font-semibold text-gray-900">Unable to load project workspace.</p>
+            <p className="text-xs text-gray-500 leading-relaxed">
+              If a collaborator shared this link with you, enter their Invite Code (
+              <code className="font-mono">inv_...</code>) or full Invite Link below to join.
+            </p>
+          </div>
+
+          <form onSubmit={(e) => void handleFallbackJoin(e)} className="space-y-2.5">
+            <label className="block text-[11px] font-medium text-gray-700">
+              Join this project with an Invite Code (<code className="font-mono">inv_...</code>)
+            </label>
+            <input
+              type="text"
+              value={fallbackInvite}
+              onChange={(e) => setFallbackInvite(e.target.value)}
+              placeholder="Paste invite code (inv_...) or invite link"
+              className="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            {fallbackJoinError && (
+              <div className="rounded-lg bg-red-50 border border-red-200 px-2.5 py-1.5 text-xs text-red-700">
+                {fallbackJoinError}
+              </div>
+            )}
+            <button
+              type="submit"
+              disabled={!fallbackInvite.trim() || fallbackJoining}
+              className="w-full rounded-lg bg-indigo-600 text-white py-2 text-xs font-medium hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {fallbackJoining ? 'Joining...' : 'Join Project'}
+            </button>
+          </form>
+
+          <div className="flex items-center justify-between pt-2 border-t border-gray-100">
+            <button
+              type="button"
+              onClick={onBackToProjects}
+              className="px-3.5 py-1.5 rounded-lg bg-gray-900 text-white text-xs font-medium hover:bg-gray-800"
+            >
+              Back to Projects
+            </button>
+            <button
+              type="button"
+              onClick={() => void onSignOut()}
+              className="px-3 py-1.5 rounded-lg border border-gray-200 text-xs text-gray-600 hover:bg-gray-50"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
@@ -211,6 +294,7 @@ const ProjectWorkspace: React.FC<{
         syncState={syncState}
         onBackToProjects={onBackToProjects}
         onQuickCheckpoint={() => void handleQuickCheckpoint()}
+        onSignOut={onSignOut}
       />
 
       {/* Workspace + Single-Instance Dockable / Floating Local Terminal Container */}
@@ -380,26 +464,56 @@ const AppRoot: React.FC = () => {
 
   const meQuery = useCurrentPrincipal();
   const [sessionPrincipal, setSessionPrincipal] = useState<Principal | null>(null);
+  const [signedOutOverride, setSignedOutOverride] = useState(false);
 
-  const principal = sessionPrincipal ?? meQuery.data?.principal ?? null;
+  const principal = signedOutOverride
+    ? null
+    : (sessionPrincipal ?? meQuery.data?.principal ?? null);
 
-  // Support deep link `/?project=<id>`
+  // Support deep link `/?project=<id>&invite=<inv_...>` — join via invite FIRST before opening!
   useEffect(() => {
-    if (!principal || activeProjectId || typeof window === 'undefined') return;
-    const urlProject = new URLSearchParams(window.location.search).get('project');
-    if (urlProject) {
-      setActiveProjectId(urlProject);
-    }
+    if (!principal || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const urlInvite = params.get('invite')?.trim();
+    const urlProject = params.get('project')?.trim();
+    if (!urlInvite && (!urlProject || activeProjectId)) return;
+
+    let cancelled = false;
+    (async () => {
+      if (urlInvite) {
+        try {
+          const joined = await apiClient.joinProject(urlInvite);
+          if (cancelled) return;
+          void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+          stripProjectInviteParams();
+          setActiveProjectId(joined.id || urlProject || null);
+          return;
+        } catch {
+          if (cancelled) return;
+          stripProjectInviteParams();
+        }
+      }
+      if (urlProject && !activeProjectId) {
+        setActiveProjectId(urlProject);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [principal, activeProjectId, setActiveProjectId]);
 
-  const handleSignOut = () => {
-    apiClient.signOut();
+  const handleSignOut = async () => {
+    await apiClient.signOut();
+    setSignedOutOverride(true);
     setSessionPrincipal(null);
     setActiveProjectId(null);
+    queryClient.setQueryData(queryKeys.me, null);
     queryClient.clear();
+    stripProjectInviteParams();
   };
 
-  if (meQuery.isLoading && !sessionPrincipal) {
+  if (meQuery.isLoading && !sessionPrincipal && !signedOutOverride) {
     return (
       <div className="h-screen flex items-center justify-center bg-[#F8F9FA] text-sm text-gray-500">
         Connecting to CoLaTeX hub...
@@ -411,9 +525,14 @@ const AppRoot: React.FC = () => {
     return (
       <AuthOnboarding
         principal={principal}
-        onAuthenticated={(p) => {
+        onAuthenticated={(p, joinedProjectId) => {
+          setSignedOutOverride(false);
           setSessionPrincipal(p);
           void queryClient.invalidateQueries();
+          if (joinedProjectId) {
+            stripProjectInviteParams();
+            setActiveProjectId(joinedProjectId);
+          }
         }}
         onSelectProject={(id) => setActiveProjectId(id)}
         onSignOut={handleSignOut}
@@ -425,7 +544,12 @@ const AppRoot: React.FC = () => {
     <ProjectWorkspace
       projectId={activeProjectId}
       currentPrincipal={principal}
-      onBackToProjects={() => setActiveProjectId(null)}
+      onBackToProjects={() => {
+        stripProjectInviteParams();
+        setActiveProjectId(null);
+      }}
+      onSelectProject={(id) => setActiveProjectId(id)}
+      onSignOut={handleSignOut}
     />
   );
 };

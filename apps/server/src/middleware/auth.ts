@@ -19,6 +19,34 @@ export type RegisterAgentInput = RegisterAgentRequest & {
 };
 
 /**
+ * Normalize a user-supplied invite code, extracting `?invite=...` or `&invite=...`
+ * cleanly if the user pasted a full invite URL.
+ */
+export function normalizeInviteCode(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('invite=')) {
+    try {
+      const parsed = new URL(trimmed);
+      const fromUrl = parsed.searchParams.get('invite');
+      if (fromUrl && fromUrl.trim()) {
+        return fromUrl.trim();
+      }
+    } catch {
+      const match = trimmed.match(/(?:^|[?&])invite=([^&#\s]+)/i);
+      if (match?.[1]) {
+        try {
+          return decodeURIComponent(match[1]).trim();
+        } catch {
+          return match[1].trim();
+        }
+      }
+    }
+  }
+  return trimmed;
+}
+
+/**
  * Validate optional `avatar_url`: accepts `http://`, `https://`, `data:image/`, or `emoji:<glyph>`.
  */
 export function sanitizeAvatarUrl(raw: string | null | undefined): string | null {
@@ -131,7 +159,8 @@ export class AuthService {
 
     let joinedProjectId: string | null = null;
     if (req.invite_code) {
-      const project = this.sqlite.getProjectByInviteCode(req.invite_code.trim());
+      const normalizedCode = normalizeInviteCode(req.invite_code);
+      const project = this.sqlite.getProjectByInviteCode(normalizedCode);
       if (!project) {
         throw new AppError(404, 'invalid_invite_code', 'Invite code not found');
       }
@@ -250,6 +279,14 @@ export class AuthService {
       },
       cli_command: `colatex workspace open --hub ${normalizedOrigin} --project ${projectId} --token ${agentToken}`,
     };
+  }
+
+  /**
+   * Revoke a single session/bearer token in SQLite so it can never be reused after logout.
+   */
+  revokeSessionToken(rawToken: string | null | undefined): boolean {
+    if (!rawToken || !rawToken.trim()) return false;
+    return this.sqlite.revokeSessionByHash(hashSecret(rawToken.trim()));
   }
 
   /**

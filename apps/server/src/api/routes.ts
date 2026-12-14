@@ -174,6 +174,38 @@ export function registerApiRoutes(app: FastifyInstance, kernel: DomainKernel): v
     return { principal: ctx.principal };
   });
 
+  app.post(`${API_BASE_PATH}/auth/logout`, async (req, reply) => {
+    const authHeader =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    const bearerToken =
+      authHeader && authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : null;
+    const cookieToken = kernel.auth.extractTokenFromRequest(
+      { cookie: typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined },
+      req.cookies,
+    );
+
+    if (bearerToken) {
+      kernel.auth.revokeSessionToken(bearerToken);
+    }
+    if (cookieToken && cookieToken !== bearerToken) {
+      kernel.auth.revokeSessionToken(cookieToken);
+    }
+
+    const isSecure =
+      req.headers['x-forwarded-proto'] === 'https' || req.protocol === 'https';
+
+    reply.clearCookie(SESSION_COOKIE_NAME, {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      secure: isSecure,
+    });
+
+    return reply.code(200).send({ ok: true });
+  });
+
   // ---- Projects ----
   app.get(`${API_BASE_PATH}/projects`, async (req) => {
     const ctx = authenticate(req);

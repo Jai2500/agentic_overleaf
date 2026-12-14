@@ -651,4 +651,136 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
       unsubscribe();
     }
   });
+
+  it('revokes session tokens and clears HttpOnly cookie on POST /auth/logout, and supports external invite joining for new & existing users (including full invite URLs)', async () => {
+    // 1. Alice signs in and creates a project
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice', display_name: 'Alice Chen' } },
+    );
+    expect(alice.status).toBe(200);
+    const aliceCookie = (alice.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const proj = await apiJson<{ project: { id: string; invite_code: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'External Co-Author Paper' } },
+    );
+    expect(proj.status).toBe(201);
+    const pid = proj.data.project.id;
+    const inviteCode = proj.data.project.invite_code;
+    expect(inviteCode).toMatch(/^inv_/);
+
+    // Verify GET /manifest includes project.invite_code for humans
+    const aliceManifest = await apiJson<{ project: { invite_code?: string }; invite_code?: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: alice.data.token },
+    );
+    expect(aliceManifest.status).toBe(200);
+    expect(aliceManifest.data.project.invite_code).toBe(inviteCode);
+    expect(aliceManifest.data.invite_code).toBe(inviteCode);
+
+    // 2. Logout revokes session token and clears cookie -> subsequent GET /auth/me returns 401
+    const logoutRes = await apiJson<{ ok: boolean }>(
+      harness.baseUrl,
+      '/api/v1/auth/logout',
+      { method: 'POST', token: alice.data.token, cookie: aliceCookie },
+    );
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.data.ok).toBe(true);
+    const clearedCookie = logoutRes.headers.get('set-cookie') ?? '';
+    expect(clearedCookie).toContain('colatex_session=;');
+
+    const meAfterBearer = await apiJson(harness.baseUrl, '/api/v1/auth/me', {
+      token: alice.data.token,
+    });
+    expect(meAfterBearer.status).toBe(401);
+
+    const meAfterCookie = await apiJson(harness.baseUrl, '/api/v1/auth/me', {
+      cookie: aliceCookie,
+    });
+    expect(meAfterCookie.status).toBe(401);
+
+    // Logout while already signed out still succeeds cleanly
+    const logoutAgain = await apiJson<{ ok: boolean }>(
+      harness.baseUrl,
+      '/api/v1/auth/logout',
+      { method: 'POST' },
+    );
+    expect(logoutAgain.status).toBe(200);
+    expect(logoutAgain.data.ok).toBe(true);
+
+    // 3. Brand-new external user (Carol) signs in with full invite URL pasted into invite_code
+    const fullInviteUrl = `https://paper-lab.trycloudflare.com/?project=${pid}&invite=${inviteCode}`;
+    const carol = await apiJson<{
+      principal: { id: string };
+      token: string;
+      joined_project_id?: string;
+    }>(harness.baseUrl, '/api/v1/auth/session', {
+      method: 'POST',
+      body: { handle: 'carol', display_name: 'Carol Wu', invite_code: fullInviteUrl },
+    });
+    expect(carol.status).toBe(200);
+    expect(carol.data.joined_project_id).toBe(pid);
+
+    const carolManifest = await apiJson<{ project: { id: string; invite_code?: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: carol.data.token },
+    );
+    expect(carolManifest.status).toBe(200);
+    expect(carolManifest.data.project.id).toBe(pid);
+    expect(carolManifest.data.project.invite_code).toBe(inviteCode);
+
+    // 4. Already-existing user (Dave) signs in first (NOT a member yet), then signs in again with invite_code
+    const daveInit = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'dave', display_name: 'Dave Patel' } },
+    );
+    expect(daveInit.status).toBe(200);
+    const daveDenied = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/manifest`, {
+      token: daveInit.data.token,
+    });
+    expect(daveDenied.status).toBe(403);
+
+    // Dave signs in again passing invite_code -> joins existing project cleanly!
+    const daveRejoin = await apiJson<{ token: string; joined_project_id?: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: { handle: 'dave', display_name: 'Dave Patel', invite_code: `  ${inviteCode}  ` },
+      },
+    );
+    expect(daveRejoin.status).toBe(200);
+    expect(daveRejoin.data.joined_project_id).toBe(pid);
+
+    const daveManifest = await apiJson<{ project: { id: string; invite_code?: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: daveRejoin.data.token },
+    );
+    expect(daveManifest.status).toBe(200);
+    expect(daveManifest.data.project.invite_code).toBe(inviteCode);
+
+    // 5. External user (Eve) joins via POST /projects/join pasting a full invite URL
+    const eve = await apiJson<{ token: string }>(harness.baseUrl, '/api/v1/auth/session', {
+      method: 'POST',
+      body: { handle: 'eve', display_name: 'Eve Lin' },
+    });
+    const eveJoin = await apiJson<{ project: { id: string; invite_code: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects/join',
+      {
+        method: 'POST',
+        token: eve.data.token,
+        body: { invite_code: fullInviteUrl },
+      },
+    );
+    expect(eveJoin.status).toBe(200);
+    expect(eveJoin.data.project.id).toBe(pid);
+  });
 });
