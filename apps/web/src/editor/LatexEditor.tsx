@@ -43,6 +43,7 @@ import {
   latexLanguageSupport,
 } from './latexLanguage';
 import { extractMinimalOverlayHunks } from '../features/lineDiff';
+import { BinaryAssetViewer } from '../components/BinaryAssetViewer';
 import {
   buildCalmnessExtensions,
   calmnessCompartment,
@@ -740,15 +741,9 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         </form>
       )}
 
-      {/* CodeMirror 6 Mount Area */}
+      {/* CodeMirror 6 Mount Area or Binary Asset Previewer */}
       {activeFile && activeFile.kind === 'binary' ? (
-        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-gray-500">
-          <FileText className="w-10 h-10 text-gray-300 mb-3" />
-          <p className="text-sm font-medium text-gray-800">{activeFile.path}</p>
-          <p className="text-xs text-gray-500 mt-1">
-            Binary asset ({activeFile.mime_type}, {Math.round(activeFile.size_bytes / 1024)} KB)
-          </p>
-        </div>
+        <BinaryAssetViewer projectId={projectId} file={activeFile} />
       ) : activeFile ? (
         <div ref={hostRef} className="flex-1 min-h-0 overflow-hidden" />
       ) : (

@@ -417,6 +417,7 @@ export class ProjectMirror {
   private manifestProvider: HocuspocusProvider | null = null;
   private readonly fileProviders = new Map<string, HocuspocusProvider>();
   private readonly fileDocs = new Map<string, Y.Doc>();
+  private readonly materializeQueues = new Map<string, Promise<unknown>>();
 
   constructor(options: ProjectMirrorOptions) {
     this.hub = options.hub;
@@ -586,6 +587,24 @@ export class ProjectMirror {
    * and hardlinked binary blobs, overlaying the proposal's changed files.
    */
   async materializeProposal(
+    proposalId: string,
+    inlineFiles?: Record<string, string>,
+  ): Promise<{ previewWorkDir: string; previewOutDir: string }> {
+    const prev = this.materializeQueues.get(proposalId) ?? Promise.resolve();
+    const next = prev.then(
+      () => this.materializeProposalUnsafe(proposalId, inlineFiles),
+      () => this.materializeProposalUnsafe(proposalId, inlineFiles),
+    );
+    const tail = next.finally(() => {
+      if (this.materializeQueues.get(proposalId) === tail) {
+        this.materializeQueues.delete(proposalId);
+      }
+    });
+    this.materializeQueues.set(proposalId, tail);
+    return next;
+  }
+
+  private async materializeProposalUnsafe(
     proposalId: string,
     inlineFiles?: Record<string, string>,
   ): Promise<{ previewWorkDir: string; previewOutDir: string }> {

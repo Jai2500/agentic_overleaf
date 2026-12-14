@@ -51,8 +51,13 @@ export function daemonPdfUrl(daemonUrl: string, buildId: string): string {
   return `${normalizeDaemonUrl(daemonUrl)}/builds/${encodeURIComponent(buildId)}/output.pdf`;
 }
 
-export function daemonProposalPdfUrl(daemonUrl: string, proposalId: string): string {
-  return `${normalizeDaemonUrl(daemonUrl)}/builds/proposal/${encodeURIComponent(proposalId)}/output.pdf`;
+export function daemonProposalPdfUrl(
+  daemonUrl: string,
+  proposalId: string,
+  cacheBust?: string | null,
+): string {
+  const base = `${normalizeDaemonUrl(daemonUrl)}/builds/proposal/${encodeURIComponent(proposalId)}/output.pdf`;
+  return cacheBust ? `${base}?v=${encodeURIComponent(cacheBust)}` : base;
 }
 
 export function buildDaemonLaunchCommand(
@@ -148,6 +153,7 @@ export async function triggerLocalCompileFromStore(): Promise<void> {
         lastCompileStatus: report.status,
         lastCompileMs: report.duration_ms,
         pageCount: report.page_count,
+        proposalPreviewBuildId: report.build_id || String(Date.now()),
         proposalPreviewPageDelta: report.page_count_delta ?? null,
         diagnostics: report.diagnostics,
         stageLabel: null,

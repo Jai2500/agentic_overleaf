@@ -742,4 +742,159 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
     expect(res.status).toBe(200);
     expect(bytesSeenDuringCanonicalCompile).toEqual(figV2);
   });
+
+  it('serializes concurrent POST /builds/proposal/:id requests for the same proposal without previewWorkDir races', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-prop-race-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const hubClient = new HubClient({
+      hubUrl: 'http://127.0.0.1:1',
+      projectId: 'prj_race',
+      fetchImpl: (async (input: string | URL | Request) => {
+        const u =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (u.endsWith('/manifest')) {
+          return new Response(
+            JSON.stringify({
+              project: {
+                id: 'prj_race',
+                name: 'Race Paper',
+                root_tex_file_id: 'fil_main',
+                default_engine: 'pdflatex',
+                git_repo_path: 'repos/prj_race.git',
+                head_revision_id: 'rev_1',
+                policy: {},
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+              files: [
+                {
+                  id: 'fil_main',
+                  project_id: 'prj_race',
+                  path: 'main.tex',
+                  kind: 'text',
+                  mime_type: 'text/x-tex',
+                  yjs_doc_key: 'prj_race:file:fil_main',
+                  blob_sha256: null,
+                  size_bytes: 20,
+                  deleted_at: null,
+                  updated_at: new Date().toISOString(),
+                },
+              ],
+              principals: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (u.includes('/files/main.tex')) {
+          return new Response(JSON.stringify({ path: 'main.tex', content: '% base\n' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (u.endsWith('/proposals/prp_race')) {
+          return new Response(
+            JSON.stringify({
+              id: 'prp_race',
+              project_id: 'prj_race',
+              title: 'Concurrent preview',
+              rationale: 'Verify serialization',
+              git_ref: 'refs/proposals/prp_race',
+              files_touched: ['main.tex'],
+              files: {
+                'main.tex': {
+                  base: '% base\n',
+                  proposed: '\\documentclass{article}\n% concurrent safe\n',
+                  current: '% base\n',
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const mirror = new ProjectMirror({
+      hub: hubClient,
+      cacheRoot: path.join(tmp, 'cache'),
+      connectYjs: false,
+    });
+    await mirror.start();
+
+    let activeCompiles = 0;
+    let maxConcurrentCompiles = 0;
+
+    const compiler = new CompilerRunner({
+      projectId: 'prj_race',
+      workDir: mirror.paths.workDir,
+      canonicalOutDir: mirror.paths.canonicalBuildDir,
+      driver: {
+        async run(input: CompilerRunInput): Promise<CompilerRunOutput> {
+          activeCompiles += 1;
+          maxConcurrentCompiles = Math.max(maxConcurrentCompiles, activeCompiles);
+          try {
+            await fs.mkdir(input.outDir, { recursive: true });
+            // Simulate realistic compile time during which an unserialized second request would rm previewWorkDir
+            await new Promise((r) => setTimeout(r, 40));
+            const tex = await fs.readFile(path.join(input.workDir, 'main.tex'), 'utf8');
+            expect(tex).toContain('concurrent safe');
+            const pdfPath = path.join(input.outDir, 'main.pdf');
+            await fs.writeFile(pdfPath, createPdf(2));
+            return {
+              exitCode: 0,
+              cancelled: false,
+              resolvedEngine: 'pdflatex',
+              command: 'mock',
+              args: [],
+              stdout: '',
+              stderr: '',
+              pdfPath,
+              logPath: null,
+              blgPath: null,
+              synctexPath: null,
+              flsPath: null,
+            };
+          } finally {
+            activeCompiles -= 1;
+          }
+        },
+      },
+    });
+
+    const daemon = new DaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      projectId: 'prj_race',
+      compiler,
+      materializeProposal: (proposalId, inlineFiles) =>
+        mirror.materializeProposal(proposalId, inlineFiles),
+    });
+    const started = await daemon.start();
+    cleanups.push(async () => {
+      compiler.dispose();
+      await daemon.stop();
+    });
+
+    // Fire 2 concurrent POST /builds/proposal/prp_race requests simultaneously
+    const [res1, res2] = await Promise.all([
+      fetch(`${started.url}/builds/proposal/prp_race`, { method: 'POST' }),
+      fetch(`${started.url}/builds/proposal/prp_race`, { method: 'POST' }),
+    ]);
+
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    const body1 = (await res1.json()) as { status: string; page_count: number };
+    const body2 = (await res2.json()) as { status: string; page_count: number };
+    expect(body1.status).toBe('success');
+    expect(body2.status).toBe('success');
+    expect(body1.page_count).toBe(2);
+    expect(body2.page_count).toBe(2);
+    expect(maxConcurrentCompiles).toBe(1);
+  });
 });

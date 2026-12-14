@@ -72,6 +72,7 @@ export interface LocalDaemonState {
   localOnlyBuild: boolean;
   pdfViewMode: PdfViewMode;
   previewingProposalId: string | null;
+  proposalPreviewBuildId: string | null;
   proposalPreviewPageDelta: number | null;
   lastError: string | null;
 }
@@ -158,7 +159,11 @@ export interface WorkspaceStoreState {
   setSyncTeXPdfHighlight: (result: SyncTeXForwardResult | null) => void;
 
   updateDaemon: (patch: Partial<LocalDaemonState>) => void;
-  setProposalPreview: (proposalId: string | null, pageDelta?: number | null) => void;
+  setProposalPreview: (
+    proposalId: string | null,
+    pageDelta?: number | null,
+    buildId?: string | null,
+  ) => void;
 
   setThemePreset: (preset: ThemePreferenceId) => void;
   setCustomAccent: (accent: string | null) => void;
@@ -185,6 +190,7 @@ const initialDaemonState: LocalDaemonState = {
   localOnlyBuild: false,
   pdfViewMode: 'live',
   previewingProposalId: null,
+  proposalPreviewBuildId: null,
   proposalPreviewPageDelta: null,
   lastError: null,
 };
@@ -361,12 +367,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           daemon: { ...state.daemon, ...patch },
         })),
 
-      setProposalPreview: (proposalId, pageDelta = null) =>
+      setProposalPreview: (proposalId, pageDelta = null, buildId = null) =>
         set((state) => ({
           daemon: {
             ...state.daemon,
             pdfViewMode: proposalId ? 'proposal_preview' : 'live',
             previewingProposalId: proposalId,
+            proposalPreviewBuildId: proposalId ? (buildId ?? String(Date.now())) : null,
             proposalPreviewPageDelta: pageDelta,
           },
         })),

@@ -166,6 +166,7 @@ export class DaemonServer {
   private readonly wss: WebSocketServer;
   private keepaliveTimer: NodeJS.Timeout | null = null;
   private readonly lifecycleHandler: (event: BuildLifecycleEvent) => void;
+  private readonly proposalBuildQueues = new Map<string, Promise<unknown>>();
 
   constructor(options: DaemonServerOptions) {
     const host = options.host ?? DEFAULT_DAEMON_HOST;
@@ -411,6 +412,18 @@ export class DaemonServer {
     }
   }
 
+  private runSerializedForProposal<T>(proposalId: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.proposalBuildQueues.get(proposalId) ?? Promise.resolve();
+    const next = prev.then(task, task);
+    const tail = next.finally(() => {
+      if (this.proposalBuildQueues.get(proposalId) === tail) {
+        this.proposalBuildQueues.delete(proposalId);
+      }
+    });
+    this.proposalBuildQueues.set(proposalId, tail);
+    return next;
+  }
+
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     this.applyCorsAndPnaHeaders(req, res);
 
@@ -531,15 +544,17 @@ export class DaemonServer {
             : undefined;
         const rootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
 
-        const { previewWorkDir, previewOutDir } = await this.materializeProposal(
-          proposalId,
-          inlineFiles,
-        );
-        const report = await this.compiler.compileProposalPreview({
-          proposalId,
-          previewWorkDir,
-          previewOutDir,
-          rootTex,
+        const report = await this.runSerializedForProposal(proposalId, async () => {
+          const { previewWorkDir, previewOutDir } = await this.materializeProposal!(
+            proposalId,
+            inlineFiles,
+          );
+          return this.compiler.compileProposalPreview({
+            proposalId,
+            previewWorkDir,
+            previewOutDir,
+            rootTex,
+          });
         });
         sendJson(res, 200, report);
         return;
