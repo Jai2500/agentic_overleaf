@@ -108,6 +108,22 @@ export function buildDaemonTerminalWsUrl(
   return `${wsBase}/ws/terminal?${params.toString()}`;
 }
 
+export function buildDaemonSseUrl(daemonUrl: string, pairingToken?: string): string {
+  const base = normalizeDaemonUrl(daemonUrl);
+  if (pairingToken && pairingToken.trim()) {
+    return `${base}/events/sse?pairing=${encodeURIComponent(pairingToken.trim())}`;
+  }
+  return `${base}/events/sse`;
+}
+
+export function getLoopbackFallbackUrl(daemonUrl: string): string | null {
+  const base = normalizeDaemonUrl(daemonUrl);
+  if (/^http:\/\/127\.0\.0\.1(?::\d+)?$/i.test(base)) {
+    return base.replace(/127\.0\.0\.1/, 'localhost');
+  }
+  return null;
+}
+
 export function healthResponseToDaemonPatch(
   health: DaemonHealthResponse | undefined,
   current: Pick<
@@ -235,29 +251,98 @@ function buildDaemonHeaders(pairingToken?: string): Record<string, string> {
   return headers;
 }
 
-export async function probeDaemonHealth(
-  daemonUrl: string,
-  pairingToken?: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<{ reachable: boolean; pnaBlocked: boolean; health?: DaemonHealthResponse }> {
-  const base = normalizeDaemonUrl(daemonUrl);
+export interface DaemonHealthProbeResult {
+  reachable: boolean;
+  pnaBlocked: boolean;
+  health?: DaemonHealthResponse;
+  resolvedUrl?: string;
+  error?: string | null;
+}
+
+async function fetchSingleDaemonHealth(
+  base: string,
+  pairingToken: string | undefined,
+  fetchImpl: typeof fetch,
+): Promise<{
+  ok: boolean;
+  health?: DaemonHealthResponse;
+  status?: number;
+  error?: string;
+}> {
   try {
     const res = await fetchImpl(`${base}/health`, {
       method: 'GET',
       headers: buildDaemonHeaders(pairingToken),
     });
     if (!res.ok) {
-      return { reachable: false, pnaBlocked: false };
+      return {
+        ok: false,
+        status: res.status,
+        error:
+          res.status === 401 || res.status === 403
+            ? `Daemon rejected request (HTTP ${res.status} — check pairing token)`
+            : `Daemon health check returned HTTP ${res.status}`,
+      };
     }
     const health = (await res.json()) as DaemonHealthResponse;
-    return { reachable: true, pnaBlocked: false, health };
+    return { ok: true, health };
   } catch (err) {
-    const isHttpsOrigin =
-      typeof window !== 'undefined' && window.location.protocol === 'https:' && base.startsWith('http://');
-    const msg = err instanceof Error ? err.message : '';
-    const pnaBlocked = isHttpsOrigin && /fetch|network|cors|mixed/i.test(msg);
-    return { reachable: false, pnaBlocked };
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err || 'Network request failed'),
+    };
   }
+}
+
+export async function probeDaemonHealth(
+  daemonUrl: string,
+  pairingToken?: string,
+  fetchImpl: typeof fetch = fetch,
+  options?: { isHttpsOrigin?: boolean },
+): Promise<DaemonHealthProbeResult> {
+  const base = normalizeDaemonUrl(daemonUrl);
+  const first = await fetchSingleDaemonHealth(base, pairingToken, fetchImpl);
+  if (first.ok) {
+    return {
+      reachable: true,
+      pnaBlocked: false,
+      health: first.health,
+      resolvedUrl: base,
+      error: null,
+    };
+  }
+
+  // Auto-fallback http://127.0.0.1:<port> -> http://localhost:<port> (browsers often treat
+  // `localhost` as a potentially trustworthy secure context even when blocking raw 127.0.0.1)
+  const fallbackBase = getLoopbackFallbackUrl(base);
+  if (fallbackBase) {
+    const second = await fetchSingleDaemonHealth(fallbackBase, pairingToken, fetchImpl);
+    if (second.ok) {
+      return {
+        reachable: true,
+        pnaBlocked: false,
+        health: second.health,
+        resolvedUrl: fallbackBase,
+        error: null,
+      };
+    }
+  }
+
+  const isHttpsOrigin =
+    options?.isHttpsOrigin ??
+    (typeof window !== 'undefined' && window.location.protocol === 'https:');
+  const errMsg = first.error ?? '';
+  const pnaBlocked =
+    isHttpsOrigin &&
+    base.startsWith('http://') &&
+    first.status === undefined &&
+    /fetch|network|cors|mixed|load failed|private/i.test(errMsg);
+
+  return {
+    reachable: false,
+    pnaBlocked,
+    error: errMsg || 'Unable to reach local daemon on port 47821',
+  };
 }
 
 export async function triggerDaemonBuild(
@@ -361,8 +446,80 @@ export async function synctexInverse(
   return (await res.json()) as SyncTeXInverseResult;
 }
 
+function applyDaemonEventMessage(
+  msg: DaemonEventMessage,
+  updateDaemon: (patch: Partial<LocalDaemonState>) => void,
+): void {
+  if (msg.type === 'config.updated' && typeof msg.auto_compile === 'boolean') {
+    updateDaemon({ autoCompile: msg.auto_compile });
+  } else if (msg.type === 'connected') {
+    const rpt = msg.latest_report ?? null;
+    const currentDaemon = useWorkspaceStore.getState().daemon;
+    updateDaemon({
+      status: 'connected',
+      activeBuildId:
+        msg.latest_build_id ??
+        rpt?.build_id ??
+        currentDaemon.activeBuildId,
+      lastCompileStatus: rpt?.status ?? currentDaemon.lastCompileStatus,
+      lastCompileMs: rpt?.duration_ms ?? currentDaemon.lastCompileMs,
+      pageCount: rpt?.page_count ?? currentDaemon.pageCount,
+      diagnostics: rpt?.diagnostics ?? currentDaemon.diagnostics,
+      autoCompile:
+        typeof msg.auto_compile === 'boolean'
+          ? msg.auto_compile
+          : currentDaemon.autoCompile,
+      terminalEnabled:
+        typeof msg.terminal_enabled === 'boolean'
+          ? msg.terminal_enabled
+          : currentDaemon.terminalEnabled,
+      terminalCwd:
+        msg.terminal_cwd !== undefined
+          ? msg.terminal_cwd
+          : currentDaemon.terminalCwd,
+      lastError: null,
+    });
+  } else if (
+    msg.type === 'build.started' ||
+    msg.type === 'build.stage' ||
+    (msg.type === 'build.status' && msg.status === 'building')
+  ) {
+    updateDaemon({
+      status: 'compiling',
+      lastCompileStatus: 'compiling',
+      stageLabel: msg.stage ?? 'Compiling...',
+    });
+  } else if (
+    msg.type === 'compile.report' ||
+    msg.type === 'build.succeeded' ||
+    msg.type === 'build.failed' ||
+    (msg.type === 'build.status' &&
+      (msg.status === 'succeeded' || msg.status === 'failed' || msg.status === 'cancelled'))
+  ) {
+    const report = msg.report ?? null;
+    const isCanonical = !report || report.target.kind === 'canonical';
+    const currentDaemon = useWorkspaceStore.getState().daemon;
+    updateDaemon({
+      status: 'connected',
+      lastCompileStatus:
+        report?.status ??
+        (msg.type === 'build.failed' || msg.status === 'failed' ? 'failed' : 'success'),
+      activeBuildId: isCanonical
+        ? (report?.build_id ?? msg.build_id ?? currentDaemon.activeBuildId)
+        : currentDaemon.activeBuildId,
+      lastCompileMs: report?.duration_ms ?? null,
+      pageCount: isCanonical ? (report?.page_count ?? null) : currentDaemon.pageCount,
+      diagnostics: report?.diagnostics ?? [],
+      stageLabel: null,
+      lastError: msg.error ?? null,
+    });
+  }
+}
+
 /**
- * Connects to local `colatex daemon` health probe + `/ws/events` stream, updating Domain 3 Zustand store.
+ * Connects to local `colatex daemon` health probe + `/ws/events` stream (with seamless
+ * SSE `/events/sse` and 4s `/health` polling fallbacks when `https://` blocks `ws://`),
+ * updating Domain 3 Zustand store.
  */
 export function useLocalDaemonConnection(projectId: string | null): void {
   const daemonUrl = useWorkspaceStore((s) => s.daemon.daemonUrl);
@@ -374,10 +531,104 @@ export function useLocalDaemonConnection(projectId: string | null): void {
 
     let cancelled = false;
     let ws: WebSocket | null = null;
+    let eventSource: EventSource | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanupTransport = () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+      if (ws) {
+        ws.close();
+        ws = null;
+      }
+    };
+
+    const startHealthPolling = (effectiveUrl: string) => {
+      if (cancelled || pollTimer) return;
+      pollTimer = setInterval(() => {
+        if (cancelled) return;
+        void probeDaemonHealth(effectiveUrl, pairingToken).then((probe) => {
+          if (cancelled) return;
+          if (probe.reachable) {
+            updateDaemon(
+              healthResponseToDaemonPatch(probe.health, useWorkspaceStore.getState().daemon),
+            );
+          } else {
+            if (pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            }
+            updateDaemon({
+              status: probe.pnaBlocked ? 'pna_blocked' : 'disconnected',
+              stageLabel: null,
+              lastError: probe.error ?? null,
+            });
+            retryTimer = setTimeout(connect, 5000);
+          }
+        });
+      }, 4000);
+    };
+
+    const connectSseFallback = (effectiveUrl: string) => {
+      if (cancelled) return;
+      if (typeof EventSource === 'undefined') {
+        startHealthPolling(effectiveUrl);
+        return;
+      }
+      let sseOpened = false;
+      try {
+        const sseUrl = buildDaemonSseUrl(effectiveUrl, pairingToken);
+        const es = new EventSource(sseUrl);
+        eventSource = es;
+
+        es.onopen = () => {
+          sseOpened = true;
+        };
+
+        es.onmessage = (ev) => {
+          sseOpened = true;
+          try {
+            const msg = JSON.parse(String(ev.data)) as DaemonEventMessage;
+            applyDaemonEventMessage(msg, updateDaemon);
+          } catch {
+            // Ignore keepalive or malformed SSE frames
+          }
+        };
+
+        es.onerror = () => {
+          es.close();
+          if (eventSource === es) {
+            eventSource = null;
+          }
+          if (cancelled) return;
+          if (!sseOpened) {
+            // SSE blocked or unavailable on older daemon — fall back to 4s /health polling
+            // without dropping `connected` status
+            startHealthPolling(effectiveUrl);
+          } else {
+            retryTimer = setTimeout(connect, 3500);
+          }
+        };
+      } catch {
+        startHealthPolling(effectiveUrl);
+      }
+    };
 
     const connect = async () => {
       if (cancelled) return;
+      cleanupTransport();
+
       const probe = await probeDaemonHealth(daemonUrl, pairingToken);
       if (cancelled) return;
 
@@ -385,106 +636,65 @@ export function useLocalDaemonConnection(projectId: string | null): void {
         updateDaemon({
           status: probe.pnaBlocked ? 'pna_blocked' : 'disconnected',
           stageLabel: null,
+          lastError: probe.error ?? null,
         });
         retryTimer = setTimeout(connect, 5000);
         return;
       }
 
-      updateDaemon(
-        healthResponseToDaemonPatch(probe.health, useWorkspaceStore.getState().daemon),
-      );
+      const effectiveUrl = probe.resolvedUrl ?? normalizeDaemonUrl(daemonUrl);
+      const patch = healthResponseToDaemonPatch(probe.health, useWorkspaceStore.getState().daemon);
+      if (effectiveUrl !== normalizeDaemonUrl(daemonUrl)) {
+        updateDaemon({ daemonUrl: effectiveUrl, ...patch });
+        return;
+      }
+      updateDaemon(patch);
 
-      // Connect WS /ws/events for real-time compile updates
+      // Connect WS /ws/events for real-time compile updates; if blocked by HTTPS Mixed Content
+      // before opening, seamlessly fall back to HTTP SSE /events/sse (and then 4s /health poll).
+      let wsOpened = false;
       try {
-        const wsBase = normalizeDaemonUrl(daemonUrl).replace(/^http/, 'ws');
+        const wsBase = effectiveUrl.replace(/^http/, 'ws');
         const wsUrl = pairingToken
           ? `${wsBase}/ws/events?pairing=${encodeURIComponent(pairingToken)}`
           : `${wsBase}/ws/events`;
-        ws = new WebSocket(wsUrl);
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
 
-        ws.onmessage = (ev) => {
+        socket.onopen = () => {
+          wsOpened = true;
+        };
+
+        socket.onmessage = (ev) => {
+          wsOpened = true;
           try {
             const msg = JSON.parse(String(ev.data)) as DaemonEventMessage;
-            if (msg.type === 'config.updated' && typeof msg.auto_compile === 'boolean') {
-              updateDaemon({ autoCompile: msg.auto_compile });
-            } else if (msg.type === 'connected') {
-              const rpt = msg.latest_report ?? null;
-              const currentDaemon = useWorkspaceStore.getState().daemon;
-              updateDaemon({
-                status: 'connected',
-                activeBuildId:
-                  msg.latest_build_id ??
-                  rpt?.build_id ??
-                  currentDaemon.activeBuildId,
-                lastCompileStatus: rpt?.status ?? currentDaemon.lastCompileStatus,
-                lastCompileMs: rpt?.duration_ms ?? currentDaemon.lastCompileMs,
-                pageCount: rpt?.page_count ?? currentDaemon.pageCount,
-                diagnostics: rpt?.diagnostics ?? currentDaemon.diagnostics,
-                autoCompile:
-                  typeof msg.auto_compile === 'boolean'
-                    ? msg.auto_compile
-                    : currentDaemon.autoCompile,
-                terminalEnabled:
-                  typeof msg.terminal_enabled === 'boolean'
-                    ? msg.terminal_enabled
-                    : currentDaemon.terminalEnabled,
-                terminalCwd:
-                  msg.terminal_cwd !== undefined
-                    ? msg.terminal_cwd
-                    : currentDaemon.terminalCwd,
-              });
-            } else if (
-              msg.type === 'build.started' ||
-              msg.type === 'build.stage' ||
-              (msg.type === 'build.status' && msg.status === 'building')
-            ) {
-              updateDaemon({
-                status: 'compiling',
-                lastCompileStatus: 'compiling',
-                stageLabel: msg.stage ?? 'Compiling...',
-              });
-            } else if (
-              msg.type === 'compile.report' ||
-              msg.type === 'build.succeeded' ||
-              msg.type === 'build.failed' ||
-              (msg.type === 'build.status' &&
-                (msg.status === 'succeeded' || msg.status === 'failed' || msg.status === 'cancelled'))
-            ) {
-              const report = msg.report ?? null;
-              const isCanonical = !report || report.target.kind === 'canonical';
-              updateDaemon({
-                status: 'connected',
-                lastCompileStatus:
-                  report?.status ??
-                  (msg.type === 'build.failed' || msg.status === 'failed' ? 'failed' : 'success'),
-                activeBuildId: isCanonical
-                  ? (report?.build_id ?? msg.build_id ?? useWorkspaceStore.getState().daemon.activeBuildId)
-                  : useWorkspaceStore.getState().daemon.activeBuildId,
-                lastCompileMs: report?.duration_ms ?? null,
-                pageCount: isCanonical ? (report?.page_count ?? null) : useWorkspaceStore.getState().daemon.pageCount,
-                diagnostics: report?.diagnostics ?? [],
-                stageLabel: null,
-                lastError: msg.error ?? null,
-              });
-            }
+            applyDaemonEventMessage(msg, updateDaemon);
           } catch {
             // Ignore malformed daemon events
           }
         };
 
-        ws.onclose = () => {
-          ws = null;
-          if (!cancelled) {
+        socket.onclose = () => {
+          if (ws === socket) {
+            ws = null;
+          }
+          if (cancelled) return;
+          if (!wsOpened) {
+            // Browser blocked ws:// from https:// (Mixed Content) — keep connected & use SSE!
+            connectSseFallback(effectiveUrl);
+          } else {
             updateDaemon({ status: 'disconnected', stageLabel: null });
             retryTimer = setTimeout(connect, 4000);
           }
         };
 
-        ws.onerror = () => {
-          ws?.close();
+        socket.onerror = () => {
+          socket.close();
         };
       } catch {
-        retryTimer = setTimeout(connect, 5000);
+        // Synchronous SecurityError (e.g. Safari/Firefox blocking ws:// under https://)
+        connectSseFallback(effectiveUrl);
       }
     };
 
@@ -492,8 +702,7 @@ export function useLocalDaemonConnection(projectId: string | null): void {
 
     return () => {
       cancelled = true;
-      if (retryTimer) clearTimeout(retryTimer);
-      ws?.close();
+      cleanupTransport();
     };
   }, [projectId, daemonUrl, pairingToken, updateDaemon]);
 }

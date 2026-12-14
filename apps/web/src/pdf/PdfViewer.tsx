@@ -901,9 +901,15 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setReconnecting(true);
     const probe = await probeDaemonHealth(daemon.daemonUrl, daemon.pairingToken);
     if (probe.reachable) {
-      updateDaemon(healthResponseToDaemonPatch(probe.health, useWorkspaceStore.getState().daemon));
+      updateDaemon({
+        ...(probe.resolvedUrl ? { daemonUrl: probe.resolvedUrl } : {}),
+        ...healthResponseToDaemonPatch(probe.health, useWorkspaceStore.getState().daemon),
+      });
     } else {
-      updateDaemon({ status: probe.pnaBlocked ? 'pna_blocked' : 'disconnected' });
+      updateDaemon({
+        status: probe.pnaBlocked ? 'pna_blocked' : 'disconnected',
+        lastError: probe.error ?? null,
+      });
     }
     setReconnecting(false);
   };
@@ -1191,6 +1197,30 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                 </p>
               </div>
             </div>
+
+            {daemon.status === 'pna_blocked' && (
+              <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2.5 text-[11px] text-amber-900 space-y-1.5 leading-relaxed">
+                <p className="font-semibold">HTTPS → Localhost Browser Checklist:</p>
+                <ul className="list-disc pl-4 space-y-1">
+                  <li>
+                    <strong>Chrome / Brave:</strong> Click the site settings icon in the address bar
+                    and allow <strong>Local Network Access</strong> (or disable Brave Shields for
+                    this tunnel).
+                  </li>
+                  <li>
+                    <strong>Safari:</strong> Open <code className="font-mono">http://localhost:8443</code>{' '}
+                    over an SSH tunnel, or use Chrome / Firefox for <code className="font-mono">https://</code>{' '}
+                    tunnels.
+                  </li>
+                </ul>
+              </div>
+            )}
+
+            {daemon.lastError && (
+              <div className="rounded-lg bg-red-50 border border-red-200 px-2.5 py-1.5 text-[11px] font-mono text-red-700 break-words">
+                Probe error: {daemon.lastError}
+              </div>
+            )}
 
             <div className="rounded-lg bg-slate-900 text-slate-100 p-3 font-mono text-[11px] relative">
               <div className="pr-14 break-all leading-relaxed">{launchCmd}</div>

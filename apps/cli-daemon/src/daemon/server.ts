@@ -176,6 +176,7 @@ export class DaemonServer {
   private readonly server: http.Server;
   private readonly wss: WebSocketServer;
   private readonly terminalWss: WebSocketServer;
+  private readonly sseClients = new Set<ServerResponse>();
   private readonly activeTerminals = new Set<TerminalSession>();
   private keepaliveTimer: NodeJS.Timeout | null = null;
   private idleCheckTimer: NodeJS.Timeout | null = null;
@@ -287,6 +288,17 @@ export class DaemonServer {
           client.ping();
         }
       }
+      for (const sseRes of this.sseClients) {
+        if (sseRes.writableEnded || sseRes.destroyed) {
+          this.sseClients.delete(sseRes);
+          continue;
+        }
+        try {
+          sseRes.write(': keepalive\n\n');
+        } catch {
+          this.sseClients.delete(sseRes);
+        }
+      }
     }, WS_KEEPALIVE_INTERVAL_MS);
     this.keepaliveTimer.unref();
 
@@ -297,6 +309,7 @@ export class DaemonServer {
         if (
           this.wss.clients.size > 0 ||
           this.terminalWss.clients.size > 0 ||
+          this.sseClients.size > 0 ||
           this.activeBuildsCount > 0
         ) {
           this.touchActivity();
@@ -360,6 +373,14 @@ export class DaemonServer {
         // ignore
       }
     }
+    for (const sseRes of this.sseClients) {
+      try {
+        sseRes.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.sseClients.clear();
     await new Promise<void>((resolve) => {
       this.terminalWss.close(() => {
         this.wss.close(() => {
@@ -408,13 +429,9 @@ export class DaemonServer {
       res.setHeader('Vary', 'Origin, Access-Control-Request-Private-Network');
     }
 
-    // Day-1 Private Network Access (PNA) header for Chrome/Firefox WAN HTTPS -> 127.0.0.1
-    if (
-      req.method === 'OPTIONS' ||
-      req.headers['access-control-request-private-network'] === 'true'
-    ) {
-      res.setHeader('Access-Control-Allow-Private-Network', 'true');
-    }
+    // Always emit Private Network Access (PNA) header on every HTTP response so
+    // Chromium/Brave Local Network Access checks pass on all GET/POST/SSE/OPTIONS requests.
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
@@ -471,20 +488,41 @@ export class DaemonServer {
       this.wss.emit('connection', ws, req);
       ws.on('message', () => this.touchActivity());
       ws.on('close', () => this.touchActivity());
-      const latest = this.compiler.getLatestCanonicalBuild();
-      ws.send(
-        JSON.stringify({
-          type: 'connected',
-          project_id: this.projectId,
-          latest_build_id: latest?.buildId ?? null,
-          latest_report: latest?.report ?? null,
-          auto_compile: this.autoCompileEnabled,
-          terminal_enabled: this.terminalEnabled,
-          terminal_cwd: this.terminalEnabled ? this.terminalCwd : null,
-          timestamp: new Date().toISOString(),
-        }),
-      );
+      ws.send(this.buildConnectedEventPayload());
     });
+  }
+
+  private buildConnectedEventPayload(): string {
+    const latest = this.compiler.getLatestCanonicalBuild();
+    return JSON.stringify({
+      type: 'connected',
+      project_id: this.projectId,
+      latest_build_id: latest?.buildId ?? null,
+      latest_report: latest?.report ?? null,
+      auto_compile: this.autoCompileEnabled,
+      terminal_enabled: this.terminalEnabled,
+      terminal_cwd: this.terminalEnabled ? this.terminalCwd : null,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private broadcastEventPayload(payload: string): void {
+    for (const client of this.wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(payload);
+      }
+    }
+    for (const sseRes of this.sseClients) {
+      if (sseRes.writableEnded || sseRes.destroyed) {
+        this.sseClients.delete(sseRes);
+        continue;
+      }
+      try {
+        sseRes.write(`data: ${payload}\n\n`);
+      } catch {
+        this.sseClients.delete(sseRes);
+      }
+    }
   }
 
   private async attachTerminalSocket(ws: WebSocket, url: URL): Promise<void> {
@@ -586,7 +624,7 @@ export class DaemonServer {
   }
 
   private broadcastLifecycleEvent(event: BuildLifecycleEvent): void {
-    if (this.wss.clients.size === 0) return;
+    if (this.wss.clients.size === 0 && this.sseClients.size === 0) return;
 
     const statusPayload = JSON.stringify({
       type: 'build.status',
@@ -606,13 +644,9 @@ export class DaemonServer {
         })
       : null;
 
-    for (const client of this.wss.clients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(statusPayload);
-        if (reportPayload) {
-          client.send(reportPayload);
-        }
-      }
+    this.broadcastEventPayload(statusPayload);
+    if (reportPayload) {
+      this.broadcastEventPayload(reportPayload);
     }
   }
 
@@ -680,6 +714,26 @@ export class DaemonServer {
         return;
       }
 
+      // 1a. GET /events/sse (HTTP Server-Sent Events fallback for https:// -> loopback when ws:// is blocked)
+      if (method === 'GET' && pathname === '/events/sse') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+        this.sseClients.add(res);
+        res.write(`data: ${this.buildConnectedEventPayload()}\n\n`);
+
+        const cleanup = () => {
+          this.sseClients.delete(res);
+          this.touchActivity();
+        };
+        req.once('close', cleanup);
+        res.once('close', cleanup);
+        return;
+      }
+
       // 1b. POST /config (live toggleable daemon config, e.g. auto_compile)
       if (method === 'POST' && pathname === '/config') {
         const body = await readJsonBody(req);
@@ -700,11 +754,7 @@ export class DaemonServer {
             auto_compile: this.autoCompileEnabled,
             timestamp: new Date().toISOString(),
           });
-          for (const client of this.wss.clients) {
-            if (client.readyState === WebSocket.OPEN) {
-              client.send(payload);
-            }
-          }
+          this.broadcastEventPayload(payload);
         }
         sendJson(res, 200, {
           project_id: this.projectId,

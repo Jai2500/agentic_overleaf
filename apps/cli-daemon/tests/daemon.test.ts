@@ -1037,4 +1037,144 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
       obsoleteBytes,
     );
   });
+
+  it('emits unconditional PNA header and streams connected + build.status + compile.report + config.updated over GET /events/sse', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-sse-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const compiler = new CompilerRunner({
+      projectId: 'prj_sse',
+      workDir: tmp,
+      canonicalOutDir: path.join(tmp, 'out'),
+      driver: {
+        async run(input: CompilerRunInput): Promise<CompilerRunOutput> {
+          await fs.mkdir(input.outDir, { recursive: true });
+          const pdfPath = path.join(input.outDir, 'main.pdf');
+          await fs.writeFile(pdfPath, createPdf(2));
+          return {
+            exitCode: 0,
+            cancelled: false,
+            resolvedEngine: 'pdflatex',
+            command: 'mock',
+            args: [],
+            stdout: '',
+            stderr: '',
+            pdfPath,
+            logPath: null,
+            blgPath: null,
+            synctexPath: null,
+            flsPath: null,
+          };
+        },
+      },
+    });
+
+    const pairingToken = 'clp_sse_secret';
+    const daemon = new DaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      projectId: 'prj_sse',
+      compiler,
+      pairingToken,
+    });
+    const started = await daemon.start();
+    cleanups.push(async () => {
+      compiler.dispose();
+      await daemon.stop();
+    });
+
+    const tunnelOrigin = 'https://example.trycloudflare.com';
+
+    // 1. Unconditional PNA header on regular GET /health (not just OPTIONS)
+    const healthRes = await fetch(`${started.url}/health`, {
+      headers: { Origin: tunnelOrigin },
+    });
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.headers.get('access-control-allow-origin')).toBe(tunnelOrigin);
+    expect(healthRes.headers.get('access-control-allow-private-network')).toBe('true');
+
+    // 2. GET /events/sse enforces pairing token
+    const unauthSse = await fetch(`${started.url}/events/sse`, {
+      headers: { Origin: tunnelOrigin },
+    });
+    expect(unauthSse.status).toBe(401);
+
+    // 3. Connect GET /events/sse with ?pairing= and tunnel Origin
+    const abortCtrl = new AbortController();
+    cleanups.push(async () => abortCtrl.abort());
+
+    const sseRes = await fetch(`${started.url}/events/sse?pairing=${pairingToken}`, {
+      headers: { Origin: tunnelOrigin },
+      signal: abortCtrl.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+    expect(sseRes.headers.get('access-control-allow-origin')).toBe(tunnelOrigin);
+    expect(sseRes.headers.get('access-control-allow-private-network')).toBe('true');
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const receivedEvents: Array<Record<string, unknown>> = [];
+    let buffer = '';
+
+    const readUntil = async (predicate: () => boolean, timeoutMs = 4000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate() && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sepIdx: number;
+        while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+          const frame = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('data: ')) {
+              receivedEvents.push(JSON.parse(line.slice(6)) as Record<string, unknown>);
+            }
+          }
+        }
+      }
+    };
+
+    // Wait for initial `connected` event
+    await readUntil(() => receivedEvents.some((e) => e.type === 'connected'));
+    expect(receivedEvents[0]).toMatchObject({
+      type: 'connected',
+      project_id: 'prj_sse',
+      auto_compile: false,
+      terminal_enabled: false,
+    });
+
+    // Trigger config update + canonical build -> verify SSE receives all live events
+    const cfgRes = await fetch(`${started.url}/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Colatex-Pairing': pairingToken,
+      },
+      body: JSON.stringify({ auto_compile: true }),
+    });
+    expect(cfgRes.status).toBe(200);
+
+    const buildRes = await fetch(`${started.url}/builds/trigger`, {
+      method: 'POST',
+      headers: { 'X-Colatex-Pairing': pairingToken },
+    });
+    expect(buildRes.status).toBe(200);
+
+    await readUntil(() => receivedEvents.some((e) => e.type === 'compile.report'));
+
+    expect(receivedEvents.some((e) => e.type === 'config.updated' && e.auto_compile === true)).toBe(
+      true,
+    );
+    expect(
+      receivedEvents.some((e) => e.type === 'build.status' && e.status === 'building'),
+    ).toBe(true);
+    expect(
+      receivedEvents.some((e) => e.type === 'build.status' && e.status === 'succeeded'),
+    ).toBe(true);
+    expect(receivedEvents.some((e) => e.type === 'compile.report')).toBe(true);
+
+    abortCtrl.abort();
+  });
 });

@@ -19,6 +19,7 @@ import { handleProjectEvent } from '../src/api/sse';
 import { queryKeys } from '../src/api/queries';
 import {
   buildDaemonLaunchCommand,
+  buildDaemonSseUrl,
   daemonPdfUrl,
   daemonProposalPdfUrl,
   healthResponseToDaemonPatch,
@@ -435,5 +436,48 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
     );
     expect(joinedBody).toEqual({ invite_code: 'inv_xyz789' });
     expect(joined.id).toBe('prj_9');
+  });
+
+  it('probeDaemonHealth falls back from 127.0.0.1 to localhost and builds daemon SSE URLs', async () => {
+    expect(buildDaemonSseUrl('http://127.0.0.1:47821/')).toBe('http://127.0.0.1:47821/events/sse');
+    expect(buildDaemonSseUrl('http://localhost:47821', 'tok 1')).toBe(
+      'http://localhost:47821/events/sse?pairing=tok%201',
+    );
+
+    const visited: string[] = [];
+    const fallbackFetch = (async (url: string | URL | Request) => {
+      const s = String(url);
+      visited.push(s);
+      if (s.startsWith('http://127.0.0.1:47821/')) {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response(JSON.stringify({ status: 'ok', engine: 'pdflatex' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const probe = await probeDaemonHealth('http://127.0.0.1:47821', undefined, fallbackFetch, {
+      isHttpsOrigin: true,
+    });
+    expect(visited).toEqual([
+      'http://127.0.0.1:47821/health',
+      'http://localhost:47821/health',
+    ]);
+    expect(probe.reachable).toBe(true);
+    expect(probe.pnaBlocked).toBe(false);
+    expect(probe.resolvedUrl).toBe('http://localhost:47821');
+    expect(probe.health?.engine).toBe('pdflatex');
+
+    // When both 127.0.0.1 and localhost fail on HTTPS origin, flags pnaBlocked + captures error
+    const blockedFetch = (async () => {
+      throw new TypeError('Failed to fetch');
+    }) as typeof fetch;
+    const blocked = await probeDaemonHealth('http://127.0.0.1:47821', undefined, blockedFetch, {
+      isHttpsOrigin: true,
+    });
+    expect(blocked.reachable).toBe(false);
+    expect(blocked.pnaBlocked).toBe(true);
+    expect(blocked.error).toBe('Failed to fetch');
   });
 });
