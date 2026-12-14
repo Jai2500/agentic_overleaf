@@ -23,6 +23,7 @@ import { DomainKernel } from './kernel/domainKernel.js';
 import { registerMcpGateway } from './mcp/gateway.js';
 import { AuthService } from './middleware/auth.js';
 import { MiddlewarePipeline } from './middleware/guardrails.js';
+import { SignedTokenService } from './middleware/signedTokens.js';
 import { MergeEngine } from './vcs/merge.js';
 
 export interface ServerConfig {
@@ -37,6 +38,7 @@ export interface ServerConfig {
   maxConcurrentCompiles?: number;
   compileTimeoutMs?: number;
   compileRunner?: ServerCompileRunner;
+  signingSecret?: string;
   pdfSigningSecret?: string;
   logger?: boolean;
 }
@@ -49,6 +51,7 @@ export interface ColatexServerInstance {
   eventBus: RealtimeEventBus;
   auth: AuthService;
   middleware: MiddlewarePipeline;
+  signedTokens: SignedTokenService;
   crdt: CrdtManager;
   mergeEngine: MergeEngine;
   kernel: DomainKernel;
@@ -73,6 +76,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   const eventBus = new RealtimeEventBus(sqlite);
   const auth = new AuthService(sqlite);
   const middleware = new MiddlewarePipeline(sqlite);
+  const signedTokens = new SignedTokenService(config.signingSecret ?? config.pdfSigningSecret);
   const crdt = new CrdtManager({
     sqlite,
     git,
@@ -115,14 +119,17 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     compileTimeoutMs: config.compileTimeoutMs,
     compileRunner: config.compileRunner,
     pdfSigningSecret: config.pdfSigningSecret,
+    signedTokens,
   });
   await serverCompiler.init();
 
   const app = Fastify({
     logger: config.logger ?? false,
-    bodyLimit: 50 * 1024 * 1024, // 50 MB for PDF/image blob uploads
+    bodyLimit: 50 * 1024 * 1024, // 50 MB for PDF/image/ZIP blob uploads
     trustProxy: true,
+    keepAliveTimeout: 5000,
   });
+  const activeSseCleanups = new Set<() => void>();
 
   await app.register(fastifyCors, {
     origin: true,
@@ -180,13 +187,13 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   });
 
   // Register REST + SSE + WS routes under `/api/v1` and `/health`
-  registerApiRoutes(app, kernel, serverCompiler);
+  registerApiRoutes(app, kernel, serverCompiler, signedTokens, activeSseCleanups);
 
   // Register Read-Only Git Smart HTTP routes under `/git/:projectId(.git)/*`
-  registerGitHttpRoutes(app, kernel);
+  registerGitHttpRoutes(app, kernel, signedTokens);
 
   // Register Streamable HTTP MCP Gateway at `/mcp`
-  registerMcpGateway(app, kernel, serverCompiler);
+  registerMcpGateway(app, kernel, serverCompiler, signedTokens);
 
   // Optional static Web SPA hosting
   if (config.staticWebDir && existsSync(config.staticWebDir)) {
@@ -241,6 +248,10 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   const stop = async () => {
     if (closed) return;
     closed = true;
+    for (const cleanup of Array.from(activeSseCleanups)) {
+      cleanup();
+    }
+    activeSseCleanups.clear();
     await crdt.flushAllDirtySnapshots();
     eventBus.close();
     await crdt.destroy();
@@ -256,6 +267,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     eventBus,
     auth,
     middleware,
+    signedTokens,
     crdt,
     mergeEngine,
     kernel,

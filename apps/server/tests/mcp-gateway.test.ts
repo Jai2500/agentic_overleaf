@@ -119,6 +119,7 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
         'comment_on_range',
         'compare_proposals',
         'compile_proposal',
+        'create_asset_upload_url',
         'create_proposal',
         'endorse_message',
         'get_compiled_pdf_link',

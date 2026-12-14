@@ -770,4 +770,73 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
     expect(linkedThread).toBeDefined();
     expect(linkedThread!.linked_proposal_ids).toEqual([prop1Id, prop2Id]);
   });
+
+  it('skips historical replay on SSE ?after_seq=latest, delivers live events, and cleans up cleanly on disconnect', async () => {
+    const { pid, aliceToken } = await setupDeliberationEnv();
+
+    // Publish a historical event BEFORE opening the SSE connection
+    const historicalRes = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { title: 'Historical Pre-Connect Thread', stage: 'open_qa' },
+      },
+    );
+    expect(historicalRes.status).toBe(201);
+
+    const ac = new AbortController();
+    const sseRes = await fetch(
+      `${harness.baseUrl}/api/v1/projects/${pid}/events/sse?after_seq=latest&token=${encodeURIComponent(aliceToken)}`,
+      { signal: ac.signal },
+    );
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.body).toBeTruthy();
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // First chunk must be `: connected` with NO historical thread replayed
+    const firstChunk = await reader.read();
+    const firstText = decoder.decode(firstChunk.value ?? new Uint8Array());
+    expect(firstText).toContain(': connected');
+    expect(firstText).not.toContain('Historical Pre-Connect Thread');
+
+    // Now publish a live event and confirm it arrives on the stream
+    const liveRes = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { title: 'Live Post-Connect Thread', stage: 'open_qa' },
+      },
+    );
+    expect(liveRes.status).toBe(201);
+
+    let accumulated = '';
+    while (!accumulated.includes('Live Post-Connect Thread')) {
+      const next = await reader.read();
+      if (next.done) break;
+      accumulated += decoder.decode(next.value ?? new Uint8Array());
+    }
+    expect(accumulated).toContain('Live Post-Connect Thread');
+
+    // Disconnect client abruptly and publish another event -> must clean up without throwing
+    ac.abort();
+    await reader.cancel().catch(() => {});
+    await new Promise((r) => setTimeout(r, 30));
+
+    const afterDisconnect = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { title: 'Post-Disconnect Thread', stage: 'open_qa' },
+      },
+    );
+    expect(afterDisconnect.status).toBe(201);
+  });
 });

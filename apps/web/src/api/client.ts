@@ -307,10 +307,12 @@ export function buildProjectUrl(projectId: string, suffix: string): string {
   return `${API_BASE_PATH}/projects/${encodeURIComponent(projectId)}${cleanSuffix}`;
 }
 
-export function buildSseUrl(projectId: string, afterSeq?: number): string {
+export function buildSseUrl(projectId: string, afterSeq?: number | 'latest'): string {
   const params = new URLSearchParams();
-  if (afterSeq !== undefined && afterSeq > 0) {
+  if (typeof afterSeq === 'number' && afterSeq > 0) {
     params.set('after_seq', String(afterSeq));
+  } else {
+    params.set('after_seq', 'latest');
   }
   const token = getAuthToken();
   if (token) {

@@ -31,9 +31,21 @@ export {
 } from './crdt/hocuspocus.js';
 export { AuthService, SESSION_COOKIE_NAME, type AuthContext } from './middleware/auth.js';
 export { MiddlewarePipeline, matchGlob, isPathAllowedByScope } from './middleware/guardrails.js';
+export {
+  SignedTokenService,
+  GIT_SIGNED_TOKEN_PREFIX,
+  GIT_PUSH_TOKEN_PREFIX,
+  type SignedBlobUploadResult,
+  type SignedGitReadResult,
+  type SignedPdfResult,
+} from './middleware/signedTokens.js';
 export { MergeEngine, computeVerificationBadges } from './vcs/merge.js';
 export { DomainKernel } from './kernel/domainKernel.js';
-export { registerGitHttpRoutes } from './api/gitHttp.js';
+export {
+  parseGitReceivePackCommands,
+  registerGitHttpRoutes,
+  type GitReceivePackCommand,
+} from './api/gitHttp.js';
 export { createBoundMcpServer, registerMcpGateway } from './mcp/gateway.js';
 export {
   KeyedBuildQueue,

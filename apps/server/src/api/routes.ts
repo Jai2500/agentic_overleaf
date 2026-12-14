@@ -31,6 +31,7 @@ import type { ServerCompiler } from '../compiler/serverCompiler.js';
 import { AppError } from '../errors.js';
 import type { DomainKernel } from '../kernel/domainKernel.js';
 import { SESSION_COOKIE_NAME, type AuthContext } from '../middleware/auth.js';
+import type { SignedTokenService } from '../middleware/signedTokens.js';
 import type { FlexibleHunkResolutionAction } from '../vcs/merge.js';
 
 const JoinProjectSchema = z.object({
@@ -136,6 +137,8 @@ export function registerApiRoutes(
   app: FastifyInstance,
   kernel: DomainKernel,
   serverCompiler?: ServerCompiler,
+  signedTokens?: SignedTokenService,
+  activeSseCleanups?: Set<() => void>,
 ): void {
   const authenticate = (req: FastifyRequest, queryToken?: string): AuthContext => {
     const rawToken = kernel.auth.extractTokenFromRequest(
@@ -403,10 +406,12 @@ export function registerApiRoutes(
     return res;
   });
 
-  app.post<{ Params: { projectId: string } }>(
+  app.post<{
+    Params: { projectId: string };
+    Querystring: { mode?: string; sig?: string };
+  }>(
     `${API_BASE_PATH}/projects/:projectId/blobs`,
     async (req, reply) => {
-      const ctx = authenticate(req);
       let buffer: Buffer;
       if (Buffer.isBuffer(req.body)) {
         buffer = req.body;
@@ -421,6 +426,58 @@ export function registerApiRoutes(
         (typeof req.headers['content-type'] === 'string'
           ? req.headers['content-type'].split(';')[0].trim()
           : '') || 'application/octet-stream';
+
+      if (req.query.sig) {
+        if (req.query.mode !== 'proposal') {
+          throw new AppError(
+            403,
+            'signed_upload_proposal_only',
+            'Signed blob upload URLs are strictly restricted to mode=proposal',
+          );
+        }
+        const verified = signedTokens?.verifyBlobUpload(req.params.projectId, req.query.sig) ?? null;
+        if (!verified) {
+          throw new AppError(
+            401,
+            'invalid_upload_signature',
+            'Signed blob upload URL is invalid or has expired',
+          );
+        }
+        const principal = kernel.sqlite.getPrincipalById(verified.actorPrincipalId);
+        if (!principal || principal.status !== 'active') {
+          throw new AppError(
+            401,
+            'principal_inactive',
+            'Principal associated with signed upload URL is not active',
+          );
+        }
+        const signedCtx: AuthContext = {
+          principal,
+          adapter: 'rest_api',
+          tokenId: 'signed_blob_upload',
+          tokenProjectId: principal.kind === 'agent' ? req.params.projectId : null,
+        };
+        kernel.middleware.authorize(signedCtx, req.params.projectId, {
+          requiredCapability: 'proposer',
+          isWrite: true,
+          paths: [verified.targetPath],
+          action: 'blob.signed_upload',
+          targetType: 'blob',
+          targetId: verified.targetPath,
+        });
+        const result = await kernel.uploadBlob(signedCtx, req.params.projectId, buffer, mimeType);
+        return reply.code(201).send({
+          sha256: result.sha256,
+          blob_sha256: result.sha256,
+          path: verified.targetPath,
+          size_bytes: result.size_bytes,
+          mime_type: result.mime_type,
+          action: 'upsert' as const,
+          url: result.url,
+        });
+      }
+
+      const ctx = authenticate(req);
       const result = await kernel.uploadBlob(ctx, req.params.projectId, buffer, mimeType);
       return reply.code(201).send(result);
     },
@@ -1026,21 +1083,78 @@ export function registerApiRoutes(
     });
 
     const lastEventIdHeader = req.headers['last-event-id'];
-    const rawAfterSeq =
+    const rawAfterSeq = (
       (typeof lastEventIdHeader === 'string' && lastEventIdHeader.trim()) ||
       req.query.after_seq ||
-      '0';
-    const afterSeq = Number.parseInt(rawAfterSeq, 10) || 0;
+      '0'
+    ).trim();
+    const skipHistoricalReplay = rawAfterSeq.toLowerCase() === 'latest';
+    const afterSeq = skipHistoricalReplay ? 0 : Number.parseInt(rawAfterSeq, 10) || 0;
     const mentionsOnly = req.query.mentions_only === 'true';
 
     reply.hijack();
     const res = reply.raw;
+    if (res.destroyed || res.writableEnded || req.raw.destroyed) {
+      return;
+    }
+
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
+    res.flushHeaders?.();
+
+    let closed = false;
+    let unsubscribe: (() => void) | null = null;
+    let heartbeat: NodeJS.Timeout | null = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
+      if (unsubscribe) {
+        const fn = unsubscribe;
+        unsubscribe = null;
+        fn();
+      }
+      activeSseCleanups?.delete(cleanup);
+      res.off('close', cleanup);
+      res.off('error', cleanup);
+      req.socket?.off('close', cleanup);
+      req.raw.off('aborted', cleanup);
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end();
+        } catch {
+          // ignore close error on already-broken socket
+        }
+      }
+    };
+
+    const safeWrite = (chunk: string): boolean => {
+      if (closed || res.writableEnded || res.destroyed) {
+        cleanup();
+        return false;
+      }
+      try {
+        res.write(chunk);
+        return true;
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    activeSseCleanups?.add(cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+    req.socket?.on('close', cleanup);
+    req.raw.on('aborted', cleanup);
 
     const shouldSend = (mentions: string[]) => {
       if (!mentionsOnly) return true;
@@ -1054,29 +1168,29 @@ export function registerApiRoutes(
 
     const writeEvent = (ev: { seq: number; mentions: string[] }) => {
       if (!shouldSend(ev.mentions)) return;
-      res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
+      safeWrite(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
     };
 
-    // Replay missed events
-    const missed = kernel.eventBus.replay(projectId, afterSeq);
-    for (const ev of missed) {
-      writeEvent(ev);
+    // Replay missed events unless client explicitly asked for `after_seq=latest`
+    if (!skipHistoricalReplay) {
+      const missed = kernel.eventBus.replay(projectId, afterSeq);
+      for (const ev of missed) {
+        if (closed) break;
+        writeEvent(ev);
+      }
     }
-    res.write(`: connected\n\n`);
+    if (!safeWrite(`: connected\n\n`)) {
+      return;
+    }
 
-    const unsubscribe = kernel.eventBus.subscribe(projectId, (ev) => {
+    unsubscribe = kernel.eventBus.subscribe(projectId, (ev) => {
       writeEvent(ev);
     });
 
-    const heartbeat = setInterval(() => {
-      res.write(`: keepalive ${Date.now()}\n\n`);
+    heartbeat = setInterval(() => {
+      safeWrite(`: keepalive ${Date.now()}\n\n`);
     }, WS_KEEPALIVE_INTERVAL_MS);
-
-    req.raw.on('close', () => {
-      clearInterval(heartbeat);
-      unsubscribe();
-      res.end();
-    });
+    heartbeat.unref?.();
   });
 
   // ---- Realtime WebSocket Event Stream (`/events/ws`) ----

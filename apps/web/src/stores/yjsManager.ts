@@ -69,6 +69,9 @@ export class ProjectYjsManager {
   private presenceListeners = new Set<(users: AwarenessPresenceUser[]) => void>();
   private connectionState: SyncConnectionState = 'connecting';
   private destroyed = false;
+  private handlePageUnload = (): void => {
+    this.destroy();
+  };
 
   constructor(projectId: string, principal: Principal) {
     this.projectId = projectId;
@@ -104,6 +107,11 @@ export class ProjectYjsManager {
     });
 
     this.updateLocalAwareness({ activeFileId: null });
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('beforeunload', this.handlePageUnload);
+      window.addEventListener('pagehide', this.handlePageUnload);
+    }
   }
 
   getConnectionState(): SyncConnectionState {
@@ -255,6 +263,10 @@ export class ProjectYjsManager {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeunload', this.handlePageUnload);
+      window.removeEventListener('pagehide', this.handlePageUnload);
+    }
     for (const managed of this.fileDocs.values()) {
       managed.undoManager.destroy();
       managed.provider.destroy();

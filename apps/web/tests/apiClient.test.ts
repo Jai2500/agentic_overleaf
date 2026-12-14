@@ -38,6 +38,8 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
     expect(buildProjectUrl('prj_123', '/proposals')).toBe('/api/v1/projects/prj_123/proposals');
     expect(buildProjectUrl('prj_123', 'comments')).toBe('/api/v1/projects/prj_123/comments');
     expect(buildBlobUrl('prj_123', 'abc123')).toBe('/api/v1/projects/prj_123/blobs/abc123');
+    expect(buildSseUrl('prj_123')).toBe('/api/v1/projects/prj_123/events/sse?after_seq=latest');
+    expect(buildSseUrl('prj_123', 0)).toBe('/api/v1/projects/prj_123/events/sse?after_seq=latest');
     expect(buildSseUrl('prj_123', 42)).toBe('/api/v1/projects/prj_123/events/sse?after_seq=42');
   });
 

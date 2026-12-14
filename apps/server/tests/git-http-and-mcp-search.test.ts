@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
+import { parseGitReceivePackCommands } from '../src/api/gitHttp.js';
 import type { ServerCompileRunner } from '../src/compiler/serverCompiler.js';
 import { apiJson, startTestServer, type TestHarness } from './helpers.js';
 
@@ -154,17 +155,14 @@ describe('Read-Only Git Smart HTTP, Signed Canonical PDF Links & MCP Search/PDF 
     expect(unauthRes.status).toBe(401);
     expect(unauthRes.headers.get('www-authenticate')).toContain('Basic');
 
-    // 3. Direct git-receive-pack -> 403
-    const basicHeader = `Basic ${Buffer.from(`colatex:${readerToken}`).toString('utf8').toString()}`;
+    // 3. Observer token cannot access git-receive-pack -> 403
     const authBasic = `Basic ${Buffer.from(`colatex:${readerToken}`).toString('base64')}`;
-    expect(basicHeader).toBeTruthy();
 
     const recvRefsRes = await fetch(
       `${harness.baseUrl}/git/${pid}.git/info/refs?service=git-receive-pack`,
       { headers: { Authorization: authBasic } },
     );
     expect(recvRefsRes.status).toBe(403);
-    expect(await recvRefsRes.text()).toContain('Direct git push is disabled');
 
     const recvPostRes = await fetch(`${harness.baseUrl}/git/${pid}/git-receive-pack`, {
       method: 'POST',
@@ -446,5 +444,441 @@ describe('Read-Only Git Smart HTTP, Signed Canonical PDF Links & MCP Search/PDF 
       `${harness.baseUrl}${afterLink.pdf_path}?sig=1000000000.invalidexpiredmac`,
     );
     expect(expiredFetch.status).toBe(401);
+  });
+
+  it('mints short-lived signed blob upload URLs (create_asset_upload_url) and signed read-only Git URLs (gitsig_...) with live origin awareness', async () => {
+    const harness = await startTestServer();
+    harnesses.push(harness);
+
+    const alice = await apiJson<{ token: string }>(harness.baseUrl, '/api/v1/auth/session', {
+      method: 'POST',
+      body: { handle: 'alice', display_name: 'Alice Chen' },
+    });
+    const aliceToken = alice.data.token;
+
+    const proj1 = await apiJson<{ project: { id: string } }>(harness.baseUrl, '/api/v1/projects', {
+      method: 'POST',
+      token: aliceToken,
+      body: { name: 'Signed Upload & Git Paper' },
+    });
+    const pid = proj1.data.project.id;
+
+    const proj2 = await apiJson<{ project: { id: string } }>(harness.baseUrl, '/api/v1/projects', {
+      method: 'POST',
+      token: aliceToken,
+      body: { name: 'Second Project' },
+    });
+    const otherPid = proj2.data.project.id;
+
+    const propAgent = await apiJson<{ agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { handle: 'uploader-bot', display_name: 'Uploader Bot', capability: 'proposer' },
+      },
+    );
+    const proposerToken = propAgent.data.agent_token;
+
+    const obsAgent = await apiJson<{ agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { handle: 'viewer-bot', display_name: 'Viewer Bot', capability: 'observer' },
+      },
+    );
+    const observerToken = obsAgent.data.agent_token;
+
+    // 1. Observer cannot mint upload URL (403)
+    const obsDenied = await mcpCall(harness.baseUrl, pid, observerToken, 'tools/call', {
+      name: 'create_asset_upload_url',
+      arguments: { path: 'figures/blocked.png' },
+    });
+    expect(obsDenied.body.result?.isError).toBe(true);
+
+    // 2. Proposer mints 15-min signed upload URL with live origin awareness
+    const mintCall = await mcpCall(harness.baseUrl, pid, proposerToken, 'tools/call', {
+      name: 'create_asset_upload_url',
+      arguments: { path: 'figures/ablation.png' },
+    });
+    expect(mintCall.body.result?.isError).toBeFalsy();
+    const minted = parseToolJson<{
+      path: string;
+      mime_type: string;
+      upload_path: string;
+      upload_url: string;
+      expires_at: string;
+      curl_command: string;
+      next_step: string;
+    }>(mintCall.body);
+    expect(minted.path).toBe('figures/ablation.png');
+    expect(minted.mime_type).toBe('image/png');
+    expect(minted.upload_url).toBe(`${harness.baseUrl}${minted.upload_path}`);
+    expect(minted.curl_command).toContain(`POST "${minted.upload_url}"`);
+    expect(minted.curl_command).toContain('--data-binary @<LOCAL_FILE_PATH>');
+
+    // 3. Raw binary POST using ONLY ?mode=proposal&sig=... (NO Authorization header, NO cookies!)
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 99, 98, 97]);
+    const uploadRes = await fetch(minted.upload_url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'image/png',
+        'X-Filename': encodeURIComponent('figures/ablation.png'),
+      },
+      body: pngBytes,
+    });
+    expect(uploadRes.status).toBe(201);
+    const uploadBody = (await uploadRes.json()) as {
+      sha256: string;
+      blob_sha256: string;
+      path: string;
+      size_bytes: number;
+      mime_type: string;
+      action: string;
+      url: string;
+    };
+    expect(uploadBody.blob_sha256).toBe(uploadBody.sha256);
+    expect(uploadBody.path).toBe('figures/ablation.png');
+    expect(uploadBody.size_bytes).toBe(pngBytes.length);
+    expect(uploadBody.action).toBe('upsert');
+
+    // Canonical document_files MUST NOT be mutated!
+    const canonFiles = await apiJson<{ files: Array<{ path: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      { token: aliceToken },
+    );
+    expect(canonFiles.data.files.some((f) => f.path === 'figures/ablation.png')).toBe(false);
+
+    // Security checks on signed upload URL: mode=direct -> 403; tampered / wrong-project / expired -> 401
+    const directModeUrl = minted.upload_url.replace('mode=proposal', 'mode=direct');
+    const directRes = await fetch(directModeUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png' },
+      body: pngBytes,
+    });
+    expect(directRes.status).toBe(403);
+
+    const tamperedUploadRes = await fetch(`${minted.upload_url}0`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png' },
+      body: pngBytes,
+    });
+    expect(tamperedUploadRes.status).toBe(401);
+
+    const sigOnly = new URL(minted.upload_url).searchParams.get('sig')!;
+    const wrongProjUploadRes = await fetch(
+      `${harness.baseUrl}/api/v1/projects/${otherPid}/blobs?mode=proposal&sig=${encodeURIComponent(sigOnly)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/png' },
+        body: pngBytes,
+      },
+    );
+    expect(wrongProjUploadRes.status).toBe(401);
+
+    const expiredPayloadB64 = Buffer.from(
+      JSON.stringify({ p: pid, a: 'usr_x', t: 'figures/ablation.png', e: 1000000000 }),
+      'utf8',
+    ).toString('base64url');
+    const expiredUploadRes = await fetch(
+      `${harness.baseUrl}/api/v1/projects/${pid}/blobs?mode=proposal&sig=${expiredPayloadB64}.deadbeef`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/png' },
+        body: pngBytes,
+      },
+    );
+    expect(expiredUploadRes.status).toBe(401);
+
+    // Attach uploaded blob to an isolated Proposal via MCP create_proposal!
+    const createPropCall = await mcpCall(harness.baseUrl, pid, proposerToken, 'tools/call', {
+      name: 'create_proposal',
+      arguments: {
+        title: 'Add signed-upload ablation figure',
+        rationale: 'Attach figure uploaded via short-lived signed URL.',
+        proposed_assets: [
+          {
+            path: uploadBody.path,
+            blob_sha256: uploadBody.blob_sha256,
+            mime_type: uploadBody.mime_type,
+            size_bytes: uploadBody.size_bytes,
+            action: 'upsert',
+          },
+        ],
+      },
+    });
+    expect(createPropCall.body.result?.isError).toBeFalsy();
+    const createdProp = parseToolJson<{ proposal_id: string }>(createPropCall.body);
+    expect(createdProp.proposal_id).toMatch(/^prp_/);
+
+    // 4. get_compiled_pdf_link mints short-lived read-only signed Git URL (`gitsig_...`) -> real git clone & git pull!
+    const linkCall = await mcpCall(harness.baseUrl, pid, observerToken, 'tools/call', {
+      name: 'get_compiled_pdf_link',
+      arguments: {},
+    });
+    expect(linkCall.body.result?.isError).toBeFalsy();
+    const linkData = parseToolJson<{
+      signed_git_url: string;
+      git_clone_command: string;
+      git_pull_command: string;
+      expires_at: string;
+    }>(linkCall.body);
+    expect(linkData.signed_git_url).toContain('colatex:gitsig_');
+    expect(linkData.git_clone_command).toContain(linkData.signed_git_url);
+    expect(linkData.git_pull_command).toContain(linkData.signed_git_url);
+    expect(linkData.expires_at).toBeTruthy();
+
+    // `git ls-remote` with gitsig_ hides refs/proposals/*
+    const { stdout: lsOut } = await execFileAsync('git', ['ls-remote', linkData.signed_git_url], {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    expect(lsOut).toContain('refs/heads/main');
+    expect(lsOut).not.toContain('refs/proposals/');
+
+    // Real `git clone` with gitsig_ WITHOUT permanent Bearer token
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-gitsig-clone-'));
+    tempDirs.push(tmpRoot);
+    const cloneDir = path.join(tmpRoot, 'paper');
+    await execFileAsync('git', ['clone', linkData.signed_git_url, cloneDir], {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    const clonedTex = await fs.readFile(path.join(cloneDir, 'main.tex'), 'utf8');
+    expect(clonedTex).toContain('\\title{Signed Upload \\& Git Paper}');
+
+    // Live Yjs edit -> `git pull` with gitsig_ fetches it cleanly!
+    const manifest = await apiJson<{ files: Array<{ id: string; path: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: aliceToken },
+    );
+    const mainFile = manifest.data.files.find((f) => f.path === 'main.tex')!;
+    harness.server.crdt.applyMinimalDeltaMerge(
+      pid,
+      mainFile.id,
+      `${clonedTex}\n% Synced via gitsig_ pull\n`,
+      { kind: 'test_edit' },
+    );
+
+    await execFileAsync('git', ['pull', linkData.signed_git_url, 'main'], {
+      cwd: cloneDir,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    const pulledTex = await fs.readFile(path.join(cloneDir, 'main.tex'), 'utf8');
+    expect(pulledTex).toContain('% Synced via gitsig_ pull');
+
+    // Direct push with gitsig_ is STILL blocked (403)
+    const gitSigToken = decodeURIComponent(new URL(linkData.signed_git_url).password);
+    const pushAttempt = await fetch(
+      `${harness.baseUrl}/git/${pid}.git/info/refs?service=git-receive-pack`,
+      {
+        headers: {
+          Authorization: `Basic ${Buffer.from(`colatex:${gitSigToken}`).toString('base64')}`,
+        },
+      },
+    );
+    expect(pushAttempt.status).toBe(403);
+
+    // Wrong project with same gitsig_ is rejected (401)
+    const wrongProjGit = await fetch(
+      `${harness.baseUrl}/git/${otherPid}.git/info/refs?service=git-upload-pack`,
+      {
+        headers: {
+          Authorization: `Basic ${Buffer.from(`colatex:${gitSigToken}`).toString('base64')}`,
+        },
+      },
+    );
+    expect(wrongProjGit.status).toBe(401);
+  });
+
+  it('supports Gerrit-style git push HEAD:refs/for/proposal[/<id>] creating & updating isolated Proposals (text + binary) while blocking direct pushes to main and gitsig_ pushes', async () => {
+    // 1. Unit check for parseGitReceivePackCommands
+    const oldOid = '0'.repeat(40);
+    const newOid = 'a'.repeat(40);
+    const cmdLine = `${oldOid} ${newOid} refs/for/proposal\0report-status\n`;
+    const pktLen = (cmdLine.length + 4).toString(16).padStart(4, '0');
+    const parsed = parseGitReceivePackCommands(Buffer.from(`${pktLen}${cmdLine}0000`, 'utf8'));
+    expect(parsed).toEqual([{ oldOid, newOid, refName: 'refs/for/proposal' }]);
+
+    const harness = await startTestServer();
+    harnesses.push(harness);
+
+    const alice = await apiJson<{ token: string }>(harness.baseUrl, '/api/v1/auth/session', {
+      method: 'POST',
+      body: { handle: 'alice', display_name: 'Alice Chen' },
+    });
+    const aliceToken = alice.data.token;
+
+    const proj = await apiJson<{ project: { id: string } }>(harness.baseUrl, '/api/v1/projects', {
+      method: 'POST',
+      token: aliceToken,
+      body: { name: 'Gerrit Proposal Push Paper' },
+    });
+    const pid = proj.data.project.id;
+
+    const propAgent = await apiJson<{ agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { handle: 'git-proposer', display_name: 'Git Proposer', capability: 'proposer' },
+      },
+    );
+    const proposerToken = propAgent.data.agent_token;
+
+    // 2. MCP get_compiled_pdf_link returns both signed_git_url (read-only) and signed_git_push_url (gitpush_)
+    const linkCall = await mcpCall(harness.baseUrl, pid, proposerToken, 'tools/call', {
+      name: 'get_compiled_pdf_link',
+      arguments: {},
+    });
+    expect(linkCall.body.result?.isError).toBeFalsy();
+    const links = parseToolJson<{
+      signed_git_url: string;
+      signed_git_push_url: string;
+      git_push_proposal_command: string;
+      git_update_proposal_command: string;
+    }>(linkCall.body);
+    expect(links.signed_git_url).toContain('colatex:gitsig_');
+    expect(links.signed_git_push_url).toContain('colatex:gitpush_');
+    expect(links.git_push_proposal_command).toContain('HEAD:refs/for/proposal');
+    expect(links.git_update_proposal_command).toContain('HEAD:refs/for/proposal/<PROPOSAL_ID>');
+
+    // 3. Clone with signed_git_url, edit main.tex + add binary figures/plot.png, commit, and push to HEAD:refs/for/proposal!
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-gerrit-push-'));
+    tempDirs.push(tmpRoot);
+    const cloneDir = path.join(tmpRoot, 'paper');
+
+    await execFileAsync('git', ['clone', links.signed_git_url, cloneDir], {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    await execFileAsync('git', ['config', 'user.email', 'agent@colatex.local'], { cwd: cloneDir });
+    await execFileAsync('git', ['config', 'user.name', 'Git Proposer'], { cwd: cloneDir });
+
+    const originalMain = await fs.readFile(path.join(cloneDir, 'main.tex'), 'utf8');
+    const updatedMain1 = originalMain.replace(
+      'Our formulation balances accuracy and clarity.',
+      'Our formulation balances accuracy, speed, and clarity (Figure 1).',
+    );
+    await fs.writeFile(path.join(cloneDir, 'main.tex'), updatedMain1, 'utf8');
+
+    const plotBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 11, 22, 33, 44]);
+    await fs.mkdir(path.join(cloneDir, 'figures'), { recursive: true });
+    await fs.writeFile(path.join(cloneDir, 'figures', 'plot.png'), plotBytes);
+
+    await execFileAsync('git', ['add', 'main.tex', 'figures/plot.png'], { cwd: cloneDir });
+    await execFileAsync(
+      'git',
+      ['commit', '-m', 'Add Figure 1 and clarify formulation', '-m', 'Includes newly rendered ablation plot and updated prose.'],
+      { cwd: cloneDir },
+    );
+
+    // Push to HEAD:refs/for/proposal with signed_git_push_url
+    await execFileAsync('git', ['push', links.signed_git_push_url, 'HEAD:refs/for/proposal'], {
+      cwd: cloneDir,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+
+    // Verify new isolated Proposal created with BOTH text edit and binary proposed_asset!
+    const propsRes1 = await apiJson<{
+      proposals: Array<{
+        id: string;
+        title: string;
+        rationale: string;
+        revision_number: number;
+        files_touched: string[];
+        proposed_assets: Array<{ path: string; size_bytes: number; mime_type: string; action: string }>;
+      }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, { token: proposerToken });
+    expect(propsRes1.status).toBe(200);
+    expect(propsRes1.data.proposals).toHaveLength(1);
+    const created = propsRes1.data.proposals[0];
+    expect(created.title).toBe('Add Figure 1 and clarify formulation');
+    expect(created.rationale).toBe('Includes newly rendered ablation plot and updated prose.');
+    expect(created.revision_number).toBe(1);
+    expect(created.files_touched).toContain('main.tex');
+    expect(created.files_touched).toContain('figures/plot.png');
+    expect(created.proposed_assets).toHaveLength(1);
+    expect(created.proposed_assets[0]).toMatchObject({
+      path: 'figures/plot.png',
+      mime_type: 'image/png',
+      size_bytes: plotBytes.length,
+      action: 'upsert',
+    });
+
+    // Verify canonical main.tex and document_files remain COMPLETELY untouched!
+    const canonFiles = await apiJson<{ files: Array<{ id: string; path: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      { token: aliceToken },
+    );
+    expect(canonFiles.data.files.some((f) => f.path === 'figures/plot.png')).toBe(false);
+    const mainFile = canonFiles.data.files.find((f) => f.path === 'main.tex')!;
+    expect(harness.server.crdt.getFileText(pid, mainFile.id)).toContain(
+      'Our formulation balances accuracy and clarity.',
+    );
+
+    // 4. Commit a 2nd revision and push to HEAD:refs/for/proposal/<prp_id> -> updates SAME proposal to v2!
+    const updatedMain2 = updatedMain1.replace('accuracy, speed, and clarity', 'accuracy, throughput, and clarity');
+    await fs.writeFile(path.join(cloneDir, 'main.tex'), updatedMain2, 'utf8');
+    await execFileAsync('git', ['add', 'main.tex'], { cwd: cloneDir });
+    await execFileAsync(
+      'git',
+      ['commit', '-m', 'Clarify throughput phrasing', '-m', 'Addressed reviewer wording suggestion.'],
+      { cwd: cloneDir },
+    );
+
+    await execFileAsync(
+      'git',
+      ['push', links.signed_git_push_url, `HEAD:refs/for/proposal/${created.id}`],
+      {
+        cwd: cloneDir,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      },
+    );
+
+    const detailV2 = await apiJson<{
+      proposal: {
+        id: string;
+        revision_number: number;
+        title: string;
+        files: Record<string, { proposed: string }>;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${created.id}`, { token: proposerToken });
+    expect(detailV2.status).toBe(200);
+    expect(detailV2.data.proposal.revision_number).toBe(2);
+    expect(detailV2.data.proposal.files['main.tex'].proposed).toContain(
+      'accuracy, throughput, and clarity',
+    );
+
+    // 5. Direct push to HEAD:refs/heads/main with signed_git_push_url MUST be rejected (403) and main untouched!
+    let directMainFailed = false;
+    try {
+      await execFileAsync('git', ['push', links.signed_git_push_url, 'HEAD:refs/heads/main'], {
+        cwd: cloneDir,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      });
+    } catch {
+      directMainFailed = true;
+    }
+    expect(directMainFailed).toBe(true);
+    expect(harness.server.crdt.getFileText(pid, mainFile.id)).toContain(
+      'Our formulation balances accuracy and clarity.',
+    );
+
+    // 6. Push using read-only gitsig_ URL MUST be rejected (403)!
+    let gitsigPushFailed = false;
+    try {
+      await execFileAsync('git', ['push', links.signed_git_url, 'HEAD:refs/for/proposal'], {
+        cwd: cloneDir,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      });
+    } catch {
+      gitsigPushFailed = true;
+    }
+    expect(gitsigPushFailed).toBe(true);
   });
 });

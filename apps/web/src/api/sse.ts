@@ -106,6 +106,7 @@ export function useProjectEventsSse(
   const lastSeqRef = useRef<number>(0);
 
   useEffect(() => {
+    lastSeqRef.current = 0;
     if (!projectId || typeof EventSource === 'undefined') return;
 
     let cancelled = false;
@@ -113,6 +114,18 @@ export function useProjectEventsSse(
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let retryDelayMs = 1000;
     let hasConnectedOnce = false;
+
+    const closeNow = () => {
+      cancelled = true;
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (source) {
+        source.close();
+        source = null;
+      }
+    };
 
     const connect = () => {
       if (cancelled) return;
@@ -167,12 +180,19 @@ export function useProjectEventsSse(
       };
     };
 
+    if (typeof window !== 'undefined') {
+      window.addEventListener('beforeunload', closeNow);
+      window.addEventListener('pagehide', closeNow);
+    }
+
     connect();
 
     return () => {
-      cancelled = true;
-      if (retryTimer) clearTimeout(retryTimer);
-      source?.close();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('beforeunload', closeNow);
+        window.removeEventListener('pagehide', closeNow);
+      }
+      closeNow();
     };
   }, [projectId, currentPrincipalId, queryClient]);
 }

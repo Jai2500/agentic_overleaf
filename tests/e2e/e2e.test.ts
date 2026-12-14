@@ -991,15 +991,33 @@ describe('CoLaTeX Phase 1 MVP — Real Cross-App E2E Suite', () => {
     const resumed = await apiClient.updateAgent(projectId, agent1Id, { status: 'active' });
     expect(resumed.status).toBe('active');
 
-    // SSE stream replays project events using exact `buildSseUrl` from apps/web
+    // Fresh load SSE (`buildSseUrl(projectId, 0)` -> `after_seq=latest`) connects cleanly without replay storm
+    const latestController = new AbortController();
+    const latestRes = await originalFetch(`${baseUrl}${buildSseUrl(projectId, 0)}`, {
+      signal: latestController.signal,
+    });
+    expect(latestRes.status).toBe(200);
+    expect(latestRes.headers.get('content-type')).toContain('text/event-stream');
+    const latestReader = latestRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let latestChunk = '';
+    while (!latestChunk.includes(': connected')) {
+      const { value, done } = await latestReader.read();
+      if (done) break;
+      latestChunk += decoder.decode(value, { stream: true });
+    }
+    latestController.abort();
+    expect(latestChunk).toContain(': connected');
+    expect(latestChunk).not.toContain('data: ');
+
+    // Reconnect SSE (`buildSseUrl(projectId, 1)` -> `after_seq=1`) replays missed project events
     const sseController = new AbortController();
-    const sseRes = await originalFetch(`${baseUrl}${buildSseUrl(projectId, 0)}`, {
+    const sseRes = await originalFetch(`${baseUrl}${buildSseUrl(projectId, 1)}`, {
       signal: sseController.signal,
     });
     expect(sseRes.status).toBe(200);
     expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
     const reader = sseRes.body!.getReader();
-    const decoder = new TextDecoder();
     let sseChunk = '';
     while (!sseChunk.includes(': connected')) {
       const { value, done } = await reader.read();

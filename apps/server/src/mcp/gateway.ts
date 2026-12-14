@@ -8,6 +8,30 @@ import type { ServerCompiler } from '../compiler/serverCompiler.js';
 import { AppError, isAppError } from '../errors.js';
 import type { DomainKernel } from '../kernel/domainKernel.js';
 import type { AuthContext } from '../middleware/auth.js';
+import type { SignedTokenService } from '../middleware/signedTokens.js';
+
+function getRequestOrigin(req: FastifyRequest): string {
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const proto =
+    typeof protoHeader === 'string' && protoHeader.trim()
+      ? protoHeader.split(',')[0].trim()
+      : req.protocol || 'http';
+  const hostHeader = req.headers['x-forwarded-host'] ?? req.headers.host;
+  const host =
+    typeof hostHeader === 'string' && hostHeader.trim() ? hostHeader.trim() : '127.0.0.1:8443';
+  return `${proto}://${host}`;
+}
+
+function buildSignedGitUrl(origin: string | undefined, projectId: string, gitSigToken: string): string {
+  const gitPath = `/git/${encodeURIComponent(projectId)}.git`;
+  if (!origin) return gitPath;
+  try {
+    const u = new URL(origin);
+    return `${u.protocol}//colatex:${encodeURIComponent(gitSigToken)}@${u.host}${gitPath}`;
+  } catch {
+    return `${origin.replace(/\/+$/, '')}${gitPath}`;
+  }
+}
 
 const MAX_ASSET_BYTES = 25 * 1024 * 1024;
 
@@ -162,6 +186,8 @@ export function createBoundMcpServer(
   ctx: AuthContext,
   defaultProjectId?: string,
   serverCompiler?: ServerCompiler,
+  signedTokens?: SignedTokenService,
+  requestOrigin?: string,
 ): McpServer {
   const server = new McpServer(
     {
@@ -752,7 +778,7 @@ export function createBoundMcpServer(
   // 18. upload_proposed_asset
   server.tool(
     'upload_proposed_asset',
-    'Upload a binary asset (e.g., figure PNG/PDF/SVG) into content-addressed blob storage for attachment via create_proposal / update_proposal `proposed_assets` without mutating canonical document_files.',
+    'Upload a small binary asset (e.g., figure PNG/PDF/SVG) into content-addressed blob storage for attachment via create_proposal / update_proposal `proposed_assets` without mutating canonical document_files. For binary files >8 KB (plots/PDFs/images), prefer `create_asset_upload_url` + `curl --data-binary @<file>` instead of passing base64 through tool arguments.',
     {
       project_id: z.string().optional(),
       path: z.string().min(1),
@@ -957,7 +983,7 @@ export function createBoundMcpServer(
   // 21. get_compiled_pdf_link
   server.tool(
     'get_compiled_pdf_link',
-    'Get a short-lived signed download path for the latest compiled canonical PDF (and the read-only git clone path for syncing live files & figures).',
+    'Get short-lived signed download URLs for the latest compiled canonical PDF and a short-lived read-only signed Git URL (`gitsig_...`) for syncing live files & figures via git clone / git pull.',
     {
       project_id: z.string().optional(),
       compile_if_missing: z.boolean().default(false),
@@ -986,27 +1012,133 @@ export function createBoundMcpServer(
           }
         }
 
+        const gitClonePath = `/git/${encodeURIComponent(pid)}.git`;
+        const signedGit = signedTokens ? signedTokens.signGitRead(pid, ctx.principal.id, 900) : null;
+        const signedGitUrl = signedGit
+          ? buildSignedGitUrl(requestOrigin, pid, signedGit.token)
+          : null;
+        const gitCloneCommand = signedGitUrl ? `git clone "${signedGitUrl}" paper` : null;
+        const gitPullCommand = signedGitUrl ? `git pull "${signedGitUrl}" main` : null;
+
+        let canPropose = false;
+        try {
+          kernel.middleware.authorize(ctx, pid, {
+            requiredCapability: 'proposer',
+            isWrite: false,
+            action: 'git.check_push_capability',
+          });
+          canPropose = true;
+        } catch {
+          canPropose = false;
+        }
+
+        const signedGitPush =
+          canPropose && signedTokens ? signedTokens.signGitPush(pid, ctx.principal.id, 900) : null;
+        const signedGitPushUrl = signedGitPush
+          ? buildSignedGitUrl(requestOrigin, pid, signedGitPush.token)
+          : null;
+        const gitPushProposalCommand = signedGitPushUrl
+          ? `git push "${signedGitPushUrl}" HEAD:refs/for/proposal`
+          : null;
+        const gitUpdateProposalCommand = signedGitPushUrl
+          ? `git push "${signedGitPushUrl}" HEAD:refs/for/proposal/<PROPOSAL_ID>`
+          : null;
+
         let pdfPath: string | null = null;
         let signedDownloadPath: string | null = null;
-        let expiresAt: string | null = null;
+        let signedDownloadUrl: string | null = null;
+        let pdfCurlCommand: string | null = null;
+        let expiresAt: string | null = signedGit?.expiresAt ?? null;
 
         if (buildId && serverCompiler) {
-          const signed = serverCompiler.createSignedPdfToken(pid, buildId);
+          const signed = serverCompiler.createSignedPdfToken(pid, buildId, 900);
           pdfPath = `/api/v1/projects/${encodeURIComponent(pid)}/compile/builds/${encodeURIComponent(buildId)}/output.pdf`;
           signedDownloadPath = `${pdfPath}?sig=${encodeURIComponent(signed.sig)}`;
+          signedDownloadUrl = requestOrigin
+            ? `${requestOrigin.replace(/\/+$/, '')}${signedDownloadPath}`
+            : signedDownloadPath;
+          pdfCurlCommand = `curl -sSL "${signedDownloadUrl}" -o paper.pdf`;
           expiresAt = signed.expiresAt;
         }
 
         return jsonToolResult({
           project_id: pid,
-          git_clone_path: `/git/${encodeURIComponent(pid)}.git`,
+          git_clone_path: gitClonePath,
+          signed_git_url: signedGitUrl,
+          git_clone_command: gitCloneCommand,
+          git_pull_command: gitPullCommand,
+          signed_git_push_url: signedGitPushUrl,
+          git_push_proposal_command: gitPushProposalCommand,
+          git_update_proposal_command: gitUpdateProposalCommand,
           build_id: buildId,
           status: report?.status ?? null,
           engine: report?.engine ?? null,
           page_count: report?.page_count ?? null,
           pdf_path: pdfPath,
           signed_download_path: signedDownloadPath,
+          signed_download_url: signedDownloadUrl,
+          pdf_curl_command: pdfCurlCommand,
           expires_at: expiresAt,
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 22. create_asset_upload_url
+  server.tool(
+    'create_asset_upload_url',
+    'Mint a 15-minute HMAC-signed raw binary upload URL (`POST /api/v1/projects/:projectId/blobs?mode=proposal&sig=...`) so agents can upload plots/PDFs/images via `curl --data-binary` without base64 bloat or touching canonical document_files.',
+    {
+      project_id: z.string().optional(),
+      path: z.string().min(1),
+      mime_type: z.string().min(1).optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const cleanPath = validateSafeRelativeAssetPath(args.path);
+        kernel.middleware.authorize(ctx, pid, {
+          requiredCapability: 'proposer',
+          isWrite: true,
+          paths: [cleanPath],
+          action: 'blob.create_upload_url',
+          targetType: 'blob',
+          targetId: cleanPath,
+        });
+
+        if (!signedTokens) {
+          throw new AppError(
+            503,
+            'signed_tokens_unavailable',
+            'Signed upload URL service is unavailable.',
+          );
+        }
+
+        const mimeType = args.mime_type?.trim() || inferMimeTypeFromPath(cleanPath);
+        const { sig, expiresAt } = signedTokens.signBlobUpload(
+          pid,
+          ctx.principal.id,
+          cleanPath,
+          900,
+        );
+        const uploadPath = `/api/v1/projects/${encodeURIComponent(pid)}/blobs?mode=proposal&sig=${encodeURIComponent(sig)}`;
+        const uploadUrl = requestOrigin
+          ? `${requestOrigin.replace(/\/+$/, '')}${uploadPath}`
+          : uploadPath;
+        const encodedPath = encodeURIComponent(cleanPath);
+        const curlCommand = `curl -sS -X POST "${uploadUrl}" -H "Content-Type: ${mimeType}" -H "X-Filename: ${encodedPath}" --data-binary @<LOCAL_FILE_PATH>`;
+
+        return jsonToolResult({
+          path: cleanPath,
+          mime_type: mimeType,
+          upload_path: uploadPath,
+          upload_url: uploadUrl,
+          expires_at: expiresAt,
+          curl_command: curlCommand,
+          next_step:
+            'Run curl_command replacing <LOCAL_FILE_PATH> with your local file, then pass the returned { path, blob_sha256, mime_type, size_bytes, action: "upsert" } in create_proposal or update_proposal `proposed_assets`.',
         });
       } catch (err) {
         return errorToolResult(err);
@@ -1024,6 +1156,7 @@ export function registerMcpGateway(
   app: FastifyInstance,
   kernel: DomainKernel,
   serverCompiler?: ServerCompiler,
+  signedTokens?: SignedTokenService,
 ): void {
   const handleMcp = async (
     req: FastifyRequest<{ Querystring: { project?: string; token?: string } }>,
@@ -1050,7 +1183,15 @@ export function registerMcpGateway(
       });
     }
 
-    const mcpServer = createBoundMcpServer(kernel, ctx, defaultProjectId, serverCompiler);
+    const requestOrigin = getRequestOrigin(req);
+    const mcpServer = createBoundMcpServer(
+      kernel,
+      ctx,
+      defaultProjectId,
+      serverCompiler,
+      signedTokens,
+      requestOrigin,
+    );
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
