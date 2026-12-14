@@ -4,6 +4,7 @@ import {
   acceptAllTrackedChanges,
   acceptTrackedChange,
   buildProposedTextFromTrackedChanges,
+  computeBackwardTrimmedText,
   listResolvedTrackedChanges,
   recordTrackedDeletion,
   recordTrackedInsertion,
@@ -12,6 +13,7 @@ import {
   rejectTrackedChange,
   removeTrackedChangesByIds,
   resolveTrackedChangePositions,
+  trimTrackedInsertionBackward,
 } from '../src/editor/trackChanges';
 
 const ALICE = {
@@ -225,5 +227,71 @@ describe('CRDT Human Track Changes (Suggesting Mode)', () => {
     const remaining = listResolvedTrackedChanges(ydoc, ytext);
     expect(remaining.map((r) => r.id)).toEqual([cDelete.id]);
     expect(ytext.toString()).toBe(initial);
+  });
+
+  it('computeBackwardTrimmedText handles char, word (Option/Ctrl+Backspace), and line (Cmd+Backspace) semantics', () => {
+    // char (including surrogate pair emoji)
+    expect(computeBackwardTrimmedText('abc', 'char')).toBe('ab');
+    expect(computeBackwardTrimmedText('hi 🤖', 'char')).toBe('hi ');
+    expect(computeBackwardTrimmedText('', 'char')).toBe('');
+
+    // word
+    expect(computeBackwardTrimmedText('hello world  ', 'word')).toBe('hello ');
+    expect(computeBackwardTrimmedText('\\subsection{foo}', 'word')).toBe('\\subsection{foo');
+    expect(computeBackwardTrimmedText('foo bar', 'word')).toBe('foo ');
+    expect(computeBackwardTrimmedText('hello', 'word')).toBe('');
+    expect(computeBackwardTrimmedText('line1\n', 'word')).toBe('line1');
+    expect(computeBackwardTrimmedText('line1\n  foo', 'word')).toBe('line1\n  ');
+    expect(computeBackwardTrimmedText('line1\n  ', 'word')).toBe('line1\n');
+
+    // line
+    expect(computeBackwardTrimmedText('single line text', 'line')).toBe('');
+    expect(computeBackwardTrimmedText('first\nsecond line', 'line')).toBe('first\n');
+    expect(computeBackwardTrimmedText('first\n', 'line')).toBe('first');
+  });
+
+  it('trimTrackedInsertionBackward trims at offset 0, trims words/lines without deleting canonical text, and reverts replace to delete', () => {
+    const { ydoc, ytext } = createDoc('Existing canonical text.');
+
+    // 1. Offset 0 insertion + char backspace + word backspace removes record cleanly
+    recordTrackedInsertion(ydoc, ytext, 0, 'hello world', ALICE, FILE_META);
+    const w1 = trimTrackedInsertionBackward(ydoc, ytext, 0, ALICE, 'word');
+    expect(w1.trimmedOwnInsertion).toBe(true);
+    expect(w1.record?.insertedText).toBe('hello ');
+
+    const c1 = trimTrackedInsertionBackward(ydoc, ytext, 0, ALICE, 'char');
+    expect(c1.trimmedOwnInsertion).toBe(true);
+    expect(c1.record?.insertedText).toBe('hello');
+
+    const l1 = trimTrackedInsertionBackward(ydoc, ytext, 0, ALICE, 'line');
+    expect(l1.trimmedOwnInsertion).toBe(true);
+    expect(l1.record).toBeNull();
+    expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(0);
+    expect(ytext.toString()).toBe('Existing canonical text.');
+
+    // 2. Multi-line insertion trimmed with Cmd+Backspace ('line')
+    recordTrackedInsertion(ydoc, ytext, 8, ' alpha\nbeta gamma', ALICE, FILE_META);
+    const l2 = trimTrackedInsertionBackward(ydoc, ytext, 8, ALICE, 'line');
+    expect(l2.trimmedOwnInsertion).toBe(true);
+    expect(l2.record?.insertedText).toBe(' alpha\n');
+
+    const l3 = trimTrackedInsertionBackward(ydoc, ytext, 8, ALICE, 'line');
+    expect(l3.record?.insertedText).toBe(' alpha');
+
+    // Different author at same offset returns trimmedOwnInsertion: false
+    const other = trimTrackedInsertionBackward(ydoc, ytext, 8, BOB, 'word');
+    expect(other.trimmedOwnInsertion).toBe(false);
+    expect(other.record).toBeNull();
+
+    // 3. Replacement reverts cleanly back to 'delete' when insertedText becomes empty
+    const repStart = ytext.toString().indexOf('canonical');
+    const repEnd = repStart + 'canonical'.length;
+    recordTrackedReplacement(ydoc, ytext, repStart, repEnd, 'proposed', ALICE, FILE_META);
+    const rev = trimTrackedInsertionBackward(ydoc, ytext, repEnd, ALICE, 'word');
+    expect(rev.trimmedOwnInsertion).toBe(true);
+    expect(rev.record?.kind).toBe('delete');
+    expect(rev.record?.deletedText).toBe('canonical');
+    expect(rev.record?.insertedText).toBe('');
+    expect(ytext.toString()).toBe('Existing canonical text.');
   });
 });

@@ -1,6 +1,7 @@
 import {
   EditorSelection,
   EditorState,
+  Prec,
   RangeSetBuilder,
   StateEffect,
   StateField,
@@ -12,6 +13,8 @@ import {
   recordTrackedDeletion,
   recordTrackedInsertion,
   recordTrackedReplacement,
+  trimTrackedInsertionBackward,
+  type BackwardTrimUnit,
   type ResolvedTrackedChange,
   type TrackedChangeAuthor,
 } from './trackChanges';
@@ -163,12 +166,48 @@ export interface SuggestingFilterContext {
 /**
  * Intercepts local user edits (`input`, `delete`, `move`) when Suggesting Mode is active,
  * routing them into `Y.Map('trackChanges')` instead of mutating `Y.Text('content')`.
+ * Also handles `Backspace`, `Option/Ctrl+Backspace`, and `Cmd+Backspace` (including at offset 0)
+ * so backward deletion trims the author's own open insertion cleanly before touching canonical text.
  * Remote Yjs sync transactions, undo/redo, and programmatic accept/reject pass through untouched.
  */
 export function createSuggestingTransactionFilter(
   getContext: () => SuggestingFilterContext,
 ): Extension {
-  return EditorState.transactionFilter.of((tr) => {
+  const backwardDeleteHandler = Prec.high(
+    EditorView.domEventHandlers({
+      keydown(event, view) {
+        if (event.key !== 'Backspace' || event.shiftKey) return false;
+        const ctx = getContext();
+        if (!ctx.enabled || !ctx.managed) return false;
+        if (view.state.selection.ranges.length !== 1 || !view.state.selection.main.empty) {
+          return false;
+        }
+
+        const unit: BackwardTrimUnit = event.metaKey
+          ? 'line'
+          : event.altKey || event.ctrlKey
+            ? 'word'
+            : 'char';
+        const cursorPos = view.state.selection.main.head;
+        const outcome = trimTrackedInsertionBackward(
+          ctx.managed.ydoc,
+          ctx.managed.ytext,
+          cursorPos,
+          ctx.author,
+          unit,
+        );
+
+        if (outcome.trimmedOwnInsertion) {
+          event.preventDefault();
+          ctx.onRecorded?.(outcome.record?.id ?? null);
+          return true;
+        }
+        return false;
+      },
+    }),
+  );
+
+  const txFilter = EditorState.transactionFilter.of((tr) => {
     if (!tr.docChanged) return tr;
     const ctx = getContext();
     if (!ctx.enabled || !ctx.managed) return tr;
@@ -251,4 +290,6 @@ export function createSuggestingTransactionFilter(
 
     return [];
   });
+
+  return [backwardDeleteHandler, txFilter];
 }

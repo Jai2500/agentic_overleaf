@@ -208,9 +208,121 @@ export function recordTrackedInsertion(
   return result;
 }
 
+export type BackwardTrimUnit = 'char' | 'word' | 'line';
+
+/**
+ * Pure helper trimming a newly typed tracked insertion backward by `'char'`, `'word'`
+ * (`Option+Backspace` / `Ctrl+Backspace`), or `'line'` (`Cmd+Backspace`).
+ */
+export function computeBackwardTrimmedText(text: string, unit: BackwardTrimUnit): string {
+  if (!text) return '';
+
+  if (unit === 'char') {
+    const chars = Array.from(text);
+    chars.pop();
+    return chars.join('');
+  }
+
+  if (unit === 'line') {
+    if (text.endsWith('\n')) {
+      return text.slice(0, -1);
+    }
+    const lastNl = text.lastIndexOf('\n');
+    return lastNl >= 0 ? text.slice(0, lastNl + 1) : '';
+  }
+
+  // unit === 'word'
+  if (text.endsWith('\n')) {
+    return text.slice(0, -1);
+  }
+
+  let i = text.length;
+  // 1. Trim trailing horizontal whitespace
+  while (i > 0 && (text[i - 1] === ' ' || text[i - 1] === '\t')) {
+    i -= 1;
+  }
+  if (i === 0 || text[i - 1] === '\n') {
+    return text.slice(0, i);
+  }
+
+  // 2. Trim either a contiguous word run [A-Za-z0-9_]+ or a non-word non-whitespace run
+  if (/[A-Za-z0-9_]/.test(text[i - 1])) {
+    while (i > 0 && /[A-Za-z0-9_]/.test(text[i - 1])) {
+      i -= 1;
+    }
+  } else {
+    while (i > 0 && !/[A-Za-z0-9_ \t\n]/.test(text[i - 1])) {
+      i -= 1;
+    }
+  }
+
+  return text.slice(0, i);
+}
+
 export interface TrackedDeletionOutcome {
   record: TrackedChangeRecord | null;
   trimmedOwnInsertion: boolean;
+}
+
+/**
+ * Trims the same author's open `'insert'` or `'replace'` anchored at `pos` backward by
+ * `'char'`, `'word'`, or `'line'`. Deletes the entry if both `deletedText` and `insertedText`
+ * become empty, or downgrades `'replace'` back to `'delete'` when `insertedText` empties.
+ */
+export function trimTrackedInsertionBackward(
+  ydoc: Y.Doc,
+  ytext: Y.Text,
+  pos: number,
+  author: TrackedChangeAuthor,
+  unit: BackwardTrimUnit = 'char',
+): TrackedDeletionOutcome {
+  const targetPos = clampOffset(pos, ytext.length);
+  const map = getTrackChangesMap(ydoc);
+  const now = new Date().toISOString();
+  let outcome: TrackedDeletionOutcome = { record: null, trimmedOwnInsertion: false };
+
+  ydoc.transact(() => {
+    const ownInsert = listResolvedTrackedChanges(ydoc, ytext).find(
+      (item) =>
+        item.authorPrincipalId === author.principalId &&
+        (item.kind === 'insert' || item.kind === 'replace') &&
+        item.insertedText.length > 0 &&
+        item.to === targetPos,
+    );
+
+    if (!ownInsert) return;
+
+    const nextInserted = computeBackwardTrimmedText(ownInsert.insertedText, unit);
+    if (!nextInserted && !ownInsert.deletedText) {
+      map.delete(ownInsert.id);
+      outcome = { record: null, trimmedOwnInsertion: true };
+      return;
+    }
+
+    const updated: TrackedChangeRecord = {
+      id: ownInsert.id,
+      kind: nextInserted
+        ? ownInsert.deletedText
+          ? 'replace'
+          : 'insert'
+        : 'delete',
+      fileId: ownInsert.fileId,
+      filePath: ownInsert.filePath,
+      fromRelPosJson: ownInsert.fromRelPosJson,
+      toRelPosJson: ownInsert.toRelPosJson,
+      deletedText: ownInsert.deletedText,
+      insertedText: nextInserted,
+      authorPrincipalId: ownInsert.authorPrincipalId,
+      authorName: author.name,
+      authorColor: author.color,
+      createdAt: ownInsert.createdAt,
+      updatedAt: now,
+    };
+    map.set(updated.id, updated);
+    outcome = { record: updated, trimmedOwnInsertion: true };
+  }, 'track-changes-record');
+
+  return outcome;
 }
 
 /**
