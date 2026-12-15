@@ -1039,85 +1039,130 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       )}
 
       {/* Non-destructive Proposal Inline Preview Banner */}
-      {inspectedProposal && caps.showProposalGutter && (
-        <div className="px-3 py-1.5 bg-indigo-50 border-b border-indigo-200 text-xs text-indigo-900 shrink-0 space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <Eye className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-              <span className="font-medium truncate">
-                Previewing Proposal: {inspectedProposal.title}
-              </span>
-              <span className="text-indigo-600/80 hidden lg:inline">
-                (non-destructive overlay)
-              </span>
+      {inspectedProposal && caps.showProposalGutter && (() => {
+        const showFileChips =
+          inspectedFileChanges.length > 1 ||
+          inspectedFileChanges.some(
+            (fc) =>
+              fc.kind === 'asset' ||
+              fc.changeKind !== 'modified' ||
+              fc.path !== activeFile?.path,
+          );
+        return (
+          <div
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--cx-accent) 8%, var(--cx-surface))',
+              borderBottomColor: 'var(--cx-border)',
+              borderLeftColor: 'var(--cx-accent)',
+              color: 'var(--cx-text)',
+            }}
+            className="border-b border-l-2 px-3 py-1.5 shrink-0"
+          >
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide shrink-0 whitespace-nowrap"
+                  style={{
+                    backgroundColor: 'color-mix(in srgb, var(--cx-accent) 16%, transparent)',
+                    color: 'var(--cx-accent)',
+                  }}
+                  title="Non-destructive inline preview — live text is untouched"
+                >
+                  <Eye className="w-3 h-3 shrink-0" />
+                  Preview
+                </span>
+                <span
+                  className="text-xs font-medium truncate min-w-0"
+                  style={{ color: 'var(--cx-text)' }}
+                  title={inspectedProposal.title}
+                >
+                  {inspectedProposal.title}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectedProposalId(null)}
+                aria-label="Exit proposal preview"
+                style={{
+                  backgroundColor: 'var(--cx-surface)',
+                  borderColor: 'var(--cx-border-strong)',
+                  color: 'var(--cx-text-secondary)',
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors hover:opacity-90"
+              >
+                <X className="w-3 h-3 shrink-0" />
+                Exit
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => setInspectedProposalId(null)}
-              className="text-indigo-700 hover:text-indigo-900 font-medium px-2 py-0.5 rounded hover:bg-indigo-100 shrink-0"
-            >
-              Exit Preview
-            </button>
-          </div>
-          {inspectedFileChanges.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono">
-              {inspectedFileChanges.map((fc) => {
-                const existing = files.find((f) => !f.deleted_at && f.path === fc.path);
-                const isActivePath = activeFile?.path === fc.path;
-                const chipStyle =
-                  fc.changeKind === 'added'
-                    ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200/70'
-                    : fc.changeKind === 'deleted'
-                      ? 'bg-red-100 text-red-800 border-red-300 hover:bg-red-200/70'
-                      : isActivePath
-                        ? 'bg-indigo-600 text-white border-indigo-600'
-                        : 'bg-white text-indigo-900 border-indigo-200 hover:bg-indigo-100';
-                const label =
-                  fc.kind === 'asset'
-                    ? fc.changeKind === 'added'
-                      ? `+ New fig: ${fc.path}`
+            {showFileChips && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono">
+                {inspectedFileChanges.map((fc) => {
+                  const existing = files.find((f) => !f.deleted_at && f.path === fc.path);
+                  const isActivePath = activeFile?.path === fc.path;
+                  const chipStyle =
+                    fc.changeKind === 'added'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
                       : fc.changeKind === 'deleted'
-                        ? `- Deleted fig: ${fc.path}`
-                        : `~ Updated fig: ${fc.path}`
-                    : fc.changeKind === 'added'
-                      ? `+ New file: ${fc.path}`
-                      : fc.changeKind === 'deleted'
-                        ? `- Deleted: ${fc.path}`
-                        : fc.path;
-                return (
-                  <button
-                    key={fc.path}
-                    type="button"
-                    onClick={() => {
-                      if (fc.kind === 'asset' || fc.changeKind === 'added' || !existing) {
-                        openProposalFileTab({
-                          id: `prop:${inspectedProposal.id}:${fc.path}`,
-                          proposalId: inspectedProposal.id,
-                          proposalTitle: inspectedProposal.title,
-                          filePath: fc.path,
-                          kind: fc.kind,
-                          changeKind: fc.changeKind,
-                          asset: fc.asset,
-                        });
-                      } else {
-                        openFile(existing.id);
+                        ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                        : isActivePath
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'border-gray-200 hover:border-indigo-300';
+                  const chipInlineStyle =
+                    fc.changeKind === 'modified' && !isActivePath
+                      ? {
+                          backgroundColor: 'var(--cx-surface)',
+                          borderColor: 'var(--cx-border-strong)',
+                          color: 'var(--cx-text)',
+                        }
+                      : undefined;
+                  const label =
+                    fc.kind === 'asset'
+                      ? fc.changeKind === 'added'
+                        ? `+ New fig: ${fc.path}`
+                        : fc.changeKind === 'deleted'
+                          ? `- Deleted fig: ${fc.path}`
+                          : `~ Updated fig: ${fc.path}`
+                      : fc.changeKind === 'added'
+                        ? `+ New file: ${fc.path}`
+                        : fc.changeKind === 'deleted'
+                          ? `- Deleted: ${fc.path}`
+                          : fc.path;
+                  return (
+                    <button
+                      key={fc.path}
+                      type="button"
+                      onClick={() => {
+                        if (fc.kind === 'asset' || fc.changeKind === 'added' || !existing) {
+                          openProposalFileTab({
+                            id: `prop:${inspectedProposal.id}:${fc.path}`,
+                            proposalId: inspectedProposal.id,
+                            proposalTitle: inspectedProposal.title,
+                            filePath: fc.path,
+                            kind: fc.kind,
+                            changeKind: fc.changeKind,
+                            asset: fc.asset,
+                          });
+                        } else {
+                          openFile(existing.id);
+                        }
+                      }}
+                      title={
+                        fc.kind === 'asset' || fc.changeKind === 'added' || !existing
+                          ? `Open full read-only preview tab for ${fc.path}`
+                          : `Switch to ${fc.path}`
                       }
-                    }}
-                    title={
-                      fc.kind === 'asset' || fc.changeKind === 'added' || !existing
-                        ? `Open full read-only preview tab for ${fc.path}`
-                        : `Switch to ${fc.path}`
-                    }
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border transition-colors ${chipStyle}`}
-                  >
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
+                      style={chipInlineStyle}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border transition-colors ${chipStyle}`}
+                    >
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Selection Floating Action Bar */}
       {selectionDraft && !commentComposerOpen && !suggestModalOpen && (
