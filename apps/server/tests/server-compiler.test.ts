@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -10,6 +11,7 @@ import {
   KeyedBuildQueue,
   createServer,
   parseCliArgs,
+  purgeTransientTexAuxFiles,
   resolveDefaultCompileCacheDir,
   type ColatexServerInstance,
   type ServerCompileRunner,
@@ -443,5 +445,193 @@ describe('ServerCompiler performance, fairness & secure cache directory', () => 
         uid: 1234,
       }),
     ).toBe(path.resolve('/var/tmp/my-cache'));
+  });
+
+  it('purges transient TeX aux files after log parsing on timeout and sets an error-preceded hint when a TeX error preceded the timeout', async () => {
+    const dataDir = await makeTempDir();
+    let capturedOutDir = '';
+    let capturedWorkDir = '';
+    let emitPriorTexError = true;
+
+    const timeoutRunner: ServerCompileRunner = async (input) => {
+      capturedOutDir = input.outDir;
+      capturedWorkDir = input.workDir;
+      await fs.mkdir(path.join(input.outDir, 'sections'), { recursive: true });
+      // Simulate truncated/transient files left behind when pdflatex/latexmk is SIGKILLed mid-run
+      await fs.writeFile(
+        path.join(input.outDir, 'main.aux'),
+        '\\relax\n\\@writefile{toc}{\\contentsline {section}{Truncated',
+        'utf8',
+      );
+      await fs.writeFile(path.join(input.outDir, 'sections', 'chap1.aux'), '\\relax\n', 'utf8');
+      await fs.writeFile(path.join(input.outDir, 'main.fdb_latexmk'), 'stale-fdb', 'utf8');
+      await fs.writeFile(path.join(input.outDir, 'main.synctex(busy)'), 'partial-synctex', 'utf8');
+      await fs.writeFile(path.join(input.outDir, 'main.run.xml'), '<xml/>', 'utf8');
+
+      const logPath = path.join(input.outDir, 'main.log');
+      const blgPath = path.join(input.outDir, 'main.blg');
+      const logContent = emitPriorTexError
+        ? [
+            'This is pdfTeX, Version 3.141592653',
+            '(./main.tex',
+            '(./sections/building.tex',
+            './sections/building.tex:169: Extra \\or.',
+            'l.169 \\end{tabular}',
+            '! Package array Error: Illegal pream-token (X): `c\' used.',
+          ].join('\n')
+        : 'This is pdfTeX, Version 3.141592653\n(./main.tex\n[1]\n';
+      await fs.writeFile(logPath, logContent, 'utf8');
+      await fs.writeFile(blgPath, 'Warning--I didn\'t find a database entry for "missing"\n', 'utf8');
+
+      return {
+        exitCode: 124,
+        timedOut: true,
+        stdout: '',
+        stderr: 'SIGTERM sent after timeout',
+        pdfPath: null,
+        logPath,
+        blgPath,
+        synctexPath: null,
+      };
+    };
+
+    const server = await createServer({
+      port: 0,
+      dataDir,
+      serverCompile: 'auto',
+      compileTimeoutMs: 5_000,
+      compileRunner: timeoutRunner,
+      logger: false,
+    });
+    servers.push(server);
+
+    const sessionRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/session',
+      payload: { handle: 'revtex-author', display_name: 'RevTeX Author' },
+    });
+    expect(sessionRes.statusCode).toBe(200);
+    const { token } = sessionRes.json<{ token: string }>();
+
+    const projRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: { Authorization: `Bearer ${token}` },
+      payload: { name: 'RevTeX Array Timeout' },
+    });
+    expect(projRes.statusCode).toBe(201);
+    const { project } = projRes.json<{ project: { id: string } }>();
+    const ctx = server.auth.authenticateToken(token, 'web');
+
+    // Case 1: Timeout preceded by a real TeX error in main.log
+    const errTimeoutResult = await server.serverCompiler.compileCanonical(ctx, project.id);
+    expect(errTimeoutResult.report.status).toBe('failed');
+    expect(capturedOutDir).not.toBe('');
+
+    // Transient aux files in outDir must be purged AFTER log parsing
+    expect(existsSync(path.join(capturedOutDir, 'main.aux'))).toBe(false);
+    expect(existsSync(path.join(capturedOutDir, 'sections', 'chap1.aux'))).toBe(false);
+    expect(existsSync(path.join(capturedOutDir, 'main.fdb_latexmk'))).toBe(false);
+    expect(existsSync(path.join(capturedOutDir, 'main.synctex(busy)'))).toBe(false);
+    expect(existsSync(path.join(capturedOutDir, 'main.run.xml'))).toBe(false);
+    expect(existsSync(path.join(capturedOutDir, 'main.blg'))).toBe(false);
+    // Source files in workDir must remain untouched
+    expect(existsSync(path.join(capturedWorkDir, 'main.tex'))).toBe(true);
+
+    // Timeout diagnostic must be first, carry the error-preceded hint, and keep parsed TeX errors below it
+    const [timeoutDiag, ...restDiags] = errTimeoutResult.report.diagnostics;
+    expect(timeoutDiag.severity).toBe('error');
+    expect(timeoutDiag.message).toContain('Compilation timed out');
+    expect(timeoutDiag.hint).toBeDefined();
+    expect(timeoutDiag.hint).toContain('revtex4-2');
+    expect(timeoutDiag.hint).toContain('array');
+    expect(timeoutDiag.hint?.toLowerCase()).toContain('fix the tex error listed below');
+    expect(restDiags.some((d) => d.severity === 'error')).toBe(true);
+
+    // Case 2: Timeout with NO prior TeX error gets the concise generic hint
+    emitPriorTexError = false;
+    const cleanTimeoutResult = await server.serverCompiler.compileCanonical(ctx, project.id);
+    expect(cleanTimeoutResult.report.status).toBe('failed');
+    const [genericTimeoutDiag] = cleanTimeoutResult.report.diagnostics;
+    expect(genericTimeoutDiag.message).toContain('Compilation timed out');
+    expect(genericTimeoutDiag.hint).toBeDefined();
+    expect(genericTimeoutDiag.hint).not.toContain('revtex4-2');
+    expect(genericTimeoutDiag.hint).toContain('Draft mode');
+    expect(genericTimeoutDiag.hint).toContain('Force Recompile');
+    expect(existsSync(path.join(capturedOutDir, 'main.aux'))).toBe(false);
+  });
+
+  it('clears stale outDir aux files BEFORE invoking compileRunner when force: true is passed', async () => {
+    const dataDir = await makeTempDir();
+    let runnerSawStaleMainAux = true;
+    let runnerSawStaleFdb = true;
+    let runnerSawStaleNestedAux = true;
+    let runnerSawMainTex = false;
+
+    const inspectingRunner: ServerCompileRunner = async (input) => {
+      runnerSawStaleMainAux = existsSync(path.join(input.outDir, 'main.aux'));
+      runnerSawStaleFdb = existsSync(path.join(input.outDir, 'main.fdb_latexmk'));
+      runnerSawStaleNestedAux = existsSync(path.join(input.outDir, 'sections', 'chap1.aux'));
+      runnerSawMainTex = existsSync(path.join(input.workDir, 'main.tex'));
+      return createMockPdfRunner()(input);
+    };
+
+    const server = await createServer({
+      port: 0,
+      dataDir,
+      serverCompile: 'auto',
+      compileRunner: inspectingRunner,
+      logger: false,
+    });
+    servers.push(server);
+
+    const sessionRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/session',
+      payload: { handle: 'force-author', display_name: 'Force Author' },
+    });
+    expect(sessionRes.statusCode).toBe(200);
+    const { token } = sessionRes.json<{ token: string }>();
+    const projRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: { Authorization: `Bearer ${token}` },
+      payload: { name: 'Force Clean Aux' },
+    });
+    expect(projRes.statusCode).toBe(201);
+    const { project } = projRes.json<{ project: { id: string } }>();
+    const ctx = server.auth.authenticateToken(token, 'web');
+
+    // Plant stale corrupt aux files in the project's canonical outDir before a forced recompile
+    const canonicalOutDir = path.join(
+      server.serverCompiler.getCacheRootDir(),
+      project.id,
+      'canonical-out',
+    );
+    await fs.mkdir(path.join(canonicalOutDir, 'sections'), { recursive: true });
+    await fs.writeFile(path.join(canonicalOutDir, 'main.aux'), 'CORRUPT_TRUNCATED_AUX', 'utf8');
+    await fs.writeFile(path.join(canonicalOutDir, 'main.fdb_latexmk'), 'STALE_FDB', 'utf8');
+    await fs.writeFile(
+      path.join(canonicalOutDir, 'sections', 'chap1.aux'),
+      'CORRUPT_SUB_AUX',
+      'utf8',
+    );
+
+    const result = await server.serverCompiler.compileCanonical(ctx, project.id, { force: true });
+    expect(result.report.status).toBe('success');
+    expect(runnerSawStaleMainAux).toBe(false);
+    expect(runnerSawStaleFdb).toBe(false);
+    expect(runnerSawStaleNestedAux).toBe(false);
+    expect(runnerSawMainTex).toBe(true);
+
+    // Direct helper sanity check: ignores symlinks and non-aux files
+    const scratch = await makeTempDir('colatex-aux-purge-');
+    await fs.writeFile(path.join(scratch, 'keep.pdf'), 'pdf-bytes', 'utf8');
+    await fs.writeFile(path.join(scratch, 'main.toc'), 'toc', 'utf8');
+    await fs.writeFile(path.join(scratch, 'main.bbl'), 'bbl', 'utf8');
+    await purgeTransientTexAuxFiles(scratch);
+    expect(existsSync(path.join(scratch, 'keep.pdf'))).toBe(true);
+    expect(existsSync(path.join(scratch, 'main.toc'))).toBe(false);
+    expect(existsSync(path.join(scratch, 'main.bbl'))).toBe(false);
   });
 });

@@ -107,6 +107,7 @@ export {
   countPdfPages,
   discoverServerTexEngine,
   parsePageCountFromTexOutput,
+  purgeTransientTexAuxFiles,
   resolveContainedPath,
   scanTexForUnsafeTectonicDirectives,
   validateBuildId,

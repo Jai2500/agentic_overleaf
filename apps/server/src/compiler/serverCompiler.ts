@@ -124,6 +124,59 @@ const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
   '.colatex-materialized.json',
   '_colatex_draft_entry.tex',
 ]);
+const TRANSIENT_TEX_AUX_SUFFIXES = [
+  '.aux',
+  '.toc',
+  '.lof',
+  '.lot',
+  '.out',
+  '.nav',
+  '.snm',
+  '.bbl',
+  '.bcf',
+  '.blg',
+  '.fls',
+  '.fdb_latexmk',
+  '.run.xml',
+  '.synctex(busy)',
+] as const;
+
+function isTransientTexAuxFilename(filename: string): boolean {
+  const lower = filename.toLowerCase();
+  return TRANSIENT_TEX_AUX_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
+
+/**
+ * Safely purges transient TeX/LaTeXmk auxiliary files inside `outDir` (recursively for
+ * `\include{sub/file}` aux outputs) without following symlinks or touching `workDir`/`builds/`.
+ * Prevents truncated `.aux`/`.fdb_latexmk`/`.synctex(busy)` files left behind by a killed TeX
+ * process from poisoning subsequent compiles with bogus `Runaway argument` errors.
+ */
+export async function purgeTransientTexAuxFiles(outDir: string): Promise<void> {
+  const resolvedRoot = path.resolve(outDir);
+  const walk = async (dir: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    await Promise.all(
+      entries.map(async (entry) => {
+        if (entry.isSymbolicLink()) return;
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(fullPath);
+          return;
+        }
+        if (entry.isFile() && isTransientTexAuxFilename(entry.name)) {
+          await fs.rm(fullPath, { force: true }).catch(() => {});
+        }
+      }),
+    );
+  };
+  await walk(resolvedRoot);
+}
 const TEX_ENTRYPOINT_FORBIDDEN_RE = /[\\#%$~^{}\r\n]/;
 
 export function isBlockedTexConfigFilename(relPath: string): boolean {
@@ -2179,6 +2232,7 @@ export class ServerCompiler {
       fs.rm(path.join(outDir, `${entryStem}.pdf`), { force: true }).catch(() => {}),
       fs.rm(path.join(outDir, `${entryStem}.synctex.gz`), { force: true }).catch(() => {}),
       fs.rm(path.join(outDir, `${entryStem}.synctex`), { force: true }).catch(() => {}),
+      ...(force ? [purgeTransientTexAuxFiles(outDir)] : []),
     ]);
 
     const draftEntryPath = path.join(workDir, DRAFT_ENTRY_FILENAME);
@@ -2231,6 +2285,11 @@ export class ServerCompiler {
         ? await fs.readFile(runResult.blgPath, 'utf8').catch(() => '')
         : '';
 
+    if (runResult.timedOut) {
+      // Purge truncated/corrupt TeX aux files after reading logs so the next compile starts clean
+      await purgeTransientTexAuxFiles(outDir);
+    }
+
     const fileIdByPath = this.buildFileIdByPath(projectId);
     const diagnostics: CompileDiagnostic[] = parseCompileLogs({
       texLog: texLog || runResult.stdout,
@@ -2243,6 +2302,10 @@ export class ServerCompiler {
     });
 
     if (runResult.timedOut) {
+      const hasPriorTexError = diagnostics.some((d) => d.severity === 'error');
+      const hint = hasPriorTexError
+        ? 'TeX hit an error before timing out and may have entered an infinite macro loop (common causes include revtex4-2 + modern array package conflicts or unclosed macros). Fix the TeX error listed below first, then recompile.'
+        : 'Check for infinite TeX macro loops or oversized/unoptimized figures, or retry with Draft mode or Force Recompile.';
       diagnostics.unshift({
         id: `diag_${createHash('sha256').update(`timeout:${buildId}`).digest('hex').slice(0, 12)}`,
         severity: 'error',
@@ -2254,6 +2317,7 @@ export class ServerCompiler {
         anchor_relpos: null,
         message: `Compilation timed out after ${Math.round(this.compileTimeoutMs / 1000)}s.`,
         raw_excerpt: runResult.stderr.slice(0, 600),
+        hint,
       });
     } else if ((runResult.exitCode !== 0 || !pdfSaved) && !diagnostics.some((d) => d.severity === 'error')) {
       const excerpt = (runResult.stderr || runResult.stdout || texLog).trim().slice(0, 600);
