@@ -31,12 +31,14 @@ import type {
   DiscussionThread,
   DocumentFile,
   Principal,
+  ProjectMemberRole,
   Proposal,
   TrackChangeOverlap,
   VerificationBadges,
 } from '@colatex/shared';
 import type { ProjectYjsManager } from '../stores/yjsManager';
 import { useWorkspaceStore } from '../stores/workspaceStore';
+import { getRoleCapabilities } from '../stores/permissions';
 import {
   ApiClientError,
   apiClient,
@@ -77,6 +79,7 @@ import {
 interface ProposalsPanelProps {
   projectId: string;
   currentPrincipal: Principal;
+  currentUserRole?: ProjectMemberRole;
   principalsById: Map<string, Principal>;
   files: DocumentFile[];
   yjsManager?: ProjectYjsManager | null;
@@ -258,6 +261,7 @@ const ProposalDetailInsights: React.FC<{
   projectId: string;
   proposal: Proposal;
   isOpen: boolean;
+  canEdit: boolean;
   shouldLoad: boolean;
   onCloseAsAlreadyApplied: () => void;
   closingAlreadyApplied: boolean;
@@ -265,6 +269,7 @@ const ProposalDetailInsights: React.FC<{
   projectId,
   proposal,
   isOpen,
+  canEdit,
   shouldLoad,
   onCloseAsAlreadyApplied,
   closingAlreadyApplied,
@@ -290,14 +295,16 @@ const ProposalDetailInsights: React.FC<{
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
             Already on main — all proposed edits are already present.
           </span>
-          <button
-            type="button"
-            disabled={closingAlreadyApplied}
-            onClick={onCloseAsAlreadyApplied}
-            className="px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10.5px] font-medium hover:bg-emerald-700 disabled:opacity-50"
-          >
-            Close as Already Applied
-          </button>
+          {canEdit && (
+            <button
+              type="button"
+              disabled={closingAlreadyApplied}
+              onClick={onCloseAsAlreadyApplied}
+              className="px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10.5px] font-medium hover:bg-emerald-700 disabled:opacity-50"
+            >
+              Close as Already Applied
+            </button>
+          )}
         </div>
       )}
 
@@ -627,6 +634,7 @@ const ProposalExpandedDiff: React.FC<{
 export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   projectId,
   currentPrincipal,
+  currentUserRole,
   principalsById,
   files,
   yjsManager = null,
@@ -637,6 +645,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   loadError = null,
   onRefresh,
 }) => {
+  const { canEdit, canComment } = getRoleCapabilities(currentUserRole);
   const qc = useQueryClient();
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const inspectedProposalId = useWorkspaceStore((s) => s.inspectedProposalId);
@@ -1505,6 +1514,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
           projectId={projectId}
           proposal={proposal}
           isOpen={isOpen}
+          canEdit={canEdit}
           shouldLoad={
             isDiffExpanded ||
             isInspecting ||
@@ -1546,26 +1556,27 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
         {isOpen && (
           <div className="pt-1.5 border-t border-gray-100 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
-              {isConflicted ? (
-                <button
-                  type="button"
-                  onClick={() => setClashResolverProposalId(proposal.id)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-600 text-white text-[11px] font-medium hover:bg-red-700 transition-colors"
-                >
-                  <Zap className="w-3 h-3" />
-                  Resolve Clash
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleAccept(proposal)}
-                  disabled={mergeProposal.isPending}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 disabled:opacity-50 transition-colors"
-                >
-                  <Check className="w-3 h-3" />
-                  Accept
-                </button>
-              )}
+              {canEdit &&
+                (isConflicted ? (
+                  <button
+                    type="button"
+                    onClick={() => setClashResolverProposalId(proposal.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-600 text-white text-[11px] font-medium hover:bg-red-700 transition-colors"
+                  >
+                    <Zap className="w-3 h-3" />
+                    Resolve Clash
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleAccept(proposal)}
+                    disabled={mergeProposal.isPending}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 disabled:opacity-50 transition-colors"
+                  >
+                    <Check className="w-3 h-3" />
+                    Accept
+                  </button>
+                ))}
 
               {hasHunks && (
                 <button
@@ -1588,6 +1599,18 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                     <ChevronDown className="w-3 h-3" />
                   )}
                   Diff
+                </button>
+              )}
+
+              {!canEdit && (canComment || linkedDiscussion) && (
+                <button
+                  type="button"
+                  disabled={isOpeningDiscussion}
+                  onClick={() => void handleDiscussProposal(proposal, linkedDiscussion)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 text-[11px] font-medium disabled:opacity-50 transition-colors"
+                >
+                  <MessagesSquare className="w-3 h-3" />
+                  {linkedDiscussion ? 'Discussion' : 'Discuss'}
                 </button>
               )}
 
@@ -1669,46 +1692,50 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                     <span>Visual Diff</span>
                   </button>
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={isOpeningDiscussion}
-                    onClick={() => {
-                      setOpenActionMenuId(null);
-                      void handleDiscussProposal(proposal, linkedDiscussion);
-                    }}
-                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-gray-50 disabled:opacity-50 transition-colors"
-                  >
-                    <MessagesSquare className="w-3.5 h-3.5 text-gray-500 shrink-0" />
-                    <span>
-                      {isOpeningDiscussion
-                        ? 'Opening...'
-                        : linkedDiscussion
-                          ? 'Open Discussion'
-                          : 'Discuss'}
-                    </span>
-                  </button>
+                  {(canComment || linkedDiscussion) && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={isOpeningDiscussion}
+                      onClick={() => {
+                        setOpenActionMenuId(null);
+                        void handleDiscussProposal(proposal, linkedDiscussion);
+                      }}
+                      className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-gray-50 disabled:opacity-50 transition-colors"
+                    >
+                      <MessagesSquare className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                      <span>
+                        {isOpeningDiscussion
+                          ? 'Opening...'
+                          : linkedDiscussion
+                            ? 'Open Discussion'
+                            : 'Discuss'}
+                      </span>
+                    </button>
+                  )}
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      if (isRevising) {
-                        setRevisingProposalId(null);
-                        setRevisionReason('');
-                      } else {
-                        setRevisingProposalId(proposal.id);
-                        setRevisionReason('');
-                      }
-                      setOpenActionMenuId(null);
-                    }}
-                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-gray-50 transition-colors"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5 text-gray-500 shrink-0" />
-                    <span>Request Revision</span>
-                  </button>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        if (isRevising) {
+                          setRevisingProposalId(null);
+                          setRevisionReason('');
+                        } else {
+                          setRevisingProposalId(proposal.id);
+                          setRevisionReason('');
+                        }
+                        setOpenActionMenuId(null);
+                      }}
+                      className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-gray-50 transition-colors"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                      <span>Request Revision</span>
+                    </button>
+                  )}
 
-                  {isStaged && proposal.owner_user_id === currentPrincipal.id && (
+                  {canEdit && isStaged && proposal.owner_user_id === currentPrincipal.id && (
                     <button
                       type="button"
                       role="menuitem"
@@ -1724,20 +1751,23 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                     </button>
                   )}
 
-                  <div className="my-1 border-t border-gray-100" />
-
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setOpenActionMenuId(null);
-                      void handleReject(proposal.id, false);
-                    }}
-                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-red-600 hover:bg-red-50 transition-colors"
-                  >
-                    <X className="w-3.5 h-3.5 shrink-0" />
-                    <span>Reject</span>
-                  </button>
+                  {canEdit && (
+                    <>
+                      <div className="my-1 border-t border-gray-100" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setOpenActionMenuId(null);
+                          void handleReject(proposal.id, false);
+                        }}
+                        className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-red-600 hover:bg-red-50 transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5 shrink-0" />
+                        <span>Reject</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1766,28 +1796,30 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                   Diff
                 </button>
               )}
-              <button
-                type="button"
-                disabled={isOpeningDiscussion}
-                onClick={() => void handleDiscussProposal(proposal, linkedDiscussion)}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                  linkedDiscussion
-                    ? 'bg-indigo-50 border-indigo-200 text-indigo-800 hover:bg-indigo-100'
-                    : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
-                }`}
-                title={
-                  linkedDiscussion
-                    ? `Open linked discussion: ${linkedDiscussion.title}`
-                    : 'Start a discussion thread referencing this proposal'
-                }
-              >
-                <MessagesSquare className="w-3 h-3" />
-                {isOpeningDiscussion
-                  ? 'Opening...'
-                  : linkedDiscussion
-                    ? 'Open Discussion'
-                    : 'Discuss'}
-              </button>
+              {(canComment || linkedDiscussion) && (
+                <button
+                  type="button"
+                  disabled={isOpeningDiscussion}
+                  onClick={() => void handleDiscussProposal(proposal, linkedDiscussion)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                    linkedDiscussion
+                      ? 'bg-indigo-50 border-indigo-200 text-indigo-800 hover:bg-indigo-100'
+                      : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                  }`}
+                  title={
+                    linkedDiscussion
+                      ? `Open linked discussion: ${linkedDiscussion.title}`
+                      : 'Start a discussion thread referencing this proposal'
+                  }
+                >
+                  <MessagesSquare className="w-3 h-3" />
+                  {isOpeningDiscussion
+                    ? 'Opening...'
+                    : linkedDiscussion
+                      ? 'Open Discussion'
+                      : 'Discuss'}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -2076,7 +2108,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
       )}
 
       {/* Quick Promote Track Changes → Proposal Banner & Inline Composer */}
-      {visibleTrackedChanges.length > 0 && activeFile && (
+      {canEdit && visibleTrackedChanges.length > 0 && activeFile && (
         <div
           style={{
             backgroundColor: 'var(--cx-surface-subtle)',

@@ -2158,8 +2158,8 @@ export class ServerCompiler {
   ): Promise<ServerCompileResult> {
     const isForced = Boolean(options?.force);
     this.kernel.middleware.authorize(ctx, projectId, {
-      requiredCapability: isForced ? 'proposer' : 'observer',
-      isWrite: isForced,
+      requiredCapability: isForced && ctx.principal.kind !== 'human' ? 'proposer' : 'observer',
+      isWrite: isForced && ctx.principal.kind !== 'human',
       enforcePause: true,
       action: 'compile.canonical',
     });
@@ -2205,8 +2205,8 @@ export class ServerCompiler {
     options?: ServerCompileOptions,
   ): Promise<ServerCompileResult> {
     this.kernel.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'proposer',
-      isWrite: true,
+      requiredCapability: ctx.principal.kind === 'human' ? 'observer' : 'proposer',
+      isWrite: ctx.principal.kind !== 'human',
       enforcePause: true,
       action: 'compile.proposal',
       targetType: 'proposal',

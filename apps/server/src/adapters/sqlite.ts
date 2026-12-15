@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -21,12 +22,15 @@ import {
   type Principal,
   type Project,
   type ProjectEvent,
+  type ProjectInviteRole,
   type ProjectMember,
+  type ProjectMemberInfo,
   type ProjectPolicy,
   type Proposal,
   type ProposalAsset,
   type ProposalHunk,
   type Revision,
+  type RoleInviteCodes,
   type SoftLease,
   type SynthesisCard,
   type VerificationBadges,
@@ -130,6 +134,16 @@ CREATE TABLE IF NOT EXISTS project_members (
   joined_at TEXT NOT NULL,
   PRIMARY KEY (project_id, principal_id)
 );
+
+CREATE TABLE IF NOT EXISTS project_invite_links (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('editor', 'commenter', 'viewer')),
+  invite_code TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, role)
+);
+CREATE INDEX IF NOT EXISTS idx_project_invite_links_code ON project_invite_links(invite_code);
 
 CREATE TABLE IF NOT EXISTS document_files (
   id TEXT PRIMARY KEY,
@@ -810,6 +824,155 @@ export class SqliteStore {
     const humans = members.map((m) => m.principal).filter((p): p is Principal => Boolean(p));
     const agents = this.listProjectAgents(projectId);
     return [...humans, ...agents];
+  }
+
+  private generateRoleInviteCode(): string {
+    return `inv_${randomBytes(12).toString('hex')}`;
+  }
+
+  getOrCreateProjectInviteLinks(projectId: string): RoleInviteCodes {
+    const project = this.getProjectById(projectId);
+    const now = new Date().toISOString();
+    const existingRows = this.db
+      .prepare(`SELECT role, invite_code FROM project_invite_links WHERE project_id = ?`)
+      .all(projectId) as Array<{ role: ProjectInviteRole; invite_code: string }>;
+
+    const byRole = new Map<ProjectInviteRole, string>();
+    for (const r of existingRows) {
+      byRole.set(r.role, r.invite_code);
+    }
+
+    const roles: ProjectInviteRole[] = ['editor', 'commenter', 'viewer'];
+    for (const role of roles) {
+      if (!byRole.has(role)) {
+        const code =
+          role === 'editor' && project?.invite_code
+            ? project.invite_code
+            : this.generateRoleInviteCode();
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO project_invite_links (project_id, role, invite_code, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(projectId, role, code, now, now);
+        const inserted = this.db
+          .prepare(`SELECT invite_code FROM project_invite_links WHERE project_id = ? AND role = ?`)
+          .get(projectId, role) as { invite_code: string } | undefined;
+        byRole.set(role, inserted?.invite_code ?? code);
+      }
+    }
+
+    return {
+      editor: byRole.get('editor')!,
+      commenter: byRole.get('commenter')!,
+      viewer: byRole.get('viewer')!,
+    };
+  }
+
+  getProjectInviteByCode(
+    inviteCode: string,
+  ): { project: ProjectRowExtra; role: ProjectInviteRole } | null {
+    const linkRow = this.db
+      .prepare(`SELECT project_id, role FROM project_invite_links WHERE invite_code = ? LIMIT 1`)
+      .get(inviteCode) as { project_id: string; role: ProjectInviteRole } | undefined;
+    if (linkRow) {
+      const project = this.getProjectById(linkRow.project_id);
+      if (project) {
+        return { project, role: linkRow.role };
+      }
+    }
+    const legacyProject = this.getProjectByInviteCode(inviteCode);
+    if (legacyProject) {
+      return { project: legacyProject, role: 'editor' };
+    }
+    return null;
+  }
+
+  rotateProjectInviteLink(
+    projectId: string,
+    role: ProjectInviteRole,
+  ): { role: ProjectInviteRole; invite_code: string; role_invites: RoleInviteCodes } {
+    // Ensure all 3 role links exist first
+    this.getOrCreateProjectInviteLinks(projectId);
+    const now = new Date().toISOString();
+    const freshCode = this.generateRoleInviteCode();
+
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO project_invite_links (project_id, role, invite_code, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(project_id, role) DO UPDATE SET invite_code = excluded.invite_code, updated_at = excluded.updated_at`,
+        )
+        .run(projectId, role, freshCode, now, now);
+      if (role === 'editor') {
+        this.db
+          .prepare(`UPDATE projects SET invite_code = ?, updated_at = ? WHERE id = ?`)
+          .run(freshCode, now, projectId);
+      }
+    });
+    tx();
+
+    const roleInvites = this.getOrCreateProjectInviteLinks(projectId);
+    return {
+      role,
+      invite_code: freshCode,
+      role_invites: roleInvites,
+    };
+  }
+
+  listProjectMembersDetailed(projectId: string): ProjectMemberInfo[] {
+    const rows = this.db
+      .prepare(
+        `SELECT pm.principal_id, pm.role, pm.joined_at,
+                p.handle, p.display_name, p.avatar_color, p.avatar_url
+         FROM project_members pm
+         INNER JOIN principals p ON p.id = pm.principal_id
+         WHERE pm.project_id = ?
+         ORDER BY CASE pm.role
+           WHEN 'owner' THEN 0
+           WHEN 'editor' THEN 1
+           WHEN 'commenter' THEN 2
+           WHEN 'viewer' THEN 3
+           ELSE 4
+         END, pm.joined_at ASC`,
+      )
+      .all(projectId) as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      principal_id: row.principal_id as string,
+      role: row.role as HumanProjectRole,
+      joined_at: row.joined_at as string,
+      handle: row.handle as string,
+      display_name: row.display_name as string,
+      avatar_color: row.avatar_color as string,
+      avatar_url: (row.avatar_url as string | null) ?? null,
+    }));
+  }
+
+  updateProjectMemberRole(
+    projectId: string,
+    principalId: string,
+    role: HumanProjectRole,
+  ): boolean {
+    const res = this.db
+      .prepare(`UPDATE project_members SET role = ? WHERE project_id = ? AND principal_id = ?`)
+      .run(role, projectId, principalId);
+    return res.changes > 0;
+  }
+
+  removeProjectMember(projectId: string, principalId: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM project_members WHERE project_id = ? AND principal_id = ?`)
+      .run(projectId, principalId);
+    return res.changes > 0;
+  }
+
+  countProjectOwners(projectId: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM project_members WHERE project_id = ? AND role = 'owner'`)
+      .get(projectId) as { cnt: number };
+    return Number(row?.cnt ?? 0);
   }
 
   // ---- Document Files ----

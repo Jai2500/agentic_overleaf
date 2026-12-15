@@ -13,9 +13,16 @@ import {
   MergeWarningKindSchema,
   MergeWarningSchema,
   PrincipalSchema,
+  ProjectInviteRoleSchema,
+  ProjectManifestSchema,
+  ProjectMemberInfoSchema,
+  ProjectMemberRoleSchema,
   ProposalAssetSchema,
   ProposalSchema,
+  RoleInviteCodesSchema,
+  RotateInviteLinkRequestSchema,
   TrackChangeOverlapSchema,
+  UpdateMemberRoleRequestSchema,
   UpdateProposalRequestSchema,
   capabilityAtLeast,
   createPrefixedId,
@@ -256,5 +263,57 @@ describe('@colatex/shared schemas & permissions', () => {
     expect(mergeReq.expected_merged_hashes?.['sections/intro.tex']).toBe('deadbeef');
     expect(mergeReq.acknowledge_warnings).toBe(true);
     expect(mergeReq.track_change_policy).toBe('mark_stale');
+  });
+
+  it('validates role-based sharing, member info, invite rotation, and extended manifest schemas', () => {
+    expect(ProjectMemberRoleSchema.parse('owner')).toBe('owner');
+    expect(ProjectMemberRoleSchema.parse('commenter')).toBe('commenter');
+    expect(ProjectInviteRoleSchema.parse('viewer')).toBe('viewer');
+    expect(ProjectInviteRoleSchema.safeParse('owner').success).toBe(false);
+
+    const member = ProjectMemberInfoSchema.parse({
+      principal_id: 'usr_alice',
+      role: 'owner',
+      joined_at: new Date().toISOString(),
+      handle: 'alice',
+      display_name: 'Alice',
+      avatar_color: '#3F7A65',
+      avatar_url: null,
+    });
+    expect(member.role).toBe('owner');
+
+    const invites = RoleInviteCodesSchema.parse({
+      editor: 'inv_editor_123',
+      commenter: 'inv_commenter_123',
+      viewer: 'inv_viewer_123',
+    });
+    expect(invites.viewer).toBe('inv_viewer_123');
+
+    expect(UpdateMemberRoleRequestSchema.parse({ role: 'editor' }).role).toBe('editor');
+    expect(RotateInviteLinkRequestSchema.parse({ role: 'commenter' }).role).toBe('commenter');
+    expect(RotateInviteLinkRequestSchema.safeParse({ role: 'owner' }).success).toBe(false);
+
+    const now = new Date().toISOString();
+    const manifest = ProjectManifestSchema.parse({
+      project: {
+        id: 'prj_001',
+        name: 'Paper',
+        root_tex_file_id: null,
+        git_repo_path: '/tmp/repo.git',
+        head_revision_id: null,
+        invite_code: '',
+        created_at: now,
+        updated_at: now,
+      },
+      files: [],
+      principals: [],
+      current_user_role: 'viewer',
+      members: [member],
+      role_invites: null,
+    });
+    expect(manifest.project.invite_code).toBe('');
+    expect(manifest.current_user_role).toBe('viewer');
+    expect(manifest.members).toHaveLength(1);
+    expect(manifest.role_invites).toBeNull();
   });
 });

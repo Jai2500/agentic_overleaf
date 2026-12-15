@@ -40,6 +40,30 @@ export const ProjectPolicySchema = z.object({
 });
 export type ProjectPolicy = z.infer<typeof ProjectPolicySchema>;
 
+export const ProjectMemberRoleSchema = z.enum(['owner', 'editor', 'commenter', 'viewer']);
+export type ProjectMemberRole = z.infer<typeof ProjectMemberRoleSchema>;
+
+export const ProjectInviteRoleSchema = z.enum(['editor', 'commenter', 'viewer']);
+export type ProjectInviteRole = z.infer<typeof ProjectInviteRoleSchema>;
+
+export const ProjectMemberInfoSchema = z.object({
+  principal_id: z.string().min(1),
+  role: ProjectMemberRoleSchema,
+  joined_at: z.string(),
+  handle: z.string(),
+  display_name: z.string(),
+  avatar_color: z.string(),
+  avatar_url: z.string().nullable().optional(),
+});
+export type ProjectMemberInfo = z.infer<typeof ProjectMemberInfoSchema>;
+
+export const RoleInviteCodesSchema = z.object({
+  editor: z.string(),
+  commenter: z.string(),
+  viewer: z.string(),
+});
+export type RoleInviteCodes = z.infer<typeof RoleInviteCodesSchema>;
+
 export const ProjectSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1).max(200),
@@ -47,6 +71,7 @@ export const ProjectSchema = z.object({
   default_engine: CompileEngineSchema.default(DEFAULT_COMPILE_ENGINE),
   git_repo_path: z.string().min(1),
   head_revision_id: z.string().min(1).nullable(),
+  invite_code: z.string().optional(),
   policy: ProjectPolicySchema.default({}),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),

@@ -199,9 +199,11 @@ export class AuthService {
 
     // Pre-resolve optional invite code & access secret BEFORE revealing handle existence
     const normalizedInvite = req.invite_code ? normalizeInviteCode(req.invite_code) : '';
-    const invitedProject = normalizedInvite
-      ? this.sqlite.getProjectByInviteCode(normalizedInvite)
+    const invitedEntry = normalizedInvite
+      ? this.sqlite.getProjectInviteByCode(normalizedInvite)
       : null;
+    const invitedProject = invitedEntry?.project ?? null;
+    const invitedRole = invitedEntry?.role ?? 'editor';
     const suppliedSecret = (req.access_secret ?? opts?.accessSecretHeader ?? '').trim();
     const hasValidSecret =
       Boolean(this.accessSecret) &&
@@ -281,9 +283,15 @@ export class AuthService {
       if (!invitedProject) {
         throw new AppError(404, 'invalid_invite_code', 'Invite code not found');
       }
+      const roleRank: Record<string, number> = {
+        owner: 4,
+        editor: 3,
+        commenter: 2,
+        viewer: 1,
+      };
       const existingMember = this.sqlite.getProjectMember(invitedProject.id, principal.id);
-      if (!existingMember) {
-        this.sqlite.upsertProjectMember(invitedProject.id, principal.id, 'editor');
+      if (!existingMember || (roleRank[invitedRole] ?? 0) > (roleRank[existingMember.role] ?? 0)) {
+        this.sqlite.upsertProjectMember(invitedProject.id, principal.id, invitedRole);
       }
       joinedProjectId = invitedProject.id;
     }

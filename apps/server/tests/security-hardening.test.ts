@@ -355,13 +355,13 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
     }>(harness.baseUrl, `/api/v1/projects/${pidA}/manifest`, { token: bob.data.token });
     expect(viewerManifest.status).toBe(200);
     expect(viewerManifest.data.invite_code).toBeUndefined();
-    expect(viewerManifest.data.project.invite_code).toBeUndefined();
+    expect(viewerManifest.data.project.invite_code).toBe('');
 
     const viewerProjects = await apiJson<{
       projects: Array<{ id: string; invite_code?: string }>;
     }>(harness.baseUrl, '/api/v1/projects', { token: bob.data.token });
     const projAEntry = viewerProjects.data.projects.find((p) => p.id === pidA);
-    expect(projAEntry?.invite_code).toBeUndefined();
+    expect(projAEntry?.invite_code).toBe('');
 
     // Owner Alice still sees invite_code
     const ownerManifest = await apiJson<{

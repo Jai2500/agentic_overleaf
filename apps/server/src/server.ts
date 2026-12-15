@@ -11,7 +11,7 @@ import { RealtimeEventBus } from './adapters/eventBus.js';
 import { BareGitStore } from './adapters/git.js';
 import { SqliteStore } from './adapters/sqlite.js';
 import { registerGitHttpRoutes } from './api/gitHttp.js';
-import { registerApiRoutes } from './api/routes.js';
+import { registerApiRoutes, type PrincipalStreamHandle } from './api/routes.js';
 import {
   ServerCompiler,
   type ServerCompileMode,
@@ -243,7 +243,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   let mergeEngineRef: MergeEngine | null = null;
   let isClosing = false;
   const autoSnapshotReevalTimers = new Map<string, NodeJS.Timeout>();
-  const principalStreamCleanups = new Map<string, Set<() => void>>();
+  const principalStreamCleanups = new Map<string, Set<PrincipalStreamHandle>>();
   const scheduleOpenProposalReevaluation = (projectId: string, actorPrincipalId: string) => {
     if (isClosing) return;
     const existing = autoSnapshotReevalTimers.get(projectId);
@@ -312,14 +312,34 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   kernel.setProposalCleanupHandler((projectId, proposalId) =>
     serverCompiler.cleanupProposalWorkdir(projectId, proposalId),
   );
-  kernel.setPrincipalRevokedHandler((principalId) => {
+  kernel.setPrincipalRevokedHandler((principalId, projectId) => {
+    if (projectId) {
+      crdt.disconnectProjectPrincipal(projectId, principalId);
+      const handles = principalStreamCleanups.get(principalId);
+      if (handles) {
+        for (const h of Array.from(handles)) {
+          if (h.projectId === projectId) {
+            handles.delete(h);
+            try {
+              h.close();
+            } catch {
+              // ignore close errors
+            }
+          }
+        }
+        if (handles.size === 0) {
+          principalStreamCleanups.delete(principalId);
+        }
+      }
+      return;
+    }
     crdt.disconnectPrincipal(principalId);
-    const cleanups = principalStreamCleanups.get(principalId);
-    if (cleanups) {
+    const handles = principalStreamCleanups.get(principalId);
+    if (handles) {
       principalStreamCleanups.delete(principalId);
-      for (const closeFn of Array.from(cleanups)) {
+      for (const h of Array.from(handles)) {
         try {
-          closeFn();
+          h.close();
         } catch {
           // ignore close errors
         }

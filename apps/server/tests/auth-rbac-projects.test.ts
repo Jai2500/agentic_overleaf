@@ -737,7 +737,8 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     );
     expect(carolManifest.status).toBe(200);
     expect(carolManifest.data.project.id).toBe(pid);
-    expect(carolManifest.data.project.invite_code).toBe(inviteCode);
+    // Invite code is strictly owner-only (redacted to '' for non-owner editors)
+    expect(carolManifest.data.project.invite_code).toBe('');
 
     // 4. Already-existing passphrase-protected user (Dave) signs in first (NOT a member yet), then signs in again with invite_code
     const daveInit = await apiJson<{ principal: { id: string }; token: string }>(
@@ -777,7 +778,8 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
       { token: daveRejoin.data.token },
     );
     expect(daveManifest.status).toBe(200);
-    expect(daveManifest.data.project.invite_code).toBe(inviteCode);
+    // Invite code is strictly owner-only (redacted to '' for non-owner editors)
+    expect(daveManifest.data.project.invite_code).toBe('');
 
     // 5. External user (Eve) joins via POST /projects/join pasting a full invite URL
     const eve = await apiJson<{ token: string }>(harness.baseUrl, '/api/v1/auth/session', {
@@ -951,6 +953,420 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     );
     expect(reactivateConflict.status).toBe(409);
     expect(reactivateConflict.data.error.code).toBe('agent_revoked_immutable');
+  });
+
+  it('enforces role-based sharing invites (editor/commenter/viewer), strict owner-only invite visibility & member management, human RBAC matrix, and Yjs read-only', async () => {
+    // 1. Alice (Owner) creates a project -> receives 3 distinct role invite links
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'rb_alice', display_name: 'Alice Owner' } },
+    );
+    const proj = await apiJson<{ project: { id: string; invite_code: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'Role Sharing Paper' } },
+    );
+    const pid = proj.data.project.id;
+
+    const ownerManifest = await apiJson<{
+      project: { id: string; invite_code: string };
+      current_user_role: string;
+      members: Array<{ principal_id: string; role: string; handle: string }>;
+      role_invites: { editor: string; commenter: string; viewer: string } | null;
+      files: Array<{ id: string; path: string }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/manifest`, { token: alice.data.token });
+    expect(ownerManifest.status).toBe(200);
+    expect(ownerManifest.data.current_user_role).toBe('owner');
+    expect(ownerManifest.data.role_invites).not.toBeNull();
+    const invites = ownerManifest.data.role_invites!;
+    expect(invites.editor).toMatch(/^inv_/);
+    expect(invites.commenter).toMatch(/^inv_/);
+    expect(invites.viewer).toMatch(/^inv_/);
+    expect(new Set([invites.editor, invites.commenter, invites.viewer]).size).toBe(3);
+    expect(ownerManifest.data.project.invite_code).toBe(invites.editor);
+    const mainFile = ownerManifest.data.files.find((f) => f.path === 'main.tex')!;
+
+    // 2. Join via viewer, commenter, and editor links
+    const viewerUser = await apiJson<{ principal: { id: string }; token: string; joined_project_id: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: { handle: 'rb_viewer', display_name: 'Victor Viewer', invite_code: invites.viewer },
+      },
+    );
+    expect(viewerUser.status).toBe(200);
+    expect(viewerUser.data.joined_project_id).toBe(pid);
+
+    const commenterUser = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'rb_commenter', display_name: 'Clara Reviewer' } },
+    );
+    const joinCommenter = await apiJson<{ project: { id: string; invite_code: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects/join',
+      { method: 'POST', token: commenterUser.data.token, body: { invite_code: invites.commenter } },
+    );
+    expect(joinCommenter.status).toBe(200);
+    expect(joinCommenter.data.project.invite_code).toBe(''); // redacted on join!
+
+    const editorUser = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'rb_editor', display_name: 'Eddie Editor' } },
+    );
+    const joinEditor = await apiJson<{ project: { id: string; invite_code: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects/join',
+      { method: 'POST', token: editorUser.data.token, body: { invite_code: invites.editor } },
+    );
+    expect(joinEditor.status).toBe(200);
+    expect(joinEditor.data.project.invite_code).toBe(''); // redacted from non-owners!
+
+    // Joining with a lower-role link NEVER downgrades an existing owner or editor!
+    await apiJson(harness.baseUrl, '/api/v1/projects/join', {
+      method: 'POST',
+      token: alice.data.token,
+      body: { invite_code: invites.viewer },
+    });
+    await apiJson(harness.baseUrl, '/api/v1/projects/join', {
+      method: 'POST',
+      token: editorUser.data.token,
+      body: { invite_code: invites.viewer },
+    });
+    expect(harness.server.sqlite.getProjectMember(pid, alice.data.principal.id)?.role).toBe('owner');
+    expect(harness.server.sqlite.getProjectMember(pid, editorUser.data.principal.id)?.role).toBe('editor');
+
+    // Non-owners (even editor!) see redacted invite_code: '' and role_invites: null on manifest, /members, and /projects
+    for (const [label, tok, expectedRole] of [
+      ['editor', editorUser.data.token, 'editor'],
+      ['commenter', commenterUser.data.token, 'commenter'],
+      ['viewer', viewerUser.data.token, 'viewer'],
+    ] as const) {
+      const man = await apiJson<{
+        current_user_role: string;
+        role_invites: unknown;
+        invite_code?: string;
+        project: { invite_code: string };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/manifest`, { token: tok });
+      expect(man.status, label).toBe(200);
+      expect(man.data.current_user_role, label).toBe(expectedRole);
+      expect(man.data.role_invites, label).toBeNull();
+      expect(man.data.invite_code, label).toBeUndefined();
+      expect(man.data.project.invite_code, label).toBe('');
+
+      const listRes = await apiJson<{ projects: Array<{ id: string; invite_code: string }> }>(
+        harness.baseUrl,
+        '/api/v1/projects',
+        { token: tok },
+      );
+      expect(listRes.data.projects.find((p) => p.id === pid)?.invite_code, label).toBe('');
+
+      const memRes = await apiJson<{ current_user_role: string; role_invites: unknown }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/members`,
+        { token: tok },
+      );
+      expect(memRes.status, label).toBe(200);
+      expect(memRes.data.current_user_role, label).toBe(expectedRole);
+      expect(memRes.data.role_invites, label).toBeNull();
+    }
+
+    // 3. Human RBAC matrix
+    const rev0 = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
+    // Editor creates a proposal & registers an agent -> 201
+    const edProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: editorUser.data.token,
+        body: {
+          title: 'Editor Proposal',
+          rationale: 'Valid co-author proposal',
+          base_revision_id: rev0,
+          edits: [{ path: 'ed_note.tex', new_content: 'Hello from editor\n' }],
+        },
+      },
+    );
+    expect(edProp.status).toBe(201);
+
+    const edAgent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: editorUser.data.token,
+        body: { handle: 'ed-helper', display_name: 'Ed Helper', capability: 'proposer' },
+      },
+    );
+    expect(edAgent.status).toBe(201);
+
+    // Editor CANNOT rotate invites, change member roles, remove members, or mutate project policy -> 403
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/invites/rotate`, {
+          method: 'POST',
+          token: editorUser.data.token,
+          body: { role: 'viewer' },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(
+          harness.baseUrl,
+          `/api/v1/projects/${pid}/members/${viewerUser.data.principal.id}`,
+          { method: 'PATCH', token: editorUser.data.token, body: { role: 'commenter' } },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/policy`, {
+          method: 'PATCH',
+          token: editorUser.data.token,
+          body: { agents_paused: true },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Viewer gets 403 on comments, discussions, file create, proposals, merge, agent register
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/comments`, {
+          method: 'POST',
+          token: viewerUser.data.token,
+          body: {
+            file_id: mainFile.id,
+            quote_selector: { exact: 'documentclass' },
+            fallback_start_line: 1,
+            fallback_end_line: 1,
+            body_md: 'Viewer blocked comment',
+          },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, {
+          method: 'POST',
+          token: viewerUser.data.token,
+          body: { title: 'Viewer blocked discussion' },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/files`, {
+          method: 'POST',
+          token: viewerUser.data.token,
+          body: { path: 'v.tex', initial_content: 'no' },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+          method: 'POST',
+          token: viewerUser.data.token,
+          body: {
+            title: 'Viewer prop',
+            rationale: 'No',
+            edits: [{ path: 'v.tex', new_content: 'no' }],
+          },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${edProp.data.proposal.id}/merge`, {
+          method: 'POST',
+          token: viewerUser.data.token,
+          body: {},
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/agents`, {
+          method: 'POST',
+          token: viewerUser.data.token,
+          body: { handle: 'v-bot', display_name: 'V Bot', capability: 'observer' },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Commenter (Reviewer) CAN comment & post discussions, gets 403 on file create, proposals, merge, agent register
+    const revComment = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/comments`, {
+      method: 'POST',
+      token: commenterUser.data.token,
+      body: {
+        file_id: mainFile.id,
+        quote_selector: { exact: 'documentclass' },
+        fallback_start_line: 1,
+        fallback_end_line: 1,
+        body_md: 'Reviewer feedback',
+      },
+    });
+    expect(revComment.status).toBe(201);
+    const revDisc = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, {
+      method: 'POST',
+      token: commenterUser.data.token,
+      body: { title: 'Reviewer feedback thread', initial_message: { body_md: 'Please clarify Fig 1' } },
+    });
+    expect(revDisc.status).toBe(201);
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/files`, {
+          method: 'POST',
+          token: commenterUser.data.token,
+          body: { path: 'c.tex', initial_content: 'no' },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+          method: 'POST',
+          token: commenterUser.data.token,
+          body: {
+            title: 'Commenter prop',
+            rationale: 'No',
+            edits: [{ path: 'c.tex', new_content: 'no' }],
+          },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${edProp.data.proposal.id}/merge`, {
+          method: 'POST',
+          token: commenterUser.data.token,
+          body: {},
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/agents`, {
+          method: 'POST',
+          token: commenterUser.data.token,
+          body: { handle: 'c-bot', display_name: 'C Bot', capability: 'observer' },
+        })
+      ).status,
+    ).toBe(403);
+
+    // 4. Hocuspocus /ws/yjs sets readOnly = true for viewer and commenter
+    const { HocuspocusProvider } = await import('@hocuspocus/provider');
+    const WebSocketMod = (await import('ws')).default;
+    const YMod = await import('yjs');
+    const wsUrl = harness.baseUrl.replace(/^http/, 'ws') + '/ws/yjs';
+    const docName = `${pid}:file:${mainFile.id}`;
+    const originalMainText = harness.server.crdt.getFileText(pid, mainFile.id);
+
+    for (const roToken of [viewerUser.data.token, commenterUser.data.token]) {
+      const clientDoc = new YMod.Doc();
+      const provider = new HocuspocusProvider({
+        url: wsUrl,
+        name: docName,
+        document: clientDoc,
+        token: roToken,
+        WebSocketPolyfill: WebSocketMod as unknown as typeof WebSocket,
+        connect: true,
+      });
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('Yjs sync timeout')), 4000);
+        provider.on('synced', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      clientDoc.getText('content').insert(0, '% UNAUTHORIZED_WRITE\n');
+      await new Promise((r) => setTimeout(r, 150));
+      provider.destroy();
+      clientDoc.destroy();
+      expect(harness.server.crdt.getFileText(pid, mainFile.id)).toBe(originalMainText);
+    }
+
+    // 5. Owner rotates viewer invite link -> old code returns 404, new code works
+    const rotRes = await apiJson<{
+      role: string;
+      invite_code: string;
+      role_invites: { editor: string; commenter: string; viewer: string };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/invites/rotate`, {
+      method: 'POST',
+      token: alice.data.token,
+      body: { role: 'viewer' },
+    });
+    expect(rotRes.status).toBe(200);
+    expect(rotRes.data.invite_code).not.toBe(invites.viewer);
+    expect(rotRes.data.role_invites.viewer).toBe(rotRes.data.invite_code);
+
+    const lateUser = await apiJson<{ token: string }>(harness.baseUrl, '/api/v1/auth/session', {
+      method: 'POST',
+      body: { handle: 'rb_late', display_name: 'Late User' },
+    });
+    const staleJoin = await apiJson(harness.baseUrl, '/api/v1/projects/join', {
+      method: 'POST',
+      token: lateUser.data.token,
+      body: { invite_code: invites.viewer },
+    });
+    expect(staleJoin.status).toBe(404);
+    const freshJoin = await apiJson(harness.baseUrl, '/api/v1/projects/join', {
+      method: 'POST',
+      token: lateUser.data.token,
+      body: { invite_code: rotRes.data.invite_code },
+    });
+    expect(freshJoin.status).toBe(200);
+
+    // 6. Owner cannot demote or remove the last remaining owner -> 409
+    const demoteSelf = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/members/${alice.data.principal.id}`,
+      { method: 'PATCH', token: alice.data.token, body: { role: 'editor' } },
+    );
+    expect(demoteSelf.status).toBe(409);
+    expect(demoteSelf.data.error.code).toBe('cannot_demote_last_owner');
+
+    const removeSelf = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/members/${alice.data.principal.id}`,
+      { method: 'DELETE', token: alice.data.token },
+    );
+    expect(removeSelf.status).toBe(409);
+    expect(removeSelf.data.error.code).toBe('cannot_remove_last_owner');
+
+    // 7. Owner changes viewer -> commenter, then removes editor -> editor's agent is auto-revoked (401)
+    const upgradeViewer = await apiJson<{ member: { role: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/members/${viewerUser.data.principal.id}`,
+      { method: 'PATCH', token: alice.data.token, body: { role: 'commenter' } },
+    );
+    expect(upgradeViewer.status).toBe(200);
+    expect(upgradeViewer.data.member.role).toBe('commenter');
+
+    const removeEditor = await apiJson<{ removed_principal_id: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/members/${editorUser.data.principal.id}`,
+      { method: 'DELETE', token: alice.data.token },
+    );
+    expect(removeEditor.status).toBe(200);
+    expect(removeEditor.data.removed_principal_id).toBe(editorUser.data.principal.id);
+
+    // Removed editor can no longer access project (404), and their project agent is revoked (401)!
+    const removedAccess = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: editorUser.data.token },
+    );
+    expect(removedAccess.status).toBe(404);
+    const revokedAgentMe = await apiJson(harness.baseUrl, '/api/v1/auth/me', {
+      token: edAgent.data.agent_token,
+    });
+    expect(revokedAgentMe.status).toBe(401);
   });
 
   it('serves static SPA index.html with no-cache headers and hashed /assets/* with immutable caching', async () => {

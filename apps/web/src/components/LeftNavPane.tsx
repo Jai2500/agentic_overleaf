@@ -19,9 +19,10 @@ import {
   Bot,
 } from 'lucide-react';
 import { parseLatexOutline, type LatexSection } from '@colatex/latex-merge';
-import type { DocumentFile, Proposal } from '@colatex/shared';
+import type { DocumentFile, ProjectMemberRole, Proposal } from '@colatex/shared';
 import { apiClient } from '../api/client';
 import { useCreateFile, useDeleteFile, useRenameFile } from '../api/queries';
+import { getRoleCapabilities } from '../stores/permissions';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import {
   buildFileTree,
@@ -36,6 +37,7 @@ interface LeftNavPaneProps {
   activeText: string;
   proposals: Proposal[];
   width: number;
+  currentUserRole?: ProjectMemberRole;
   onOpenAgentsMd?: () => void;
 }
 
@@ -45,8 +47,10 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
   activeText,
   proposals,
   width,
+  currentUserRole,
   onOpenAgentsMd,
 }) => {
+  const { canEdit } = getRoleCapabilities(currentUserRole);
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const openFile = useWorkspaceStore((s) => s.openFile);
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
@@ -307,24 +311,26 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
                     {node.proposalCount}P
                   </span>
                 )}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCollapsedFolders((prev) => {
-                      if (!prev.has(node.path)) return prev;
-                      const next = new Set(prev);
-                      next.delete(node.path);
-                      return next;
-                    });
-                    openNewFileInput(`${node.path}/`);
-                  }}
-                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded hover:bg-gray-200 text-gray-500 hover:text-gray-800 transition-opacity"
-                  title={`New file in ${node.path}/`}
-                  aria-label={`New file in ${node.path}`}
-                >
-                  <Plus className="w-3 h-3" />
-                </button>
+                {canEdit && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setCollapsedFolders((prev) => {
+                        if (!prev.has(node.path)) return prev;
+                        const next = new Set(prev);
+                        next.delete(node.path);
+                        return next;
+                      });
+                      openNewFileInput(`${node.path}/`);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded hover:bg-gray-200 text-gray-500 hover:text-gray-800 transition-opacity"
+                    title={`New file in ${node.path}/`}
+                    aria-label={`New file in ${node.path}`}
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                )}
               </div>
             </div>
 
@@ -401,29 +407,33 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
                 {proposalCount}P
               </span>
             )}
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setRenamingId(file.id);
-                setRenamePath(file.path);
-              }}
-              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded hover:bg-gray-200 text-gray-500"
-              title="Rename file"
-            >
-              <Pencil className="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleDelete(file);
-              }}
-              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded hover:bg-red-100 text-gray-500 hover:text-red-600"
-              title="Delete file"
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
+            {canEdit && (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setRenamingId(file.id);
+                    setRenamePath(file.path);
+                  }}
+                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded hover:bg-gray-200 text-gray-500"
+                  title="Rename file"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleDelete(file);
+                  }}
+                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded hover:bg-red-100 text-gray-500 hover:text-red-600"
+                  title="Delete file"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </>
+            )}
           </div>
         </div>
       );
@@ -442,13 +452,13 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
             Files
           </span>
           <div className="flex items-center gap-1">
-            {onOpenAgentsMd && (
+            {onOpenAgentsMd && (agentsMdFile || canEdit) && (
               <button
                 type="button"
                 onClick={() => {
                   if (agentsMdFile) {
                     openFile(agentsMdFile.id);
-                  } else {
+                  } else if (canEdit) {
                     onOpenAgentsMd();
                   }
                 }}
@@ -482,29 +492,33 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
                 )}
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                if (creatingFile) {
-                  setCreatingFile(false);
-                } else {
-                  openNewFileInput('');
-                }
-              }}
-              className="p-1 rounded hover:bg-gray-200/70 text-gray-600"
-              title="New .tex / .bib file"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => uploadInputRef.current?.click()}
-              disabled={uploading}
-              className="p-1 rounded hover:bg-gray-200/70 text-gray-600 disabled:opacity-40"
-              title="Upload figure or binary asset"
-            >
-              <Upload className="w-3.5 h-3.5" />
-            </button>
+            {canEdit && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (creatingFile) {
+                      setCreatingFile(false);
+                    } else {
+                      openNewFileInput('');
+                    }
+                  }}
+                  className="p-1 rounded hover:bg-gray-200/70 text-gray-600"
+                  title="New .tex / .bib file"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => uploadInputRef.current?.click()}
+                  disabled={uploading}
+                  className="p-1 rounded hover:bg-gray-200/70 text-gray-600 disabled:opacity-40"
+                  title="Upload figure or binary asset"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
             <input
               ref={uploadInputRef}
               type="file"

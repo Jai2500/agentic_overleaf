@@ -26,7 +26,7 @@ export class RealtimeEventBus {
 
   publish(input: {
     projectId: string;
-    type: ProjectEventType | 'agent.updated';
+    type: ProjectEventType | 'agent.updated' | 'member.updated' | 'project.updated';
     actorPrincipalId: string;
     payload: Record<string, unknown>;
     mentions?: string[];

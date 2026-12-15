@@ -9,6 +9,8 @@ import type {
   EndorseMessageRequest,
   MergeProposalRequest,
   PostDiscussionMessageRequest,
+  ProjectInviteRole,
+  ProjectMemberRole,
   PromoteCommentRequest,
   RegisterAgentRequest,
   RejectProposalRequest,
@@ -409,6 +411,42 @@ export function useUpdateProjectPolicy(projectId: string) {
   return useMutation({
     mutationFn: (input: UpdateProjectPolicyRequest) =>
       apiClient.updateProjectPolicy(projectId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+    },
+  });
+}
+
+export function useUpdateMemberRole(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      principalId,
+      role,
+    }: {
+      principalId: string;
+      role: ProjectMemberRole;
+    }) => apiClient.updateMemberRole(projectId, principalId, role),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+    },
+  });
+}
+
+export function useRemoveMember(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (principalId: string) => apiClient.removeMember(projectId, principalId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+    },
+  });
+}
+
+export function useRotateInviteLink(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (role: ProjectInviteRole) => apiClient.rotateInviteLink(projectId, role),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
     },

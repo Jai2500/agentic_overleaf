@@ -31,6 +31,7 @@ import {
 } from './stores/workspaceStore';
 import { useResolvedTheme } from './stores/useResolvedTheme';
 import { nextCalmnessMode } from './stores/calmness';
+import { getRoleCapabilities } from './stores/permissions';
 import { AuthOnboarding } from './components/AuthOnboarding';
 import { TopWorkspaceBar } from './components/TopWorkspaceBar';
 import { LeftNavPane } from './components/LeftNavPane';
@@ -195,6 +196,8 @@ const ProjectWorkspace: React.FC<{
       setViewMode('split');
     }
   };
+  const currentUserRole = manifest?.current_user_role ?? 'owner';
+  const roleCaps = getRoleCapabilities(currentUserRole);
   const principals = manifest?.principals ?? [];
   const principalsById = useMemo(
     () => new Map(principals.map((p) => [p.id, p])),
@@ -334,12 +337,18 @@ const ProjectWorkspace: React.FC<{
     <div className="h-screen flex flex-col overflow-hidden bg-[#F8F9FA]">
       <TopWorkspaceBar
         project={manifest.project}
+        currentPrincipalId={currentPrincipal.id}
+        currentUserRole={currentUserRole}
+        members={manifest.members ?? []}
+        roleInvites={manifest.role_invites ?? null}
         principals={principals}
         presenceUsers={presenceUsers}
         syncState={syncState}
         onBackToProjects={onBackToProjects}
         onQuickCheckpoint={() => void handleQuickCheckpoint()}
-        onOpenAgentsMd={() => setAgentsMdModalOpen(true)}
+        onOpenAgentsMd={() => {
+          if (roleCaps.canEdit) setAgentsMdModalOpen(true);
+        }}
         onJumpToUser={handleJumpToUser}
       />
 
@@ -359,7 +368,10 @@ const ProjectWorkspace: React.FC<{
               activeText={activeText}
               proposals={proposals}
               width={leftPaneWidth}
-              onOpenAgentsMd={() => setAgentsMdModalOpen(true)}
+              currentUserRole={currentUserRole}
+              onOpenAgentsMd={() => {
+                if (roleCaps.canEdit) setAgentsMdModalOpen(true);
+              }}
             />
             <ResizeHandle
               ariaLabel="Resize files and outline sidebar"
@@ -382,6 +394,7 @@ const ProjectWorkspace: React.FC<{
           >
             <LatexEditor
               projectId={projectId}
+              currentUserRole={currentUserRole}
               files={files}
               principalsById={principalsById}
               yjsManager={yjsManager}
@@ -449,6 +462,7 @@ const ProjectWorkspace: React.FC<{
           <ActivityRail
             project={manifest.project}
             currentPrincipal={currentPrincipal}
+            currentUserRole={currentUserRole}
             principals={principals}
             principalsById={principalsById}
             files={files}
@@ -501,13 +515,13 @@ const ProjectWorkspace: React.FC<{
       <ConnectAgentModal
         projectId={projectId}
         projectName={manifest.project.name}
-        open={connectAgentModalOpen}
+        open={roleCaps.canEdit && connectAgentModalOpen}
         onClose={() => setConnectAgentModalOpen(false)}
       />
 
       <ClashResolverModal
         projectId={projectId}
-        proposal={clashProposal}
+        proposal={roleCaps.canEdit ? clashProposal : null}
         agents={agents}
         onClose={() => setClashResolverProposalId(null)}
       />
@@ -523,7 +537,7 @@ const ProjectWorkspace: React.FC<{
         projectName={manifest.project.name}
         files={files}
         yjsManager={yjsManager}
-        open={agentsMdModalOpen}
+        open={roleCaps.canEdit && agentsMdModalOpen}
         onClose={() => setAgentsMdModalOpen(false)}
       />
     </div>

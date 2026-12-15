@@ -143,6 +143,7 @@ export class CrdtManager {
   >();
   private readonly socketByRequest = new WeakMap<IncomingMessage, WebSocket>();
   private readonly activeWebSocketsByPrincipal = new Map<string, Set<WebSocket>>();
+  private readonly activeWebSocketsByProjectPrincipal = new Map<string, Set<WebSocket>>();
   private destroyed = false;
 
   constructor(deps: {
@@ -223,18 +224,25 @@ export class CrdtManager {
         this.acquirePrincipalSocketSlot(ctx.principal.id, socketId, documentName);
         const rawSocket = this.socketByRequest.get(request);
         if (rawSocket) {
-          this.trackPrincipalWebSocket(ctx.principal.id, rawSocket);
+          this.trackPrincipalWebSocket(ctx.principal.id, projectId, rawSocket);
         }
 
-        // Agents are read-only on canonical live Y.Doc in Phase 1 (P1 Non-Destructive Isolation)
-        if (ctx.principal.kind === 'agent' || access.effectiveCapability !== 'co-editor') {
+        // Agents, Viewers, and Reviewers (commenters) are strictly read-only on canonical live Y.Doc
+        if (
+          ctx.principal.kind === 'agent' ||
+          access.ownerRole === 'viewer' ||
+          access.ownerRole === 'commenter' ||
+          access.effectiveCapability !== 'co-editor'
+        ) {
           connection.readOnly = true;
         }
 
         return {
           principal: ctx.principal,
           projectId,
+          role: access.ownerRole,
           effectiveCapability: access.effectiveCapability,
+          readOnly: connection.readOnly,
         };
       },
       beforeHandleMessage: async ({ documentName, document, update }) => {
@@ -331,20 +339,40 @@ export class CrdtManager {
     return this.activeGlobalConnections;
   }
 
-  private trackPrincipalWebSocket(principalId: string, socket: WebSocket): void {
-    let set = this.activeWebSocketsByPrincipal.get(principalId);
-    if (!set) {
-      set = new Set<WebSocket>();
-      this.activeWebSocketsByPrincipal.set(principalId, set);
+  private trackPrincipalWebSocket(
+    principalId: string,
+    projectId: string,
+    socket: WebSocket,
+  ): void {
+    const projectKey = `${projectId}:${principalId}`;
+    let pSet = this.activeWebSocketsByPrincipal.get(principalId);
+    if (!pSet) {
+      pSet = new Set<WebSocket>();
+      this.activeWebSocketsByPrincipal.set(principalId, pSet);
     }
-    if (set.has(socket)) return;
-    set.add(socket);
+    let ppSet = this.activeWebSocketsByProjectPrincipal.get(projectKey);
+    if (!ppSet) {
+      ppSet = new Set<WebSocket>();
+      this.activeWebSocketsByProjectPrincipal.set(projectKey, ppSet);
+    }
+    const alreadyTrackedForProject = ppSet.has(socket);
+    pSet.add(socket);
+    ppSet.add(socket);
+    if (alreadyTrackedForProject) return;
+
     const untrack = () => {
       const s = this.activeWebSocketsByPrincipal.get(principalId);
       if (s) {
         s.delete(socket);
         if (s.size === 0) {
           this.activeWebSocketsByPrincipal.delete(principalId);
+        }
+      }
+      const ps = this.activeWebSocketsByProjectPrincipal.get(projectKey);
+      if (ps) {
+        ps.delete(socket);
+        if (ps.size === 0) {
+          this.activeWebSocketsByProjectPrincipal.delete(projectKey);
         }
       }
     };
@@ -359,6 +387,20 @@ export class CrdtManager {
     for (const sock of Array.from(sockets)) {
       try {
         sock.close(4001, 'Principal revoked');
+      } catch {
+        // Ignore close errors on already-closed sockets
+      }
+    }
+  }
+
+  disconnectProjectPrincipal(projectId: string, principalId: string, reason = 'Permissions updated'): void {
+    const projectKey = `${projectId}:${principalId}`;
+    const sockets = this.activeWebSocketsByProjectPrincipal.get(projectKey);
+    if (!sockets) return;
+    this.activeWebSocketsByProjectPrincipal.delete(projectKey);
+    for (const sock of Array.from(sockets)) {
+      try {
+        sock.close(4001, reason);
       } catch {
         // Ignore close errors on already-closed sockets
       }

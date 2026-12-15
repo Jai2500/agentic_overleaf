@@ -11,7 +11,7 @@ import {
   Check,
   X,
 } from 'lucide-react';
-import type { CommentThread, DocumentFile, Principal } from '@colatex/shared';
+import type { CommentThread, DocumentFile, Principal, ProjectMemberRole } from '@colatex/shared';
 import {
   useCreateComment,
   usePromoteComment,
@@ -19,6 +19,7 @@ import {
 } from '../api/queries';
 import type { ProjectYjsManager } from '../stores/yjsManager';
 import { useWorkspaceStore } from '../stores/workspaceStore';
+import { getRoleCapabilities } from '../stores/permissions';
 import { PrincipalBadge } from '../components/PrincipalBadge';
 import { MentionTextarea } from '../components/MentionTextarea';
 import {
@@ -33,6 +34,7 @@ import { TrackedChangeCard } from './TrackedChangeCard';
 
 interface CommentsPanelProps {
   projectId: string;
+  currentUserRole?: ProjectMemberRole;
   files: DocumentFile[];
   yjsManager: ProjectYjsManager | null;
   principalsById: Map<string, Principal>;
@@ -41,11 +43,13 @@ interface CommentsPanelProps {
 
 export const CommentsPanel: React.FC<CommentsPanelProps> = ({
   projectId,
+  currentUserRole,
   files,
   yjsManager,
   principalsById,
   comments,
 }) => {
+  const { canEdit, canComment } = getRoleCapabilities(currentUserRole);
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const activeCommentThreadId = useWorkspaceStore((s) => s.activeCommentThreadId);
   const setActiveCommentThreadId = useWorkspaceStore((s) => s.setActiveCommentThreadId);
@@ -166,28 +170,28 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
     nearestBelowLine ?? nearestAboveLine ?? alignedLayout?.positions[0]?.line ?? 1;
 
   const handleAcceptTracked = (change: ResolvedTrackedChange) => {
-    if (!yjsManager || !activeFileId) return;
+    if (!canEdit || !yjsManager || !activeFileId) return;
     const managed = yjsManager.getOrOpenFileDoc(activeFileId);
     acceptTrackedChange(managed.ydoc, managed.ytext, change.id);
     if (activeTrackedChangeId === change.id) setActiveTrackedChangeId(null);
   };
 
   const handleRejectTracked = (change: ResolvedTrackedChange) => {
-    if (!yjsManager || !activeFileId) return;
+    if (!canEdit || !yjsManager || !activeFileId) return;
     const managed = yjsManager.getOrOpenFileDoc(activeFileId);
     rejectTrackedChange(managed.ydoc, change.id);
     if (activeTrackedChangeId === change.id) setActiveTrackedChangeId(null);
   };
 
   const handleAcceptAllTracked = () => {
-    if (!yjsManager || !activeFileId) return;
+    if (!canEdit || !yjsManager || !activeFileId) return;
     const managed = yjsManager.getOrOpenFileDoc(activeFileId);
     acceptAllTrackedChanges(managed.ydoc, managed.ytext);
     setActiveTrackedChangeId(null);
   };
 
   const handleRejectAllTracked = () => {
-    if (!yjsManager || !activeFileId) return;
+    if (!canEdit || !yjsManager || !activeFileId) return;
     const managed = yjsManager.getOrOpenFileDoc(activeFileId);
     rejectAllTrackedChanges(managed.ydoc);
     setActiveTrackedChangeId(null);
@@ -269,37 +273,39 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
             )}
           </button>
 
-          <div className="flex items-center gap-1 shrink-0">
-            {thread.status !== 'resolved' ? (
-              <button
-                type="button"
-                onClick={() =>
-                  void updateStatus.mutateAsync({
-                    threadId: thread.thread_id,
-                    input: { status: 'resolved' },
-                  })
-                }
-                className="p-1 rounded hover:bg-emerald-50 text-gray-500 hover:text-emerald-700"
-                title="Resolve thread"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() =>
-                  void updateStatus.mutateAsync({
-                    threadId: thread.thread_id,
-                    input: { status: 'open' },
-                  })
-                }
-                className="p-1 rounded hover:bg-gray-100 text-gray-500 hover:text-gray-800"
-                title="Reopen thread"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
+          {canComment && (
+            <div className="flex items-center gap-1 shrink-0">
+              {thread.status !== 'resolved' ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateStatus.mutateAsync({
+                      threadId: thread.thread_id,
+                      input: { status: 'resolved' },
+                    })
+                  }
+                  className="p-1 rounded hover:bg-emerald-50 text-gray-500 hover:text-emerald-700"
+                  title="Resolve thread"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateStatus.mutateAsync({
+                      threadId: thread.thread_id,
+                      input: { status: 'open' },
+                    })
+                  }
+                  className="p-1 rounded hover:bg-gray-100 text-gray-500 hover:text-gray-800"
+                  title="Reopen thread"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Thread Messages */}
@@ -377,7 +383,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
               </div>
             </div>
           </div>
-        ) : (
+        ) : canComment ? (
           <div className="flex items-center justify-between pt-1 border-t border-gray-100">
             <button
               type="button"
@@ -393,10 +399,10 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
               Promote to Board
             </button>
           </div>
-        )}
+        ) : null}
 
         {/* Reply Input */}
-        {thread.status !== 'resolved' && (
+        {canComment && thread.status !== 'resolved' && (
           <div className="flex items-end gap-1.5 pt-1">
             <MentionTextarea
               value={replyDrafts[thread.thread_id] ?? ''}
@@ -640,24 +646,26 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
                 <span className="text-[10.5px] font-semibold uppercase tracking-wider text-emerald-700">
                   Tracked Changes ({visibleTrackedChanges.length})
                 </span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={handleAcceptAllTracked}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-medium hover:bg-emerald-700"
-                  >
-                    <Check className="w-2.5 h-2.5" />
-                    Accept All
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleRejectAllTracked}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-red-200 bg-white text-red-700 text-[10px] font-medium hover:bg-red-50"
-                  >
-                    <X className="w-2.5 h-2.5" />
-                    Reject All
-                  </button>
-                </div>
+                {canEdit && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={handleAcceptAllTracked}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-medium hover:bg-emerald-700"
+                    >
+                      <Check className="w-2.5 h-2.5" />
+                      Accept All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleRejectAllTracked}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-red-200 bg-white text-red-700 text-[10px] font-medium hover:bg-red-50"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                      Reject All
+                    </button>
+                  </div>
+                )}
               </div>
               {visibleTrackedChanges.map((tc) => (
                 <TrackedChangeCard

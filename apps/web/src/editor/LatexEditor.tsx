@@ -31,6 +31,7 @@ import type {
   CompileDiagnostic,
   DocumentFile,
   Principal,
+  ProjectMemberRole,
   Proposal,
 } from '@colatex/shared';
 import {
@@ -41,6 +42,7 @@ import {
 import { useWorkspaceStore, type AutocompleteAcceptKey } from '../stores/workspaceStore';
 import { useResolvedTheme } from '../stores/useResolvedTheme';
 import { getCalmnessCapabilities, isTypingShieldActive } from '../stores/calmness';
+import { getRoleCapabilities } from '../stores/permissions';
 import { apiClient } from '../api/client';
 import { useCreateComment, useCreateProposal, useProposalDetail } from '../api/queries';
 import { synctexForward, triggerLocalCompileFromStore } from '../api/daemon';
@@ -93,6 +95,7 @@ import {
 
 interface LatexEditorProps {
   projectId: string;
+  currentUserRole?: ProjectMemberRole;
   files: DocumentFile[];
   principalsById?: Map<string, Principal>;
   yjsManager: ProjectYjsManager | null;
@@ -112,6 +115,7 @@ interface SelectionDraft {
 
 const editorThemeCompartment = new Compartment();
 const autocompleteCompartment = new Compartment();
+const readOnlyCompartment = new Compartment();
 
 export function buildAutocompleteExtensions(
   completionSource: CompletionSource,
@@ -162,6 +166,7 @@ export function buildAutocompleteExtensions(
 
 export const LatexEditor: React.FC<LatexEditorProps> = ({
   projectId,
+  currentUserRole,
   files,
   principalsById,
   yjsManager,
@@ -170,6 +175,9 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   diagnostics,
   onActiveTextChange,
 }) => {
+  const { role, canEdit, canComment } = getRoleCapabilities(currentUserRole);
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
   const emptyPrincipalsMap = useMemo(() => new Map<string, Principal>(), []);
   const effectivePrincipalsById = principalsById ?? emptyPrincipalsMap;
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
@@ -428,7 +436,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     completionSourceRef.current = completionSource;
 
     const handleGutterClick = (data: { hasClash: boolean; proposalIds: string[] }) => {
-      if (data.hasClash && data.proposalIds[0]) {
+      if (data.hasClash && data.proposalIds[0] && canEditRef.current) {
         setClashResolverProposalId(data.proposalIds[0]);
       } else {
         if (data.proposalIds[0]) {
@@ -488,6 +496,10 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
             useWorkspaceStore.getState().autocompleteAcceptKey,
           ),
         ),
+        readOnlyCompartment.of([
+          EditorState.readOnly.of(!canEditRef.current),
+          EditorView.editable.of(canEditRef.current),
+        ]),
         yCollab(managed.ytext, managed.provider.awareness, {
           undoManager: managed.undoManager,
         }),
@@ -497,7 +509,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         synctexFlashField,
         trackedChangesField,
         createSuggestingTransactionFilter(() => ({
-          enabled: useWorkspaceStore.getState().editingMode === 'suggesting',
+          enabled: canEditRef.current && useWorkspaceStore.getState().editingMode === 'suggesting',
           managed: managedDocRef.current,
           filePath: activeFilePath,
           author: {
@@ -636,6 +648,18 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       ),
     });
   }, [activeTheme, themeConfig.editorFontSize]);
+
+  // Reconfigure CodeMirror 6 read-only state reactively when member role changes
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: readOnlyCompartment.reconfigure([
+        EditorState.readOnly.of(!canEdit),
+        EditorView.editable.of(canEdit),
+      ]),
+    });
+  }, [canEdit]);
 
   // Reconfigure autocomplete accept-key binding reactively without remounting
   useEffect(() => {
@@ -971,8 +995,28 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 pl-2 shrink-0">
-          {/* Editing | Suggesting (Track Changes) Mode Switcher */}
-          {activeFile?.kind === 'text' && !activeProposalTab && (
+          {/* Calm Read-Only / Reviewer Role Badge when user cannot edit */}
+          {activeFile?.kind === 'text' && !activeProposalTab && !canEdit && (
+            <span
+              style={{
+                backgroundColor: 'var(--cx-surface-subtle)',
+                borderColor: 'var(--cx-border-strong)',
+                color: 'var(--cx-text-muted)',
+              }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium whitespace-nowrap shrink-0"
+              title={
+                role === 'commenter'
+                  ? 'Reviewer access — select text to add inline comments or post in Discussions'
+                  : 'View-only access — manuscript is read-only'
+              }
+            >
+              <Eye className="w-3 h-3 shrink-0" />
+              {role === 'commenter' ? 'Reviewer' : 'View only'}
+            </span>
+          )}
+
+          {/* Editing | Suggesting (Track Changes) Mode Switcher (editors & owners only) */}
+          {activeFile?.kind === 'text' && !activeProposalTab && canEdit && (
             <div className="inline-flex items-center gap-1.5 shrink-0">
               <div
                 style={{
@@ -1304,8 +1348,8 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         );
       })()}
 
-      {/* Selection Floating Action Bar */}
-      {selectionDraft && !commentComposerOpen && !suggestModalOpen && (
+      {/* Selection Floating Action Bar (hidden for read-only viewers) */}
+      {selectionDraft && canComment && !commentComposerOpen && !suggestModalOpen && (
         <div
           style={{
             backgroundColor: 'var(--cx-surface-subtle)',
@@ -1344,22 +1388,24 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
               <MessageSquarePlus className="w-3.5 h-3.5 text-amber-500" />
               Comment on selection
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setSuggestReplacement(selectionDraft.exact);
-                setSuggestModalOpen(true);
-              }}
-              style={{
-                backgroundColor: 'var(--cx-surface)',
-                borderColor: 'var(--cx-border-strong)',
-                color: 'var(--cx-text)',
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border hover:border-indigo-500 font-medium transition-colors"
-            >
-              <GitPullRequest className="w-3.5 h-3.5 text-indigo-600" />
-              Suggest Edit
-            </button>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSuggestReplacement(selectionDraft.exact);
+                  setSuggestModalOpen(true);
+                }}
+                style={{
+                  backgroundColor: 'var(--cx-surface)',
+                  borderColor: 'var(--cx-border-strong)',
+                  color: 'var(--cx-text)',
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border hover:border-indigo-500 font-medium transition-colors"
+              >
+                <GitPullRequest className="w-3.5 h-3.5 text-indigo-600" />
+                Suggest Edit
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1486,6 +1532,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         <ProposalFilePreview
           key={activeProposalTab.id}
           projectId={projectId}
+          currentUserRole={currentUserRole}
           tab={activeProposalTab}
           proposal={proposals.find((p) => p.id === activeProposalTab.proposalId) ?? null}
         />

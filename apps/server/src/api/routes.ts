@@ -19,9 +19,11 @@ import {
   RegisterHumanRequestSchema,
   RejectProposalRequestSchema,
   RenameFileRequestSchema,
+  RotateInviteLinkRequestSchema,
   UpdateAgentRequestSchema,
   UpdateCommentStatusRequestSchema,
   UpdateDiscussionStageRequestSchema,
+  UpdateMemberRoleRequestSchema,
   UpdateProjectPolicyRequestSchema,
   UpdateProposalRequestSchema,
   UpdateProposalVisibilityRequestSchema,
@@ -144,11 +146,16 @@ function getRequestOrigin(req: FastifyRequest, publicOrigin?: string): string {
 const MAX_STREAM_CONNECTIONS_PER_PRINCIPAL = 16;
 const MAX_STREAM_CONNECTIONS_GLOBAL = 256;
 
+export interface PrincipalStreamHandle {
+  projectId: string;
+  close: () => void;
+}
+
 export interface ApiRoutesSecurityOptions {
   rateLimiter?: RateLimiter;
   isOriginAllowed?: OriginValidator;
   publicOrigin?: string;
-  principalStreamCleanups?: Map<string, Set<() => void>>;
+  principalStreamCleanups?: Map<string, Set<PrincipalStreamHandle>>;
 }
 
 export function registerApiRoutes(
@@ -164,18 +171,23 @@ export function registerApiRoutes(
   const publicOrigin = securityOpts?.publicOrigin;
   const principalStreamCleanups = securityOpts?.principalStreamCleanups;
 
-  const trackPrincipalStream = (principalId: string, closeFn: () => void): (() => void) => {
+  const trackPrincipalStream = (
+    principalId: string,
+    projectId: string,
+    closeFn: () => void,
+  ): (() => void) => {
     if (!principalStreamCleanups) return () => {};
     let set = principalStreamCleanups.get(principalId);
     if (!set) {
-      set = new Set<() => void>();
+      set = new Set<PrincipalStreamHandle>();
       principalStreamCleanups.set(principalId, set);
     }
-    set.add(closeFn);
+    const handle: PrincipalStreamHandle = { projectId, close: closeFn };
+    set.add(handle);
     return () => {
       const s = principalStreamCleanups.get(principalId);
       if (s) {
-        s.delete(closeFn);
+        s.delete(handle);
         if (s.size === 0) {
           principalStreamCleanups.delete(principalId);
         }
@@ -433,6 +445,41 @@ export function registerApiRoutes(
       const body = parseBody(UpdateProjectPolicyRequestSchema, req.body);
       const project = kernel.updateProjectPolicy(ctx, req.params.projectId, body);
       return { project };
+    },
+  );
+
+  // ---- Project Members & Role Invite Links ----
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/members`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return kernel.listProjectMembersWithInvites(ctx, req.params.projectId);
+    },
+  );
+
+  app.patch<{ Params: { projectId: string; principalId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/members/:principalId`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(UpdateMemberRoleRequestSchema, req.body);
+      return kernel.updateMemberRole(ctx, req.params.projectId, req.params.principalId, body.role);
+    },
+  );
+
+  app.delete<{ Params: { projectId: string; principalId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/members/:principalId`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return kernel.removeMember(ctx, req.params.projectId, req.params.principalId);
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/invites/rotate`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(RotateInviteLinkRequestSchema, req.body);
+      return kernel.rotateInviteLink(ctx, req.params.projectId, body.role);
     },
   );
 
@@ -1315,7 +1362,7 @@ export function registerApiRoutes(
     };
 
     activeSseCleanups?.add(cleanup);
-    untrackPrincipalStream = trackPrincipalStream(ctx.principal.id, cleanup);
+    untrackPrincipalStream = trackPrincipalStream(ctx.principal.id, projectId, cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
     req.socket?.on('close', cleanup);
@@ -1460,7 +1507,7 @@ export function registerApiRoutes(
             socket.ping();
           }
         }, WS_KEEPALIVE_INTERVAL_MS);
-        const untrackWs = trackPrincipalStream(ctx.principal.id, () => {
+        const untrackWs = trackPrincipalStream(ctx.principal.id, projectId, () => {
           try {
             socket.close(4001, 'Principal revoked');
           } catch {

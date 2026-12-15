@@ -21,9 +21,33 @@ import {
   PenLine,
   Layers,
   Terminal as TerminalIcon,
+  RefreshCw,
+  Trash2,
+  Shield,
+  Users,
 } from 'lucide-react';
-import type { CalmnessMode, Principal, Project } from '@colatex/shared';
+import type {
+  CalmnessMode,
+  Principal,
+  Project,
+  ProjectInviteRole,
+  ProjectMemberInfo,
+  ProjectMemberRole,
+  RoleInviteCodes,
+} from '@colatex/shared';
 import { apiClient } from '../api/client';
+import {
+  useRemoveMember,
+  useRotateInviteLink,
+  useUpdateMemberRole,
+} from '../api/queries';
+import {
+  INVITE_ROLE_ORDER,
+  MEMBER_ROLE_ORDER,
+  PROJECT_ROLE_META,
+  buildRoleInviteUrl,
+  getRoleCapabilities,
+} from '../stores/permissions';
 import {
   formatPresenceTooltip,
   type AwarenessPresenceUser,
@@ -47,6 +71,10 @@ const CALMNESS_MODE_ICONS: Record<CalmnessMode, React.ComponentType<{ className?
 
 interface TopWorkspaceBarProps {
   project: Project;
+  currentPrincipalId?: string;
+  currentUserRole?: ProjectMemberRole;
+  members?: ProjectMemberInfo[];
+  roleInvites?: RoleInviteCodes | null;
   principals: Principal[];
   presenceUsers: AwarenessPresenceUser[];
   syncState: SyncConnectionState;
@@ -58,6 +86,10 @@ interface TopWorkspaceBarProps {
 
 export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   project,
+  currentPrincipalId,
+  currentUserRole,
+  members = [],
+  roleInvites = null,
   principals,
   presenceUsers,
   syncState,
@@ -85,22 +117,47 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
 
   const [projectActionsOpen, setProjectActionsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [selectedInviteRole, setSelectedInviteRole] = useState<ProjectInviteRole>('editor');
+  const [confirmRotateRole, setConfirmRotateRole] = useState<ProjectInviteRole | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
+  const [shareNotice, setShareNotice] = useState<string | null>(null);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const projectActionsRef = useRef<HTMLDivElement | null>(null);
+  const sharePopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const updateMemberRole = useUpdateMemberRole(project.id);
+  const removeMember = useRemoveMember(project.id);
+  const rotateInviteLink = useRotateInviteLink(project.id);
+
+  const roleCaps = getRoleCapabilities(currentUserRole);
 
   useEffect(() => {
-    if (!projectActionsOpen) return;
+    if (!projectActionsOpen && !shareOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (projectActionsRef.current && !projectActionsRef.current.contains(e.target as Node)) {
+      if (
+        projectActionsOpen &&
+        projectActionsRef.current &&
+        !projectActionsRef.current.contains(e.target as Node)
+      ) {
         setProjectActionsOpen(false);
+      }
+      if (
+        shareOpen &&
+        sharePopoverRef.current &&
+        !sharePopoverRef.current.contains(e.target as Node)
+      ) {
+        setShareOpen(false);
+        setConfirmRotateRole(null);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setProjectActionsOpen(false);
+        setShareOpen(false);
+        setConfirmRotateRole(null);
       }
     };
     document.addEventListener('mousedown', onPointerDown);
@@ -109,7 +166,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [projectActionsOpen]);
+  }, [projectActionsOpen, shareOpen]);
 
   const caps = getCalmnessCapabilities(calmnessMode);
   const digestSummary = summarizeDigestItems(digestItems);
@@ -119,14 +176,21 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   const humanPresence = presenceUsers.filter((u) => u.kind === 'human');
   const principalsById = new Map(principals.map((p) => [p.id, p]));
 
-  const inviteCode =
-    (project as Project & { invite_code?: string | null }).invite_code?.trim() || null;
+  const fallbackInviteCode =
+    roleCaps.isOwner
+      ? (project as Project & { invite_code?: string | null }).invite_code?.trim() || null
+      : null;
+  const inviteCode = roleCaps.isOwner
+    ? roleInvites?.[selectedInviteRole]?.trim() ||
+      (selectedInviteRole === 'editor' ? fallbackInviteCode : null)
+    : null;
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const inviteLink = inviteCode
-    ? `${origin}/?project=${encodeURIComponent(project.id)}&invite=${encodeURIComponent(inviteCode)}`
-    : `${origin}/?project=${encodeURIComponent(project.id)}`;
+  const inviteLink = buildRoleInviteUrl(origin, project.id, inviteCode);
+
+  const ownerCount = members.filter((m) => m.role === 'owner').length;
 
   const handleCopyInviteLink = async () => {
+    if (!inviteCode) return;
     try {
       await navigator.clipboard.writeText(inviteLink);
       setCopiedInvite(true);
@@ -144,6 +208,50 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
       setTimeout(() => setCopiedCode(false), 1800);
     } catch {
       // ignore
+    }
+  };
+
+  const handleRotateInvite = async () => {
+    if (confirmRotateRole !== selectedInviteRole) {
+      setConfirmRotateRole(selectedInviteRole);
+      setShareError(null);
+      return;
+    }
+    setShareError(null);
+    setShareNotice(null);
+    try {
+      await rotateInviteLink.mutateAsync(selectedInviteRole);
+      setConfirmRotateRole(null);
+      setShareNotice(
+        `Rotated ${PROJECT_ROLE_META[selectedInviteRole].label} invite link — previous link invalidated.`,
+      );
+      setTimeout(() => setShareNotice(null), 4000);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : 'Failed to rotate invite link');
+    }
+  };
+
+  const handleChangeMemberRole = async (principalId: string, nextRole: ProjectMemberRole) => {
+    setShareError(null);
+    setShareNotice(null);
+    try {
+      await updateMemberRole.mutateAsync({ principalId, role: nextRole });
+      setShareNotice(`Updated member role to ${PROJECT_ROLE_META[nextRole].label}.`);
+      setTimeout(() => setShareNotice(null), 3000);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : 'Failed to update member role');
+    }
+  };
+
+  const handleRemoveMember = async (member: ProjectMemberInfo) => {
+    setShareError(null);
+    setShareNotice(null);
+    try {
+      await removeMember.mutateAsync(member.principal_id);
+      setShareNotice(`Removed ${member.display_name} from project.`);
+      setTimeout(() => setShareNotice(null), 3000);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : 'Failed to remove member');
     }
   };
 
@@ -260,7 +368,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
               }}
               className="absolute left-0 top-full mt-1.5 w-64 rounded-xl border shadow-lg p-1.5 z-50 space-y-0.5"
             >
-              {onOpenAgentsMd && (
+              {roleCaps.canEdit && onOpenAgentsMd && (
                 <button
                   type="button"
                   role="menuitem"
@@ -282,25 +390,27 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                 </button>
               )}
 
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setProjectActionsOpen(false);
-                  onQuickCheckpoint();
-                }}
-                className="w-full text-left flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-gray-100 transition-colors"
-              >
-                <BookmarkCheck className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
-                <div className="min-w-0">
-                  <div className="text-xs font-medium leading-tight" style={{ color: 'var(--cx-text)' }}>
-                    Save Checkpoint
+              {roleCaps.canEdit && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setProjectActionsOpen(false);
+                    onQuickCheckpoint();
+                  }}
+                  className="w-full text-left flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-gray-100 transition-colors"
+                >
+                  <BookmarkCheck className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium leading-tight" style={{ color: 'var(--cx-text)' }}>
+                      Save Checkpoint
+                    </div>
+                    <div className="text-[10.5px] leading-snug mt-0.5" style={{ color: 'var(--cx-text-muted)' }}>
+                      Auto-checkpoints also run on idle
+                    </div>
                   </div>
-                  <div className="text-[10.5px] leading-snug mt-0.5" style={{ color: 'var(--cx-text-muted)' }}>
-                    Auto-checkpoints also run on idle
-                  </div>
-                </div>
-              </button>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -333,11 +443,13 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           )}
         </div>
 
-        <div className="relative shrink-0">
+        <div ref={sharePopoverRef} className="relative shrink-0">
           <button
             type="button"
             onClick={() => {
               setProjectActionsOpen(false);
+              setShareError(null);
+              setConfirmRotateRole(null);
               setShareOpen((v) => !v);
             }}
             className={`hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] whitespace-nowrap shrink-0 transition-colors ${
@@ -345,77 +457,332 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                 ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200 font-medium'
                 : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800'
             }`}
-            title="Share invite link & code with co-authors"
+            title={
+              roleCaps.isOwner
+                ? 'Share role-scoped invite links & manage project members'
+                : 'View project members & permissions'
+            }
           >
-            <Link2 className="w-3.5 h-3.5 shrink-0" />
+            {roleCaps.isOwner ? (
+              <Link2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <Users className="w-3.5 h-3.5 shrink-0" />
+            )}
             Share
           </button>
 
           {shareOpen && (
-            <div className="absolute left-0 top-full mt-2 w-80 sm:w-96 bg-white rounded-xl border border-gray-200 shadow-lg p-3.5 z-50 space-y-3 select-text">
+            <div
+              style={{
+                backgroundColor: 'var(--cx-surface)',
+                borderColor: 'var(--cx-border-strong)',
+                color: 'var(--cx-text)',
+              }}
+              className="absolute left-0 top-full mt-2 w-[380px] max-w-[92vw] rounded-xl border shadow-xl p-3.5 z-50 space-y-3 select-text"
+            >
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-gray-900">Invite Co-Authors</span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Shield className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  <span className="text-xs font-semibold truncate">
+                    {roleCaps.isOwner ? 'Share & Member Permissions' : 'Project Members'}
+                  </span>
+                </div>
                 <button
                   type="button"
-                  onClick={() => setShareOpen(false)}
-                  className="p-0.5 rounded text-gray-400 hover:text-gray-700"
+                  onClick={() => {
+                    setShareOpen(false);
+                    setConfirmRotateRole(null);
+                  }}
+                  className="p-0.5 rounded hover:bg-gray-100"
+                  style={{ color: 'var(--cx-text-muted)' }}
                   aria-label="Close share popover"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
 
-              <div className="space-y-1">
-                <span className="block text-[10px] font-medium uppercase tracking-wide text-gray-500">
-                  1-Click Invite Link
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    readOnly
-                    value={inviteLink}
-                    onFocus={(e) => e.currentTarget.select()}
-                    className="flex-1 min-w-0 rounded-md border border-gray-300 bg-gray-50 px-2 py-1 text-[11px] font-mono text-gray-800"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyInviteLink()}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700 shrink-0"
-                  >
-                    {copiedInvite ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    {copiedInvite ? 'Copied' : 'Copy Link'}
-                  </button>
-                </div>
-              </div>
-
-              {inviteCode && (
-                <div className="space-y-1">
-                  <span className="block text-[10px] font-medium uppercase tracking-wide text-gray-500">
-                    Invite Code
-                  </span>
-                  <div className="flex items-center justify-between gap-2 rounded-md border border-gray-200 bg-gray-50 px-2.5 py-1.5">
-                    <code className="text-xs font-mono font-semibold text-gray-900 truncate">
-                      {inviteCode}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyInviteCode()}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-gray-300 bg-white text-[11px] text-gray-700 hover:bg-gray-100 shrink-0"
-                    >
-                      {copiedCode ? (
-                        <Check className="w-3 h-3 text-emerald-600" />
-                      ) : (
-                        <Copy className="w-3 h-3" />
-                      )}
-                      {copiedCode ? 'Copied' : 'Copy Code'}
-                    </button>
-                  </div>
+              {shareError && (
+                <div className="rounded-lg bg-red-50 border border-red-200 px-2.5 py-1.5 text-[11px] text-red-700">
+                  {shareError}
                 </div>
               )}
 
-              <p className="text-[11px] text-gray-500 leading-snug">
-                Share the Invite Link or <code className="font-mono">inv_...</code> code (not{' '}
-                <code className="font-mono">prj_...</code>) with collaborators.
-              </p>
+              {shareNotice && (
+                <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800">
+                  {shareNotice}
+                </div>
+              )}
+
+              {/* Owner-only Role-Scoped Invite Links */}
+              {roleCaps.isOwner && (
+                <div
+                  style={{
+                    backgroundColor: 'var(--cx-surface-subtle)',
+                    borderColor: 'var(--cx-border)',
+                  }}
+                  className="rounded-xl border p-2.5 space-y-2.5"
+                >
+                  <div className="space-y-1.5">
+                    <span
+                      className="block text-[10px] font-semibold uppercase tracking-wide"
+                      style={{ color: 'var(--cx-text-muted)' }}
+                    >
+                      Invite Link Role
+                    </span>
+                    <div
+                      style={{
+                        backgroundColor: 'var(--cx-surface)',
+                        borderColor: 'var(--cx-border)',
+                      }}
+                      className="grid grid-cols-3 rounded-lg border p-0.5 text-[11px]"
+                      role="group"
+                      aria-label="Select invite role"
+                    >
+                      {INVITE_ROLE_ORDER.map((r) => {
+                        const active = selectedInviteRole === r;
+                        return (
+                          <button
+                            key={r}
+                            type="button"
+                            onClick={() => {
+                              setSelectedInviteRole(r);
+                              setConfirmRotateRole(null);
+                              setCopiedInvite(false);
+                              setCopiedCode(false);
+                            }}
+                            className={`px-2 py-1 rounded-md font-medium transition-colors ${
+                              active
+                                ? 'bg-indigo-600 text-white shadow-2xs'
+                                : 'text-gray-600 hover:text-gray-900'
+                            }`}
+                          >
+                            {PROJECT_ROLE_META[r].label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[10.5px] leading-snug" style={{ color: 'var(--cx-text-muted)' }}>
+                      {PROJECT_ROLE_META[selectedInviteRole].shortDesc}.
+                    </p>
+                  </div>
+
+                  {inviteCode ? (
+                    <>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          readOnly
+                          value={inviteLink}
+                          onFocus={(e) => e.currentTarget.select()}
+                          style={{
+                            backgroundColor: 'var(--cx-surface)',
+                            borderColor: 'var(--cx-border-strong)',
+                            color: 'var(--cx-text)',
+                          }}
+                          className="flex-1 min-w-0 rounded-md border px-2 py-1 text-[10.5px] font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyInviteLink()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700 shrink-0"
+                        >
+                          {copiedInvite ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          {copiedInvite ? 'Copied' : 'Copy Link'}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1.5">
+                        <code
+                          style={{
+                            backgroundColor: 'var(--cx-surface)',
+                            borderColor: 'var(--cx-border)',
+                            color: 'var(--cx-text)',
+                          }}
+                          className="flex-1 min-w-0 rounded-md border px-2 py-1 text-[11px] font-mono font-semibold truncate"
+                        >
+                          {inviteCode}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyInviteCode()}
+                          style={{
+                            backgroundColor: 'var(--cx-surface)',
+                            borderColor: 'var(--cx-border-strong)',
+                            color: 'var(--cx-text)',
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[10.5px] font-medium hover:bg-gray-100 shrink-0"
+                        >
+                          {copiedCode ? (
+                            <Check className="w-3 h-3 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          {copiedCode ? 'Copied' : 'Code'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={rotateInviteLink.isPending}
+                          onClick={() => void handleRotateInvite()}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[10.5px] font-medium shrink-0 transition-colors disabled:opacity-50 ${
+                            confirmRotateRole === selectedInviteRole
+                              ? 'bg-amber-600 text-white border-amber-600 hover:bg-amber-700'
+                              : 'border-gray-300 hover:bg-gray-100'
+                          }`}
+                          style={
+                            confirmRotateRole === selectedInviteRole
+                              ? undefined
+                              : {
+                                  backgroundColor: 'var(--cx-surface)',
+                                  borderColor: 'var(--cx-border-strong)',
+                                  color: 'var(--cx-text)',
+                                }
+                          }
+                          title={`Rotate ${PROJECT_ROLE_META[selectedInviteRole].label} invite link (invalidates old link)`}
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${rotateInviteLink.isPending ? 'animate-spin' : ''}`}
+                          />
+                          {confirmRotateRole === selectedInviteRole ? 'Confirm' : 'Rotate'}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <p className="text-[11px]" style={{ color: 'var(--cx-text-muted)' }}>
+                      Invite code unavailable — refresh project manifest.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Members Section (Visible to all; Interactive for Owner only) */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide">
+                  <span style={{ color: 'var(--cx-text-muted)' }}>
+                    Members ({members.length})
+                  </span>
+                  <span
+                    className="font-normal normal-case"
+                    style={{ color: 'var(--cx-text-muted)' }}
+                  >
+                    You: <strong>{roleCaps.roleLabel}</strong>
+                  </span>
+                </div>
+
+                {members.length > 0 ? (
+                  <div className="max-h-52 overflow-y-auto divide-y divide-gray-100 rounded-lg border" style={{ borderColor: 'var(--cx-border)' }}>
+                    {members.map((member) => {
+                      const isSelf = member.principal_id === currentPrincipalId;
+                      const isSoleOwner = member.role === 'owner' && ownerCount <= 1;
+                      const busy = updateMemberRole.isPending || removeMember.isPending;
+
+                      return (
+                        <div
+                          key={member.principal_id}
+                          className="px-2.5 py-2 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <PrincipalAvatar
+                              kind="human"
+                              displayName={member.display_name}
+                              color={member.avatar_color}
+                              avatarUrl={member.avatar_url ?? null}
+                              size="xs"
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1">
+                                <span className="font-medium truncate text-[11.5px]">
+                                  {member.display_name}
+                                </span>
+                                {isSelf && (
+                                  <span
+                                    className="text-[10px] shrink-0"
+                                    style={{ color: 'var(--cx-text-muted)' }}
+                                  >
+                                    (you)
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className="text-[10px] font-mono truncate"
+                                style={{ color: 'var(--cx-text-muted)' }}
+                              >
+                                @{member.handle}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            {roleCaps.isOwner ? (
+                              <>
+                                <select
+                                  aria-label={`Role for ${member.display_name}`}
+                                  value={member.role}
+                                  disabled={isSoleOwner || busy}
+                                  onChange={(e) =>
+                                    void handleChangeMemberRole(
+                                      member.principal_id,
+                                      e.target.value as ProjectMemberRole,
+                                    )
+                                  }
+                                  style={{
+                                    backgroundColor: 'var(--cx-surface-subtle)',
+                                    borderColor: 'var(--cx-border-strong)',
+                                    color: 'var(--cx-text)',
+                                  }}
+                                  className="rounded-md border px-1.5 py-0.5 text-[11px] font-medium disabled:opacity-55"
+                                  title={
+                                    isSoleOwner
+                                      ? 'Promote another owner before changing the last owner role'
+                                      : 'Change member role'
+                                  }
+                                >
+                                  {MEMBER_ROLE_ORDER.map((r) => (
+                                    <option key={r} value={r}>
+                                      {PROJECT_ROLE_META[r].label}
+                                    </option>
+                                  ))}
+                                </select>
+                                {!isSoleOwner && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleRemoveMember(member)}
+                                    className="p-1 rounded-md text-gray-400 hover:text-red-600 hover:bg-red-50 disabled:opacity-40 transition-colors"
+                                    title={`Remove ${member.display_name} from project`}
+                                    aria-label={`Remove ${member.display_name}`}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <span
+                                style={{
+                                  backgroundColor: 'var(--cx-surface-subtle)',
+                                  borderColor: 'var(--cx-border)',
+                                  color: 'var(--cx-text-muted)',
+                                }}
+                                className="px-2 py-0.5 rounded-full border text-[10.5px] font-medium"
+                              >
+                                {PROJECT_ROLE_META[member.role].label}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px]" style={{ color: 'var(--cx-text-muted)' }}>
+                    No member list available yet.
+                  </p>
+                )}
+
+                {!roleCaps.isOwner && (
+                  <p className="text-[10.5px] leading-snug pt-0.5" style={{ color: 'var(--cx-text-muted)' }}>
+                    Only project owners can create invite links or change member permissions.
+                  </p>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -578,8 +945,8 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           </div>
         )}
 
-        {/* Connect Agent button — subtle when zero agents, highlighted badge when agents active */}
-        {calmnessMode !== 'focus' && (
+        {/* Connect Agent button — subtle when zero agents, highlighted badge when agents active (editors/owners only) */}
+        {calmnessMode !== 'focus' && roleCaps.canManageAgents && (
           <button
             type="button"
             onClick={() => setConnectAgentModalOpen(true)}

@@ -21,7 +21,10 @@ import {
   type PostDiscussionMessageRequest,
   type Principal,
   type Project,
+  type ProjectInviteRole,
   type ProjectManifestResponse,
+  type ProjectMemberInfo,
+  type ProjectMemberRole,
   type PromoteCommentRequest,
   type Proposal,
   type RegisterAgentRequest,
@@ -30,6 +33,7 @@ import {
   type RejectProposalRequest,
   type RenameFileRequest,
   type Revision,
+  type RoleInviteCodes,
   type SyncTeXForwardResult,
   type SyncTeXInverseResult,
   type TrackChangeOverlap,
@@ -597,6 +601,46 @@ export const apiClient = {
 
   async getProjectManifest(projectId: string): Promise<ProjectManifestResponse> {
     return apiRequest<ProjectManifestResponse>(buildProjectUrl(projectId, '/manifest'));
+  },
+
+  async updateMemberRole(
+    projectId: string,
+    principalId: string,
+    role: ProjectMemberRole,
+  ): Promise<{ member: ProjectMemberInfo; members: ProjectMemberInfo[] }> {
+    return apiRequest<{ member: ProjectMemberInfo; members: ProjectMemberInfo[] }>(
+      buildProjectUrl(projectId, `/members/${encodeURIComponent(principalId)}`),
+      {
+        method: 'PATCH',
+        body: { role },
+      },
+    );
+  },
+
+  async removeMember(
+    projectId: string,
+    principalId: string,
+  ): Promise<{ removed_principal_id: string; members: ProjectMemberInfo[] }> {
+    return apiRequest<{ removed_principal_id: string; members: ProjectMemberInfo[] }>(
+      buildProjectUrl(projectId, `/members/${encodeURIComponent(principalId)}`),
+      {
+        method: 'DELETE',
+      },
+    );
+  },
+
+  async rotateInviteLink(
+    projectId: string,
+    role: ProjectInviteRole,
+  ): Promise<{ role: ProjectInviteRole; invite_code: string; role_invites: RoleInviteCodes }> {
+    return apiRequest<{
+      role: ProjectInviteRole;
+      invite_code: string;
+      role_invites: RoleInviteCodes;
+    }>(buildProjectUrl(projectId, '/invites/rotate'), {
+      method: 'POST',
+      body: { role },
+    });
   },
 
   async updateProjectPolicy(

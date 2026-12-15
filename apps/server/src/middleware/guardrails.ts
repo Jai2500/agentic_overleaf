@@ -22,6 +22,7 @@ import type { AuthContext } from './auth.js';
 export interface AuthorizeOptions {
   requiredCapability: AgentCapability;
   humanOnly?: boolean;
+  requireOwner?: boolean;
   isWrite?: boolean;
   enforcePause?: boolean;
   paths?: string[];
@@ -277,6 +278,16 @@ export class MiddlewarePipeline {
         throw new AppError(404, 'project_not_found', `Project ${projectId} not found`);
       }
       const effectiveCapability = HUMAN_ROLE_TO_CAPABILITY[member.role];
+      if (opts.requireOwner && member.role !== 'owner') {
+        this.logAudit(ctx, projectId, `denied.owner_only.${actionLabel}`, targetType, targetId, {
+          role: member.role,
+        });
+        throw new AppError(
+          403,
+          'owner_only_action',
+          `Action '${actionLabel}' requires project owner permissions`,
+        );
+      }
       if (!capabilityAtLeast(effectiveCapability, opts.requiredCapability)) {
         this.logAudit(ctx, projectId, `denied.rbac.${actionLabel}`, targetType, targetId, {
           required: opts.requiredCapability,
@@ -313,10 +324,10 @@ export class MiddlewarePipeline {
       );
     }
 
-    // Human-only gates (merge into main, decision discussion acts, agent management)
-    if (opts.humanOnly) {
+    // Human-only / owner-only gates (merge into main, decision discussion acts, agent & member management)
+    if (opts.humanOnly || opts.requireOwner) {
       this.logAudit(ctx, projectId, `denied.human_only.${actionLabel}`, targetType, targetId, {
-        reason: 'human_only_gate',
+        reason: opts.requireOwner ? 'owner_only_gate' : 'human_only_gate',
       });
       throw new AppError(
         403,

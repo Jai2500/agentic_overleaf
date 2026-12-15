@@ -29,9 +29,13 @@ import {
   CompileEngineSchema,
   DocumentFileKindSchema,
   DocumentFileSchema,
+  ProjectInviteRoleSchema,
+  ProjectMemberInfoSchema,
+  ProjectMemberRoleSchema,
   ProjectPolicySchema,
   ProjectSchema,
   RevisionKindSchema,
+  RoleInviteCodesSchema,
 } from './project.js';
 import {
   ConflictPolicySchema,
@@ -105,8 +109,13 @@ export const ProjectManifestResponseSchema = z.object({
   project: ProjectSchema,
   files: z.array(DocumentFileSchema),
   principals: z.array(PrincipalSchema),
+  current_user_role: ProjectMemberRoleSchema.optional(),
+  members: z.array(ProjectMemberInfoSchema).optional(),
+  role_invites: RoleInviteCodesSchema.nullable().optional(),
 });
 export type ProjectManifestResponse = z.infer<typeof ProjectManifestResponseSchema>;
+export const ProjectManifestSchema = ProjectManifestResponseSchema;
+export type ProjectManifest = ProjectManifestResponse;
 
 // ---- Agent Onboarding DTOs ----
 
@@ -146,6 +155,16 @@ export const AddProjectMemberRequestSchema = z.object({
   role: HumanProjectRoleSchema,
 });
 export type AddProjectMemberRequest = z.infer<typeof AddProjectMemberRequestSchema>;
+
+export const UpdateMemberRoleRequestSchema = z.object({
+  role: ProjectMemberRoleSchema,
+});
+export type UpdateMemberRoleRequest = z.infer<typeof UpdateMemberRoleRequestSchema>;
+
+export const RotateInviteLinkRequestSchema = z.object({
+  role: ProjectInviteRoleSchema,
+});
+export type RotateInviteLinkRequest = z.infer<typeof RotateInviteLinkRequestSchema>;
 
 // ---- Proposal DTOs ----
 

@@ -12,12 +12,13 @@ import {
   AlertTriangle,
   GitMerge,
 } from 'lucide-react';
-import type { DocumentFile, Proposal, TrackChangeOverlap } from '@colatex/shared';
+import type { DocumentFile, ProjectMemberRole, Proposal, TrackChangeOverlap } from '@colatex/shared';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   useWorkspaceStore,
   type ProposalPreviewTab,
 } from '../stores/workspaceStore';
+import { getRoleCapabilities } from '../stores/permissions';
 import {
   ApiClientError,
   apiClient,
@@ -40,15 +41,18 @@ import { BinaryAssetViewer } from './BinaryAssetViewer';
 
 interface ProposalFilePreviewProps {
   projectId: string;
+  currentUserRole?: ProjectMemberRole;
   tab: ProposalPreviewTab;
   proposal?: Proposal | null;
 }
 
 export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
   projectId,
+  currentUserRole,
   tab,
   proposal,
 }) => {
+  const { canEdit } = getRoleCapabilities(currentUserRole);
   const qc = useQueryClient();
   const daemon = useWorkspaceStore((s) => s.daemon);
   const setProposalPreview = useWorkspaceStore((s) => s.setProposalPreview);
@@ -391,7 +395,7 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
             Visual Diff
           </button>
 
-          {isOpen && allNoOp && (
+          {canEdit && isOpen && allNoOp && (
             <button
               type="button"
               disabled={rejectProposal.isPending}
@@ -403,7 +407,7 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
             </button>
           )}
 
-          {isOpen && !allNoOp && (
+          {canEdit && isOpen && !allNoOp && (
             <button
               type="button"
               disabled={mergeProposal.isPending}

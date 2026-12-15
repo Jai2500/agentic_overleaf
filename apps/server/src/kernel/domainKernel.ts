@@ -31,10 +31,13 @@ import {
   type DiscussionThread,
   type DocumentFile,
   type EndorseMessageRequest,
+  type HumanProjectRole,
   type MergeWarning,
   type PostDiscussionMessageRequest,
   type Principal,
+  type ProjectInviteRole,
   type ProjectManifestResponse,
+  type ProjectMemberInfo,
   type PromoteCommentRequest,
   type Proposal,
   type ProposalAsset,
@@ -47,6 +50,7 @@ import {
   type RejectProposalRequest,
   type RenameFileRequest,
   type Revision,
+  type RoleInviteCodes,
   type SoftLease,
   type TrackChangeOverlap,
   type UpdateAgentRequest,
@@ -375,7 +379,7 @@ export class DomainKernel {
   readonly mergeEngine: MergeEngine;
   readonly diagnosticStormDelayMs: number;
   private onProposalClosed?: (projectId: string, proposalId: string) => Promise<void> | void;
-  private onPrincipalRevoked?: (principalId: string) => void;
+  private onPrincipalRevoked?: (principalId: string, projectId?: string) => void;
 
   constructor(deps: {
     sqlite: SqliteStore;
@@ -406,7 +410,7 @@ export class DomainKernel {
     this.mergeEngine.setProposalCleanupHandler(handler);
   }
 
-  setPrincipalRevokedHandler(handler: (principalId: string) => void): void {
+  setPrincipalRevokedHandler(handler: (principalId: string, projectId?: string) => void): void {
     this.onPrincipalRevoked = handler;
   }
 
@@ -420,22 +424,21 @@ export class DomainKernel {
   // Projects & Files
   // =========================================================================
 
-  listProjects(ctx: AuthContext): Array<ProjectRowExtra | Omit<ProjectRowExtra, 'invite_code'>> {
+  listProjects(ctx: AuthContext): ProjectRowExtra[] {
     if (ctx.principal.kind === 'agent') {
       const scopedId = ctx.tokenProjectId ?? ctx.principal.scope?.project_id;
       if (!scopedId) return [];
       const p = this.sqlite.getProjectById(scopedId);
       if (!p) return [];
-      const { invite_code: _hidden, ...rest } = p;
-      return [rest];
+      return [{ ...p, invite_code: '' }];
     }
     return this.sqlite.listProjectsForPrincipal(ctx.principal.id).map((p) => {
       const member = this.sqlite.getProjectMember(p.id, ctx.principal.id);
-      if (member && (member.role === 'owner' || member.role === 'editor')) {
-        return p;
+      if (member?.role === 'owner') {
+        const invites = this.sqlite.getOrCreateProjectInviteLinks(p.id);
+        return { ...p, invite_code: invites.editor };
       }
-      const { invite_code: _hidden, ...rest } = p;
-      return rest;
+      return { ...p, invite_code: '' };
     });
   }
 
@@ -562,6 +565,7 @@ export class DomainKernel {
 
     this.sqlite.insertProject(project);
     this.sqlite.upsertProjectMember(projectId, ctx.principal.id, 'owner');
+    this.sqlite.getOrCreateProjectInviteLinks(projectId);
 
     // Auto-seed starter main.tex + refs.bib in both Yjs CRDT & Bare Git
     const seed = getProjectTemplate(req.template ?? 'article', req.name);
@@ -662,6 +666,7 @@ export class DomainKernel {
 
     this.sqlite.insertProject(project);
     this.sqlite.upsertProjectMember(projectId, ctx.principal.id, 'owner');
+    this.sqlite.getOrCreateProjectInviteLinks(projectId);
 
     const textPaths: string[] = [];
     const textContents = new Map<string, string>();
@@ -801,18 +806,236 @@ export class DomainKernel {
       throw new AppError(403, 'human_only_action', 'Only human principals can join via invite code');
     }
     const normalized = normalizeInviteCode(inviteCode);
-    const project = this.sqlite.getProjectByInviteCode(normalized);
-    if (!project) {
+    const invite = this.sqlite.getProjectInviteByCode(normalized);
+    if (!invite) {
       throw new AppError(404, 'invalid_invite_code', 'Invite code not found');
     }
+    const { project, role: invitedRole } = invite;
+    const roleRank: Record<HumanProjectRole, number> = {
+      owner: 4,
+      editor: 3,
+      commenter: 2,
+      viewer: 1,
+    };
     const existing = this.sqlite.getProjectMember(project.id, ctx.principal.id);
+    let finalRole: HumanProjectRole = invitedRole;
     if (!existing) {
-      this.sqlite.upsertProjectMember(project.id, ctx.principal.id, 'editor');
+      this.sqlite.upsertProjectMember(project.id, ctx.principal.id, invitedRole);
+    } else if (roleRank[invitedRole] > roleRank[existing.role]) {
+      this.sqlite.upsertProjectMember(project.id, ctx.principal.id, invitedRole);
+    } else {
+      finalRole = existing.role;
     }
+
     this.middleware.logAudit(ctx, project.id, 'project.join', 'project', project.id, {
-      role: existing?.role ?? 'editor',
+      role: finalRole,
+      invited_role: invitedRole,
     });
-    return project;
+    this.eventBus.publish({
+      projectId: project.id,
+      type: 'member.updated',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        principal_id: ctx.principal.id,
+        role: finalRole,
+        action: existing ? 'upgraded' : 'joined',
+      },
+    });
+    return {
+      ...project,
+      invite_code: finalRole === 'owner' ? project.invite_code : '',
+    };
+  }
+
+  listProjectMembersWithInvites(
+    ctx: AuthContext,
+    projectId: string,
+  ): {
+    current_user_role: HumanProjectRole;
+    members: ProjectMemberInfo[];
+    role_invites: RoleInviteCodes | null;
+  } {
+    const { ownerRole } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'member.list',
+    });
+    const isOwner = ctx.principal.kind === 'human' && ownerRole === 'owner';
+    return {
+      current_user_role: ownerRole,
+      members: this.sqlite.listProjectMembersDetailed(projectId),
+      role_invites: isOwner ? this.sqlite.getOrCreateProjectInviteLinks(projectId) : null,
+    };
+  }
+
+  updateMemberRole(
+    ctx: AuthContext,
+    projectId: string,
+    targetPrincipalId: string,
+    nextRole: HumanProjectRole,
+  ): { member: ProjectMemberInfo; members: ProjectMemberInfo[] } {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      requireOwner: true,
+      isWrite: true,
+      action: 'member.update_role',
+      targetType: 'member',
+      targetId: targetPrincipalId,
+    });
+
+    const existing = this.sqlite.getProjectMember(projectId, targetPrincipalId);
+    if (!existing) {
+      throw new AppError(
+        404,
+        'member_not_found',
+        `Member ${targetPrincipalId} not found in project ${projectId}`,
+      );
+    }
+    if (
+      existing.role === 'owner' &&
+      nextRole !== 'owner' &&
+      this.sqlite.countProjectOwners(projectId) <= 1
+    ) {
+      throw new AppError(
+        409,
+        'cannot_demote_last_owner',
+        'Cannot demote the last remaining project owner',
+      );
+    }
+
+    const roleRank: Record<HumanProjectRole, number> = {
+      owner: 4,
+      editor: 3,
+      commenter: 2,
+      viewer: 1,
+    };
+    const isDowngrade = roleRank[nextRole] < roleRank[existing.role];
+    this.sqlite.updateProjectMemberRole(projectId, targetPrincipalId, nextRole);
+
+    if (isDowngrade) {
+      this.crdt.disconnectProjectPrincipal(projectId, targetPrincipalId, 'Role downgraded');
+      this.onPrincipalRevoked?.(targetPrincipalId, projectId);
+    }
+
+    const members = this.sqlite.listProjectMembersDetailed(projectId);
+    const updatedMember = members.find((m) => m.principal_id === targetPrincipalId)!;
+
+    this.middleware.logAudit(ctx, projectId, 'member.update_role', 'member', targetPrincipalId, {
+      previous_role: existing.role,
+      new_role: nextRole,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'member.updated',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        principal_id: targetPrincipalId,
+        previous_role: existing.role,
+        role: nextRole,
+        action: 'role_changed',
+      },
+    });
+    return { member: updatedMember, members };
+  }
+
+  removeMember(
+    ctx: AuthContext,
+    projectId: string,
+    targetPrincipalId: string,
+  ): { removed_principal_id: string; members: ProjectMemberInfo[] } {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      requireOwner: true,
+      isWrite: true,
+      action: 'member.remove',
+      targetType: 'member',
+      targetId: targetPrincipalId,
+    });
+
+    const existing = this.sqlite.getProjectMember(projectId, targetPrincipalId);
+    if (!existing) {
+      throw new AppError(
+        404,
+        'member_not_found',
+        `Member ${targetPrincipalId} not found in project ${projectId}`,
+      );
+    }
+    if (existing.role === 'owner' && this.sqlite.countProjectOwners(projectId) <= 1) {
+      throw new AppError(
+        409,
+        'cannot_remove_last_owner',
+        'Cannot remove the last remaining project owner',
+      );
+    }
+
+    this.sqlite.removeProjectMember(projectId, targetPrincipalId);
+
+    // Revoke any agents owned by the removed member in this project + terminate their sessions/streams
+    const now = new Date().toISOString();
+    const projectAgents = this.sqlite.listProjectAgents(projectId);
+    const revokedAgentIds: string[] = [];
+    for (const agent of projectAgents) {
+      if (agent.owner_user_id === targetPrincipalId && agent.status !== 'revoked') {
+        this.sqlite.updatePrincipal(agent.id, { status: 'revoked' });
+        this.sqlite.revokeSessionsForPrincipal(agent.id, now);
+        this.crdt.disconnectPrincipal(agent.id);
+        this.onPrincipalRevoked?.(agent.id);
+        revokedAgentIds.push(agent.id);
+      }
+    }
+
+    // Disconnect the removed member's live Yjs/SSE/WS sessions for this project
+    this.crdt.disconnectProjectPrincipal(projectId, targetPrincipalId, 'Removed from project');
+    this.onPrincipalRevoked?.(targetPrincipalId, projectId);
+
+    const members = this.sqlite.listProjectMembersDetailed(projectId);
+    this.middleware.logAudit(ctx, projectId, 'member.remove', 'member', targetPrincipalId, {
+      previous_role: existing.role,
+      revoked_agent_ids: revokedAgentIds,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'member.updated',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        principal_id: targetPrincipalId,
+        action: 'removed',
+        revoked_agent_ids: revokedAgentIds,
+      },
+    });
+    return { removed_principal_id: targetPrincipalId, members };
+  }
+
+  rotateInviteLink(
+    ctx: AuthContext,
+    projectId: string,
+    role: ProjectInviteRole,
+  ): { role: ProjectInviteRole; invite_code: string; role_invites: RoleInviteCodes } {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'co-editor',
+      humanOnly: true,
+      requireOwner: true,
+      isWrite: true,
+      action: 'invite.rotate',
+      targetType: 'project',
+      targetId: projectId,
+    });
+
+    const rotated = this.sqlite.rotateProjectInviteLink(projectId, role);
+    this.middleware.logAudit(ctx, projectId, 'invite.rotate', 'project', projectId, {
+      role,
+    });
+    this.eventBus.publish({
+      projectId,
+      type: 'project.updated',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        project_id: projectId,
+        invite_rotated_role: role,
+      },
+    });
+    return rotated;
   }
 
   private resolveAutoSnapshotAuthor(ctx: AuthContext, projectId: string): Principal {
@@ -870,21 +1093,26 @@ export class DomainKernel {
 
     const files = this.sqlite.listDocumentFiles(projectId, false);
     const principals = this.sqlite.listProjectPrincipals(projectId);
+    const members = this.sqlite.listProjectMembersDetailed(projectId);
     const headRev = project.head_revision_id
       ? this.sqlite.getRevisionById(projectId, project.head_revision_id)
       : null;
 
-    const canSeeInviteCode =
-      ctx.principal.kind === 'human' && (ownerRole === 'owner' || ownerRole === 'editor');
-    const projectPayload = canSeeInviteCode
-      ? project
-      : (({ invite_code: _hidden, ...rest }) => rest)(project);
+    const isOwner = ctx.principal.kind === 'human' && ownerRole === 'owner';
+    const roleInvites = isOwner ? this.sqlite.getOrCreateProjectInviteLinks(projectId) : null;
+    const projectPayload = {
+      ...project,
+      invite_code: isOwner && roleInvites ? roleInvites.editor : '',
+    };
 
     return {
       project: projectPayload,
       files,
       principals,
-      ...(canSeeInviteCode ? { invite_code: project.invite_code } : {}),
+      current_user_role: ownerRole,
+      members,
+      role_invites: roleInvites,
+      ...(isOwner && roleInvites ? { invite_code: roleInvites.editor } : {}),
       head_commit_oid: headRev?.git_commit_oid ?? null,
       latest_revision_id: project.head_revision_id ?? null,
     };
@@ -895,15 +1123,13 @@ export class DomainKernel {
     projectId: string,
     patch: UpdateProjectPolicyRequest,
   ): ProjectRowExtra {
-    const { project, ownerRole } = this.middleware.authorize(ctx, projectId, {
+    const { project } = this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'co-editor',
       humanOnly: true,
+      requireOwner: true,
       isWrite: true,
       action: 'project.update_policy',
     });
-    if (ownerRole !== 'owner' && ownerRole !== 'editor') {
-      throw new AppError(403, 'insufficient_permissions', 'Only project owners/editors can update policy');
-    }
     const nextPolicy = ProjectPolicySchema.parse({ ...project.policy, ...patch });
     const updated = this.sqlite.updateProject(projectId, { policy: nextPolicy })!;
 
@@ -1630,7 +1856,7 @@ export class DomainKernel {
     serverOrigin: string,
   ): RegisterAgentResponse & { principal: PrincipalWithAvatar } {
     this.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'reviewer',
+      requiredCapability: 'co-editor',
       humanOnly: true,
       isWrite: true,
       action: 'agent.register',
@@ -1676,7 +1902,7 @@ export class DomainKernel {
     req: UpdateAgentInput,
   ): PrincipalWithAvatar {
     const { ownerRole } = this.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'reviewer',
+      requiredCapability: 'co-editor',
       humanOnly: true,
       isWrite: true,
       action: 'agent.update',
@@ -3214,7 +3440,7 @@ export class DomainKernel {
     req: UpdateProposalVisibilityRequest,
   ): ProposalInternal {
     const { ownerRole } = this.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'reviewer',
+      requiredCapability: 'co-editor',
       humanOnly: true,
       isWrite: true,
       action: 'proposal.visibility',

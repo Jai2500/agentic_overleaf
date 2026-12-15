@@ -13,6 +13,7 @@ import type {
   DocumentFile,
   Principal,
   Project,
+  ProjectMemberRole,
   Proposal,
   Revision,
 } from '@colatex/shared';
@@ -33,6 +34,7 @@ import { AgentsPanel } from '../features/AgentsPanel';
 interface ActivityRailProps {
   project: Project;
   currentPrincipal: Principal;
+  currentUserRole?: ProjectMemberRole;
   principals: Principal[];
   principalsById: Map<string, Principal>;
   files: DocumentFile[];
@@ -51,6 +53,7 @@ interface ActivityRailProps {
 export const ActivityRail: React.FC<ActivityRailProps> = ({
   project,
   currentPrincipal,
+  currentUserRole,
   principals,
   principalsById,
   files,
@@ -141,6 +144,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
               <ProposalsPanel
                 projectId={project.id}
                 currentPrincipal={currentPrincipal}
+                currentUserRole={currentUserRole}
                 principalsById={principalsById}
                 files={files}
                 yjsManager={yjsManager}
@@ -155,6 +159,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
             {activeDrawerTab === 'comments' && (
               <CommentsPanel
                 projectId={project.id}
+                currentUserRole={currentUserRole}
                 files={files}
                 yjsManager={yjsManager}
                 principalsById={principalsById}
@@ -165,6 +170,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
               <DiscussionsPanel
                 project={project}
                 currentPrincipal={currentPrincipal}
+                currentUserRole={currentUserRole}
                 files={files}
                 principalsById={principalsById}
                 discussions={discussions}
