@@ -21,7 +21,7 @@ import {
   syncWorkspace,
 } from '../src/worktree/bridge.js';
 
-describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colatex/token & workspace sync)', () => {
+describe('Self-driving agent workspace (.colatex/HARNESS.md, CLAUDE.md, .mcp.json, .colatex/token & workspace sync)', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
@@ -30,7 +30,7 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     }
   });
 
-  it('generates AGENTS.md, CLAUDE.md, .mcp.json, and .colatex/token, auto-authenticates propose/sync, and strictly ignores harness files', async () => {
+  it('generates .colatex/HARNESS.md, CLAUDE.md, .mcp.json, and .colatex/token, auto-authenticates propose/sync, and strictly ignores harness files', async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-selfdrive-'));
     cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
 
@@ -450,9 +450,11 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       dir: wsDir,
     });
 
-    expect(opened.harnessFiles).toEqual(['AGENTS.md', 'CLAUDE.md', '.mcp.json']);
+    expect(opened.harnessFiles).toEqual(['.colatex/HARNESS.md', 'CLAUDE.md', '.mcp.json']);
+    // When canonical project has no AGENTS.md, openWorkspace must NOT fabricate one
+    await expect(fs.access(path.join(wsDir, 'AGENTS.md'))).rejects.toThrow();
 
-    const agentsMd = await fs.readFile(path.join(wsDir, 'AGENTS.md'), 'utf8');
+    const harnessMd = await fs.readFile(path.join(wsDir, '.colatex/HARNESS.md'), 'utf8');
     const claudeMd = await fs.readFile(path.join(wsDir, 'CLAUDE.md'), 'utf8');
     const mcpJsonRaw = await fs.readFile(path.join(wsDir, '.mcp.json'), 'utf8');
     const savedToken = (await fs.readFile(path.join(wsDir, '.colatex/token'), 'utf8')).trim();
@@ -466,21 +468,23 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       expect(mcpStat.mode & 0o777).toBe(0o600);
     }
 
-    // AGENTS.md & CLAUDE.md must never leak raw token, and must include self-service commands
-    expect(agentsMd).toContain('ICML 2026 Paper');
-    expect(agentsMd).toContain('prj_self');
-    expect(agentsMd).toContain('propose --dir .');
-    expect(agentsMd).toContain('check --dir .');
-    expect(agentsMd).toContain('workspace sync --dir .');
-    expect(agentsMd).toContain('.colatex/proposals.json');
-    expect(agentsMd).toContain('.colatex/track-changes.json');
-    expect(agentsMd).toContain('linked_discussion_id');
-    expect(agentsMd).toContain('list_comments');
-    expect(agentsMd).toContain('list_track_changes');
-    expect(agentsMd).toContain('list_discussions');
-    expect(agentsMd).toContain('post_discussion');
-    expect(agentsMd).toContain('@all');
-    expect(agentsMd).not.toContain(secretToken);
+    // .colatex/HARNESS.md & CLAUDE.md must never leak raw token, and must include self-service commands
+    expect(harnessMd).toContain('ICML 2026 Paper');
+    expect(harnessMd).toContain('prj_self');
+    expect(harnessMd).toContain('propose --dir .');
+    expect(harnessMd).toContain('check --dir .');
+    expect(harnessMd).toContain('workspace sync --dir .');
+    expect(harnessMd).toContain('.colatex/proposals.json');
+    expect(harnessMd).toContain('.colatex/track-changes.json');
+    expect(harnessMd).toContain('linked_discussion_id');
+    expect(harnessMd).toContain('get_project_instructions');
+    expect(harnessMd).toContain('list_comments');
+    expect(harnessMd).toContain('list_track_changes');
+    expect(harnessMd).toContain('list_discussions');
+    expect(harnessMd).toContain('post_discussion');
+    expect(harnessMd).toContain('@all');
+    expect(harnessMd).toContain('regular versioned project file');
+    expect(harnessMd).not.toContain(secretToken);
 
     // Verify `.colatex/track-changes.json` sidecar written on openWorkspace()
     expect(opened.sidecarFiles).toContain('.colatex/track-changes.json');
@@ -527,7 +531,8 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       end_line: 3,
     });
 
-    expect(claudeMd.startsWith('@AGENTS.md')).toBe(true);
+    expect(claudeMd.startsWith('@.colatex/HARNESS.md')).toBe(true);
+    expect(claudeMd).not.toContain('@AGENTS.md');
     expect(claudeMd).toContain('linked_discussion_id');
     expect(claudeMd).toContain('propose --dir .');
     expect(claudeMd).toContain('check --dir .');
@@ -544,15 +549,16 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       headers: { Authorization: `Bearer ${secretToken}` },
     });
 
-    // 2. Verify ignore guard strictly excludes harness files even when modified
-    expect(isIgnoredWorkspacePath('AGENTS.md')).toBe(true);
-    expect(isIgnoredWorkspacePath('agents.md')).toBe(true);
+    // 2. Verify ignore guard excludes harness files (.colatex/, CLAUDE.md, .mcp.json) while tracking project AGENTS.md
+    expect(isIgnoredWorkspacePath('AGENTS.md')).toBe(false);
+    expect(isIgnoredWorkspacePath('agents.md')).toBe(false);
+    expect(isIgnoredWorkspacePath('.colatex/HARNESS.md')).toBe(true);
     expect(isIgnoredWorkspacePath('CLAUDE.md')).toBe(true);
     expect(isIgnoredWorkspacePath('.mcp.json')).toBe(true);
     expect(isIgnoredWorkspacePath('.colatex/token')).toBe(true);
     expect(isIgnoredWorkspacePath('main.tex')).toBe(false);
 
-    await fs.appendFile(path.join(wsDir, 'AGENTS.md'), '\n# Agent scratch note\n');
+    await fs.appendFile(path.join(wsDir, '.colatex/HARNESS.md'), '\n# Harness scratch note\n');
     await fs.appendFile(path.join(wsDir, 'CLAUDE.md'), '\n# Claude note\n');
     await fs.writeFile(path.join(wsDir, '.mcp.json'), '{"modified":true}\n');
 
@@ -689,7 +695,7 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     });
 
     expect(seenManifestUrl).toContain('/manifest?ensure_snapshot=true');
-    expect(opened.harnessFiles).toEqual(['AGENTS.md', 'CLAUDE.md']);
+    expect(opened.harnessFiles).toEqual(['.colatex/HARNESS.md', 'CLAUDE.md']);
     await expect(fs.access(path.join(wsDir, '.mcp.json'))).rejects.toThrow();
   });
 
@@ -895,8 +901,8 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
 
     // Existing figure downloaded and recorded in `.colatex/.base-blobs.json`
     expect(await fs.readFile(path.join(wsDir, 'figures/existing.png'))).toEqual(existingFigBytes);
-    const agentsMd = await fs.readFile(path.join(wsDir, 'AGENTS.md'), 'utf8');
-    expect(agentsMd).toContain('upload --dir .');
+    const harnessMd = await fs.readFile(path.join(wsDir, '.colatex/HARNESS.md'), 'utf8');
+    expect(harnessMd).toContain('upload --dir .');
 
     // Drop compiled main.pdf (MUST be ignored) + new vector figure PDF + new PNG + .tex edit
     await fs.writeFile(path.join(wsDir, 'main.pdf'), Buffer.from('%PDF-1.4\n% compiled root\n'));
@@ -2386,5 +2392,178 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     const finalMain = await fs.readFile(path.join(wsDir, 'main.tex'), 'utf8');
     expect(finalMain).toContain('Agent round-1 method sentence. Agent round-2 follow-up.');
     expect(finalMain).toContain('Human conclusion sentence.');
+  });
+
+  it('syncs canonical project AGENTS.md verbatim, imports @AGENTS.md in CLAUDE.md, and tracks/proposes edits to AGENTS.md', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-agentsmd-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const canonicalAgentsMd = [
+      '# Project Rules for NeurIPS Paper',
+      '',
+      '- Always use `\\mathbb{R}` for real numbers.',
+      '- Do not edit Section 5 without human approval.',
+      '',
+    ].join('\n');
+
+    const createdPayloads: Array<Record<string, unknown>> = [];
+
+    const mockHub = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_rules/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_rules',
+              name: 'NeurIPS Paper',
+              root_tex_file_id: 'fil_main',
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_rules.git',
+              head_revision_id: 'rev_rules_1',
+              policy: {},
+              created_at: '2026-12-15T00:00:00.000Z',
+              updated_at: '2026-12-15T00:00:00.000Z',
+            },
+            latest_revision_id: 'rev_rules_1',
+            files: [
+              {
+                id: 'fil_main',
+                project_id: 'prj_rules',
+                path: 'main.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_rules:file:fil_main',
+                blob_sha256: null,
+                size_bytes: 60,
+                deleted_at: null,
+                updated_at: '2026-12-15T00:00:00.000Z',
+              },
+              {
+                id: 'fil_agents',
+                project_id: 'prj_rules',
+                path: 'AGENTS.md',
+                kind: 'text',
+                mime_type: 'text/markdown',
+                yjs_doc_key: 'prj_rules:file:fil_agents',
+                blob_sha256: null,
+                size_bytes: canonicalAgentsMd.length,
+                deleted_at: null,
+                updated_at: '2026-12-15T00:00:00.000Z',
+              },
+            ],
+            principals: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_rules/files/main.tex') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            path: 'main.tex',
+            content: '\\documentclass{article}\n\\begin{document}\nPaper.\n\\end{document}\n',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_rules/files/AGENTS.md') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ path: 'AGENTS.md', content: canonicalAgentsMd }));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_rules/proposals') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        createdPayloads.push(body);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_rules_1',
+            project_id: 'prj_rules',
+            author_principal_id: 'agt_1',
+            title: body.title,
+            rationale: body.rationale,
+            description_md: '',
+            status: 'open',
+            visibility: 'team_visible',
+            mergeability: 'clean',
+            base_revision_id: body.base_revision_id ?? 'rev_rules_1',
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: ['AGENTS.md'],
+            created_at: '2026-12-15T00:00:00.000Z',
+            updated_at: '2026-12-15T00:00:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname.endsWith('/diagnostics/latest')) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[]');
+    });
+
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const hubUrl = `http://127.0.0.1:${(mockHub.address() as AddressInfo).port}`;
+
+    const wsDir = path.join(tmp, 'ws');
+    const opened = await openWorkspace({
+      hubUrl,
+      projectId: 'prj_rules',
+      token: 'colatex_agt_rules123',
+      dir: wsDir,
+    });
+
+    // 1. Canonical project AGENTS.md is synced verbatim (NEVER overwritten by harness boilerplate!)
+    expect(opened.syncedFiles).toContain('AGENTS.md');
+    expect(await fs.readFile(path.join(wsDir, 'AGENTS.md'), 'utf8')).toBe(canonicalAgentsMd);
+    expect(await fs.readFile(path.join(wsDir, '.colatex/.base/AGENTS.md'), 'utf8')).toBe(
+      canonicalAgentsMd,
+    );
+
+    // 2. Auto-generated harness lives at `.colatex/HARNESS.md`, and `CLAUDE.md` imports BOTH!
+    expect(opened.harnessFiles).toEqual(['.colatex/HARNESS.md', 'CLAUDE.md', '.mcp.json']);
+    const claudeMd = await fs.readFile(path.join(wsDir, 'CLAUDE.md'), 'utf8');
+    expect(claudeMd.startsWith('@.colatex/HARNESS.md\n@AGENTS.md\n')).toBe(true);
+
+    // 3. Modifying project AGENTS.md is detected by diffWorkspace and published by proposeWorkspace!
+    const updatedAgentsMd = `${canonicalAgentsMd}- Cite primary peer-reviewed venues only.\n`;
+    await fs.writeFile(path.join(wsDir, 'AGENTS.md'), updatedAgentsMd);
+
+    const diff = await diffWorkspace(wsDir);
+    expect(diff.changedFiles.map((f) => f.path)).toEqual(['AGENTS.md']);
+    expect(diff.changedFiles[0].status).toBe('modified');
+    expect(diff.edits).toEqual([{ path: 'AGENTS.md', new_content: updatedAgentsMd }]);
+
+    const prop = await proposeWorkspace({
+      dir: wsDir,
+      title: 'Add citation rule to AGENTS.md',
+      rationale: 'Documents preferred citation hygiene for collaborators and agents.',
+    });
+    expect(prop.skipped).toBe(false);
+    expect(prop.action).toBe('created');
+    expect(createdPayloads).toHaveLength(1);
+    expect(createdPayloads[0].base_revision_id).toBe('rev_rules_1');
+    expect(createdPayloads[0].edits).toEqual([{ path: 'AGENTS.md', new_content: updatedAgentsMd }]);
+
+    // 4. syncWorkspace also preserves project AGENTS.md & keeps @AGENTS.md in CLAUDE.md
+    const synced = await syncWorkspace({ dir: wsDir });
+    expect(synced.failedFiles).toEqual([]);
+    const claudeAfterSync = await fs.readFile(path.join(wsDir, 'CLAUDE.md'), 'utf8');
+    expect(claudeAfterSync.startsWith('@.colatex/HARNESS.md\n@AGENTS.md\n')).toBe(true);
+    expect(await fs.readFile(path.join(wsDir, 'AGENTS.md'), 'utf8')).toBe(updatedAgentsMd);
   });
 });

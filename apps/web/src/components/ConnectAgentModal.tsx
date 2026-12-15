@@ -60,6 +60,14 @@ export function buildGitCloneCommand(
   }
 }
 
+export function buildClaudeCodeMcpCommand(
+  origin: string,
+  projectId: string,
+  token: string,
+): string {
+  return `claude mcp remove colatex 2>/dev/null || true; claude mcp add --transport http colatex "${origin}/mcp?project=${projectId}" --header "Authorization: Bearer ${token}"`;
+}
+
 export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   projectId,
   projectName,
@@ -146,13 +154,13 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
     2,
   );
 
-  const claudeCodeCliCmd = `claude mcp add --transport http colatex "${origin}/mcp?project=${projectId}" --header "Authorization: Bearer ${tokenDisplay}"`;
+  const claudeCodeCliCmd = buildClaudeCodeMcpCommand(origin, projectId, tokenDisplay);
 
   const mcpStdioCmd = `npm run colatex -- mcp-stdio --hub ${origin} --project ${projectId} --token ${tokenDisplay}`;
 
   const gitCloneCmd = buildGitCloneCommand(origin, projectId, tokenDisplay);
 
-  const cliWorktreeCmd = `npm run colatex -- workspace open --hub ${origin} --project ${projectId} --token ${tokenDisplay} --dir ./colatex-work\ncd ./colatex-work\n# Launch any agent (claude, codex, opencode, aider) — AGENTS.md, CLAUDE.md, and .mcp.json are ready!`;
+  const cliWorktreeCmd = `npm run colatex -- workspace open --hub ${origin} --project ${projectId} --token ${tokenDisplay} --dir ./colatex-work\ncd ./colatex-work\n# Launch any agent (claude, codex, opencode, aider) — .colatex/HARNESS.md, CLAUDE.md, and .mcp.json are ready (project AGENTS.md is tracked & versioned)!`;
 
   const restSnippet = `# Subscribe to live events (SSE)\ncurl -N -H "Authorization: Bearer ${tokenDisplay}" \\\n  "${origin}/api/v1/projects/${projectId}/events/sse"\n\n# Submit an isolated Proposal (REST)\ncurl -X POST -H "Authorization: Bearer ${tokenDisplay}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"title":"Clarify Eq. 1","rationale":"Define variable N explicitly","edits":[{"path":"main.tex","hunks":[{"start_line":10,"end_line":10,"expected_text":"...","replacement_text":"..."}]}]}' \\\n  "${origin}/api/v1/projects/${projectId}/proposals"`;
 
@@ -843,10 +851,11 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                     color: 'var(--cx-text)',
                   }}
                 >
-                  Auto-generates <code className="font-mono font-semibold">AGENTS.md</code>,{' '}
+                  Auto-generates <code className="font-mono font-semibold">.colatex/HARNESS.md</code>,{' '}
                   <code className="font-mono font-semibold">CLAUDE.md</code>, and{' '}
                   <code className="font-mono font-semibold">.mcp.json</code> inside{' '}
-                  <code className="font-mono">./colatex-work</code> — simply{' '}
+                  <code className="font-mono">./colatex-work</code> (while keeping your project&apos;s{' '}
+                  <code className="font-mono font-semibold">AGENTS.md</code> synced &amp; versioned) — simply{' '}
                   <code className="font-mono">cd ./colatex-work</code> and launch{' '}
                   <code className="font-mono">claude</code>, <code className="font-mono">codex</code>,{' '}
                   <code className="font-mono">opencode</code>, or <code className="font-mono">aider</code>.

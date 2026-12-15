@@ -439,6 +439,101 @@ export class DomainKernel {
     });
   }
 
+  /**
+   * Read canonical `main` branch `AGENTS.md` instructions for `projectId` (never unmerged proposals).
+   */
+  async getProjectInstructions(
+    ctx: AuthContext,
+    projectId: string,
+  ): Promise<{
+    project_id: string;
+    exists: boolean;
+    path: 'AGENTS.md';
+    rev_id: string | null;
+    etag: string | null;
+    content: string | null;
+    content_trust: 'project_canonical_instructions';
+    hint?: string;
+  }> {
+    const { project } = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'project.read_instructions',
+    });
+
+    const docFile = this.sqlite.getActiveDocumentFileByPath(projectId, 'AGENTS.md');
+    if (!docFile || docFile.deleted_at || docFile.kind !== 'text') {
+      return {
+        project_id: projectId,
+        exists: false,
+        path: 'AGENTS.md',
+        rev_id: project.head_revision_id ?? null,
+        etag: null,
+        content: null,
+        content_trust: 'project_canonical_instructions',
+        hint: 'No AGENTS.md exists on canonical main yet. Follow standard academic LaTeX conventions or propose creating AGENTS.md via create_proposal.',
+      };
+    }
+
+    const canonical = await this.readFileContent(ctx, projectId, 'AGENTS.md', {});
+    return {
+      project_id: projectId,
+      exists: true,
+      path: 'AGENTS.md',
+      rev_id: canonical.rev_id,
+      etag: canonical.etag,
+      content: canonical.content,
+      content_trust: 'project_canonical_instructions',
+    };
+  }
+
+  /**
+   * List `AGENTS.md` files across ONLY the projects where `ctx.principal` is an active human member
+   * (strictly tenant-isolated for cross-project reuse in the Web UI).
+   */
+  listAgentsMdSources(ctx: AuthContext): Array<{
+    project_id: string;
+    project_name: string;
+    updated_at: string;
+    content_preview: string;
+    content: string;
+  }> {
+    if (ctx.principal.kind !== 'human') {
+      throw new AppError(
+        403,
+        'human_only_action',
+        'Only human project members can list cross-project AGENTS.md sources',
+      );
+    }
+
+    const projects = this.sqlite.listProjectsForPrincipal(ctx.principal.id);
+    const sources: Array<{
+      project_id: string;
+      project_name: string;
+      updated_at: string;
+      content_preview: string;
+      content: string;
+    }> = [];
+
+    for (const proj of projects) {
+      const docFile = this.sqlite.getActiveDocumentFileByPath(proj.id, 'AGENTS.md');
+      if (!docFile || docFile.deleted_at || docFile.kind !== 'text') continue;
+      const content = this.crdt.getFileText(proj.id, docFile.id);
+      const compact = content.replace(/\r\n/g, '\n').trim();
+      const contentPreview =
+        compact.length > 240 ? `${compact.slice(0, 240).trimEnd()}…` : compact;
+      sources.push({
+        project_id: proj.id,
+        project_name: proj.name,
+        updated_at: docFile.updated_at,
+        content_preview: contentPreview,
+        content,
+      });
+    }
+
+    sources.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    return sources;
+  }
+
   async createProject(ctx: AuthContext, req: CreateProjectRequest): Promise<ProjectRowExtra> {
     if (ctx.principal.kind !== 'human') {
       throw new AppError(403, 'human_only_action', 'Only human principals can create projects');
@@ -2455,6 +2550,48 @@ export class DomainKernel {
       ctx.principal.kind === 'agent' ? ctx.principal.owner_user_id! : ctx.principal.id;
     const visibility = req.visibility ?? project.policy.default_proposal_visibility;
 
+    const isSameOwnerRevokedPredecessor = (old: ProposalInternal): boolean => {
+      if (ctx.principal.kind !== 'agent') return false;
+      if (old.owner_user_id !== ownerUserId) return false;
+      const oldAuthor = this.sqlite.getPrincipalById(old.author_principal_id);
+      return Boolean(oldAuthor && oldAuthor.kind === 'agent' && oldAuthor.status === 'revoked');
+    };
+
+    // Resolve & normalize `supersedes_proposal_ids` (supporting unique >=10-char short prefixes)
+    const rawSupersedes = req.supersedes_proposal_ids ?? [];
+    const normalizedSupersedesIds: string[] = [];
+    let cachedProjectProposals: ProposalInternal[] | null = null;
+    for (const rawId of rawSupersedes) {
+      const trimmed = rawId.trim();
+      if (!trimmed || trimmed === proposalId) continue;
+      let resolvedId = trimmed;
+      const exact = this.sqlite.getProposalById(projectId, trimmed);
+      if (exact) {
+        resolvedId = exact.id;
+      } else if (trimmed.length >= 10) {
+        if (!cachedProjectProposals) {
+          cachedProjectProposals = this.sqlite.listProposals(projectId);
+        }
+        const matches = cachedProjectProposals.filter(
+          (p) =>
+            p.id.startsWith(trimmed) &&
+            (this.isProposalVisibleToPrincipal(ctx.principal.id, p) ||
+              isSameOwnerRevokedPredecessor(p)),
+        );
+        if (matches.length === 1) {
+          resolvedId = matches[0].id;
+        } else if (matches.length > 1) {
+          const openMatches = matches.filter((p) => p.status === 'open' || p.status === 'draft');
+          if (openMatches.length === 1) {
+            resolvedId = openMatches[0].id;
+          }
+        }
+      }
+      if (!normalizedSupersedesIds.includes(resolvedId)) {
+        normalizedSupersedesIds.push(resolvedId);
+      }
+    }
+
     const proposal: ProposalInternal = {
       id: proposalId,
       project_id: projectId,
@@ -2473,7 +2610,7 @@ export class DomainKernel {
       mergeability: 'unknown',
       verification_badges: badges,
       evaluated_against_head_oid: null,
-      supersedes_proposal_ids: req.supersedes_proposal_ids ?? [],
+      supersedes_proposal_ids: normalizedSupersedesIds,
       superseded_by_proposal_id: null,
       merged_revision_id: null,
       merged_by_principal_id: null,
@@ -2488,16 +2625,17 @@ export class DomainKernel {
 
     this.sqlite.insertProposal(proposal);
 
-    // Immediately mark superseded open/draft proposals by the same author (or a human superseding
-    // their own / owned-agent proposal) as `superseded` so duplicate drafts don't linger in Open.
-    // Competing proposals by different authors remain open until merge.
+    // Immediately mark superseded open/draft proposals by the same author, by a human superseding
+    // their own / owned-agent proposal, or by a newly registered agent replacing a revoked
+    // predecessor agent owned by the same user. Competing active-author proposals stay open until merge.
     for (const supId of proposal.supersedes_proposal_ids) {
       if (supId === proposalId) continue;
       const old = this.sqlite.getProposalById(projectId, supId);
       if (!old || (old.status !== 'open' && old.status !== 'draft')) continue;
       const canSupersedeImmediately =
         old.author_principal_id === ctx.principal.id ||
-        (ctx.principal.kind === 'human' && old.owner_user_id === ctx.principal.id);
+        (ctx.principal.kind === 'human' && old.owner_user_id === ctx.principal.id) ||
+        isSameOwnerRevokedPredecessor(old);
       if (!canSupersedeImmediately) continue;
 
       this.sqlite.updateProposal(projectId, old.id, {

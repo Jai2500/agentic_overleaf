@@ -427,7 +427,7 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
   workspaceCmd
     .command('open')
     .description(
-      'Sync canonical project files into an isolated local workspace with read-only .colatex/ sidecars, AGENTS.md, CLAUDE.md, and .mcp.json',
+      'Sync canonical project files into an isolated local workspace with read-only .colatex/ sidecars, .colatex/HARNESS.md, CLAUDE.md, and .mcp.json',
     )
     .requiredOption('--hub <url>', 'CoLaTeX Hub Server base URL')
     .requiredOption('--project <id>', 'CoLaTeX project ID')

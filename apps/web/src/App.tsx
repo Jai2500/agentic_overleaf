@@ -36,6 +36,7 @@ import { TopWorkspaceBar } from './components/TopWorkspaceBar';
 import { LeftNavPane } from './components/LeftNavPane';
 import { ActivityRail } from './components/ActivityRail';
 import { ConnectAgentModal } from './components/ConnectAgentModal';
+import { AgentsMdModal } from './components/AgentsMdModal';
 import { ResizeHandle } from './components/ResizeHandle';
 import { LocalTerminalDrawer, isTerminalToggleShortcut } from './components/LocalTerminalDrawer';
 import { LatexEditor } from './editor/LatexEditor';
@@ -90,6 +91,7 @@ const ProjectWorkspace: React.FC<{
   const setClashResolverProposalId = useWorkspaceStore((s) => s.setClashResolverProposalId);
   const provenanceModalOpen = useWorkspaceStore((s) => s.provenanceModalOpen);
   const setProvenanceModalOpen = useWorkspaceStore((s) => s.setProvenanceModalOpen);
+  const [agentsMdModalOpen, setAgentsMdModalOpen] = useState(false);
   const terminalDock = useWorkspaceStore((s) => s.terminalDock);
   const daemon = useWorkspaceStore((s) => s.daemon);
 
@@ -337,6 +339,7 @@ const ProjectWorkspace: React.FC<{
         syncState={syncState}
         onBackToProjects={onBackToProjects}
         onQuickCheckpoint={() => void handleQuickCheckpoint()}
+        onOpenAgentsMd={() => setAgentsMdModalOpen(true)}
         onJumpToUser={handleJumpToUser}
       />
 
@@ -356,6 +359,7 @@ const ProjectWorkspace: React.FC<{
               activeText={activeText}
               proposals={proposals}
               width={leftPaneWidth}
+              onOpenAgentsMd={() => setAgentsMdModalOpen(true)}
             />
             <ResizeHandle
               ariaLabel="Resize files and outline sidebar"
@@ -512,6 +516,15 @@ const ProjectWorkspace: React.FC<{
         projectId={projectId}
         open={provenanceModalOpen}
         onClose={() => setProvenanceModalOpen(false)}
+      />
+
+      <AgentsMdModal
+        projectId={projectId}
+        projectName={manifest.project.name}
+        files={files}
+        yjsManager={yjsManager}
+        open={agentsMdModalOpen}
+        onClose={() => setAgentsMdModalOpen(false)}
       />
     </div>
   );

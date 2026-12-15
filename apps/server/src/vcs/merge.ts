@@ -1759,7 +1759,11 @@ export class MergeEngine {
             project_id: projectId,
             path: filePath,
             kind: 'text' as const,
-            mime_type: filePath.endsWith('.bib') ? 'text/x-bibtex' : 'text/x-tex',
+            mime_type: filePath.toLowerCase().endsWith('.md')
+              ? 'text/markdown'
+              : filePath.toLowerCase().endsWith('.bib')
+                ? 'text/x-bibtex'
+                : 'text/x-tex',
             yjs_doc_key: `${projectId}:file:${newId}`,
             blob_sha256: null,
             size_bytes: Buffer.byteLength(mergedText, 'utf8'),

@@ -9,6 +9,9 @@ interface JsonRpcResponse {
   id: number | string;
   result?: {
     tools?: Array<{ name: string }>;
+    resources?: Array<{ uri: string; name: string; mimeType?: string }>;
+    contents?: Array<{ uri: string; mimeType?: string; text?: string }>;
+    instructions?: string;
     isError?: boolean;
     content?: Array<{ type: string; text: string }>;
     serverInfo?: { name: string };
@@ -123,6 +126,7 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
         'create_proposal',
         'endorse_message',
         'get_compiled_pdf_link',
+        'get_project_instructions',
         'list_comments',
         'list_discussions',
         'list_files',
@@ -496,5 +500,227 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/list', params: {} }),
     });
     expect(unauth.status).toBe(401);
+  });
+
+  it('supports first-class versioned AGENTS.md via MCP instructions/tool/resource, proposal merge, and tenant-isolated agents-md-sources REST API', async () => {
+    // 1. Alice and Bob each create separate projects (Bob is NOT a member of Alice's project and vice versa)
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice_agents', display_name: 'Alice Agents' } },
+    );
+    const bob = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'bob_agents', display_name: 'Bob Agents' } },
+    );
+
+    const aliceProj = await apiJson<{ project: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'Alice Paper' } },
+    );
+    const pid = aliceProj.data.project.id;
+
+    const bobProj = await apiJson<{ project: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: bob.data.token, body: { name: 'Bob Secret Paper' } },
+    );
+    const bobPid = bobProj.data.project.id;
+    await apiJson(harness.baseUrl, `/api/v1/projects/${bobPid}/files`, {
+      method: 'POST',
+      token: bob.data.token,
+      body: {
+        path: 'AGENTS.md',
+        initial_content: '# Bob Secret Rules\nNever leak this to Alice.\n',
+      },
+    });
+
+    const agent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'rules-bot', display_name: 'Rules Bot', capability: 'proposer' },
+      },
+    );
+    const agentToken = agent.data.agent_token;
+
+    // 2. MCP initialize returns top-level instructions mentioning get_project_instructions & AGENTS.md
+    const initRes = await mcpCall(pid, agentToken, 'initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'agents-md-test', version: '1.0.0' },
+    });
+    expect(initRes.status).toBe(200);
+    expect(initRes.body.result?.instructions).toContain('get_project_instructions');
+    expect(initRes.body.result?.instructions).toContain('AGENTS.md');
+
+    // resources/list exposes colatex://project/AGENTS.md
+    const listResourcesRes = await mcpCall(pid, agentToken, 'resources/list', {});
+    expect(listResourcesRes.status).toBe(200);
+    expect(
+      listResourcesRes.body.result?.resources?.some((r) => r.uri === 'colatex://project/AGENTS.md'),
+    ).toBe(true);
+
+    // 3. Before AGENTS.md exists -> get_project_instructions returns { exists: false }
+    const absentRes = await mcpCall(pid, agentToken, 'tools/call', {
+      name: 'get_project_instructions',
+      arguments: {},
+    });
+    expect(absentRes.body.result?.isError).not.toBe(true);
+    const absentPayload = parseToolJson<{
+      project_id: string;
+      exists: boolean;
+      path: string;
+      content: string | null;
+      content_trust: string;
+      hint?: string;
+    }>(absentRes.body);
+    expect(absentPayload.project_id).toBe(pid);
+    expect(absentPayload.exists).toBe(false);
+    expect(absentPayload.path).toBe('AGENTS.md');
+    expect(absentPayload.content).toBeNull();
+    expect(absentPayload.content_trust).toBe('project_canonical_instructions');
+    expect(absentPayload.hint).toBeTruthy();
+
+    // 4. Propose brand-new AGENTS.md via MCP WITHOUT base_rev_id -> succeeds, but MUST NOT appear in canonical get_project_instructions until merged!
+    const v1Rules = '# Project Agent Rules\n- Use \\mathbf{x} for vectors.\n- Cite only verified BibTeX keys.\n';
+    const createRulesProp = await mcpCall(pid, agentToken, 'tools/call', {
+      name: 'create_proposal',
+      arguments: {
+        title: 'Add project AGENTS.md',
+        rationale: 'Establish shared LaTeX notation and citation rules',
+        edits: [{ path: 'AGENTS.md', new_content: v1Rules }],
+      },
+    });
+    expect(createRulesProp.body.result?.isError).not.toBe(true);
+    const createdProp1 = parseToolJson<{ proposal_id: string }>(createRulesProp.body);
+
+    const stillAbsent = await mcpCall(pid, agentToken, 'tools/call', {
+      name: 'get_project_instructions',
+      arguments: {},
+    });
+    expect(parseToolJson<{ exists: boolean }>(stillAbsent.body).exists).toBe(false);
+
+    // 5. Alice merges the AGENTS.md proposal -> canonical AGENTS.md now live via MCP tool, MCP resource, and REST!
+    const merge1 = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${createdProp1.proposal_id}/merge`,
+      { method: 'POST', token: alice.data.token, body: {} },
+    );
+    expect(merge1.status).toBe(200);
+
+    const liveRulesRes = await mcpCall(pid, agentToken, 'tools/call', {
+      name: 'get_project_instructions',
+      arguments: {},
+    });
+    const liveRules = parseToolJson<{
+      exists: boolean;
+      path: string;
+      rev_id: string;
+      etag: string;
+      content: string;
+      content_trust: string;
+    }>(liveRulesRes.body);
+    expect(liveRules.exists).toBe(true);
+    expect(liveRules.path).toBe('AGENTS.md');
+    expect(liveRules.content).toBe(v1Rules);
+    expect(liveRules.rev_id).toBeTruthy();
+    expect(liveRules.etag).toBeTruthy();
+    expect(liveRules.content_trust).toBe('project_canonical_instructions');
+
+    // MCP resources/read returns canonical AGENTS.md
+    const readResource = await mcpCall(pid, agentToken, 'resources/read', {
+      uri: 'colatex://project/AGENTS.md',
+    });
+    expect(readResource.status).toBe(200);
+    expect(readResource.body.result?.contents?.[0]?.mimeType).toBe('text/markdown');
+    expect(readResource.body.result?.contents?.[0]?.text).toBe(v1Rules);
+
+    // 6. Proposing update to existing AGENTS.md WITHOUT base_rev_id fails (422 missing_base_revision);
+    //    WITH base_rev_id succeeds, stays hidden from get_project_instructions until merged, then updates!
+    const missingBase = await mcpCall(pid, agentToken, 'tools/call', {
+      name: 'create_proposal',
+      arguments: {
+        title: 'Update AGENTS.md without base',
+        rationale: 'Should require base_rev_id for existing AGENTS.md',
+        edits: [{ path: 'AGENTS.md', new_content: `${v1Rules}- Extra rule.\n` }],
+      },
+    });
+    expect(missingBase.body.result?.isError).toBe(true);
+    expect(parseToolJson<{ error: { code: string } }>(missingBase.body).error.code).toBe(
+      'missing_base_revision',
+    );
+
+    const v2Rules = `${v1Rules}- Never edit Theorem 1 without discussion.\n`;
+    const updateRulesProp = await mcpCall(pid, agentToken, 'tools/call', {
+      name: 'create_proposal',
+      arguments: {
+        title: 'Add protected theorem rule to AGENTS.md',
+        rationale: 'Protect Theorem 1 from unreviewed edits',
+        base_rev_id: liveRules.rev_id,
+        edits: [{ path: 'AGENTS.md', new_content: v2Rules }],
+      },
+    });
+    expect(updateRulesProp.body.result?.isError).not.toBe(true);
+    const createdProp2 = parseToolJson<{ proposal_id: string }>(updateRulesProp.body);
+
+    // Still v1 on canonical main before merge!
+    const beforeMerge2 = await mcpCall(pid, agentToken, 'tools/call', {
+      name: 'get_project_instructions',
+      arguments: {},
+    });
+    expect(parseToolJson<{ content: string }>(beforeMerge2.body).content).toBe(v1Rules);
+
+    // Merge v2 -> get_project_instructions returns v2
+    const merge2 = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${createdProp2.proposal_id}/merge`,
+      { method: 'POST', token: alice.data.token, body: {} },
+    );
+    expect(merge2.status).toBe(200);
+    const afterMerge2 = await mcpCall(pid, agentToken, 'tools/call', {
+      name: 'get_project_instructions',
+      arguments: {},
+    });
+    expect(parseToolJson<{ content: string }>(afterMerge2.body).content).toBe(v2Rules);
+
+    // 7. GET /api/v1/projects/agents-md-sources strictly filters to caller's projects (zero cross-tenant leak!)
+    const aliceSources = await apiJson<{
+      sources: Array<{
+        project_id: string;
+        project_name: string;
+        updated_at: string;
+        content_preview: string;
+        content: string;
+      }>;
+    }>(harness.baseUrl, '/api/v1/projects/agents-md-sources', { token: alice.data.token });
+    expect(aliceSources.status).toBe(200);
+    expect(aliceSources.data.sources).toHaveLength(1);
+    expect(aliceSources.data.sources[0].project_id).toBe(pid);
+    expect(aliceSources.data.sources[0].project_name).toBe('Alice Paper');
+    expect(aliceSources.data.sources[0].content).toBe(v2Rules);
+    expect(aliceSources.data.sources.some((s) => s.project_id === bobPid)).toBe(false);
+
+    const bobSources = await apiJson<{ sources: Array<{ project_id: string; content: string }> }>(
+      harness.baseUrl,
+      '/api/v1/projects/agents-md-sources',
+      { token: bob.data.token },
+    );
+    expect(bobSources.status).toBe(200);
+    expect(bobSources.data.sources).toHaveLength(1);
+    expect(bobSources.data.sources[0].project_id).toBe(bobPid);
+    expect(bobSources.data.sources[0].content).toContain('Bob Secret Rules');
+
+    // Agents are denied cross-project sources listing (403)
+    const agentSources = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects/agents-md-sources',
+      { token: agentToken },
+    );
+    expect(agentSources.status).toBe(403);
   });
 });

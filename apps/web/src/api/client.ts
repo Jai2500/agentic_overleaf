@@ -61,6 +61,14 @@ export interface ProjectSummary extends Project {
   invite_code?: string;
 }
 
+export interface AgentsMdSource {
+  project_id: string;
+  project_name: string;
+  updated_at: string;
+  content_preview: string;
+  content: string;
+}
+
 export interface ProjectZipImportSummary {
   imported_files_count: number;
   text_files_count: number;
@@ -476,6 +484,12 @@ export const apiClient = {
   async listProjects(): Promise<ProjectSummary[]> {
     const res = await apiRequest<unknown>(`${API_BASE_PATH}/projects`);
     return unwrapList<ProjectSummary>(res, 'projects');
+  },
+
+  async listAgentsMdSources(): Promise<{ sources: AgentsMdSource[] }> {
+    const res = await apiRequest<unknown>(`${API_BASE_PATH}/projects/agents-md-sources`);
+    const sources = unwrapList<AgentsMdSource>(res, 'sources');
+    return { sources };
   },
 
   async createProject(input: CreateProjectRequest): Promise<ProjectSummary> {

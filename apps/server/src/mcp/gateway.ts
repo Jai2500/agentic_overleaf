@@ -459,7 +459,54 @@ export function createBoundMcpServer(
     {
       capabilities: {
         tools: {},
+        resources: {},
       },
+      instructions:
+        'You are connected to CoLaTeX Hub, a collaborative LaTeX authoring workspace where agent edits are submitted as isolated Proposals for human review. Before proposing edits, call `get_project_instructions` (or read `colatex://project/AGENTS.md`) to load the project canonical `AGENTS.md` notation, citation, and collaboration rules. Always read files via `read_document` and pass its `rev_id` as `base_rev_id` when proposing changes to existing files.',
+    },
+  );
+
+  // Resource: Canonical main-branch AGENTS.md project instructions
+  server.resource(
+    'project-instructions',
+    'colatex://project/AGENTS.md',
+    {
+      description:
+        'Canonical main-branch AGENTS.md project instructions (notation, citation, and collaboration rules).',
+      mimeType: 'text/markdown',
+    },
+    async (uri) => {
+      const pid = resolveProjectId(
+        defaultProjectId ?? ctx.tokenProjectId ?? ctx.principal.scope?.project_id,
+      );
+      const info = await kernel.getProjectInstructions(ctx, pid);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'text/markdown',
+            text: info.exists && info.content !== null ? info.content : '',
+          },
+        ],
+      };
+    },
+  );
+
+  // 0. get_project_instructions
+  server.tool(
+    'get_project_instructions',
+    'Read the canonical main-branch AGENTS.md project instructions (notation, citation, and collaboration rules). Never returns unmerged proposal edits. Call this before proposing edits.',
+    {
+      project_id: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        const info = await kernel.getProjectInstructions(ctx, pid);
+        return jsonToolResult(info);
+      } catch (err) {
+        return errorToolResult(err);
+      }
     },
   );
 

@@ -52,6 +52,7 @@ interface TopWorkspaceBarProps {
   syncState: SyncConnectionState;
   onBackToProjects: () => void;
   onQuickCheckpoint: () => void;
+  onOpenAgentsMd?: () => void;
   onJumpToUser?: (user: AwarenessPresenceUser) => void;
 }
 
@@ -62,6 +63,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   syncState,
   onBackToProjects,
   onQuickCheckpoint,
+  onOpenAgentsMd,
   onJumpToUser,
 }) => {
   const leftPaneOpen = useWorkspaceStore((s) => s.leftPaneOpen);
@@ -239,7 +241,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                 ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
                 : 'border-gray-200 text-gray-600 hover:bg-gray-100 hover:text-gray-900'
             }`}
-            title="Project actions: Checkpoint & Export .zip"
+            title="Project actions: AGENTS.md, Checkpoint & Export .zip"
           >
             {downloadingZip ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
@@ -258,6 +260,28 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
               }}
               className="absolute left-0 top-full mt-1.5 w-64 rounded-xl border shadow-lg p-1.5 z-50 space-y-0.5"
             >
+              {onOpenAgentsMd && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setProjectActionsOpen(false);
+                    onOpenAgentsMd();
+                  }}
+                  className="w-full text-left flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-gray-100 transition-colors"
+                >
+                  <Bot className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium leading-tight" style={{ color: 'var(--cx-text)' }}>
+                      AGENTS.md (Agent Rules)
+                    </div>
+                    <div className="text-[10.5px] leading-snug mt-0.5" style={{ color: 'var(--cx-text-muted)' }}>
+                      Templates, cross-project copy &amp; default rules
+                    </div>
+                  </div>
+                </button>
+              )}
+
               <button
                 type="button"
                 role="menuitem"

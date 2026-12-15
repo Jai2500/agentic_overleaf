@@ -44,8 +44,11 @@ const TERMINAL_PROPOSAL_STATUSES = new Set<Proposal['status']>([
   'withdrawn',
 ]);
 
-/** Root-level agent harness files that must NEVER be proposed into the LaTeX paper. */
-const IGNORED_ROOT_HARNESS_FILES = new Set(['agents.md', 'claude.md', '.mcp.json']);
+/** Root-level agent harness files that must NEVER be proposed into the LaTeX paper.
+ * Note: project `AGENTS.md` IS a regular versioned project file (synced, diffed, and proposable);
+ * CoLaTeX's auto-generated CLI harness instructions live at `.colatex/HARNESS.md`.
+ */
+const IGNORED_ROOT_HARNESS_FILES = new Set(['claude.md', '.mcp.json']);
 
 /** First-class binary figure/plot asset extensions synced & uploaded via Hub blob storage. */
 export const BINARY_ASSET_EXTENSIONS = new Set([
@@ -365,7 +368,7 @@ function quoteShellArgIfNeeded(value: string): string {
 }
 
 /**
- * Resolve the executable CLI command string for self-service instructions in AGENTS.md / CLAUDE.md.
+ * Resolve the executable CLI command string for self-service instructions in `.colatex/HARNESS.md` / `CLAUDE.md`.
  */
 export function resolveColatexCliCommand(explicit?: string): string {
   if (explicit && explicit.trim()) return explicit.trim();
@@ -436,7 +439,7 @@ export function formatProposalsSidecar(proposals: Proposal[]): WorkspaceProposal
   });
 }
 
-function formatAgentsMarkdown(params: {
+function formatHarnessMarkdown(params: {
   projectName: string;
   projectId: string;
   hubUrl: string;
@@ -475,7 +478,7 @@ function formatAgentsMarkdown(params: {
     '3. **Verify Before Proposing:** Check `.colatex/diagnostics.json`, `.colatex/comments.json`, `.colatex/track-changes.json`, and `.colatex/discussions.md` first; respect pending human suggestions and keep LaTeX braces, math delimiters, and `\\cite`/`\\ref` keys balanced.',
     '4. **No `@all` Broadcasts:** Agents are forbidden from mentioning `@all` (`403 Forbidden`). Address specific handles when replying.',
     '5. **Respect Deliberation Budgets & Human Authority:** Use endorsements instead of empty "+1" replies; final merge and `decision` acts belong strictly to human authors.',
-    '6. **Ignore Harness Files:** `.colatex/`, `AGENTS.md`, `CLAUDE.md`, and `.mcp.json` are automatically ignored when diffing/proposing—do not reference them inside `.tex` files.',
+    '6. **Project `AGENTS.md` vs. Harness Files:** `.colatex/` (including `.colatex/HARNESS.md`), `CLAUDE.md`, and `.mcp.json` are automatically ignored when diffing/proposing—do not reference them inside `.tex` files. By contrast, a root `AGENTS.md` IS a regular versioned project file synced from canonical `main`: read it for paper-specific rules (notation, citations, protected sections), and you may propose updates to it like any `.tex` file.',
     '',
     '## Self-Service CLI Commands',
     '',
@@ -514,7 +517,7 @@ function formatAgentsMarkdown(params: {
       '',
       'This directory includes `.mcp.json` pointing to the CoLaTeX Hub Streamable HTTP `/mcp` gateway. Harnesses with MCP support (Claude Code, Antigravity, Cursor, OpenCode, Codex) automatically gain access to:',
       '',
-      '- **Inspect:** `read_document`, `list_files`, `list_sections`, `read_compile_diagnostics`, `read_proposal_files`, `list_track_changes`',
+      '- **Inspect:** `get_project_instructions`, `read_document`, `list_files`, `list_sections`, `read_compile_diagnostics`, `read_proposal_files`, `list_track_changes`',
       '- **Proposals & Clashes:** `list_proposals`, `create_proposal`, `update_proposal`, `compare_proposals`, `check_conflicts`',
       '- **Comments & Discussions:** `list_comments`, `comment_on_range`, `list_discussions`, `post_discussion`, `endorse_message`, `promote_comment_to_discussion`',
       '',
@@ -528,13 +531,15 @@ function formatClaudeMarkdown(params: {
   projectName: string;
   cliCommand: string;
   hasMcpConfig: boolean;
+  hasProjectAgentsMd: boolean;
 }): string {
   return [
-    '@AGENTS.md',
+    '@.colatex/HARNESS.md',
+    ...(params.hasProjectAgentsMd ? ['@AGENTS.md'] : []),
     '',
     `# Claude Code Quick Reference — ${params.projectName}`,
     '',
-    'Full project metadata, sidecar documentation, and collaboration rules are imported from `AGENTS.md` above.',
+    `Full project metadata, sidecar documentation, and collaboration rules are imported from \`.colatex/HARNESS.md\`${params.hasProjectAgentsMd ? ' and project-specific rules from `AGENTS.md`' : ''} above.`,
     '',
     '## Quick Workflow',
     '1. Inspect `.colatex/proposals.json`, `.colatex/diagnostics.json`, `.colatex/comments.json`, `.colatex/track-changes.json`, and `.colatex/discussions.md` before editing. If a proposal has a `linked_discussion_id` in `.colatex/proposals.json`, read its full human/agent conversation in `.colatex/discussions.md` (and via MCP `list_discussions` / `post_discussion`).',
@@ -1463,15 +1468,24 @@ export async function openWorkspace(
     `${SIDECAR_DIR_NAME}/discussions.md`,
   ];
 
-  // Auto-generate harness instruction & MCP config files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`)
+  // Auto-generate harness instruction & MCP config files (`.colatex/HARNESS.md`, `CLAUDE.md`, `.mcp.json`)
+  // Project `AGENTS.md` (if present on canonical `main`) is left untouched as a regular versioned file.
   const writeMcp = options.writeMcpConfig !== false;
   const cliCommand = resolveColatexCliCommand(options.cliCommand);
-  const harnessFiles: string[] = ['AGENTS.md', 'CLAUDE.md'];
+  const harnessRelPath = `${SIDECAR_DIR_NAME}/HARNESS.md`;
+  const harnessFiles: string[] = [harnessRelPath, 'CLAUDE.md'];
+  let hasProjectAgentsMd = false;
+  try {
+    await fs.access(path.join(workspaceDir, 'AGENTS.md'));
+    hasProjectAgentsMd = true;
+  } catch {
+    hasProjectAgentsMd = false;
+  }
 
   await Promise.all([
     atomicWriteFile(
-      path.join(workspaceDir, 'AGENTS.md'),
-      formatAgentsMarkdown({
+      path.join(sidecarDir, 'HARNESS.md'),
+      formatHarnessMarkdown({
         projectName: manifest.project.name,
         projectId: manifest.project.id,
         hubUrl: hub.hubUrl,
@@ -1487,6 +1501,7 @@ export async function openWorkspace(
         projectName: manifest.project.name,
         cliCommand,
         hasMcpConfig: writeMcp,
+        hasProjectAgentsMd,
       }),
     ),
     ...(writeMcp
@@ -1927,7 +1942,7 @@ export async function syncWorkspace(
     `${JSON.stringify(updatedMeta, null, 2)}\n`,
   );
 
-  // Refresh AGENTS.md & CLAUDE.md with latest base_revision_id when manifest is available
+  // Refresh `.colatex/HARNESS.md` & `CLAUDE.md` with latest base_revision_id when manifest is available
   if (manifest) {
     let hasMcpConfig = false;
     try {
@@ -1936,11 +1951,18 @@ export async function syncWorkspace(
     } catch {
       hasMcpConfig = false;
     }
+    let hasProjectAgentsMd = false;
+    try {
+      await fs.access(path.join(resolvedDir, 'AGENTS.md'));
+      hasProjectAgentsMd = true;
+    } catch {
+      hasProjectAgentsMd = false;
+    }
     const cliCommand = resolveColatexCliCommand();
     await Promise.all([
       atomicWriteFile(
-        path.join(resolvedDir, 'AGENTS.md'),
-        formatAgentsMarkdown({
+        path.join(sidecarDir, 'HARNESS.md'),
+        formatHarnessMarkdown({
           projectName,
           projectId,
           hubUrl,
@@ -1956,6 +1978,7 @@ export async function syncWorkspace(
           projectName,
           cliCommand,
           hasMcpConfig,
+          hasProjectAgentsMd,
         }),
       ),
     ]);

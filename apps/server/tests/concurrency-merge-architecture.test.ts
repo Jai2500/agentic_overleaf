@@ -425,7 +425,7 @@ describe('Concurrency & Merge Architecture (P0 + P1 + P2 — S1 to S8)', () => {
   });
 
   it('S3: enforces unconditional OCC on clean proposals (expected_live_head_vector + expected_merged_hashes) and synchronous CRDT CAS', async () => {
-    const { harness, pid, mainFileId, aliceToken, agentToken } = await setupProject();
+    const { harness, pid, mainFileId, aliceToken, agentId, agentToken } = await setupProject();
     const baseText = 'Paragraph A original.\n\nParagraph B original.\n';
     harness.server.crdt.applyMinimalDeltaMerge(pid, mainFileId, baseText, { kind: 'seed' });
 
@@ -504,7 +504,7 @@ describe('Concurrency & Merge Architecture (P0 + P1 + P2 — S1 to S8)', () => {
   });
 
   it('S8: Stage-2 escalates atomic equation co-edits and cross-file ref_integrity_regression', async () => {
-    const { harness, pid, mainFileId, aliceToken, agentToken } = await setupProject();
+    const { harness, pid, mainFileId, aliceToken, agentId, agentToken } = await setupProject();
 
     // 1. Atomic equation environment co-edit on DIFFERENT lines must NOT silently auto-merge
     const eqBase = [
@@ -627,7 +627,7 @@ describe('Concurrency & Merge Architecture (P0 + P1 + P2 — S1 to S8)', () => {
   });
 
   it('S6: multi-file updateProposal with explicit base_revision_id carries forward untouched files via 3-way merge and writes 2-parent rebase commit', async () => {
-    const { harness, pid, mainFileId, aliceToken, agentToken } = await setupProject();
+    const { harness, pid, mainFileId, aliceToken, agentId, agentToken } = await setupProject();
 
     const mainV0 = 'Main intro v0.\n\nMain body v0.\n';
     const appV0 = 'Appendix A v0.\n\nAppendix B v0.\n';
@@ -947,7 +947,7 @@ describe('Concurrency & Merge Architecture (P0 + P1 + P2 — S1 to S8)', () => {
   });
 
   it('immediately supersedes same-author open proposals on createProposal(supersedes_proposal_ids) and emits proposal.updated while leaving other authors open until merge', async () => {
-    const { harness, pid, mainFileId, aliceToken, agentToken } = await setupProject();
+    const { harness, pid, mainFileId, aliceToken, agentId, agentToken } = await setupProject();
 
     // Register a second competing agent
     const agent2 = await apiJson<{ principal: { id: string }; agent_token: string }>(
@@ -1050,6 +1050,49 @@ describe('Concurrency & Merge Architecture (P0 + P1 + P2 — S1 to S8)', () => {
       const rivalAfter = harness.server.sqlite.getProposalById(pid, rivalProp.data.proposal.id)!;
       expect(rivalAfter.status).toBe('open');
       expect(rivalAfter.superseded_by_proposal_id).toBeNull();
+
+      // Revoke agent1, register a replacement agent for the same owner (reusing handle), and
+      // pass a shortened >=10-char prefix of ownNew.id -> normalizes to full ID and immediately supersedes!
+      await apiJson(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/agents/${agentId}`,
+        { method: 'PATCH', token: aliceToken, body: { status: 'revoked' } },
+      );
+      const replacedAgent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/agents`,
+        {
+          method: 'POST',
+          token: aliceToken,
+          body: { handle: 'claude_cm', display_name: 'Claude CM v2', capability: 'proposer' },
+        },
+      );
+      expect(replacedAgent.status).toBe(201);
+
+      // Use a unique shortened prefix (past the shared UUIDv7 millisecond timestamp)
+      const shortPrefix = ownNew.data.proposal.id.slice(0, 17);
+      const replacementProp = await apiJson<{
+        proposal: { id: string; supersedes_proposal_ids: string[] };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+        method: 'POST',
+        token: replacedAgent.data.agent_token,
+        body: {
+          title: 'Replacement agent v3',
+          rationale: 'Superseding revoked predecessor draft via short prefix',
+          base_revision_id: rev0,
+          supersedes_proposal_ids: [shortPrefix],
+          edits: [{ path: 'main.tex', new_content: `${baseText}\n% v3\n` }],
+        },
+      });
+      expect(replacementProp.status).toBe(201);
+      // Short prefix was normalized to full canonical proposal ID
+      expect(replacementProp.data.proposal.supersedes_proposal_ids).toEqual([
+        ownNew.data.proposal.id,
+      ]);
+      // Revoked predecessor's open proposal owned by the same human was immediately superseded!
+      const v2After = harness.server.sqlite.getProposalById(pid, ownNew.data.proposal.id)!;
+      expect(v2After.status).toBe('superseded');
+      expect(v2After.superseded_by_proposal_id).toBe(replacementProp.data.proposal.id);
     } finally {
       unsub();
     }

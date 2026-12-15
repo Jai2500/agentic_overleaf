@@ -19,6 +19,7 @@
     "test": "npm run build:packages && npm run test --workspaces --if-present",
     "test:e2e": "vitest run tests/e2e/e2e.test.ts",
     "start": "node apps/server/dist/index.js --web-dir apps/web/dist",
+    "start:tunnel": "bash scripts/start-tunnel.sh",
     "colatex": "node apps/cli-daemon/dist/index.js",
     "dev:server": "npm run dev -w @colatex/server",
     "dev:web": "npm run dev -w @colatex/web",

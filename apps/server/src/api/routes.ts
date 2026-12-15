@@ -299,6 +299,11 @@ export function registerApiRoutes(
   });
 
   // ---- Projects ----
+  app.get(`${API_BASE_PATH}/projects/agents-md-sources`, async (req) => {
+    const ctx = authenticate(req);
+    return { sources: kernel.listAgentsMdSources(ctx) };
+  });
+
   app.get(`${API_BASE_PATH}/projects`, async (req) => {
     const ctx = authenticate(req);
     const projects = kernel.listProjects(ctx);
@@ -369,6 +374,14 @@ export function registerApiRoutes(
     });
     return reply.code(201).send(result);
   });
+
+  app.get<{ Params: { projectId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/instructions`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return kernel.getProjectInstructions(ctx, req.params.projectId);
+    },
+  );
 
   app.get<{
     Params: { projectId: string };

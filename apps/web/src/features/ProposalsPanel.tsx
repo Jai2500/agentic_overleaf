@@ -100,6 +100,69 @@ export function parseRevisionRequests(descriptionMd: string | null | undefined):
   return entries;
 }
 
+/**
+ * Resolves a superseded proposal reference (full UUID or >=10-char short prefix)
+ * against the project's proposals list.
+ */
+export function resolveSupersededProposal<T extends Pick<Proposal, 'id'>>(
+  supId: string,
+  proposals: readonly T[],
+): T | null {
+  const exact = proposals.find((p) => p.id === supId);
+  if (exact) return exact;
+  if (supId.length >= 10) {
+    const prefixMatches = proposals.filter((p) => p.id.startsWith(supId));
+    if (prefixMatches.length === 1) return prefixMatches[0];
+  }
+  return null;
+}
+
+/**
+ * Excludes older open proposals that are explicitly superseded by another open proposal
+ * in the same list (matching exact IDs or unique >=10-char prefixes), keeping only the
+ * latest top-level proposals while preventing pathological cycle hiding.
+ */
+export function filterTopLevelActiveProposals<
+  T extends Pick<Proposal, 'id' | 'supersedes_proposal_ids' | 'updated_at'>,
+>(activeProposals: readonly T[]): { visible: T[]; supersededIds: Set<string> } {
+  const supersededIds = new Set<string>();
+  const supersedesMap = new Map<string, Set<string>>();
+
+  for (const p of activeProposals) {
+    const targets = new Set<string>();
+    for (const supId of p.supersedes_proposal_ids ?? []) {
+      const matched = resolveSupersededProposal(supId, activeProposals);
+      if (matched && matched.id !== p.id) {
+        targets.add(matched.id);
+      }
+    }
+    if (targets.size > 0) {
+      supersedesMap.set(p.id, targets);
+    }
+  }
+
+  for (const p of activeProposals) {
+    const targets = supersedesMap.get(p.id);
+    if (!targets) continue;
+    for (const targetId of targets) {
+      // Defensive cycle guard: if target also supersedes p, only suppress the older one
+      const reverseTargets = supersedesMap.get(targetId);
+      if (reverseTargets?.has(p.id)) {
+        const target = activeProposals.find((x) => x.id === targetId);
+        if (target && target.updated_at > p.updated_at) {
+          continue;
+        }
+      }
+      supersededIds.add(targetId);
+    }
+  }
+
+  return {
+    visible: activeProposals.filter((p) => !supersededIds.has(p.id)),
+    supersededIds,
+  };
+}
+
 function formatVerificationSummary(badges: VerificationBadges): string {
   const parts = [
     `Compile: ${badges.compile_status}`,
@@ -603,6 +666,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const [filter, setFilter] = useState<'open' | 'staged' | 'history'>('open');
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
   const [expandedSupersedesId, setExpandedSupersedesId] = useState<string | null>(null);
+  const [expandedNestedDiffId, setExpandedNestedDiffId] = useState<string | null>(null);
   const [expandedRationaleIds, setExpandedRationaleIds] = useState<Record<string, boolean>>({});
   const [openActionMenuId, setOpenActionMenuId] = useState<string | null>(null);
   const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
@@ -642,17 +706,22 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
     [files],
   );
-  const proposalsById = useMemo(
-    () => new Map(proposals.map((p) => [p.id, p])),
-    [proposals],
-  );
   const activeFile = useMemo(
     () => (activeFileId ? files.find((f) => f.id === activeFileId) ?? null : null),
     [files, activeFileId],
   );
 
   const filtered = useMemo(() => {
-    return proposals.filter((p) => {
+    if (filter === 'history') {
+      return proposals.filter(
+        (p) =>
+          p.status === 'merged' ||
+          p.status === 'rejected' ||
+          p.status === 'superseded' ||
+          p.status === 'withdrawn',
+      );
+    }
+    const rawActive = proposals.filter((p) => {
       if (filter === 'staged') {
         return (
           (p.status === 'open' || p.status === 'draft') &&
@@ -660,11 +729,9 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
           p.owner_user_id === currentPrincipal.id
         );
       }
-      if (filter === 'history') {
-        return p.status === 'merged' || p.status === 'rejected' || p.status === 'superseded' || p.status === 'withdrawn';
-      }
       return p.status === 'open' || p.status === 'draft';
     });
+    return filterTopLevelActiveProposals(rawActive).visible;
   }, [proposals, filter, currentPrincipal.id]);
 
   const getProposalAnchorLineInActiveFile = (proposal: Proposal): number | null => {
@@ -843,12 +910,15 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     }
   };
 
-  const stagedCount = proposals.filter(
-    (p) =>
-      (p.status === 'open' || p.status === 'draft') &&
-      p.visibility === 'owner_staged' &&
-      p.owner_user_id === currentPrincipal.id,
-  ).length;
+  const stagedCount = useMemo(() => {
+    const rawStaged = proposals.filter(
+      (p) =>
+        (p.status === 'open' || p.status === 'draft') &&
+        p.visibility === 'owner_staged' &&
+        p.owner_user_id === currentPrincipal.id,
+    );
+    return filterTopLevelActiveProposals(rawStaged).visible.length;
+  }, [proposals, currentPrincipal.id]);
 
   const handleAccept = async (
     proposal: Proposal,
@@ -1311,32 +1381,92 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                 </button>
               </div>
               {proposal.supersedes_proposal_ids.map((supId) => {
-                const sup = proposalsById.get(supId);
+                const sup = resolveSupersededProposal(supId, proposals);
+                const resolvedId = sup?.id ?? supId;
+                const supIsOpen = sup ? sup.status === 'open' || sup.status === 'draft' : false;
+                const supIsConflicted = sup?.mergeability === 'conflicted';
+                const supDiffExpanded = expandedNestedDiffId === resolvedId;
+                const supFileChanges = sup
+                  ? classifyProposalFileChanges(sup, existingFilePaths)
+                  : [];
+                const supFileChangeByPath = new Map(supFileChanges.map((fc) => [fc.path, fc]));
+
                 return (
                   <div
                     key={supId}
-                    className="rounded-md bg-white border border-gray-200 px-2 py-1.5 space-y-0.5"
+                    className="rounded-md bg-white border border-gray-200 px-2.5 py-2 space-y-1"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-gray-800 truncate">
-                        {sup ? `v${sup.revision_number} · ${sup.title}` : supId}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFilter('history');
-                          setExpandedDiffId(supId);
-                          setExpandedSupersedesId(null);
-                        }}
-                        className="text-[10px] font-medium text-indigo-700 hover:underline whitespace-nowrap shrink-0"
-                      >
-                        View in Closed →
-                      </button>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-medium text-gray-800 truncate">
+                          {sup ? `v${sup.revision_number} · ${sup.title}` : supId}
+                        </span>
+                        {supIsConflicted && (
+                          <span className="inline-flex items-center gap-0.5 text-[9.5px] font-semibold px-1 py-0.2 rounded bg-red-50 text-red-700 border border-red-200 shrink-0">
+                            <Zap className="w-2.5 h-2.5" />
+                            Clash
+                          </span>
+                        )}
+                        {sup && (
+                          <span className="text-[9.5px] uppercase tracking-wide font-semibold px-1 py-0.2 rounded bg-gray-100 text-gray-500 shrink-0">
+                            {sup.status}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {sup && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedNestedDiffId((cur) =>
+                                cur === resolvedId ? null : resolvedId,
+                              )
+                            }
+                            className="text-[10px] font-medium text-indigo-700 hover:underline whitespace-nowrap"
+                          >
+                            {supDiffExpanded ? 'Hide Diff' : 'Inspect Diff'}
+                          </button>
+                        )}
+                        {!supIsOpen && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFilter('history');
+                              setExpandedDiffId(resolvedId);
+                              setExpandedSupersedesId(null);
+                              setExpandedNestedDiffId(null);
+                            }}
+                            className="text-[10px] font-medium text-indigo-700 hover:underline whitespace-nowrap"
+                          >
+                            View in Closed →
+                          </button>
+                        )}
+                      </div>
                     </div>
                     {sup?.rationale && (
                       <p className="text-[10.5px] text-gray-500 line-clamp-2 leading-snug">
                         {sup.rationale}
                       </p>
+                    )}
+                    {sup && supDiffExpanded && (
+                      <ProposalExpandedDiff
+                        projectId={projectId}
+                        proposal={sup}
+                        diffLayout={diffLayout}
+                        fileChangeByPath={supFileChangeByPath}
+                        onOpenFileTab={(filePath) => {
+                          const fileInfo = supFileChangeByPath.get(filePath);
+                          openProposalFileTab({
+                            id: `prop:${sup.id}:${filePath}`,
+                            proposalId: sup.id,
+                            proposalTitle: sup.title,
+                            filePath,
+                            kind: fileInfo?.kind ?? 'text',
+                            changeKind: fileInfo?.changeKind ?? 'modified',
+                            asset: fileInfo?.asset,
+                          });
+                        }}
+                      />
                     )}
                   </div>
                 );

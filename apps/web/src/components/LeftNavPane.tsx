@@ -16,6 +16,7 @@ import {
   ChevronDown,
   ChevronsDownUp,
   ChevronsUpDown,
+  Bot,
 } from 'lucide-react';
 import { parseLatexOutline, type LatexSection } from '@colatex/latex-merge';
 import type { DocumentFile, Proposal } from '@colatex/shared';
@@ -35,6 +36,7 @@ interface LeftNavPaneProps {
   activeText: string;
   proposals: Proposal[];
   width: number;
+  onOpenAgentsMd?: () => void;
 }
 
 export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
@@ -43,6 +45,7 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
   activeText,
   proposals,
   width,
+  onOpenAgentsMd,
 }) => {
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const openFile = useWorkspaceStore((s) => s.openFile);
@@ -72,6 +75,10 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
   );
 
   const activeFile = visibleFiles.find((f) => f.id === activeFileId) ?? null;
+  const agentsMdFile = useMemo(
+    () => visibleFiles.find((f) => f.path === 'AGENTS.md') ?? null,
+    [visibleFiles],
+  );
 
   useEffect(() => {
     if (!activeFile) return;
@@ -229,6 +236,7 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
 
   const renderFileIcon = (file: DocumentFile) => {
     if (file.kind === 'binary') return <ImageIcon className="w-3.5 h-3.5 text-emerald-600 shrink-0" />;
+    if (file.path === 'AGENTS.md') return <Bot className="w-3.5 h-3.5 text-indigo-600 shrink-0" />;
     if (file.path.endsWith('.bib')) return <FileCode2 className="w-3.5 h-3.5 text-amber-600 shrink-0" />;
     return <FileText className="w-3.5 h-3.5 text-indigo-600 shrink-0" />;
   };
@@ -434,6 +442,31 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
             Files
           </span>
           <div className="flex items-center gap-1">
+            {onOpenAgentsMd && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (agentsMdFile) {
+                    openFile(agentsMdFile.id);
+                  } else {
+                    onOpenAgentsMd();
+                  }
+                }}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-medium transition-colors ${
+                  agentsMdFile
+                    ? 'text-indigo-700 hover:bg-indigo-50'
+                    : 'text-gray-600 hover:bg-gray-200/70'
+                }`}
+                title={
+                  agentsMdFile
+                    ? 'Open project AGENTS.md instructions'
+                    : 'Create AGENTS.md project rules for agents'
+                }
+              >
+                <Bot className="w-3 h-3 shrink-0" />
+                <span>{agentsMdFile ? 'AGENTS' : '+ AGENTS.md'}</span>
+              </button>
+            )}
             {hasFolders && (
               <button
                 type="button"
