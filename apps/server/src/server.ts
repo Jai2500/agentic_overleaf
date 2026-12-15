@@ -175,7 +175,9 @@ export interface ServerConfig {
   serverCompile?: ServerCompileMode;
   texBinDir?: string;
   maxConcurrentCompiles?: number;
+  maxConcurrentCompilesPerProject?: number;
   compileTimeoutMs?: number;
+  compileCacheDir?: string;
   compileRunner?: ServerCompileRunner;
   signingSecret?: string;
   pdfSigningSecret?: string;
@@ -303,7 +305,9 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     mode: config.serverCompile,
     texBinDir: config.texBinDir,
     maxConcurrentCompiles: config.maxConcurrentCompiles,
+    maxConcurrentCompilesPerProject: config.maxConcurrentCompilesPerProject,
     compileTimeoutMs: config.compileTimeoutMs,
+    compileCacheDir: config.compileCacheDir,
     compileRunner: config.compileRunner,
     pdfSigningSecret: config.pdfSigningSecret,
     signedTokens,

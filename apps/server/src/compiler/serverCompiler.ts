@@ -68,7 +68,9 @@ export interface ServerCompilerConfig {
   mode?: ServerCompileMode;
   texBinDir?: string;
   maxConcurrentCompiles?: number;
+  maxConcurrentCompilesPerProject?: number;
   compileTimeoutMs?: number;
+  compileCacheDir?: string;
   compileRunner?: ServerCompileRunner;
   pdfSigningSecret?: string;
   signedTokens?: SignedTokenService;
@@ -103,8 +105,9 @@ export interface CachedBuildEntry {
 }
 
 const MAX_RETAINED_BUILDS_PER_PROJECT = 20;
-const DEFAULT_MAX_CONCURRENT_COMPILES = 2;
-const DEFAULT_COMPILE_TIMEOUT_MS = 60_000;
+export const DEFAULT_MAX_CONCURRENT_COMPILES = 4;
+export const DEFAULT_MAX_CONCURRENT_COMPILES_PER_PROJECT = 2;
+export const DEFAULT_COMPILE_TIMEOUT_MS = 180_000;
 const BUILD_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 const MANIFEST_FILENAME = '.colatex-manifest.json';
 const LEGACY_MANIFEST_FILENAME = '.colatex-materialized.json';
@@ -547,6 +550,12 @@ interface PendingSlot {
 
 interface KeyState {
   pending: PendingSlot | null;
+  groupKey: string;
+}
+
+interface SemaphoreWaiter {
+  groupKey: string;
+  grant: () => void;
 }
 
 /**
@@ -554,53 +563,99 @@ interface KeyState {
  * 1. Per-key mutual exclusion (never runs two builds for the same target simultaneously)
  * 2. Trailing coalescing (N concurrent requests arriving while a build is active share a single
  *    coalesced follow-up run executing the freshest task — at most 1 trailing run)
- * 3. Global semaphore bounding total concurrent TeX subprocesses across the Hub
+ * 3. Global semaphore + per-group (per-project) concurrency cap with non-head-of-line-blocking
+ *    FIFO draining so a single busy project cannot starve other projects
  */
 export class KeyedBuildQueue {
   private readonly maxConcurrent: number;
+  private readonly maxConcurrentPerGroup: number;
   private activeGlobal = 0;
-  private readonly semaphoreWaiters: Array<() => void> = [];
+  private readonly activeByGroup = new Map<string, number>();
+  private readonly semaphoreWaiters: SemaphoreWaiter[] = [];
   private readonly keys = new Map<string, KeyState>();
 
-  constructor(maxConcurrent = DEFAULT_MAX_CONCURRENT_COMPILES) {
+  constructor(
+    maxConcurrent = DEFAULT_MAX_CONCURRENT_COMPILES,
+    maxConcurrentPerGroup = DEFAULT_MAX_CONCURRENT_COMPILES_PER_PROJECT,
+  ) {
     this.maxConcurrent = Math.max(1, Math.floor(maxConcurrent));
+    this.maxConcurrentPerGroup = Math.max(
+      1,
+      Math.min(this.maxConcurrent, Math.floor(maxConcurrentPerGroup)),
+    );
+  }
+
+  getMaxConcurrent(): number {
+    return this.maxConcurrent;
+  }
+
+  getMaxConcurrentPerGroup(): number {
+    return this.maxConcurrentPerGroup;
   }
 
   getActiveCount(): number {
     return this.activeGlobal;
   }
 
+  getActiveCountForGroup(groupKey: string): number {
+    return this.activeByGroup.get(groupKey) ?? 0;
+  }
+
   getQueuedKeyCount(): number {
     return this.keys.size;
   }
 
-  private acquireSemaphore(): Promise<void> {
-    if (this.activeGlobal < this.maxConcurrent) {
+  private canStartForGroup(groupKey: string): boolean {
+    return (
+      this.activeGlobal < this.maxConcurrent &&
+      (this.activeByGroup.get(groupKey) ?? 0) < this.maxConcurrentPerGroup
+    );
+  }
+
+  private acquireSemaphore(groupKey: string): Promise<void> {
+    if (this.canStartForGroup(groupKey)) {
       this.activeGlobal += 1;
+      this.activeByGroup.set(groupKey, (this.activeByGroup.get(groupKey) ?? 0) + 1);
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
-      this.semaphoreWaiters.push(() => {
-        this.activeGlobal += 1;
-        resolve();
-      });
+      this.semaphoreWaiters.push({ groupKey, grant: resolve });
     });
   }
 
-  private releaseSemaphore(): void {
-    this.activeGlobal = Math.max(0, this.activeGlobal - 1);
-    const next = this.semaphoreWaiters.shift();
-    if (next) {
-      next();
+  private drain(): void {
+    while (this.activeGlobal < this.maxConcurrent && this.semaphoreWaiters.length > 0) {
+      const idx = this.semaphoreWaiters.findIndex(
+        (waiter) => (this.activeByGroup.get(waiter.groupKey) ?? 0) < this.maxConcurrentPerGroup,
+      );
+      if (idx === -1) break;
+      const [waiter] = this.semaphoreWaiters.splice(idx, 1);
+      this.activeGlobal += 1;
+      this.activeByGroup.set(
+        waiter.groupKey,
+        (this.activeByGroup.get(waiter.groupKey) ?? 0) + 1,
+      );
+      waiter.grant();
     }
   }
 
-  private async runWithSemaphore<T>(task: () => Promise<T>): Promise<T> {
-    await this.acquireSemaphore();
+  private releaseSemaphore(groupKey: string): void {
+    this.activeGlobal = Math.max(0, this.activeGlobal - 1);
+    const remaining = Math.max(0, (this.activeByGroup.get(groupKey) ?? 0) - 1);
+    if (remaining === 0) {
+      this.activeByGroup.delete(groupKey);
+    } else {
+      this.activeByGroup.set(groupKey, remaining);
+    }
+    this.drain();
+  }
+
+  private async runWithSemaphore<T>(groupKey: string, task: () => Promise<T>): Promise<T> {
+    await this.acquireSemaphore(groupKey);
     try {
       return await task();
     } finally {
-      this.releaseSemaphore();
+      this.releaseSemaphore(groupKey);
     }
   }
 
@@ -611,7 +666,7 @@ export class KeyedBuildQueue {
       return;
     }
     state.pending = null;
-    this.runWithSemaphore(slot.task).then(
+    this.runWithSemaphore(state.groupKey, slot.task).then(
       (result) => {
         slot.resolve(result);
         this.drainTrailing(key, state);
@@ -623,13 +678,13 @@ export class KeyedBuildQueue {
     );
   }
 
-  enqueue<T>(key: string, task: () => Promise<T>): Promise<T> {
+  enqueue<T>(key: string, task: () => Promise<T>, groupKey = key): Promise<T> {
     const existing = this.keys.get(key);
     if (!existing) {
-      const state: KeyState = { pending: null };
+      const state: KeyState = { pending: null, groupKey };
       this.keys.set(key, state);
       return new Promise<T>((resolve, reject) => {
-        this.runWithSemaphore(task).then(
+        this.runWithSemaphore(groupKey, task).then(
           (result) => {
             resolve(result);
             this.drainTrailing(key, state);
@@ -1438,7 +1493,8 @@ export const defaultServerCompileRunner: ServerCompileRunner = async (input) => 
 export class ServerCompiler {
   private readonly kernel: DomainKernel;
   private readonly dataDir: string;
-  private readonly cacheRootDir: string;
+  private readonly requestedCompileCacheDir?: string;
+  private cacheRootDir: string;
   private readonly mode: ServerCompileMode;
   private readonly texBinDir?: string;
   private readonly compileTimeoutMs: number;
@@ -1457,14 +1513,142 @@ export class ServerCompiler {
   constructor(kernel: DomainKernel, config: ServerCompilerConfig) {
     this.kernel = kernel;
     this.dataDir = path.resolve(config.dataDir);
-    this.cacheRootDir = path.join(this.dataDir, 'compile-cache');
+    const trimmedCacheDir = config.compileCacheDir?.trim();
+    this.requestedCompileCacheDir = trimmedCacheDir ? path.resolve(trimmedCacheDir) : undefined;
+    this.cacheRootDir = this.requestedCompileCacheDir ?? path.join(this.dataDir, 'compile-cache');
     this.mode = config.mode ?? 'auto';
     this.texBinDir = config.texBinDir;
     this.compileTimeoutMs = config.compileTimeoutMs ?? DEFAULT_COMPILE_TIMEOUT_MS;
     this.hasCustomRunner = Boolean(config.compileRunner);
     this.compileRunner = config.compileRunner ?? defaultServerCompileRunner;
     this.signedTokens = config.signedTokens ?? new SignedTokenService(config.pdfSigningSecret);
-    this.queue = new KeyedBuildQueue(config.maxConcurrentCompiles ?? DEFAULT_MAX_CONCURRENT_COMPILES);
+    this.queue = new KeyedBuildQueue(
+      config.maxConcurrentCompiles ?? DEFAULT_MAX_CONCURRENT_COMPILES,
+      config.maxConcurrentCompilesPerProject ?? DEFAULT_MAX_CONCURRENT_COMPILES_PER_PROJECT,
+    );
+  }
+
+  getCacheRootDir(): string {
+    return this.cacheRootDir;
+  }
+
+  getCompileTimeoutMs(): number {
+    return this.compileTimeoutMs;
+  }
+
+  private async fallbackToSafeTempCacheDir(reason: string): Promise<string> {
+    console.warn(
+      `[ServerCompiler] Refusing unsafe compile cache directory '${this.cacheRootDir}' (${reason}); falling back to a fresh private 0700 directory in ${os.tmpdir()}.`,
+    );
+    const fallback = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-compile-safe-'));
+    await fs.chmod(fallback, 0o700);
+    this.cacheRootDir = fallback;
+    return fallback;
+  }
+
+  private async hasUnsafeTmpAncestor(targetDir: string): Promise<string | null> {
+    const resolvedTmp = path.resolve(os.tmpdir());
+    const rel = path.relative(resolvedTmp, targetDir);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      return null;
+    }
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const segments = rel.split(path.sep).filter(Boolean);
+    let current = resolvedTmp;
+    for (const seg of segments) {
+      current = path.join(current, seg);
+      try {
+        const st = await fs.lstat(current);
+        if (st.isSymbolicLink()) {
+          return `path component '${current}' is a symbolic link`;
+        }
+        if (!st.isDirectory()) {
+          return `path component '${current}' is not a directory`;
+        }
+        if (uid !== null && st.uid !== uid) {
+          return `path component '${current}' is owned by uid ${st.uid}, expected ${uid}`;
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          break;
+        }
+        return `failed to inspect '${current}': ${code ?? String(err)}`;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Ensures the compile cache root directory exists, is not a symlink, is owned by the current
+   * POSIX user, and has strict `0o700` permissions (critical on shared Linux clusters when using
+   * local `/tmp`). If a pre-existing custom cache path fails any check, falls back cleanly to a
+   * fresh `fs.mkdtemp(..., 0o700)` directory without touching the untrusted target.
+   */
+  async ensureSecureCacheRootDir(): Promise<string> {
+    const target = this.cacheRootDir;
+    if (!this.requestedCompileCacheDir) {
+      await fs.mkdir(target, { recursive: true, mode: 0o700 });
+      return target;
+    }
+
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+
+    // Inspect target and any existing ancestor inside os.tmpdir() BEFORE calling mkdir/chmod
+    try {
+      const existing = await fs.lstat(target);
+      if (existing.isSymbolicLink()) {
+        return this.fallbackToSafeTempCacheDir('target is a symbolic link');
+      }
+      if (!existing.isDirectory()) {
+        return this.fallbackToSafeTempCacheDir('target is not a directory');
+      }
+      if (uid !== null && existing.uid !== uid) {
+        return this.fallbackToSafeTempCacheDir(
+          `owned by uid ${existing.uid}, expected ${uid}`,
+        );
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        const ancestorIssue = await this.hasUnsafeTmpAncestor(target);
+        if (ancestorIssue) {
+          return this.fallbackToSafeTempCacheDir(ancestorIssue);
+        }
+        try {
+          await fs.mkdir(target, { recursive: true, mode: 0o700 });
+        } catch (mkdirErr) {
+          return this.fallbackToSafeTempCacheDir(
+            `mkdir failed: ${mkdirErr instanceof Error ? mkdirErr.message : String(mkdirErr)}`,
+          );
+        }
+      } else {
+        return this.fallbackToSafeTempCacheDir(
+          `lstat failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    try {
+      await fs.chmod(target, 0o700);
+      const verified = await fs.lstat(target);
+      if (verified.isSymbolicLink()) {
+        return this.fallbackToSafeTempCacheDir('target became a symbolic link');
+      }
+      if (!verified.isDirectory()) {
+        return this.fallbackToSafeTempCacheDir('target is not a directory after creation');
+      }
+      if (uid !== null && verified.uid !== uid) {
+        return this.fallbackToSafeTempCacheDir(
+          `owned by uid ${verified.uid}, expected ${uid}`,
+        );
+      }
+      return target;
+    } catch (err) {
+      return this.fallbackToSafeTempCacheDir(
+        `chmod/verify failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   async init(): Promise<void> {
@@ -1475,6 +1659,8 @@ export class ServerCompiler {
       this.discoveredEngine = null;
       return;
     }
+
+    await this.ensureSecureCacheRootDir();
 
     if (this.hasCustomRunner) {
       this.discoveredEngine = {
@@ -2195,7 +2381,7 @@ export class ServerCompiler {
         engine,
         options,
       });
-    });
+    }, projectId);
   }
 
   async compileProposal(
@@ -2307,7 +2493,7 @@ export class ServerCompiler {
         baseCanonicalReport,
         options,
       });
-    });
+    }, projectId);
   }
 
   async cleanupProposalWorkdir(projectId: string, proposalId: string): Promise<void> {

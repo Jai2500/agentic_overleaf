@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { DEFAULT_SERVER_PORT } from '@colatex/shared';
@@ -94,6 +96,9 @@ export {
 export {
   BWRAP_TECTONIC_CACHE_DIR,
   BWRAP_XDG_CACHE_HOME,
+  DEFAULT_COMPILE_TIMEOUT_MS,
+  DEFAULT_MAX_CONCURRENT_COMPILES,
+  DEFAULT_MAX_CONCURRENT_COMPILES_PER_PROJECT,
   KeyedBuildQueue,
   ServerCompiler,
   buildBwrapTectonicArgs,
@@ -156,34 +161,84 @@ function parseBoolEnv(raw: string | undefined): boolean {
   return v === '1' || v === 'true' || v === 'yes';
 }
 
-function parseCliArgs(argv: string[]): {
+function parsePositiveInt(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export function resolveDefaultCompileCacheDir(
+  dataDir: string,
+  explicitCompileCacheDir?: string,
+  opts?: { platform?: NodeJS.Platform; tmpDir?: string; uid?: number },
+): string | undefined {
+  if (explicitCompileCacheDir && explicitCompileCacheDir.trim()) {
+    return path.resolve(explicitCompileCacheDir.trim());
+  }
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== 'linux') {
+    return undefined;
+  }
+  const rawTmpDir = opts?.tmpDir ?? os.tmpdir();
+  const realDataDir = safeRealpath(dataDir);
+  const realTmpDir = safeRealpath(rawTmpDir);
+  const rel = path.relative(realTmpDir, realDataDir);
+  const isInsideTmp = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  if (isInsideTmp) {
+    return undefined;
+  }
+  const uid = opts?.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 0);
+  const hash12 = createHash('sha256').update(realDataDir, 'utf8').digest('hex').slice(0, 12);
+  return path.join(path.resolve(rawTmpDir), `colatex-compile-${uid}-${hash12}`);
+}
+
+export interface ParsedCliArgs {
   port: number;
   host: string;
   dataDir: string;
   staticWebDir?: string;
   serverCompile: ServerCompileMode;
   texBinDir?: string;
+  compileTimeoutMs?: number;
+  maxConcurrentCompiles?: number;
+  maxConcurrentCompilesPerProject?: number;
+  compileCacheDir?: string;
   publicOrigin?: string;
   allowedOrigins: string[];
   accessSecret?: string;
   inviteOnly: boolean;
   trustProxy: boolean | string | string[];
-} {
-  let port = Number.parseInt(process.env.COLATEX_PORT ?? '', 10) || DEFAULT_SERVER_PORT;
-  let host = process.env.COLATEX_HOST ?? '127.0.0.1';
-  let dataDir = process.env.COLATEX_DATA_DIR ?? path.resolve(process.cwd(), 'colatex-data');
-  let staticWebDir = process.env.COLATEX_WEB_DIR;
+}
+
+export function parseCliArgs(
+  argv: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): ParsedCliArgs {
+  let port = Number.parseInt(env.COLATEX_PORT ?? '', 10) || DEFAULT_SERVER_PORT;
+  let host = env.COLATEX_HOST ?? '127.0.0.1';
+  let dataDir = env.COLATEX_DATA_DIR ?? path.resolve(process.cwd(), 'colatex-data');
+  let staticWebDir = env.COLATEX_WEB_DIR;
   let serverCompile: ServerCompileMode =
-    parseServerCompileMode(process.env.COLATEX_SERVER_COMPILE) ?? 'auto';
-  let texBinDir = process.env.COLATEX_TEX_BIN;
-  let publicOrigin = process.env.COLATEX_PUBLIC_ORIGIN?.trim() || undefined;
-  const allowedOrigins: string[] = (process.env.COLATEX_ALLOWED_ORIGINS ?? '')
+    parseServerCompileMode(env.COLATEX_SERVER_COMPILE) ?? 'auto';
+  let texBinDir = env.COLATEX_TEX_BIN;
+  let compileTimeoutMs = parsePositiveInt(env.COLATEX_COMPILE_TIMEOUT_MS);
+  let maxConcurrentCompiles = parsePositiveInt(env.COLATEX_MAX_CONCURRENT_COMPILES);
+  let maxConcurrentCompilesPerProject = parsePositiveInt(
+    env.COLATEX_MAX_CONCURRENT_COMPILES_PER_PROJECT,
+  );
+  let compileCacheDir = env.COLATEX_COMPILE_CACHE_DIR?.trim()
+    ? path.resolve(env.COLATEX_COMPILE_CACHE_DIR.trim())
+    : undefined;
+  let publicOrigin = env.COLATEX_PUBLIC_ORIGIN?.trim() || undefined;
+  const allowedOrigins: string[] = (env.COLATEX_ALLOWED_ORIGINS ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  let accessSecret = process.env.COLATEX_ACCESS_SECRET?.trim() || undefined;
-  let inviteOnly = parseBoolEnv(process.env.COLATEX_INVITE_ONLY);
-  let trustProxy = parseTrustProxy(process.env.COLATEX_TRUST_PROXY);
+  let accessSecret = env.COLATEX_ACCESS_SECRET?.trim() || undefined;
+  let inviteOnly = parseBoolEnv(env.COLATEX_INVITE_ONLY);
+  let trustProxy = parseTrustProxy(env.COLATEX_TRUST_PROXY);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -205,6 +260,29 @@ function parseCliArgs(argv: string[]): {
       texBinDir = path.resolve(arg.slice('--tex-bin='.length));
     } else if (arg === '--tex-bin' && argv[i + 1]) {
       texBinDir = path.resolve(argv[++i]);
+    } else if (arg.startsWith('--compile-timeout=')) {
+      compileTimeoutMs =
+        parsePositiveInt(arg.slice('--compile-timeout='.length)) ?? compileTimeoutMs;
+    } else if (arg === '--compile-timeout' && argv[i + 1]) {
+      compileTimeoutMs = parsePositiveInt(argv[++i]) ?? compileTimeoutMs;
+    } else if (arg.startsWith('--max-concurrent-compiles=')) {
+      maxConcurrentCompiles =
+        parsePositiveInt(arg.slice('--max-concurrent-compiles='.length)) ?? maxConcurrentCompiles;
+    } else if (arg === '--max-concurrent-compiles' && argv[i + 1]) {
+      maxConcurrentCompiles = parsePositiveInt(argv[++i]) ?? maxConcurrentCompiles;
+    } else if (arg.startsWith('--max-concurrent-compiles-per-project=')) {
+      maxConcurrentCompilesPerProject =
+        parsePositiveInt(arg.slice('--max-concurrent-compiles-per-project='.length)) ??
+        maxConcurrentCompilesPerProject;
+    } else if (arg === '--max-concurrent-compiles-per-project' && argv[i + 1]) {
+      maxConcurrentCompilesPerProject =
+        parsePositiveInt(argv[++i]) ?? maxConcurrentCompilesPerProject;
+    } else if (arg.startsWith('--compile-cache-dir=')) {
+      const val = arg.slice('--compile-cache-dir='.length).trim();
+      compileCacheDir = val ? path.resolve(val) : compileCacheDir;
+    } else if (arg === '--compile-cache-dir' && argv[i + 1]) {
+      const val = argv[++i].trim();
+      compileCacheDir = val ? path.resolve(val) : compileCacheDir;
     } else if (arg === '--public-origin' && argv[i + 1]) {
       publicOrigin = argv[++i].trim() || undefined;
     } else if (arg.startsWith('--public-origin=')) {
@@ -231,6 +309,10 @@ function parseCliArgs(argv: string[]): {
     staticWebDir,
     serverCompile,
     texBinDir,
+    compileTimeoutMs,
+    maxConcurrentCompiles,
+    maxConcurrentCompilesPerProject,
+    compileCacheDir,
     publicOrigin,
     allowedOrigins,
     accessSecret,
@@ -260,6 +342,7 @@ const isMainModule = isEntrypointMainModule(process.argv[1], import.meta.url);
 
 if (isMainModule) {
   const opts = parseCliArgs(process.argv.slice(2));
+  const compileCacheDir = resolveDefaultCompileCacheDir(opts.dataDir, opts.compileCacheDir);
   const server = await createServer({
     port: opts.port,
     host: opts.host,
@@ -267,6 +350,10 @@ if (isMainModule) {
     staticWebDir: opts.staticWebDir,
     serverCompile: opts.serverCompile,
     texBinDir: opts.texBinDir,
+    compileTimeoutMs: opts.compileTimeoutMs,
+    maxConcurrentCompiles: opts.maxConcurrentCompiles,
+    maxConcurrentCompilesPerProject: opts.maxConcurrentCompilesPerProject,
+    compileCacheDir,
     publicOrigin: opts.publicOrigin,
     allowedOrigins: opts.allowedOrigins,
     accessSecret: opts.accessSecret,
@@ -278,6 +365,9 @@ if (isMainModule) {
   const info = await server.start();
   console.log(`CoLaTeX Hub Server listening on ${info.url} (data: ${opts.dataDir})`);
   console.log(`Server compile fallback: ${server.serverCompiler.getStartupSummary()}`);
+  if (server.serverCompiler.isEnabled() && compileCacheDir) {
+    console.log(`Server compile cache dir: ${server.serverCompiler.getCacheRootDir()}`);
+  }
   const compileWarning = server.serverCompiler.getStartupWarning();
   if (compileWarning) {
     console.warn(compileWarning);
