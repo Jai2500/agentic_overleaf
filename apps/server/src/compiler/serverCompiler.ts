@@ -34,6 +34,22 @@ export interface DiscoveredTexEngine {
   flavor: 'pdflatex' | 'xelatex' | 'lualatex';
   binDir: string | null;
   version: string | null;
+  flavorVersion?: string | null;
+  availableEngines?: Array<{ name: TexEngineBinary; version: string | null }>;
+}
+
+export interface ServerCompilerEnvironment {
+  enabled: boolean;
+  available: boolean;
+  engine: string | null;
+  binary: TexEngineBinary | null;
+  flavor: 'pdflatex' | 'xelatex' | 'lualatex' | null;
+  resolved_engine: CompileEngine | null;
+  engine_version: string | null;
+  driver_version: string | null;
+  available_engines: Array<{ name: TexEngineBinary; version: string | null }>;
+  shell_escape: false;
+  compile_timeout_ms: number;
 }
 
 export interface ServerCompileRunnerInput {
@@ -80,6 +96,8 @@ export interface ServerCompileStatus {
   enabled: boolean;
   available: boolean;
   engine: string | null;
+  engine_version?: string | null;
+  driver_version?: string | null;
   active_build_id: string | null;
   latest_report: CompileReport | null;
   active_jobs: number;
@@ -1184,6 +1202,51 @@ async function probeTexBinary(
   return { available: false, commandPath: name, binDir: null, version: null };
 }
 
+const ABSOLUTE_POSIX_PATH_IN_VERSION_RE =
+  /(^|[\s([{"':=])\/(?:[^\s)\]}"',;]+\/)+[^\s)\]}"',;]*/g;
+const ABSOLUTE_WIN_PATH_IN_VERSION_RE =
+  /(^|[\s([{"':=])[A-Za-z]:\\[^\s)\]}"',;]*/g;
+
+/**
+ * Sanitizes a TeX binary/driver version string into a clean single-line value (<= 160 chars)
+ * with any accidental host filesystem paths stripped.
+ */
+export function sanitizeCompilerVersionString(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return null;
+  const stripped = firstLine
+    .replace(ABSOLUTE_POSIX_PATH_IN_VERSION_RE, '$1')
+    .replace(ABSOLUTE_WIN_PATH_IN_VERSION_RE, '$1')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\[\s*\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) return null;
+  return stripped.slice(0, 160);
+}
+
+export function createDisabledCompilerEnvironment(
+  compileTimeoutMs = DEFAULT_COMPILE_TIMEOUT_MS,
+): ServerCompilerEnvironment {
+  return {
+    enabled: false,
+    available: false,
+    engine: null,
+    binary: null,
+    flavor: null,
+    resolved_engine: null,
+    engine_version: null,
+    driver_version: null,
+    available_engines: [],
+    shell_escape: false,
+    compile_timeout_ms: compileTimeoutMs,
+  };
+}
+
 export async function discoverServerTexEngine(opts?: {
   texBinDir?: string;
   envVars?: NodeJS.ProcessEnv;
@@ -1196,12 +1259,23 @@ export async function discoverServerTexEngine(opts?: {
   });
 
   // Never auto-select lualatex on Hub server-side compiles (Lua io.open/os.getenv sandbox escape risk)
-  const binaries: TexEngineBinary[] = ['latexmk', 'pdflatex', 'xelatex', 'tectonic'];
+  const binaries: Array<Exclude<TexEngineBinary, 'lualatex'>> = [
+    'latexmk',
+    'pdflatex',
+    'xelatex',
+    'tectonic',
+  ];
   const results = await Promise.all(binaries.map((b) => probeTexBinary(b, dirs)));
   const byName = Object.fromEntries(binaries.map((b, i) => [b, results[i]])) as Record<
     Exclude<TexEngineBinary, 'lualatex'>,
     Awaited<ReturnType<typeof probeTexBinary>>
   >;
+  const availableEngines: Array<{ name: TexEngineBinary; version: string | null }> = binaries
+    .filter((b) => byName[b].available)
+    .map((b) => ({
+      name: b,
+      version: sanitizeCompilerVersionString(byName[b].version),
+    }));
 
   // Rank kpathsea-confined engines (`latexmk`/`pdflatex`/`xelatex`) ahead of `tectonic`
   if (byName.latexmk.available && byName.pdflatex.available) {
@@ -1212,6 +1286,8 @@ export async function discoverServerTexEngine(opts?: {
       flavor: 'pdflatex',
       binDir: byName.latexmk.binDir ?? byName.pdflatex.binDir,
       version: byName.latexmk.version,
+      flavorVersion: byName.pdflatex.version,
+      availableEngines,
     };
   }
   if (byName.latexmk.available && byName.xelatex.available) {
@@ -1222,6 +1298,8 @@ export async function discoverServerTexEngine(opts?: {
       flavor: 'xelatex',
       binDir: byName.latexmk.binDir ?? byName.xelatex.binDir,
       version: byName.latexmk.version,
+      flavorVersion: byName.xelatex.version,
+      availableEngines,
     };
   }
   if (byName.pdflatex.available) {
@@ -1232,6 +1310,8 @@ export async function discoverServerTexEngine(opts?: {
       flavor: 'pdflatex',
       binDir: byName.pdflatex.binDir,
       version: byName.pdflatex.version,
+      flavorVersion: byName.pdflatex.version,
+      availableEngines,
     };
   }
   if (byName.xelatex.available) {
@@ -1242,6 +1322,8 @@ export async function discoverServerTexEngine(opts?: {
       flavor: 'xelatex',
       binDir: byName.xelatex.binDir,
       version: byName.xelatex.version,
+      flavorVersion: byName.xelatex.version,
+      availableEngines,
     };
   }
   if (byName.latexmk.available) {
@@ -1252,6 +1334,8 @@ export async function discoverServerTexEngine(opts?: {
       flavor: 'pdflatex',
       binDir: byName.latexmk.binDir,
       version: byName.latexmk.version,
+      flavorVersion: null,
+      availableEngines,
     };
   }
   if (byName.tectonic.available) {
@@ -1262,6 +1346,8 @@ export async function discoverServerTexEngine(opts?: {
       flavor: 'pdflatex',
       binDir: byName.tectonic.binDir,
       version: byName.tectonic.version,
+      flavorVersion: byName.tectonic.version,
+      availableEngines,
     };
   }
 
@@ -1723,6 +1809,8 @@ export class ServerCompiler {
         flavor: 'pdflatex',
         binDir: null,
         version: 'mock-runner',
+        flavorVersion: 'mock-runner',
+        availableEngines: [{ name: 'tectonic', version: 'mock-runner' }],
       };
       return;
     }
@@ -1746,6 +1834,50 @@ export class ServerCompiler {
     return this.discoveredEngine.binary === 'latexmk'
       ? `latexmk (${this.discoveredEngine.flavor})`
       : this.discoveredEngine.binary;
+  }
+
+  getCompilerEnvironment(): ServerCompilerEnvironment {
+    if (!this.isAvailable() || !this.discoveredEngine) {
+      return {
+        enabled: this.isEnabled(),
+        available: false,
+        engine: null,
+        binary: null,
+        flavor: null,
+        resolved_engine: null,
+        engine_version: null,
+        driver_version: null,
+        available_engines: [],
+        shell_escape: false,
+        compile_timeout_ms: this.compileTimeoutMs,
+      };
+    }
+
+    const eng = this.discoveredEngine;
+    const isLatexmk = eng.binary === 'latexmk';
+    const engineVersion = sanitizeCompilerVersionString(
+      isLatexmk ? (eng.flavorVersion ?? null) : eng.version,
+    );
+    const driverVersion = isLatexmk ? sanitizeCompilerVersionString(eng.version) : null;
+    const rawAvailable = eng.availableEngines ?? [{ name: eng.binary, version: eng.version }];
+    const availableEngines = rawAvailable.map((item) => ({
+      name: item.name,
+      version: sanitizeCompilerVersionString(item.version),
+    }));
+
+    return {
+      enabled: this.isEnabled(),
+      available: true,
+      engine: this.getEngineName(),
+      binary: eng.binary,
+      flavor: eng.flavor,
+      resolved_engine: eng.resolvedEngine,
+      engine_version: engineVersion,
+      driver_version: driverVersion,
+      available_engines: availableEngines,
+      shell_escape: false,
+      compile_timeout_ms: this.compileTimeoutMs,
+    };
   }
 
   getStartupSummary(): string {
@@ -1866,10 +1998,14 @@ export class ServerCompiler {
     });
     const activeBuildId = this.resolveActiveBuildId(projectId, latestCanonical);
 
+    const env = this.getCompilerEnvironment();
+
     return {
-      enabled: this.isEnabled(),
-      available: this.isAvailable(),
-      engine: this.getEngineName(),
+      enabled: env.enabled,
+      available: env.available,
+      engine: env.engine,
+      engine_version: env.engine_version,
+      driver_version: env.driver_version,
       active_build_id: activeBuildId,
       latest_report: latestCanonical,
       active_jobs: this.queue.getActiveCount(),

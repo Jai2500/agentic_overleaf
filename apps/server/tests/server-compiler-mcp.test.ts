@@ -846,4 +846,239 @@ describe('Hub Server Fallback Compiler & MCP Full Parity', () => {
     const figStat2 = await fs.stat(materializedFigPath);
     expect(figStat2.mtimeMs).toBe(figStat1.mtimeMs);
   });
+
+  it('exposes Hub compiler metadata via MCP handshake instructions, get_compiler_info, colatex://project/compiler, read_compile_diagnostics, and compile_proposal with project auth', async () => {
+    const mockRunner: ServerCompileRunner = async (input) => {
+      await fs.mkdir(input.outDir, { recursive: true });
+      const pdfPath = path.join(input.outDir, 'main.pdf');
+      const logPath = path.join(input.outDir, 'main.log');
+      await fs.writeFile(pdfPath, makeMinimalPdf(2));
+      await fs.writeFile(logPath, 'Output written on main.pdf (2 pages, 400 bytes).\n', 'utf8');
+      return {
+        exitCode: 0,
+        timedOut: false,
+        stdout: 'Output written on main.pdf (2 pages, 400 bytes).\n',
+        stderr: '',
+        pdfPath,
+        logPath,
+        blgPath: null,
+        synctexPath: null,
+      };
+    };
+
+    const harness = await startTestServer({
+      serverCompile: 'auto',
+      compileRunner: mockRunner,
+    });
+    activeHarnesses.push(harness);
+
+    const alice = await apiJson<{ token: string }>(harness.baseUrl, '/api/v1/auth/session', {
+      method: 'POST',
+      body: { handle: 'alice-mcp-compiler', display_name: 'Alice Compiler' },
+    });
+    const token = alice.data.token;
+
+    const projA = await apiJson<{ project: { id: string } }>(harness.baseUrl, '/api/v1/projects', {
+      method: 'POST',
+      token,
+      body: { name: 'Project A Compiler Info' },
+    });
+    const pidA = projA.data.project.id;
+
+    const projB = await apiJson<{ project: { id: string } }>(harness.baseUrl, '/api/v1/projects', {
+      method: 'POST',
+      token,
+      body: { name: 'Project B Isolated' },
+    });
+    const pidB = projB.data.project.id;
+
+    const agentA = await apiJson<{ agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pidA}/agents`,
+      {
+        method: 'POST',
+        token,
+        body: {
+          handle: 'compiler-proposer',
+          display_name: 'Compiler Proposer',
+          capability: 'proposer',
+        },
+      },
+    );
+    const agentTokenA = agentA.data.agent_token;
+
+    // 1. Handshake initialize includes compiler summary line
+    const initRes = await fetch(`${harness.baseUrl}/mcp?project=${encodeURIComponent(pidA)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${agentTokenA}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'compiler-info-test', version: '1.0.0' },
+        },
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const initBody = (await initRes.json()) as { result?: { instructions?: string } };
+    expect(initBody.result?.instructions).toContain(
+      'Hub LaTeX compiler: tectonic (mock-runner), shell_escape disabled. Call get_compiler_info for full details.',
+    );
+
+    // 2. get_compiler_info tool returns compiler metadata + root_tex_path with no host paths leaked
+    const infoRes = await mcpCall(harness.baseUrl, pidA, agentTokenA, 'tools/call', {
+      name: 'get_compiler_info',
+      arguments: {},
+    });
+    expect(infoRes.status).toBe(200);
+    expect(infoRes.body.result?.isError).not.toBe(true);
+    const info = parseToolJson<{
+      project_id: string;
+      root_tex_path: string | null;
+      compiler: {
+        enabled: boolean;
+        available: boolean;
+        engine: string | null;
+        binary: string | null;
+        flavor: string | null;
+        resolved_engine: string | null;
+        engine_version: string | null;
+        driver_version: string | null;
+        available_engines: Array<{ name: string; version: string | null }>;
+        shell_escape: boolean;
+        compile_timeout_ms: number;
+      };
+    }>(infoRes.body);
+    expect(info.project_id).toBe(pidA);
+    expect(info.root_tex_path).toBe('main.tex');
+    expect(info.compiler.enabled).toBe(true);
+    expect(info.compiler.available).toBe(true);
+    expect(info.compiler.engine).toBe('tectonic');
+    expect(info.compiler.binary).toBe('tectonic');
+    expect(info.compiler.engine_version).toBe('mock-runner');
+    expect(info.compiler.driver_version).toBeNull();
+    expect(info.compiler.shell_escape).toBe(false);
+    expect(info.compiler.compile_timeout_ms).toBe(180_000);
+    expect(JSON.stringify(info)).not.toContain(harness.dataDir);
+
+    // 3. colatex://project/compiler resource returns matching JSON metadata
+    const resRead = await fetch(`${harness.baseUrl}/mcp?project=${encodeURIComponent(pidA)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${agentTokenA}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'resources/read',
+        params: { uri: 'colatex://project/compiler' },
+      }),
+    });
+    expect(resRead.status).toBe(200);
+    const resBody = (await resRead.json()) as {
+      result?: { contents?: Array<{ uri: string; mimeType?: string; text: string }> };
+    };
+    const compilerResource = JSON.parse(resBody.result?.contents?.[0]?.text ?? '{}') as typeof info;
+    expect(resBody.result?.contents?.[0]?.mimeType).toBe('application/json');
+    expect(compilerResource).toEqual(info);
+
+    // 4. read_compile_diagnostics includes compiler metadata alongside report
+    const diagRes = await mcpCall(harness.baseUrl, pidA, agentTokenA, 'tools/call', {
+      name: 'read_compile_diagnostics',
+      arguments: {},
+    });
+    expect(diagRes.status).toBe(200);
+    const diagPayload = parseToolJson<{ report: unknown; compiler: typeof info.compiler | null }>(
+      diagRes.body,
+    );
+    expect(diagPayload.compiler).toEqual(info.compiler);
+
+    // 5. compile_proposal includes compiler metadata alongside build fields
+    const readRes = await mcpCall(harness.baseUrl, pidA, agentTokenA, 'tools/call', {
+      name: 'read_document',
+      arguments: { path: 'main.tex' },
+    });
+    const mainDoc = parseToolJson<{ content: string; rev_id: string }>(readRes.body);
+    const propRes = await mcpCall(harness.baseUrl, pidA, agentTokenA, 'tools/call', {
+      name: 'create_proposal',
+      arguments: {
+        title: 'Test Compiler Metadata Proposal',
+        rationale: 'Verify compile_proposal returns compiler environment metadata.',
+        base_rev_id: mainDoc.rev_id,
+        edits: [
+          {
+            path: 'main.tex',
+            new_content: `${mainDoc.content}\n% compiler info test\n`,
+          },
+        ],
+      },
+    });
+    expect(propRes.body.result?.isError).toBeFalsy();
+    const createdProp = parseToolJson<{ proposal_id: string }>(propRes.body);
+
+    const compilePropRes = await mcpCall(harness.baseUrl, pidA, agentTokenA, 'tools/call', {
+      name: 'compile_proposal',
+      arguments: { proposal_id: createdProp.proposal_id },
+    });
+    expect(compilePropRes.status).toBe(200);
+    expect(compilePropRes.body.result?.isError).not.toBe(true);
+    const compiledProp = parseToolJson<{
+      build_id: string;
+      status: string;
+      compiler: typeof info.compiler;
+    }>(compilePropRes.body);
+    expect(compiledProp.status).toBe('success');
+    expect(compiledProp.compiler).toEqual(info.compiler);
+
+    // 6. Authorization: cross-project agent token rejected for both get_compiler_info and colatex://project/compiler
+    const crossToolRes = await mcpCall(harness.baseUrl, pidA, agentTokenA, 'tools/call', {
+      name: 'get_compiler_info',
+      arguments: { project_id: pidB },
+    });
+    expect(crossToolRes.body.result?.isError).toBe(true);
+
+    const crossResourceRes = await fetch(
+      `${harness.baseUrl}/mcp?project=${encodeURIComponent(pidB)}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${agentTokenA}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'resources/read',
+          params: { uri: 'colatex://project/compiler' },
+        }),
+      },
+    );
+    expect(crossResourceRes.status).toBe(403);
+
+    // Unauthorized (no bearer token) rejected with 401
+    const unauthRes = await fetch(`${harness.baseUrl}/mcp?project=${encodeURIComponent(pidA)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'get_compiler_info', arguments: {} },
+      }),
+    });
+    expect(unauthRes.status).toBe(401);
+  });
 });

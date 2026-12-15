@@ -5,7 +5,10 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { MCP_ENDPOINT_PATH, type ProposalAsset } from '@colatex/shared';
-import type { ServerCompiler } from '../compiler/serverCompiler.js';
+import {
+  createDisabledCompilerEnvironment,
+  type ServerCompiler,
+} from '../compiler/serverCompiler.js';
 import { AppError, isAppError } from '../errors.js';
 import { normalizeRelativePath, type DomainKernel } from '../kernel/domainKernel.js';
 import type { AuthContext } from '../middleware/auth.js';
@@ -303,6 +306,22 @@ export function runRegexSearchInVm(params: {
   }
 }
 
+function resolveProjectRootTexPath(kernel: DomainKernel, projectId: string): string | null {
+  const project = kernel.sqlite.getProjectById(projectId);
+  const files = kernel.sqlite.listDocumentFiles(projectId, false);
+  if (project?.root_tex_file_id) {
+    const rootDoc = files.find((f) => f.id === project.root_tex_file_id);
+    if (rootDoc) return rootDoc.path;
+  }
+  const mainDoc = files.find((f) => f.path === 'main.tex');
+  if (mainDoc) return mainDoc.path;
+  const firstTex = files
+    .map((f) => f.path)
+    .sort()
+    .find((p) => p.toLowerCase().endsWith('.tex'));
+  return firstTex ?? null;
+}
+
 function buildSignedGitUrl(origin: string | undefined, projectId: string, gitSigToken: string): string {
   const gitPath = `/git/${encodeURIComponent(projectId)}.git`;
   if (!origin) return gitPath;
@@ -451,6 +470,13 @@ export function createBoundMcpServer(
       );
     }
   };
+  const compilerHandshakeSuffix = (() => {
+    if (!serverCompiler?.isAvailable()) return '';
+    const env = serverCompiler.getCompilerEnvironment();
+    if (!env.available || !env.engine) return '';
+    return ` Hub LaTeX compiler: ${env.engine}${env.engine_version ? ` (${env.engine_version})` : ''}, shell_escape disabled. Call get_compiler_info for full details.`;
+  })();
+
   const server = new McpServer(
     {
       name: 'colatex-hub',
@@ -462,7 +488,8 @@ export function createBoundMcpServer(
         resources: {},
       },
       instructions:
-        'You are connected to CoLaTeX Hub, a collaborative LaTeX authoring workspace where agent edits are submitted as isolated Proposals for human review. Before proposing edits, call `get_project_instructions` (or read `colatex://project/AGENTS.md`) to load the project canonical `AGENTS.md` notation, citation, and collaboration rules. Always read files via `read_document` and pass its `rev_id` as `base_rev_id` when proposing changes to existing files.',
+        'You are connected to CoLaTeX Hub, a collaborative LaTeX authoring workspace where agent edits are submitted as isolated Proposals for human review. Before proposing edits, call `get_project_instructions` (or read `colatex://project/AGENTS.md`) to load the project canonical `AGENTS.md` notation, citation, and collaboration rules. Always read files via `read_document` and pass its `rev_id` as `base_rev_id` when proposing changes to existing files.' +
+        compilerHandshakeSuffix,
     },
   );
 
@@ -492,6 +519,46 @@ export function createBoundMcpServer(
     },
   );
 
+  // Resource: Hub LaTeX compiler environment metadata
+  server.resource(
+    'project-compiler',
+    'colatex://project/compiler',
+    {
+      description:
+        'Hub LaTeX compiler environment metadata (engine, TeX version, driver version, available engines, shell_escape policy, compile timeout, and project root_tex_path).',
+      mimeType: 'application/json',
+    },
+    async (uri) => {
+      const pid = resolveProjectId(
+        defaultProjectId ?? ctx.tokenProjectId ?? ctx.principal.scope?.project_id,
+      );
+      kernel.middleware.authorize(ctx, pid, {
+        requiredCapability: 'observer',
+        action: 'compile.info',
+      });
+      const compiler = serverCompiler
+        ? serverCompiler.getCompilerEnvironment()
+        : createDisabledCompilerEnvironment();
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'application/json',
+            text: JSON.stringify(
+              {
+                project_id: pid,
+                root_tex_path: resolveProjectRootTexPath(kernel, pid),
+                compiler,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
   // 0. get_project_instructions
   server.tool(
     'get_project_instructions',
@@ -504,6 +571,34 @@ export function createBoundMcpServer(
         const pid = resolveProjectId(defaultProjectId, args.project_id);
         const info = await kernel.getProjectInstructions(ctx, pid);
         return jsonToolResult(info);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 0b. get_compiler_info
+  server.tool(
+    'get_compiler_info',
+    'Inspect the Hub LaTeX compiler environment (engine, TeX distribution/engine version, driver version, available engines, shell_escape policy, compile timeout, and project root_tex_path).',
+    {
+      project_id: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        kernel.middleware.authorize(ctx, pid, {
+          requiredCapability: 'observer',
+          action: 'compile.info',
+        });
+        const compiler = serverCompiler
+          ? serverCompiler.getCompilerEnvironment()
+          : createDisabledCompilerEnvironment();
+        return jsonToolResult({
+          project_id: pid,
+          root_tex_path: resolveProjectRootTexPath(kernel, pid),
+          compiler,
+        });
       } catch (err) {
         return errorToolResult(err);
       }
@@ -1081,7 +1176,7 @@ export function createBoundMcpServer(
   // 14. read_compile_diagnostics
   server.tool(
     'read_compile_diagnostics',
-    'Read the latest structured LaTeX compile diagnostics published by local companion daemons.',
+    'Read the latest structured LaTeX compile diagnostics from the Hub server compiler or local companion daemons, along with Hub compiler environment metadata.',
     {
       project_id: z.string().optional(),
       proposal_id: z.string().optional(),
@@ -1094,7 +1189,10 @@ export function createBoundMcpServer(
           proposalId: args.proposal_id,
           severity: args.severity,
         });
-        return jsonToolResult({ report });
+        return jsonToolResult({
+          report,
+          compiler: serverCompiler ? serverCompiler.getCompilerEnvironment() : null,
+        });
       } catch (err) {
         return errorToolResult(err);
       }
@@ -1212,6 +1310,7 @@ export function createBoundMcpServer(
           diagnostics: res.report.diagnostics,
           pdf_url: res.pdf_url,
           cached: res.cached,
+          compiler: serverCompiler.getCompilerEnvironment(),
         });
       } catch (err) {
         return errorToolResult(err);

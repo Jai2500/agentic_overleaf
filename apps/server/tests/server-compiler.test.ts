@@ -634,4 +634,105 @@ describe('ServerCompiler performance, fairness & secure cache directory', () => 
     expect(existsSync(path.join(scratch, 'main.toc'))).toBe(false);
     expect(existsSync(path.join(scratch, 'main.bbl'))).toBe(false);
   });
+
+  it('exposes sanitized latexmk + pdflatex engine_version and driver_version via getCompilerEnvironment and getStatus without leaking host paths', async () => {
+    const baseDir = await makeTempDir('colatex-env-meta-');
+    const dataDir = path.join(baseDir, 'data');
+    const fakeTexBin = path.join(baseDir, 'secret-tex-bin');
+    await fs.mkdir(fakeTexBin, { recursive: true });
+
+    const latexmkPath = path.join(fakeTexBin, 'latexmk');
+    const pdflatexPath = path.join(fakeTexBin, 'pdflatex');
+    await fs.writeFile(
+      latexmkPath,
+      '#!/bin/sh\necho "Latexmk, John Collins, 15 June 2024. Version 4.85"\n',
+      { mode: 0o755 },
+    );
+    await fs.writeFile(
+      pdflatexPath,
+      '#!/bin/sh\necho "pdfTeX 3.141592653-2.6-1.40.29 (TeX Live 2026) (/mnt/secret/cluster/bin/pdflatex)"\n',
+      { mode: 0o755 },
+    );
+    await fs.chmod(latexmkPath, 0o755);
+    await fs.chmod(pdflatexPath, 0o755);
+
+    const server = await createServer({
+      port: 0,
+      dataDir,
+      serverCompile: 'auto',
+      texBinDir: fakeTexBin,
+      logger: false,
+    });
+    servers.push(server);
+
+    const env = server.serverCompiler.getCompilerEnvironment();
+    expect(env.enabled).toBe(true);
+    expect(env.available).toBe(true);
+    expect(env.engine).toBe('latexmk (pdflatex)');
+    expect(env.binary).toBe('latexmk');
+    expect(env.flavor).toBe('pdflatex');
+    expect(env.resolved_engine).toBe('pdflatex');
+    expect(env.engine_version).toBe('pdfTeX 3.141592653-2.6-1.40.29 (TeX Live 2026)');
+    expect(env.driver_version).toBe('Latexmk, John Collins, 15 June 2024. Version 4.85');
+    expect(env.shell_escape).toBe(false);
+    expect(env.compile_timeout_ms).toBe(180_000);
+    expect(env.available_engines).toEqual(
+      expect.arrayContaining([
+        { name: 'latexmk', version: 'Latexmk, John Collins, 15 June 2024. Version 4.85' },
+        { name: 'pdflatex', version: 'pdfTeX 3.141592653-2.6-1.40.29 (TeX Live 2026)' },
+      ]),
+    );
+
+    const serialized = JSON.stringify(env);
+    expect(serialized).not.toContain(fakeTexBin);
+    expect(serialized).not.toContain(dataDir);
+    expect(serialized).not.toContain('/mnt/secret/cluster');
+    expect(serialized).not.toContain('commandPath');
+    expect(serialized).not.toContain('binDir');
+
+    // Also verify getStatus includes engine_version & driver_version
+    const sessionRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/session',
+      payload: { handle: 'env-author', display_name: 'Env Author' },
+    });
+    const { token } = sessionRes.json<{ token: string }>();
+    const projRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: { Authorization: `Bearer ${token}` },
+      payload: { name: 'Env Status Paper' },
+    });
+    const { project } = projRes.json<{ project: { id: string } }>();
+    const ctx = server.auth.authenticateToken(token, 'web');
+
+    const status = server.serverCompiler.getStatus(ctx, project.id);
+    expect(status.engine).toBe('latexmk (pdflatex)');
+    expect(status.engine_version).toBe('pdfTeX 3.141592653-2.6-1.40.29 (TeX Live 2026)');
+    expect(status.driver_version).toBe('Latexmk, John Collins, 15 June 2024. Version 4.85');
+
+    // Disabled server compiler returns clean unavailable metadata
+    const offDir = await makeTempDir('colatex-env-off-');
+    const offServer = await createServer({
+      port: 0,
+      dataDir: offDir,
+      serverCompile: 'off',
+      logger: false,
+    });
+    servers.push(offServer);
+    const offEnv = offServer.serverCompiler.getCompilerEnvironment();
+    expect(offEnv).toEqual({
+      enabled: false,
+      available: false,
+      engine: null,
+      binary: null,
+      flavor: null,
+      resolved_engine: null,
+      engine_version: null,
+      driver_version: null,
+      available_engines: [],
+      shell_escape: false,
+      compile_timeout_ms: 180_000,
+    });
+  });
 });

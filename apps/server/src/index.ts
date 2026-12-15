@@ -105,10 +105,12 @@ export {
   buildSecureTexArgs,
   computeBuildInputHash,
   countPdfPages,
+  createDisabledCompilerEnvironment,
   discoverServerTexEngine,
   parsePageCountFromTexOutput,
   purgeTransientTexAuxFiles,
   resolveContainedPath,
+  sanitizeCompilerVersionString,
   scanTexForUnsafeTectonicDirectives,
   validateBuildId,
   type CachedBuildEntry,
@@ -121,6 +123,7 @@ export {
   type ServerCompileRunnerOutput,
   type ServerCompileStatus,
   type ServerCompilerConfig,
+  type ServerCompilerEnvironment,
 } from './compiler/serverCompiler.js';
 export {
   ServerSyncTeXIndex,
