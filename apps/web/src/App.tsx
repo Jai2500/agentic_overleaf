@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Columns2 } from 'lucide-react';
+import { AlertTriangle, Columns2, RefreshCw } from 'lucide-react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { Principal } from '@colatex/shared';
 import { apiClient, extractInviteCode } from './api/client';
@@ -757,10 +757,108 @@ const AppRoot: React.FC = () => {
   );
 };
 
+interface AppErrorBoundaryState {
+  error: Error | null;
+}
+
+export class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  AppErrorBoundaryState
+> {
+  override state: AppErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): AppErrorBoundaryState {
+    return { error };
+  }
+
+  override componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    // Log for browser devtools inspection without crashing the fallback UI
+    console.error('[CoLaTeX] Unhandled render error:', error, info.componentStack);
+  }
+
+  override render(): React.ReactNode {
+    if (!this.state.error) {
+      return this.props.children;
+    }
+
+    const message = this.state.error.message || 'An unexpected rendering error occurred.';
+
+    return (
+      <div
+        className="min-h-screen flex items-center justify-center p-6"
+        style={{
+          backgroundColor: 'var(--cx-bg, #f8f9fa)',
+          color: 'var(--cx-text, #111827)',
+        }}
+      >
+        <div
+          role="alert"
+          className="w-full max-w-md rounded-2xl border p-6 shadow-xl space-y-4"
+          style={{
+            backgroundColor: 'var(--cx-surface, #ffffff)',
+            borderColor: 'var(--cx-border-strong, #e5e7eb)',
+          }}
+        >
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-red-50 border border-red-200 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-4 h-4 text-red-600" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <h1 className="text-sm font-semibold">Something went wrong</h1>
+              <p
+                className="text-xs leading-relaxed"
+                style={{ color: 'var(--cx-text-muted, #6b7280)' }}
+              >
+                CoLaTeX hit an unexpected UI error. Your manuscript changes are safely persisted on
+                the Hub — reload to continue.
+              </p>
+            </div>
+          </div>
+
+          <pre
+            className="rounded-lg border px-3 py-2 text-[11px] font-mono whitespace-pre-wrap break-words max-h-36 overflow-auto"
+            style={{
+              backgroundColor: 'var(--cx-surface-subtle, #f9fafb)',
+              borderColor: 'var(--cx-border, #e5e7eb)',
+              color: 'var(--cx-text, #111827)',
+            }}
+          >
+            {message}
+          </pre>
+
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => this.setState({ error: null })}
+              className="px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-gray-100 transition-colors"
+              style={{
+                borderColor: 'var(--cx-border-strong, #d1d5db)',
+                color: 'var(--cx-text, #111827)',
+              }}
+            >
+              Try Again
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Reload Page
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
+
 export const App: React.FC = () => (
-  <QueryClientProvider client={queryClient}>
-    <AppRoot />
-  </QueryClientProvider>
+  <AppErrorBoundary>
+    <QueryClientProvider client={queryClient}>
+      <AppRoot />
+    </QueryClientProvider>
+  </AppErrorBoundary>
 );
 
 export default App;

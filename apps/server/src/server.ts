@@ -538,10 +538,12 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   if (config.staticWebDir && existsSync(config.staticWebDir)) {
     const resolvedStaticDir = path.resolve(config.staticWebDir);
     const NO_CACHE_HEADER = 'no-cache, no-store, must-revalidate';
+    const STATIC_ASSET_EXT_RE =
+      /\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|wasm)$/i;
     await app.register(fastifyStatic, {
       root: resolvedStaticDir,
       prefix: '/',
-      wildcard: false,
+      wildcard: true,
       cacheControl: false,
       setHeaders: (res, filePath) => {
         const relPath = path.relative(resolvedStaticDir, filePath).split(path.sep).join('/');
@@ -555,11 +557,14 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
       },
     });
     app.setNotFoundHandler((req, reply) => {
+      const pathname = (req.url.split('?')[0] ?? req.url).trim();
       if (
-        req.url.startsWith('/api/') ||
-        req.url.startsWith('/mcp') ||
-        req.url.startsWith('/ws/') ||
-        req.url.startsWith('/git/')
+        pathname.startsWith('/api/') ||
+        pathname.startsWith('/mcp') ||
+        pathname.startsWith('/ws/') ||
+        pathname.startsWith('/git/') ||
+        pathname.startsWith('/assets/') ||
+        STATIC_ASSET_EXT_RE.test(pathname)
       ) {
         return reply.code(404).send({
           error: { code: 'not_found', message: `Route ${req.method} ${req.url} not found` },

@@ -1399,8 +1399,43 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
       expect(assetRes.status).toBe(200);
       expect(assetRes.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
 
+      // Hot-rebuilt Vite asset written AFTER server startup MUST be served cleanly (wildcard: true)
+      writeFileSync(
+        path.join(staticDir, 'assets', 'index-newbuild.js'),
+        'console.log("rebuilt");',
+      );
+      const rebuiltAssetRes = await fetch(`${staticHarness.baseUrl}/assets/index-newbuild.js`);
+      expect(rebuiltAssetRes.status).toBe(200);
+      expect(rebuiltAssetRes.headers.get('content-type')).toMatch(/javascript/i);
+      expect(rebuiltAssetRes.headers.get('cache-control')).toBe(
+        'public, max-age=31536000, immutable',
+      );
+      expect(await rebuiltAssetRes.text()).toContain('rebuilt');
+
+      // Missing JS/CSS/asset files MUST return 404 (never 200 text/html index.html!)
+      const missingAssetRes = await fetch(`${staticHarness.baseUrl}/assets/does-not-exist.js`);
+      expect(missingAssetRes.status).toBe(404);
+      expect(missingAssetRes.headers.get('content-type')).not.toMatch(/text\/html/i);
+
+      const missingCssRes = await fetch(`${staticHarness.baseUrl}/missing-bundle.css?v=2`);
+      expect(missingCssRes.status).toBe(404);
+
+      // Explicit API, health, MCP, and Git routes remain unaffected by wildcard static hosting
+      const healthRes = await fetch(`${staticHarness.baseUrl}/health`);
+      expect(healthRes.status).toBe(200);
+
       const apiNotFound = await fetch(`${staticHarness.baseUrl}/api/v1/does-not-exist`);
       expect(apiNotFound.status).toBe(404);
+
+      const mcpUnauth = await fetch(`${staticHarness.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(mcpUnauth.status).toBe(401);
+
+      const gitNotFound = await fetch(`${staticHarness.baseUrl}/git/nonexistent/info/refs`);
+      expect([401, 404]).toContain(gitNotFound.status);
     } finally {
       await staticHarness.cleanup();
       rmSync(staticDir, { recursive: true, force: true });
