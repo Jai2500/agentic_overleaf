@@ -4,6 +4,9 @@ import WebSocket from 'ws';
 import * as Y from 'yjs';
 import { buildZipBuffer, extractZipEntries } from '../src/adapters/zip.js';
 import {
+  BWRAP_TECTONIC_CACHE_DIR,
+  BWRAP_XDG_CACHE_HOME,
+  buildBwrapTectonicArgs,
   buildSecureTexArgs,
   resolveContainedPath,
   scanTexForUnsafeTectonicDirectives,
@@ -1133,5 +1136,23 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
     expect(buildContentSecurityPolicy('127.0.0.1:8443', 'https://hub.example.org')).toContain(
       'wss://hub.example.org',
     );
+
+    // 8. Linux bwrap Tectonic argv binds cache inside writable /tmp/xdg-cache/Tectonic (symlink-safe)
+    const bwrapArgs = buildBwrapTectonicArgs({
+      realWorkDir: '/mnt/home_lustre/user/data/compile-cache/prj_1/canonical',
+      realOutDir: '/mnt/home_lustre/user/data/compile-cache/prj_1/canonical-out',
+      realTectonicCacheDir: '/mnt/home_lustre/user/.cache/Tectonic',
+      realDataDir: '/mnt/home_lustre/user/data',
+      command: '/opt/tex/bin/tectonic',
+      commandArgs: ['-X', 'compile', './main.tex', '--untrusted', '--outdir', '/mnt/home_lustre/user/data/compile-cache/prj_1/canonical-out'],
+    });
+    const cacheBindIdx = bwrapArgs.indexOf('/mnt/home_lustre/user/.cache/Tectonic');
+    expect(cacheBindIdx).toBeGreaterThan(0);
+    expect(bwrapArgs[cacheBindIdx - 1]).toBe('--bind');
+    expect(bwrapArgs[cacheBindIdx + 1]).toBe(BWRAP_TECTONIC_CACHE_DIR);
+    expect(bwrapArgs.join(' ')).toContain(`--setenv XDG_CACHE_HOME ${BWRAP_XDG_CACHE_HOME}`);
+    expect(bwrapArgs.join(' ')).toContain('--setenv HOME /mnt/home_lustre/user/data/compile-cache/prj_1/canonical');
+    expect(bwrapArgs.join(' ')).toContain('--tmpfs /mnt/home_lustre/user/data');
+    expect(bwrapArgs).not.toContain('/home/');
   });
 });

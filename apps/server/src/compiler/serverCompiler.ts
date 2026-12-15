@@ -213,6 +213,70 @@ export function scanTexForUnsafeTectonicDirectives(textFiles: Record<string, str
   }
 }
 
+export const BWRAP_XDG_CACHE_HOME = '/tmp/xdg-cache';
+export const BWRAP_TECTONIC_CACHE_DIR = `${BWRAP_XDG_CACHE_HOME}/Tectonic`;
+
+/**
+ * Build Linux bubblewrap (`bwrap`) argv for confining Tectonic to `realWorkDir`, `realOutDir`,
+ * and `realTectonicCacheDir` (mounted inside writable `/tmp/xdg-cache/Tectonic` so symlinked
+ * `/home` directories under read-only `--ro-bind / /` never fail `mkdir`).
+ */
+export function buildBwrapTectonicArgs(params: {
+  realWorkDir: string;
+  realOutDir: string;
+  realTectonicCacheDir: string;
+  realDataDir?: string | null;
+  command: string;
+  commandArgs: string[];
+}): string[] {
+  const { realWorkDir, realOutDir, realTectonicCacheDir, realDataDir, command, commandArgs } =
+    params;
+  const bwrapArgs: string[] = [
+    '--ro-bind',
+    '/',
+    '/',
+    '--dev',
+    '/dev',
+    '--proc',
+    '/proc',
+    '--tmpfs',
+    '/tmp',
+  ];
+  if (realDataDir) {
+    bwrapArgs.push('--tmpfs', realDataDir);
+  }
+  bwrapArgs.push(
+    '--bind',
+    realWorkDir,
+    realWorkDir,
+    '--bind',
+    realOutDir,
+    realOutDir,
+    '--bind',
+    realTectonicCacheDir,
+    BWRAP_TECTONIC_CACHE_DIR,
+    '--setenv',
+    'HOME',
+    realWorkDir,
+    '--setenv',
+    'XDG_CACHE_HOME',
+    BWRAP_XDG_CACHE_HOME,
+    '--setenv',
+    'TEXMFVAR',
+    realOutDir,
+    '--setenv',
+    'TEXMFCONFIG',
+    realOutDir,
+    '--chdir',
+    realWorkDir,
+    '--die-with-parent',
+    '--',
+    command,
+    ...commandArgs,
+  );
+  return bwrapArgs;
+}
+
 async function probeLinuxBwrap(): Promise<string | null> {
   if (process.platform !== 'linux') return null;
   try {
@@ -1122,47 +1186,37 @@ export const defaultServerCompileRunner: ServerCompileRunner = async (input) => 
   }
 
   // When running Tectonic on Linux with bubblewrap (`bwrap`), confine filesystem access to
-  // `workDir`, `outDir`, and the Tectonic cache dir, hiding `<dataDir>/state.sqlite` & `repos/`.
+  // `realWorkDir`, `realOutDir`, and `realTectonicCacheDir` (mounted inside writable `/tmp`),
+  // hiding `<realDataDir>/state.sqlite` & `repos/` and avoiding symlinked `/home` mkdir errors.
   if (engine.binary === 'tectonic' && input.bwrapPath && process.platform === 'linux') {
-    const resolvedWorkDir = path.resolve(workDir);
-    const resolvedOutDir = path.resolve(outDir);
+    const safeRealpath = async (p: string): Promise<string> => {
+      const resolved = path.resolve(p);
+      try {
+        return await fs.realpath(resolved);
+      } catch {
+        return resolved;
+      }
+    };
     const tectonicCacheDir = path.resolve(
       path.join(childEnv.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'Tectonic'),
     );
     await fs.mkdir(tectonicCacheDir, { recursive: true }).catch(() => {});
-    const bwrapArgs: string[] = [
-      '--ro-bind',
-      '/',
-      '/',
-      '--dev',
-      '/dev',
-      '--proc',
-      '/proc',
-      '--tmpfs',
-      '/tmp',
-    ];
-    if (input.dataDir) {
-      bwrapArgs.push('--tmpfs', path.resolve(input.dataDir));
-    }
-    bwrapArgs.push(
-      '--bind',
-      resolvedWorkDir,
-      resolvedWorkDir,
-      '--bind',
-      resolvedOutDir,
-      resolvedOutDir,
-      '--bind',
-      tectonicCacheDir,
-      tectonicCacheDir,
-      '--chdir',
-      resolvedWorkDir,
-      '--die-with-parent',
-      '--',
-      runCommand,
-      ...runArgs,
-    );
+    const [realWorkDir, realOutDir, realTectonicCacheDir, realDataDir] = await Promise.all([
+      safeRealpath(workDir),
+      safeRealpath(outDir),
+      safeRealpath(tectonicCacheDir),
+      input.dataDir ? safeRealpath(input.dataDir) : Promise.resolve(null),
+    ]);
+    const realRunArgs = buildSecureTexArgs(engine, realOutDir, entryTex, { fastDraft });
+    runArgs = buildBwrapTectonicArgs({
+      realWorkDir,
+      realOutDir,
+      realTectonicCacheDir,
+      realDataDir,
+      command: runCommand,
+      commandArgs: realRunArgs,
+    });
     runCommand = input.bwrapPath;
-    runArgs = bwrapArgs;
   }
 
   let procResult = await spawnTex(runCommand, runArgs);

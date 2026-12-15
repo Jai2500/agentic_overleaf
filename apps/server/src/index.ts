@@ -79,8 +79,11 @@ export {
   type SearchDocumentMatch,
 } from './mcp/gateway.js';
 export {
+  BWRAP_TECTONIC_CACHE_DIR,
+  BWRAP_XDG_CACHE_HOME,
   KeyedBuildQueue,
   ServerCompiler,
+  buildBwrapTectonicArgs,
   buildSecureTexArgs,
   computeBuildInputHash,
   countPdfPages,
