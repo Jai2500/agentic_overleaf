@@ -453,13 +453,16 @@ export interface ResolvedProposalFileDiffView {
 
 /**
  * Selects the exact old/new text pair for a proposal file under the Two-Lens Diff model:
- * - When the file drifted since `base` AND `current`/`merged` are available, defaults to
- *   `'merge_preview'` (`current -> merged`) so concurrent human edits remain intact context.
- * - Allows switching to `'author_diff'` (`base -> proposed`) on demand.
+ * - When the proposal is conflicted, defaults to `'author_diff'` (`base -> proposed`) so
+ *   reviewers actually see what the author proposed instead of an empty `ours -> ours` fallback.
+ * - Otherwise, when the file drifted since `base` AND `current`/`merged` are available, defaults
+ *   to `'merge_preview'` (`current -> merged`) so concurrent human edits remain intact context.
+ * - Allows switching between lenses on demand whenever both are available.
  */
 export function resolveProposalFileDiffView(
   fileDetail: ProposalFileDetail,
   preferredLens?: ProposalDiffLens,
+  isConflicted = false,
 ): ResolvedProposalFileDiffView {
   const hasDrift = Boolean(
     fileDetail.has_drift ??
@@ -469,8 +472,9 @@ export function resolveProposalFileDiffView(
   const canToggleLens =
     hasDrift && fileDetail.current !== undefined && fileDetail.merged !== undefined;
 
+  const defaultLens: ProposalDiffLens = isConflicted ? 'author_diff' : 'merge_preview';
   const lens: ProposalDiffLens = canToggleLens
-    ? (preferredLens ?? 'merge_preview')
+    ? (preferredLens ?? defaultLens)
     : 'author_diff';
 
   if (lens === 'merge_preview' && fileDetail.current !== undefined && fileDetail.merged !== undefined) {
@@ -481,7 +485,7 @@ export function resolveProposalFileDiffView(
       oldText: fileDetail.current,
       newText: fileDetail.merged,
       fullPreviewText: fileDetail.merged,
-      noOpMerge: Boolean(fileDetail.no_op_merge),
+      noOpMerge: isConflicted ? false : Boolean(fileDetail.no_op_merge),
     };
   }
 
@@ -492,7 +496,7 @@ export function resolveProposalFileDiffView(
     oldText: fileDetail.base,
     newText: fileDetail.proposed,
     fullPreviewText: fileDetail.proposed,
-    noOpMerge: Boolean(fileDetail.no_op_merge),
+    noOpMerge: isConflicted ? false : Boolean(fileDetail.no_op_merge),
   };
 }
 
@@ -514,12 +518,20 @@ export function extractExpectedMergedHashes(
 
 /**
  * Returns true when every touched text file in `detail` is already identical to `main`
- * (`no_op_merge === true`) and there are no proposed binary asset changes.
+ * (`no_op_merge === true`), there are no proposed binary asset changes, and the proposal
+ * is NOT conflicted and has no blocking merge warnings.
  */
 export function isProposalAllNoOp(
-  detail: Pick<ProposalDetail, 'files' | 'proposed_assets'> | null | undefined,
+  detail:
+    | (Pick<ProposalDetail, 'files' | 'proposed_assets'> &
+        Partial<Pick<ProposalDetail, 'mergeability' | 'conflicts' | 'merge_warnings'>>)
+    | null
+    | undefined,
 ): boolean {
   if (!detail?.files) return false;
+  if (detail.mergeability === 'conflicted') return false;
+  if ((detail.conflicts?.length ?? 0) > 0) return false;
+  if (detail.merge_warnings?.some((w) => w.severity === 'blocking')) return false;
   if ((detail.proposed_assets?.length ?? 0) > 0) return false;
   const entries = Object.values(detail.files);
   return entries.length > 0 && entries.every((f) => f.no_op_merge === true);

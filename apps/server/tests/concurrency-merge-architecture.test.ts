@@ -312,8 +312,33 @@ describe('Concurrency & Merge Architecture (P0 + P1 + P2 — S1 to S8)', () => {
       },
     });
     expect(stagedClashCall.body.result?.isError).toBeFalsy();
-    const stagedClashData = parseMcpJson<{ mergeability: string }>(stagedClashCall.body);
+    const stagedClashData = parseMcpJson<{ proposal_id: string; mergeability: string }>(
+      stagedClashCall.body,
+    );
     expect(stagedClashData.mergeability).toBe('conflicted');
+
+    // Regression (#437): conflicted proposal where threeWayTextMerge keeps `ours` in `merged` MUST NOT report no_op_merge: true!
+    const stagedClashCheck = await apiJson<{ mergeability: string; no_op_merge: boolean }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${stagedClashData.proposal_id}/check-conflicts`,
+      { method: 'POST', token: aliceToken, body: {} },
+    );
+    expect(stagedClashCheck.status).toBe(200);
+    expect(stagedClashCheck.data.mergeability).toBe('conflicted');
+    expect(stagedClashCheck.data.no_op_merge).toBe(false);
+
+    const stagedClashDetail = await apiJson<{
+      proposal: {
+        files: Record<string, { merged: string; current: string; no_op_merge: boolean }>;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${stagedClashData.proposal_id}`, {
+      token: aliceToken,
+    });
+    expect(stagedClashDetail.status).toBe(200);
+    expect(stagedClashDetail.data.proposal.files['introduction.tex'].merged).toBe(
+      stagedClashDetail.data.proposal.files['introduction.tex'].current,
+    );
+    expect(stagedClashDetail.data.proposal.files['introduction.tex'].no_op_merge).toBe(false);
 
     // Merge the disjoint auto-rebased proposal with OCC tokens -> preserves Human's \textcolor{blue}{...}!
     const mergeOk = await apiJson<{ proposal: { status: string } }>(

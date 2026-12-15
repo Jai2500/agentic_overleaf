@@ -330,6 +330,76 @@ describe('LCS Line-Level Proposal Diff & Minimal Overlay Spans', () => {
     ).toBe(true);
   });
 
+  it('never reports conflicted or blocking proposals as Already on main and defaults conflicted diff view to author_diff', () => {
+    const conflictedFile = {
+      base: 'Original conclusion.',
+      proposed: 'Agent conclusion with ablations.',
+      current: 'Human conclusion with limitations.',
+      merged: 'Human conclusion with limitations.', // conflict fallback places ours in merged
+      has_drift: true,
+      no_op_merge: true, // stale/naive server flag must be overridden
+    };
+
+    expect(
+      isProposalAllNoOp({
+        files: { 'sections/conclusion.tex': conflictedFile },
+        proposed_assets: [],
+        mergeability: 'conflicted',
+      }),
+    ).toBe(false);
+
+    expect(
+      isProposalAllNoOp({
+        files: { 'sections/conclusion.tex': conflictedFile },
+        proposed_assets: [],
+        mergeability: 'auto_rebased',
+        conflicts: [
+          {
+            id: 'h1',
+            file_id: 'f1',
+            file_path: 'sections/conclusion.tex',
+            section_path: null,
+            unit_kind: 'paragraph',
+            start_line: 1,
+            end_line: 1,
+            base_text: conflictedFile.base,
+            ours_text: conflictedFile.current,
+            theirs_text: conflictedFile.proposed,
+            syntax_risk: 'none',
+          },
+        ],
+      }),
+    ).toBe(false);
+
+    expect(
+      isProposalAllNoOp({
+        files: { 'sections/conclusion.tex': conflictedFile },
+        proposed_assets: [],
+        merge_warnings: [
+          {
+            file_path: 'sections/conclusion.tex',
+            kind: 'post_merge_syntax_error',
+            severity: 'blocking',
+            message: 'Unbalanced environment',
+            start_line: 1,
+            end_line: 1,
+          },
+        ],
+      }),
+    ).toBe(false);
+
+    const conflictedView = resolveProposalFileDiffView(conflictedFile, undefined, true);
+    expect(conflictedView.lens).toBe('author_diff');
+    expect(conflictedView.oldText).toBe(conflictedFile.base);
+    expect(conflictedView.newText).toBe(conflictedFile.proposed);
+    expect(conflictedView.noOpMerge).toBe(false);
+
+    // User can still explicitly switch to merge_preview if desired
+    const explicitMergeView = resolveProposalFileDiffView(conflictedFile, 'merge_preview', true);
+    expect(explicitMergeView.lens).toBe('merge_preview');
+    expect(explicitMergeView.noOpMerge).toBe(false);
+  });
+
   it('computes word-level diff tokens for 3-Way Clash Resolver highlighting', () => {
     const tokens = computeWordDiffTokens(
       'We define the loss using a surrogate model \\cite{kaplan20}.',

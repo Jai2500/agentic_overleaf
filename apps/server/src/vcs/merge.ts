@@ -905,7 +905,10 @@ export class MergeEngine {
       }
     }
 
+    const hasBlockingWarning = warnings.some((w) => w.severity === 'blocking');
     const noOpMerge =
+      conflicts.length === 0 &&
+      !hasBlockingWarning &&
       touchedPaths.length > 0 &&
       touchedPaths.every((p) => (resolvedFiles[p] ?? '') === (liveFiles[p] ?? ''));
 
@@ -999,7 +1002,10 @@ export class MergeEngine {
     }
 
     const noOpMerge =
-      cand.noOpMerge && (proposal.proposed_assets?.length ?? 0) === 0;
+      cand.conflicts.length === 0 &&
+      !hasBlockingWarning &&
+      cand.noOpMerge &&
+      (proposal.proposed_assets?.length ?? 0) === 0;
 
     // Persist evaluated mergeability & updated hunk statuses (`clean` | `auto_rebased` | `conflicted`)
     if (proposal.status === 'open' || proposal.status === 'draft') {

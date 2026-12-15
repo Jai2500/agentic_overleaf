@@ -17,6 +17,22 @@ import {
   MessagesSquare,
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
+import {
+  Compartment,
+  EditorState,
+  RangeSetBuilder,
+  StateEffect,
+  StateField,
+} from '@codemirror/state';
+import {
+  Decoration,
+  EditorView,
+  highlightActiveLine,
+  keymap,
+  lineNumbers,
+  type DecorationSet,
+} from '@codemirror/view';
+import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import type {
   ConflictHunk,
   HunkResolutionAction,
@@ -35,8 +51,14 @@ import {
   useMergeProposal,
 } from '../api/queries';
 import { useWorkspaceStore } from '../stores/workspaceStore';
+import { useResolvedTheme } from '../stores/useResolvedTheme';
+import {
+  createLatexThemeExtensions,
+  latexLanguageSupport,
+} from '../editor/latexLanguage';
 import {
   buildMergeResolutionPayload,
+  classifyCombinedResultLines,
   evaluateHunkPreview,
   evaluateResolutionReadiness,
   formatRawConflictPreview,
@@ -124,6 +146,195 @@ const WordDiffHighlight: React.FC<{
         );
       })}
     </>
+  );
+};
+
+const setOriginHighlightEffect = StateEffect.define<{
+  baseText: string;
+  oursText: string;
+  theirsText: string;
+}>();
+
+function buildOriginDecorations(
+  doc: EditorState['doc'],
+  ctx: { baseText: string; oursText: string; theirsText: string },
+): DecorationSet {
+  const origins = classifyCombinedResultLines(
+    doc.toString(),
+    ctx.baseText,
+    ctx.oursText,
+    ctx.theirsText,
+  );
+  const builder = new RangeSetBuilder<Decoration>();
+  const lineCount = doc.lines;
+  for (let i = 1; i <= lineCount; i++) {
+    const origin = origins[i - 1] ?? 'both';
+    if (origin === 'both') continue;
+    const line = doc.line(i);
+    builder.add(
+      line.from,
+      line.from,
+      Decoration.line({ class: `cm-clash-line-${origin}` }),
+    );
+  }
+  return builder.finish();
+}
+
+interface OriginHighlightState {
+  baseText: string;
+  oursText: string;
+  theirsText: string;
+  decos: DecorationSet;
+}
+
+const originHighlightField = StateField.define<OriginHighlightState>({
+  create(state) {
+    const initial = { baseText: '', oursText: '', theirsText: '' };
+    return {
+      ...initial,
+      decos: buildOriginDecorations(state.doc, initial),
+    };
+  },
+  update(value, tr) {
+    let ctx = {
+      baseText: value.baseText,
+      oursText: value.oursText,
+      theirsText: value.theirsText,
+    };
+    let ctxChanged = false;
+    for (const eff of tr.effects) {
+      if (eff.is(setOriginHighlightEffect)) {
+        ctx = eff.value;
+        ctxChanged = true;
+      }
+    }
+    if (!tr.docChanged && !ctxChanged) return value;
+    return {
+      ...ctx,
+      decos: buildOriginDecorations(tr.state.doc, ctx),
+    };
+  },
+  provide: (field) => EditorView.decorations.from(field, (v) => v.decos),
+});
+
+interface CombinedResultCodeMirrorProps {
+  value: string;
+  baseText: string;
+  oursText: string;
+  theirsText: string;
+  hasError: boolean;
+  onChange: (nextValue: string) => void;
+}
+
+const CombinedResultCodeMirror: React.FC<CombinedResultCodeMirrorProps> = ({
+  value,
+  baseText,
+  oursText,
+  theirsText,
+  hasError,
+  onChange,
+}) => {
+  const { activeTheme, config } = useResolvedTheme();
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const themeCompartmentRef = useRef<Compartment>(new Compartment());
+  const syncingExternalRef = useRef(false);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const initialPropsRef = useRef({
+    value,
+    baseText,
+    oursText,
+    theirsText,
+    activeTheme,
+    editorFontSize: config.editorFontSize,
+  });
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const init = initialPropsRef.current;
+
+    const state = EditorState.create({
+      doc: init.value,
+      extensions: [
+        lineNumbers(),
+        highlightActiveLine(),
+        history(),
+        keymap.of([...defaultKeymap, ...historyKeymap]),
+        EditorView.lineWrapping,
+        latexLanguageSupport,
+        themeCompartmentRef.current.of(
+          createLatexThemeExtensions(init.activeTheme, Math.max(12, init.editorFontSize - 1)),
+        ),
+        originHighlightField,
+        EditorView.updateListener.of((update) => {
+          if (!update.docChanged || syncingExternalRef.current) return;
+          onChangeRef.current(update.state.doc.toString());
+        }),
+        EditorView.theme({
+          '&': { height: '100%' },
+          '.cm-scroller': { overflow: 'auto', lineHeight: '1.6' },
+          '.cm-content': { padding: '8px 0' },
+          '.cm-line': { paddingLeft: '9px', paddingRight: '10px' },
+        }),
+      ],
+    });
+
+    const view = new EditorView({ state, parent: host });
+    view.dispatch({
+      effects: setOriginHighlightEffect.of({
+        baseText: init.baseText,
+        oursText: init.oursText,
+        theirsText: init.theirsText,
+      }),
+    });
+    viewRef.current = view;
+
+    return () => {
+      view.destroy();
+      viewRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: themeCompartmentRef.current.reconfigure(
+        createLatexThemeExtensions(activeTheme, Math.max(12, config.editorFontSize - 1)),
+      ),
+    });
+  }, [activeTheme, config.editorFontSize]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const currentDoc = view.state.doc.toString();
+    const needsDocSync = currentDoc !== value;
+    syncingExternalRef.current = true;
+    try {
+      view.dispatch({
+        ...(needsDocSync
+          ? { changes: { from: 0, to: view.state.doc.length, insert: value } }
+          : {}),
+        effects: setOriginHighlightEffect.of({ baseText, oursText, theirsText }),
+      });
+    } finally {
+      syncingExternalRef.current = false;
+    }
+  }, [value, baseText, oursText, theirsText]);
+
+  return (
+    <div
+      ref={hostRef}
+      className={`flex-1 min-h-0 w-full rounded-lg border overflow-hidden ${
+        hasError
+          ? 'border-red-300 ring-1 ring-red-200'
+          : 'border-gray-300 focus-within:ring-2 focus-within:ring-indigo-500/40'
+      }`}
+    />
   );
 };
 
@@ -501,7 +712,11 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={!readiness.allResolved || mergeProposal.isPending}
+                    disabled={
+                      !readiness.allResolved ||
+                      readiness.hasConflictMarkers ||
+                      mergeProposal.isPending
+                    }
                     onClick={() => void handleApply('mark_stale')}
                     className="px-2.5 py-1 rounded-md bg-amber-600 text-white text-[11px] font-medium hover:bg-amber-700 disabled:opacity-40"
                   >
@@ -779,6 +994,24 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                       </button>
                     </div>
                   )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setHunkChoice(activeHunk.id, {
+                        kind: 'manual_edit',
+                        resolved_text: formatRawConflictPreview(
+                          activeHunk,
+                          'Current Live',
+                          'Incoming Proposal',
+                        ),
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border bg-white text-gray-700 border-gray-300 hover:bg-gray-100 transition-colors"
+                    title="Populate Combined Result with standard Git diff3 conflict markers for manual editing"
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    Insert &lt;&lt;&lt; &gt;&gt;&gt; Markers
+                  </button>
                   {activeAgents.length > 0 && (
                     <button
                       type="button"
@@ -850,13 +1083,46 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                 </div>
               )}
 
-              {/* Bottom Half: Spacious Full-Height Combined Result Editor */}
+              {/* Bottom Half: Spacious Full-Height Color-Coded Combined Result CodeMirror Editor */}
               <div className="flex-1 min-h-[200px] flex flex-col p-3 gap-1.5">
-                <div className="flex items-center justify-between text-xs shrink-0">
-                  <span className="font-semibold text-gray-700">
-                    Combined Result (Editable)
-                  </span>
-                  {activePreview.syntaxCheck.valid ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="font-semibold text-gray-700">
+                      Combined Result (Editable)
+                    </span>
+                    <div
+                      className="inline-flex items-center gap-2.5 text-[10.5px] text-gray-500"
+                      aria-label="Line origin color legend"
+                    >
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          className="w-2 h-2 rounded-xs inline-block"
+                          style={{ backgroundColor: 'rgba(14, 116, 144, 0.7)' }}
+                        />
+                        Current
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          className="w-2 h-2 rounded-xs inline-block"
+                          style={{ backgroundColor: 'var(--cx-accent)' }}
+                        />
+                        Incoming
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          className="w-2 h-2 rounded-xs inline-block"
+                          style={{ backgroundColor: 'rgba(217, 119, 6, 0.75)' }}
+                        />
+                        Edited
+                      </span>
+                    </div>
+                  </div>
+                  {activePreview.hasConflictMarkers ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-red-700 font-medium">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      Remove &lt;&lt;&lt; &gt;&gt;&gt; conflict markers before applying
+                    </span>
+                  ) : activePreview.syntaxCheck.valid ? (
                     <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 font-medium">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       TeX Delimiters Valid
@@ -868,19 +1134,18 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                     </span>
                   )}
                 </div>
-                <textarea
+                <CombinedResultCodeMirror
                   value={activePreview.combinedText}
-                  onChange={(e) =>
+                  baseText={activeHunk.base_text}
+                  oursText={activeHunk.ours_text}
+                  theirsText={activeHunk.theirs_text}
+                  hasError={activePreview.hasConflictMarkers || !activePreview.syntaxCheck.valid}
+                  onChange={(nextText) =>
                     setHunkChoice(activeHunk.id, {
                       kind: 'manual_edit',
-                      resolved_text: e.target.value,
+                      resolved_text: nextText,
                     })
                   }
-                  className={`flex-1 h-full w-full resize-none font-mono text-xs leading-relaxed rounded-lg border p-3 focus:outline-none focus:ring-2 ${
-                    activePreview.syntaxCheck.valid
-                      ? 'bg-[var(--cx-editor-bg)] text-[var(--cx-editor-fg)] border-gray-300 focus:ring-indigo-500'
-                      : 'bg-red-50/30 text-[var(--cx-editor-fg)] border-red-300 focus:ring-red-400'
-                  }`}
                 />
               </div>
             </div>
@@ -895,7 +1160,12 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
               : hunks.length > 0
                 ? `${readiness.resolvedCount} of ${readiness.totalCount} hunks resolved`
                 : 'Ready to merge cleanly'}
-            {readiness.hasSyntaxIssues && (
+            {readiness.hasConflictMarkers && (
+              <span className="ml-2 text-red-600 font-medium">
+                (Remove unresolved &lt;&lt;&lt; &gt;&gt;&gt; conflict markers before applying)
+              </span>
+            )}
+            {!readiness.hasConflictMarkers && readiness.hasSyntaxIssues && (
               <span className="ml-2 text-red-600 font-medium">
                 (Syntax warning detected — review before applying)
               </span>
@@ -912,7 +1182,11 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
             {!isStructuralGateOnly && (
               <button
                 type="button"
-                disabled={!readiness.allResolved || mergeProposal.isPending}
+                disabled={
+                  !readiness.allResolved ||
+                  readiness.hasConflictMarkers ||
+                  mergeProposal.isPending
+                }
                 onClick={() => void handleApply()}
                 className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-40"
               >

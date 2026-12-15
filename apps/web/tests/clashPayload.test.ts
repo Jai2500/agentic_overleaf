@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { ConflictHunk } from '@colatex/shared';
 import {
   buildMergeResolutionPayload,
+  classifyCombinedResultLines,
   evaluateHunkPreview,
   evaluateResolutionReadiness,
   formatRawConflictPreview,
   getDefaultKeepBothSeparator,
+  hasUnresolvedConflictMarkers,
   preserveChoicesOnRefresh,
   resolveHunkPreviewText,
   type HunkChoiceMap,
@@ -181,5 +183,59 @@ describe('3-Way Clash Resolver Payload Builders & Syntax Guard', () => {
     expect(payload.expected_merged_hashes).toEqual({ 'sections/method.tex': 'sha256_abc' });
     expect(payload.acknowledge_warnings).toBe(true);
     expect(payload.track_change_policy).toBe('mark_stale');
+  });
+
+  it('classifies Combined Result lines by origin (ours/theirs/both/marker/custom) and flags unresolved conflict markers', () => {
+    const base = 'Shared intro.\nOriginal claim.';
+    const ours = 'Shared intro.\nHuman revised claim.';
+    const theirs = 'Shared intro.\nAgent revised claim with citation.';
+
+    const combinedKeepBoth = [
+      'Shared intro.',
+      'Human revised claim.',
+      '',
+      'Agent revised claim with citation.',
+      'User synthesized final sentence.',
+    ].join('\n');
+
+    expect(classifyCombinedResultLines(combinedKeepBoth, base, ours, theirs)).toEqual([
+      'both',
+      'ours',
+      'both',
+      'theirs',
+      'custom',
+    ]);
+    expect(hasUnresolvedConflictMarkers(combinedKeepBoth)).toBe(false);
+
+    const rawWithMarkers = formatRawConflictPreview(
+      { ...sampleHunk, base_text: base, ours_text: ours, theirs_text: theirs },
+      'Current Live',
+      'Incoming Proposal',
+    );
+    expect(hasUnresolvedConflictMarkers(rawWithMarkers)).toBe(true);
+
+    const markerOrigins = classifyCombinedResultLines(rawWithMarkers, base, ours, theirs);
+    expect(markerOrigins[0]).toBe('marker'); // <<<<<<<
+    expect(markerOrigins).toContain('ours');
+    expect(markerOrigins).toContain('both');
+    expect(markerOrigins).toContain('theirs');
+    expect(markerOrigins[markerOrigins.length - 1]).toBe('marker'); // >>>>>>>
+
+    const markerPreview = evaluateHunkPreview(sampleHunk, {
+      kind: 'manual_edit',
+      resolved_text: rawWithMarkers,
+    });
+    expect(markerPreview.hasConflictMarkers).toBe(true);
+
+    const markerReadiness = evaluateResolutionReadiness([sampleHunk], {
+      hunk_1: { kind: 'manual_edit', resolved_text: rawWithMarkers },
+    });
+    expect(markerReadiness.allResolved).toBe(true);
+    expect(markerReadiness.hasConflictMarkers).toBe(true);
+
+    const cleanReadiness = evaluateResolutionReadiness([sampleHunk], {
+      hunk_1: { kind: 'manual_edit', resolved_text: combinedKeepBoth },
+    });
+    expect(cleanReadiness.hasConflictMarkers).toBe(false);
   });
 });

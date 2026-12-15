@@ -74,15 +74,18 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
   const activeProposal = detailQuery.data ?? proposal ?? null;
   const isOpen =
     activeProposal?.status === 'open' || activeProposal?.status === 'draft';
+  const isConflicted =
+    activeProposal?.mergeability === 'conflicted' ||
+    (detailQuery.data?.conflicts?.length ?? 0) > 0;
   const mergeWarnings = detailQuery.data?.merge_warnings ?? [];
   const blockingWarnings = mergeWarnings.filter((w) => w.severity === 'blocking');
   const advisoryWarnings = mergeWarnings.filter((w) => w.severity !== 'blocking');
-  const allNoOp = isProposalAllNoOp(detailQuery.data);
+  const allNoOp = !isConflicted && isProposalAllNoOp(detailQuery.data);
 
   const diffView = useMemo(() => {
     const fileDetail = detailQuery.data?.files?.[tab.filePath];
     if (fileDetail) {
-      return resolveProposalFileDiffView(fileDetail, preferredLens);
+      return resolveProposalFileDiffView(fileDetail, preferredLens, isConflicted);
     }
     const matchingHunks = (activeProposal?.hunks ?? []).filter(
       (h) => h.file_path === tab.filePath,
@@ -98,7 +101,7 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
       fullPreviewText: proposedText,
       noOpMerge: false,
     };
-  }, [detailQuery.data, activeProposal, tab.filePath, preferredLens]);
+  }, [detailQuery.data, activeProposal, tab.filePath, preferredLens, isConflicted]);
 
   const diffLines = useMemo(
     () => (tab.kind === 'text' ? computeLineDiff(diffView.oldText, diffView.newText, 1) : []),

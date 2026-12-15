@@ -7,12 +7,105 @@ import type {
 
 export type HunkChoiceMap = Record<string, HunkResolutionAction>;
 
+export type CombinedLineOrigin = 'ours' | 'theirs' | 'both' | 'marker' | 'custom';
+
 export interface HunkPreviewState {
   hunkId: string;
   action: HunkResolutionAction | null;
   combinedText: string;
   syntaxCheck: LatexSyntaxCheckResult;
+  hasConflictMarkers: boolean;
   delegatesSynthesis: boolean;
+}
+
+const CONFLICT_MARKER_LINE_RE = /^(?:<{7}|\|{7}|={7}|>{7})(?:\s|$)/;
+
+/**
+ * Returns true if a single line is a standard Git/diff3 conflict marker fence.
+ */
+export function isConflictMarkerLine(line: string): boolean {
+  return CONFLICT_MARKER_LINE_RE.test(line);
+}
+
+/**
+ * Detects whether a text buffer still contains unresolved Git/diff3 conflict markers
+ * (`<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`).
+ */
+export function hasUnresolvedConflictMarkers(text: string): boolean {
+  if (!text) return false;
+  return text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .some((line) => CONFLICT_MARKER_LINE_RE.test(line));
+}
+
+/**
+ * Classifies every line of `combinedText` by its provenance against `baseText`, `oursText`,
+ * and `theirsText` for VS Code–style origin color-coding in the Clash Resolver editor.
+ */
+export function classifyCombinedResultLines(
+  combinedText: string,
+  baseText: string,
+  oursText: string,
+  theirsText: string,
+): CombinedLineOrigin[] {
+  const splitLines = (value: string): string[] =>
+    value.replace(/\r\n?/g, '\n').split('\n');
+
+  const combinedLines = splitLines(combinedText);
+  const baseLines = splitLines(baseText);
+  const oursLines = splitLines(oursText);
+  const theirsLines = splitLines(theirsText);
+
+  const baseSet = new Set(baseLines);
+  const oursSet = new Set(oursLines);
+  const theirsSet = new Set(theirsLines);
+
+  const baseTrimmed = new Set(baseLines.map((l) => l.trim()).filter(Boolean));
+  const oursTrimmed = new Set(oursLines.map((l) => l.trim()).filter(Boolean));
+  const theirsTrimmed = new Set(theirsLines.map((l) => l.trim()).filter(Boolean));
+
+  let markerZone: 'none' | 'ours' | 'base' | 'theirs' = 'none';
+
+  return combinedLines.map((line) => {
+    if (isConflictMarkerLine(line)) {
+      if (line.startsWith('<<<<<<<')) {
+        markerZone = 'ours';
+      } else if (line.startsWith('|||||||')) {
+        markerZone = 'base';
+      } else if (line.startsWith('=======')) {
+        markerZone = 'theirs';
+      } else if (line.startsWith('>>>>>>>')) {
+        markerZone = 'none';
+      }
+      return 'marker';
+    }
+
+    const trimmed = line.trim();
+    if (!trimmed) {
+      return 'both';
+    }
+
+    const inOurs = oursSet.has(line) || oursTrimmed.has(trimmed);
+    const inTheirs = theirsSet.has(line) || theirsTrimmed.has(trimmed);
+    const inBase = baseSet.has(line) || baseTrimmed.has(trimmed);
+
+    if (markerZone === 'ours') {
+      return inOurs ? 'ours' : 'custom';
+    }
+    if (markerZone === 'base') {
+      return inBase ? 'both' : 'custom';
+    }
+    if (markerZone === 'theirs') {
+      return inTheirs ? 'theirs' : 'custom';
+    }
+
+    if (inOurs && inTheirs) return 'both';
+    if (inOurs) return 'ours';
+    if (inTheirs) return 'theirs';
+    if (inBase) return 'both';
+    return 'custom';
+  });
 }
 
 /**
@@ -89,18 +182,20 @@ export function evaluateHunkPreview(
 ): HunkPreviewState {
   const combinedText = resolveHunkPreviewText(hunk, action);
   const syntaxCheck = checkLatexSyntax(combinedText);
+  const hasConflictMarkers = hasUnresolvedConflictMarkers(combinedText);
   return {
     hunkId: hunk.id,
     action: action ?? null,
     combinedText,
     syntaxCheck,
+    hasConflictMarkers,
     delegatesSynthesis: action?.kind === 'delegate_agent_synthesis',
   };
 }
 
 /**
  * Checks whether every conflict hunk has an explicit resolution chosen and whether
- * any resolved hunk has unbalanced LaTeX delimiters.
+ * any resolved hunk has unbalanced LaTeX delimiters or unresolved conflict markers.
  */
 export function evaluateResolutionReadiness(
   hunks: readonly ConflictHunk[],
@@ -110,6 +205,7 @@ export function evaluateResolutionReadiness(
   totalCount: number;
   allResolved: boolean;
   hasSyntaxIssues: boolean;
+  hasConflictMarkers: boolean;
   hasSynthesisDelegation: boolean;
   previews: HunkPreviewState[];
 } {
@@ -118,6 +214,9 @@ export function evaluateResolutionReadiness(
   const hasSyntaxIssues = previews.some(
     (p) => p.action !== null && !p.delegatesSynthesis && !p.syntaxCheck.valid,
   );
+  const hasConflictMarkers = previews.some(
+    (p) => p.action !== null && !p.delegatesSynthesis && p.hasConflictMarkers,
+  );
   const hasSynthesisDelegation = previews.some((p) => p.delegatesSynthesis);
 
   return {
@@ -125,6 +224,7 @@ export function evaluateResolutionReadiness(
     totalCount: hunks.length,
     allResolved: hunks.length === 0 || resolvedCount === hunks.length,
     hasSyntaxIssues,
+    hasConflictMarkers,
     hasSynthesisDelegation,
     previews,
   };

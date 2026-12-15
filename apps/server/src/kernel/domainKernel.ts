@@ -1860,6 +1860,10 @@ export class DomainKernel {
         .map((f) => f.path),
     );
     const files: Record<string, ProposalDetailFileEntry> = {};
+    const conflictedFilePaths = new Set(conflicts.map((c) => c.file_path));
+    const blockingWarningPaths = new Set(
+      mergeWarnings.filter((w) => w.severity === 'blocking').map((w) => w.file_path),
+    );
 
     for (const filePath of refreshed.files_touched) {
       if (assetPaths.has(filePath) || binaryPaths.has(filePath)) continue;
@@ -1876,7 +1880,10 @@ export class DomainKernel {
         merged,
         merged_hash: mergedHash,
         has_drift: base !== current,
-        no_op_merge: merged === current,
+        no_op_merge:
+          !conflictedFilePaths.has(filePath) &&
+          !blockingWarningPaths.has(filePath) &&
+          merged === current,
       };
     }
 

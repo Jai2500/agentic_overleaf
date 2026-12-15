@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   GitPullRequest,
   CheckCircle2,
@@ -24,6 +24,7 @@ import {
   RefreshCw,
   MessagesSquare,
   GitMerge,
+  MoreHorizontal,
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import type {
@@ -51,7 +52,7 @@ import {
   useUpdateProposalVisibility,
 } from '../api/queries';
 import { buildProposalPreview } from '../api/daemon';
-import { PrincipalBadge } from '../components/PrincipalBadge';
+import { PrincipalAvatar, getPrincipalAvatarUrl } from '../components/PrincipalBadge';
 import {
   acceptTrackedChange,
   buildProposedTextFromTrackedChanges,
@@ -99,66 +100,105 @@ export function parseRevisionRequests(descriptionMd: string | null | undefined):
   return entries;
 }
 
-const VerificationPillRow: React.FC<{ badges: VerificationBadges }> = ({ badges }) => {
-  const compileColor =
-    badges.compile_status === 'pass'
-      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-      : badges.compile_status === 'warn'
-        ? 'bg-amber-50 text-amber-800 border-amber-200'
-        : badges.compile_status === 'fail'
-          ? 'bg-red-50 text-red-700 border-red-200'
-          : 'bg-gray-50 text-gray-500 border-gray-200';
-
-  const refColor =
-    badges.ref_integrity === 'ok'
-      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-      : badges.ref_integrity === 'unchecked'
-        ? 'bg-gray-50 text-gray-500 border-gray-200'
-        : 'bg-red-50 text-red-700 border-red-200';
-
+function formatVerificationSummary(badges: VerificationBadges): string {
+  const parts = [
+    `Compile: ${badges.compile_status}`,
+    `Refs: ${badges.ref_integrity.replace(/_/g, ' ')}`,
+  ];
   const claimCount = badges.novel_claim_flags?.length ?? 0;
+  if (claimCount > 0) {
+    parts.push(`${claimCount} novel claim${claimCount === 1 ? '' : 's'}`);
+  }
+  if (typeof badges.page_delta === 'number' && Math.abs(badges.page_delta) >= 0.05) {
+    parts.push(
+      `Page delta: ${badges.page_delta >= 0 ? '+' : ''}${badges.page_delta.toFixed(1)}p`,
+    );
+  }
+  return parts.join(' · ');
+}
+
+function hasNotableVerificationBadges(badges: VerificationBadges): boolean {
+  const showCompile = badges.compile_status === 'fail' || badges.compile_status === 'warn';
+  const showRefs =
+    badges.ref_integrity !== 'ok' && badges.ref_integrity !== 'unchecked';
+  const claimCount = badges.novel_claim_flags?.length ?? 0;
+  const showPageDelta =
+    typeof badges.page_delta === 'number' && Math.abs(badges.page_delta) >= 0.05;
+  return showCompile || showRefs || claimCount > 0 || showPageDelta;
+}
+
+/**
+ * Renders ONLY notable verification signals inline on a proposal card.
+ * Routine states (`Compile: unchecked`, `Compile: pass`, `Refs: ok`, `Refs: unchecked`, `0p`)
+ * stay quiet so cards remain calm and scannable; full status is surfaced via tooltips.
+ */
+const NotableVerificationPills: React.FC<{ badges: VerificationBadges }> = ({ badges }) => {
+  const showCompile = badges.compile_status === 'fail' || badges.compile_status === 'warn';
+  const showRefs =
+    badges.ref_integrity !== 'ok' && badges.ref_integrity !== 'unchecked';
+  const claimCount = badges.novel_claim_flags?.length ?? 0;
+  const showPageDelta =
+    typeof badges.page_delta === 'number' && Math.abs(badges.page_delta) >= 0.05;
+
+  if (!showCompile && !showRefs && claimCount === 0 && !showPageDelta) {
+    return null;
+  }
+
+  const fullSummary = formatVerificationSummary(badges);
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium">
-      <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${compileColor}`}>
-        {badges.compile_status === 'pass' ? (
-          <CheckCircle2 className="w-3 h-3" />
-        ) : badges.compile_status === 'fail' ? (
-          <XCircle className="w-3 h-3" />
-        ) : (
-          <AlertTriangle className="w-3 h-3" />
-        )}
-        Compile: {badges.compile_status}
-      </span>
+    <>
+      {showCompile && (
+        <span
+          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+            badges.compile_status === 'fail'
+              ? 'bg-red-50 text-red-700 border-red-200'
+              : 'bg-amber-50 text-amber-800 border-amber-200'
+          }`}
+          title={fullSummary}
+        >
+          {badges.compile_status === 'fail' ? (
+            <XCircle className="w-2.5 h-2.5 shrink-0" />
+          ) : (
+            <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+          )}
+          Compile: {badges.compile_status}
+        </span>
+      )}
 
-      <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${refColor}`}>
-        {badges.ref_integrity === 'ok' ? (
-          <CheckCircle2 className="w-3 h-3" />
-        ) : badges.ref_integrity === 'unchecked' ? (
-          <AlertTriangle className="w-3 h-3" />
-        ) : (
-          <XCircle className="w-3 h-3" />
-        )}
-        Refs: {badges.ref_integrity.replace('_', ' ')}
-      </span>
+      {showRefs && (
+        <span
+          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium bg-red-50 text-red-700 border-red-200"
+          title={fullSummary}
+        >
+          <XCircle className="w-2.5 h-2.5 shrink-0" />
+          Refs: {badges.ref_integrity.replace(/_/g, ' ')}
+        </span>
+      )}
 
       {claimCount > 0 && (
         <span
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border bg-amber-50 text-amber-800 border-amber-200"
-          title={badges.novel_claim_flags.join('\n')}
+          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium bg-amber-50 text-amber-800 border-amber-200"
+          title={`${fullSummary}\n${badges.novel_claim_flags.join('\n')}`}
         >
-          <AlertTriangle className="w-3 h-3" />
+          <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
           {claimCount} Novel Claim{claimCount === 1 ? '' : 's'}
         </span>
       )}
 
-      {typeof badges.page_delta === 'number' && (
-        <span className="inline-flex items-center px-1.5 py-0.5 rounded border bg-slate-50 text-slate-700 border-slate-200 font-mono">
+      {showPageDelta && typeof badges.page_delta === 'number' && (
+        <span
+          className="inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-mono font-medium bg-slate-50 text-slate-700 border-slate-200"
+          title={fullSummary}
+        >
           {badges.page_delta >= 0 ? '+' : ''}
-          {badges.page_delta.toFixed(2)}p
+          {Math.abs(badges.page_delta - Math.round(badges.page_delta)) < 0.05
+            ? Math.round(badges.page_delta)
+            : badges.page_delta.toFixed(1)}
+          p
         </span>
       )}
-    </div>
+    </>
   );
 };
 
@@ -184,7 +224,7 @@ const ProposalDetailInsights: React.FC<{
   const warnings = detail.merge_warnings ?? [];
   const blocking = warnings.filter((w) => w.severity === 'blocking');
   const advisory = warnings.filter((w) => w.severity !== 'blocking');
-  const allNoOp = isProposalAllNoOp(detail);
+  const allNoOp = proposal.mergeability !== 'conflicted' && isProposalAllNoOp(detail);
 
   if (blocking.length === 0 && advisory.length === 0 && !allNoOp) {
     return null;
@@ -240,22 +280,38 @@ const ProposalExpandedDiff: React.FC<{
   diffLayout: 'inline' | 'side-by-side';
   fileChangeByPath: Map<string, ProposalFileChangeSummary>;
   onOpenFileTab: (filePath: string) => void;
-}> = ({ projectId, proposal, diffLayout, fileChangeByPath, onOpenFileTab }) => {
+  isInspecting?: boolean;
+  onToggleOverlay?: () => void;
+}> = ({
+  projectId,
+  proposal,
+  diffLayout,
+  fileChangeByPath,
+  onOpenFileTab,
+  isInspecting = false,
+  onToggleOverlay,
+}) => {
   const detailQuery = useProposalDetail(projectId, proposal.id);
   const [preferredLens, setPreferredLens] = useState<ProposalDiffLens | undefined>(undefined);
+
+  const isConflicted =
+    proposal.mergeability === 'conflicted' ||
+    detailQuery.data?.mergeability === 'conflicted' ||
+    (detailQuery.data?.conflicts?.length ?? 0) > 0;
 
   const fileEntries = useMemo(() => {
     const files = detailQuery.data?.files;
     if (!files) return null;
     return Object.entries(files).map(([filePath, fileDetail]) => ({
       filePath,
-      view: resolveProposalFileDiffView(fileDetail, preferredLens),
+      view: resolveProposalFileDiffView(fileDetail, preferredLens, isConflicted),
     }));
-  }, [detailQuery.data, preferredLens]);
+  }, [detailQuery.data, preferredLens, isConflicted]);
 
   const anyCanToggleLens = Boolean(fileEntries?.some((e) => e.view.canToggleLens));
+  const defaultLens: ProposalDiffLens = isConflicted ? 'author_diff' : 'merge_preview';
   const activeLens: ProposalDiffLens =
-    anyCanToggleLens ? (preferredLens ?? 'merge_preview') : 'author_diff';
+    anyCanToggleLens ? (preferredLens ?? defaultLens) : 'author_diff';
 
   const renderDiffBlock = (
     key: string,
@@ -435,36 +491,57 @@ const ProposalExpandedDiff: React.FC<{
 
   return (
     <div className="mt-2 space-y-2">
-      {anyCanToggleLens && (
+      {(anyCanToggleLens || onToggleOverlay) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-indigo-50/50 border border-indigo-200 px-2 py-1 text-[10.5px]">
           <span className="text-indigo-900 font-medium">
-            {activeLens === 'merge_preview'
-              ? 'Merge Preview (Live → After Merge)'
-              : "Author's Diff (Base → Proposed)"}
+            {anyCanToggleLens
+              ? activeLens === 'merge_preview'
+                ? 'Merge Preview (Live → After Merge)'
+                : "Author's Diff (Base → Proposed)"
+              : 'Proposed Changes'}
           </span>
-          <div className="inline-flex rounded-md border border-indigo-200 bg-[var(--cx-surface)] p-0.5 text-[10px]">
-            <button
-              type="button"
-              onClick={() => setPreferredLens('merge_preview')}
-              className={`px-1.5 py-0.5 rounded font-medium ${
-                activeLens === 'merge_preview'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              Merge Preview
-            </button>
-            <button
-              type="button"
-              onClick={() => setPreferredLens('author_diff')}
-              className={`px-1.5 py-0.5 rounded font-medium ${
-                activeLens === 'author_diff'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              Author&apos;s Diff
-            </button>
+          <div className="flex items-center gap-1.5">
+            {anyCanToggleLens && (
+              <div className="inline-flex rounded-md border border-indigo-200 bg-[var(--cx-surface)] p-0.5 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setPreferredLens('merge_preview')}
+                  className={`px-1.5 py-0.5 rounded font-medium ${
+                    activeLens === 'merge_preview'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  Merge Preview
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreferredLens('author_diff')}
+                  className={`px-1.5 py-0.5 rounded font-medium ${
+                    activeLens === 'author_diff'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  Author&apos;s Diff
+                </button>
+              </div>
+            )}
+            {onToggleOverlay && (
+              <button
+                type="button"
+                onClick={onToggleOverlay}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
+                  isInspecting
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-[var(--cx-surface)] text-gray-700 border-indigo-200 hover:bg-indigo-50'
+                }`}
+                title={isInspecting ? 'Hide inline diff overlay in editor' : 'Preview diff inline in editor'}
+              >
+                {isInspecting ? <EyeOff className="w-2.5 h-2.5" /> : <Eye className="w-2.5 h-2.5" />}
+                {isInspecting ? 'Hide Overlay' : 'Overlay'}
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -537,7 +614,27 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const [filter, setFilter] = useState<'open' | 'staged' | 'history'>('open');
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
   const [expandedSupersedesId, setExpandedSupersedesId] = useState<string | null>(null);
+  const [expandedRationaleIds, setExpandedRationaleIds] = useState<Record<string, boolean>>({});
+  const [openActionMenuId, setOpenActionMenuId] = useState<string | null>(null);
   const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
+
+  useEffect(() => {
+    if (!openActionMenuId) return;
+    const handleMouseDown = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest('[data-proposal-menu]')) return;
+      setOpenActionMenuId(null);
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setOpenActionMenuId(null);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openActionMenuId]);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [overlapPrompt, setOverlapPrompt] = useState<{
@@ -955,11 +1052,32 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     const isOpeningDiscussion = openingDiscussionForId === proposal.id;
     const fileChanges = classifyProposalFileChanges(proposal, existingFilePaths);
     const fileChangeByPath = new Map(fileChanges.map((fc) => [fc.path, fc]));
+    const authorName = author?.display_name ?? proposal.author_principal_id;
+    const authorKind = author?.kind ?? 'human';
+    const authorOwner =
+      author?.kind === 'agent' && author.owner_user_id
+        ? principalsById.get(author.owner_user_id) ?? null
+        : null;
+    const authorTooltipParts = [authorName];
+    if (author?.kind === 'agent') {
+      if (authorOwner) authorTooltipParts.push(`Owner: ${authorOwner.display_name}`);
+      if (author.harness_hint) authorTooltipParts.push(`Harness: ${author.harness_hint}`);
+      if (author.model_hint) authorTooltipParts.push(`Model: ${author.model_hint}`);
+    }
+    const authorTooltip = authorTooltipParts.join(' · ');
+    const isRationaleExpanded = Boolean(expandedRationaleIds[proposal.id]);
+    const hasLongRationale = (proposal.rationale?.length ?? 0) > 140;
+    const isActionMenuOpen = openActionMenuId === proposal.id;
+    const hasHunks = Boolean(proposal.hunks && proposal.hunks.length > 0);
+    const hunkCount = proposal.hunks?.length ?? 0;
+    const verificationSummary = formatVerificationSummary(proposal.verification_badges);
+    const hasSupersedes =
+      Boolean(proposal.supersedes_proposal_ids && proposal.supersedes_proposal_ids.length > 0);
 
     return (
       <article
         key={proposal.id}
-        className={`relative rounded-xl border p-3 space-y-2.5 transition-colors bg-white ${
+        className={`relative rounded-xl border p-3 space-y-2 transition-colors bg-white ${
           isConflicted
             ? 'border-red-300 ring-1 ring-red-100'
             : isStaged
@@ -975,462 +1093,574 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
             className="pointer-events-none absolute -left-3 top-4 w-2.5 h-0.5 rounded-full bg-indigo-500/75"
           />
         )}
-        {/* Top metadata row */}
+
+        {/* Header Row: Crisp Title + Notable Status Chips Only */}
         <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+          <h3 className="text-xs font-semibold text-gray-900 leading-snug min-w-0 flex-1">
+            {proposal.title}
+          </h3>
+          <div className="flex items-center gap-1 shrink-0">
+            {proposal.revision_number > 1 && (
+              <span className="font-mono text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
                 v{proposal.revision_number}
               </span>
-              {anchorLine !== null && activeFile && (
+            )}
+            {isStaged && (
+              <span
+                className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300"
+                title="Private agent draft visible only to you until shared"
+              >
+                <Lock className="w-2.5 h-2.5" />
+                Private
+              </span>
+            )}
+            {isConflicted && isOpen && (
+              <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200">
+                <Zap className="w-2.5 h-2.5" />
+                Clash
+              </span>
+            )}
+            {proposal.mergeability === 'auto_rebased' && isOpen && (
+              <span
+                className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200"
+                title="Cleanly auto-rebased onto recent canonical edits"
+              >
+                <GitMerge className="w-2.5 h-2.5" />
+                Rebased
+              </span>
+            )}
+            {!isOpen && (
+              <span className="text-[10px] uppercase tracking-wide font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                {proposal.status}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Single Compact Author & Timestamp Row */}
+        <div className="flex items-center justify-between gap-2 text-[11px]">
+          <div className="inline-flex items-center gap-1.5 min-w-0" title={authorTooltip}>
+            <PrincipalAvatar
+              kind={authorKind}
+              displayName={authorName}
+              color={author?.avatar_color || '#4F46E5'}
+              avatarUrl={getPrincipalAvatarUrl(author)}
+              harnessHint={author?.harness_hint}
+              size="xs"
+              title={authorTooltip}
+            />
+            <span className="font-medium text-gray-800 truncate">{authorName}</span>
+            {author?.kind === 'agent' && (
+              <span className="text-[10.5px] text-gray-400 truncate">
+                · {authorOwner ? authorOwner.display_name : 'Agent'}
+              </span>
+            )}
+          </div>
+          <span
+            className="text-[10px] text-gray-400 shrink-0 tabular-nums"
+            title={verificationSummary}
+          >
+            {new Date(proposal.updated_at).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })}
+          </span>
+        </div>
+
+        {/* Clean Rationale (no loud header box) */}
+        {proposal.rationale && (
+          <div className="text-[11.5px] text-gray-600 leading-relaxed">
+            <p className={hasLongRationale && !isRationaleExpanded ? 'line-clamp-2' : ''}>
+              {proposal.rationale}
+            </p>
+            {hasLongRationale && (
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedRationaleIds((prev) => ({
+                    ...prev,
+                    [proposal.id]: !prev[proposal.id],
+                  }))
+                }
+                className="mt-0.5 text-[10.5px] font-medium text-indigo-700 hover:underline"
+              >
+                {isRationaleExpanded ? 'less' : 'more'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Compact Files, Anchor Line, Supersedes & Notable Verification Badges Row */}
+        {(fileChanges.length > 0 ||
+          (anchorLine !== null && activeFile) ||
+          hasSupersedes ||
+          hasNotableVerificationBadges(proposal.verification_badges)) && (
+          <div
+            className="flex flex-wrap items-center gap-1.5 text-[10px]"
+            title={verificationSummary}
+          >
+            {fileChanges.map((fc) => {
+              const badgeCls =
+                fc.changeKind === 'added'
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                  : fc.changeKind === 'deleted'
+                    ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                    : fc.kind === 'asset'
+                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                      : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100';
+              const tag =
+                fc.kind === 'asset'
+                  ? fc.changeKind === 'added'
+                    ? 'NEW FIG'
+                    : fc.changeKind === 'deleted'
+                      ? 'DEL FIG'
+                      : 'UPD FIG'
+                  : fc.changeKind === 'added'
+                    ? 'NEW'
+                    : fc.changeKind === 'deleted'
+                      ? 'DEL'
+                      : null;
+              const countText =
+                fc.kind === 'asset'
+                  ? ''
+                  : fc.changeKind === 'added' && fc.addedLines > 0
+                    ? `+${fc.addedLines}`
+                    : fc.changeKind === 'deleted' && fc.deletedLines > 0
+                      ? `-${fc.deletedLines}`
+                      : fc.addedLines > 0 || fc.deletedLines > 0
+                        ? `+${fc.addedLines}/-${fc.deletedLines}`
+                        : '';
+              return (
+                <button
+                  key={fc.path}
+                  type="button"
+                  onClick={() =>
+                    openProposalFileTab({
+                      id: `prop:${proposal.id}:${fc.path}`,
+                      proposalId: proposal.id,
+                      proposalTitle: proposal.title,
+                      filePath: fc.path,
+                      kind: fc.kind,
+                      changeKind: fc.changeKind,
+                      asset: fc.asset,
+                    })
+                  }
+                  title={`Open full read-only preview tab for ${fc.path}`}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono transition-colors cursor-pointer max-w-full ${badgeCls}`}
+                >
+                  <FileText className="w-2.5 h-2.5 opacity-60 shrink-0" />
+                  {tag && (
+                    <span className="font-sans text-[9px] font-bold tracking-wide shrink-0">
+                      {tag}
+                    </span>
+                  )}
+                  <span className="truncate">{fc.path}</span>
+                  {countText && <span className="opacity-70 shrink-0">{countText}</span>}
+                </button>
+              );
+            })}
+
+            {anchorLine !== null && activeFile && (
+              <button
+                type="button"
+                onClick={() => jumpToEditorLine(activeFile.path, anchorLine, 1)}
+                className="inline-flex items-center gap-0.5 font-mono text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 hover:underline shrink-0"
+                title={`Jump to ${activeFile.path}:${anchorLine}`}
+              >
+                <MapPin className="w-2.5 h-2.5" />
+                Ln {anchorLine}
+              </button>
+            )}
+
+            <NotableVerificationPills badges={proposal.verification_badges} />
+
+            {hasSupersedes && proposal.supersedes_proposal_ids && (
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedSupersedesId((cur) => (cur === proposal.id ? null : proposal.id))
+                }
+                className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 border border-gray-200 hover:border-indigo-300 hover:text-indigo-700 transition-colors shrink-0"
+                title="Inspect earlier superseded version(s)"
+              >
+                <RotateCcw className="w-2.5 h-2.5" />
+                Replaces {proposal.supersedes_proposal_ids.length} earlier{' '}
+                {proposal.supersedes_proposal_ids.length === 1 ? 'version' : 'versions'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Expandable Superseded History Preview */}
+        {expandedSupersedesId === proposal.id &&
+          proposal.supersedes_proposal_ids &&
+          proposal.supersedes_proposal_ids.length > 0 && (
+            <div className="rounded-lg bg-gray-50 border border-gray-200 p-2 space-y-1.5 text-[11px]">
+              <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-gray-500">
+                <span>
+                  Superseded Earlier Version
+                  {proposal.supersedes_proposal_ids.length === 1 ? '' : 's'}
+                </span>
                 <button
                   type="button"
-                  onClick={() => jumpToEditorLine(activeFile.path, anchorLine, 1)}
-                  className="inline-flex items-center gap-0.5 font-mono text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 hover:underline"
-                  title={`Jump to ${activeFile.path}:${anchorLine}`}
+                  onClick={() => setExpandedSupersedesId(null)}
+                  className="text-gray-400 hover:text-gray-700"
+                  aria-label="Close superseded preview"
                 >
-                  <MapPin className="w-2.5 h-2.5" />
-                  Ln {anchorLine}
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+              {proposal.supersedes_proposal_ids.map((supId) => {
+                const sup = proposalsById.get(supId);
+                return (
+                  <div
+                    key={supId}
+                    className="rounded-md bg-white border border-gray-200 px-2 py-1.5 space-y-0.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-gray-800 truncate">
+                        {sup ? `v${sup.revision_number} · ${sup.title}` : supId}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFilter('history');
+                          setExpandedDiffId(supId);
+                          setExpandedSupersedesId(null);
+                        }}
+                        className="text-[10px] font-medium text-indigo-700 hover:underline whitespace-nowrap shrink-0"
+                      >
+                        View in Closed →
+                      </button>
+                    </div>
+                    {sup?.rationale && (
+                      <p className="text-[10.5px] text-gray-500 line-clamp-2 leading-snug">
+                        {sup.rationale}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+        {/* Visible Revision Requested Banner */}
+        {revisionNotes.length > 0 && (
+          <div
+            style={{
+              backgroundColor: 'var(--cx-surface-subtle)',
+              borderColor: 'var(--cx-border-strong)',
+              color: 'var(--cx-text)',
+            }}
+            className="rounded-lg border border-l-2 border-l-amber-500 px-2.5 py-2 text-xs space-y-1.5"
+          >
+            <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider font-semibold text-amber-700">
+              <RotateCcw className="w-3 h-3 shrink-0" />
+              <span>
+                Revision Requested{revisionNotes.length > 1 ? ` (${revisionNotes.length})` : ''}
+              </span>
+            </div>
+            <ul className="space-y-1">
+              {revisionNotes.map((note, idx) => (
+                <li key={idx} className="leading-relaxed whitespace-pre-wrap break-words">
+                  {note}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* Merge Warnings / Genuine No-Op Banners */}
+        <ProposalDetailInsights
+          projectId={projectId}
+          proposal={proposal}
+          isOpen={isOpen}
+          shouldLoad={
+            isDiffExpanded ||
+            isInspecting ||
+            (isOpen && proposal.mergeability === 'auto_rebased')
+          }
+          onCloseAsAlreadyApplied={() =>
+            void handleReject(proposal.id, false, 'Already applied on main.')
+          }
+          closingAlreadyApplied={rejectProposal.isPending}
+        />
+
+        {/* Expanded Inline Diff */}
+        {hasHunks && isDiffExpanded && (
+          <ProposalExpandedDiff
+            projectId={projectId}
+            proposal={proposal}
+            diffLayout={diffLayout}
+            fileChangeByPath={fileChangeByPath}
+            isInspecting={isInspecting}
+            onToggleOverlay={
+              isOpen ? () => setInspectedProposalId(isInspecting ? null : proposal.id) : undefined
+            }
+            onOpenFileTab={(filePath) => {
+              const fileInfo = fileChangeByPath.get(filePath);
+              openProposalFileTab({
+                id: `prop:${proposal.id}:${filePath}`,
+                proposalId: proposal.id,
+                proposalTitle: proposal.title,
+                filePath,
+                kind: fileInfo?.kind ?? 'text',
+                changeKind: fileInfo?.changeKind ?? 'modified',
+                asset: fileInfo?.asset,
+              });
+            }}
+          />
+        )}
+
+        {/* Clean Action Footer (Open: Primary CTA + Diff + ⋯ More Dropdown) */}
+        {isOpen && (
+          <div className="pt-1.5 border-t border-gray-100 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {isConflicted ? (
+                <button
+                  type="button"
+                  onClick={() => setClashResolverProposalId(proposal.id)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-600 text-white text-[11px] font-medium hover:bg-red-700 transition-colors"
+                >
+                  <Zap className="w-3 h-3" />
+                  Resolve Clash
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleAccept(proposal)}
+                  disabled={mergeProposal.isPending}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 disabled:opacity-50 transition-colors"
+                >
+                  <Check className="w-3 h-3" />
+                  Accept
                 </button>
               )}
-                      {isStaged && (
-                        <span
-                          className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300"
-                          title="Private agent draft visible only to you until shared"
-                        >
-                          <Lock className="w-2.5 h-2.5" />
-                          Private
-                        </span>
-                      )}
-                      {isConflicted && isOpen && (
-                        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200">
-                          <Zap className="w-2.5 h-2.5" />
-                          Clash
-                        </span>
-                      )}
-                      {proposal.mergeability === 'auto_rebased' && isOpen && (
-                        <span
-                          className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200"
-                          title="Cleanly auto-rebased onto recent canonical edits"
-                        >
-                          <GitMerge className="w-2.5 h-2.5" />
-                          Auto-rebased
-                        </span>
-                      )}
-                      {revisionNotes.length > 0 && isOpen && (
-                        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-300">
-                          <RotateCcw className="w-2.5 h-2.5" />
-                          Revision Requested
-                        </span>
-                      )}
-                      {proposal.supersedes_proposal_ids && proposal.supersedes_proposal_ids.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedSupersedesId((cur) =>
-                              cur === proposal.id ? null : proposal.id,
-                            )
-                          }
-                          className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 border border-gray-200 hover:border-indigo-300 hover:text-indigo-700 transition-colors"
-                          title="Inspect earlier superseded version(s)"
-                        >
-                          <RotateCcw className="w-2.5 h-2.5" />
-                          Replaces {proposal.supersedes_proposal_ids.length} earlier{' '}
-                          {proposal.supersedes_proposal_ids.length === 1 ? 'version' : 'versions'}
-                        </button>
-                      )}
-                      {!isOpen && (
-                        <span className="text-[10px] uppercase tracking-wide font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
-                          {proposal.status}
-                        </span>
-                      )}
-                    </div>
-                    <h3 className="text-xs font-semibold text-gray-900 leading-snug">
-                      {proposal.title}
-                    </h3>
-                  </div>
-                </div>
 
-                {/* Expandable Superseded History Preview */}
-                {expandedSupersedesId === proposal.id &&
-                  proposal.supersedes_proposal_ids &&
-                  proposal.supersedes_proposal_ids.length > 0 && (
-                    <div className="rounded-lg bg-gray-50 border border-gray-200 p-2 space-y-1.5 text-[11px]">
-                      <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-gray-500">
-                        <span>Superseded Earlier Version{proposal.supersedes_proposal_ids.length === 1 ? '' : 's'}</span>
-                        <button
-                          type="button"
-                          onClick={() => setExpandedSupersedesId(null)}
-                          className="text-gray-400 hover:text-gray-700"
-                          aria-label="Close superseded preview"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </div>
-                      {proposal.supersedes_proposal_ids.map((supId) => {
-                        const sup = proposalsById.get(supId);
-                        return (
-                          <div
-                            key={supId}
-                            className="rounded-md bg-white border border-gray-200 px-2 py-1.5 space-y-0.5"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-medium text-gray-800 truncate">
-                                {sup ? `v${sup.revision_number} · ${sup.title}` : supId}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setFilter('history');
-                                  setExpandedDiffId(supId);
-                                  setExpandedSupersedesId(null);
-                                }}
-                                className="text-[10px] font-medium text-indigo-700 hover:underline whitespace-nowrap shrink-0"
-                              >
-                                View in Closed →
-                              </button>
-                            </div>
-                            {sup?.rationale && (
-                              <p className="text-[10.5px] text-gray-500 line-clamp-2 leading-snug">
-                                {sup.rationale}
-                              </p>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+              {hasHunks && (
+                <button
+                  type="button"
+                  onClick={() => setExpandedDiffId(isDiffExpanded ? null : proposal.id)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
+                    isDiffExpanded
+                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                      : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                  }`}
+                  title={
+                    isDiffExpanded
+                      ? 'Collapse inline diff'
+                      : `Inspect ${hunkCount} proposed hunk${hunkCount === 1 ? '' : 's'}`
+                  }
+                >
+                  {isDiffExpanded ? (
+                    <ChevronUp className="w-3 h-3" />
+                  ) : (
+                    <ChevronDown className="w-3 h-3" />
                   )}
+                  Diff
+                </button>
+              )}
 
-                {/* Author */}
-                <div className="flex items-center justify-between gap-2">
-                  <PrincipalBadge
-                    principal={author}
-                    principalsById={principalsById}
-                    fallbackId={proposal.author_principal_id}
-                    size="xs"
-                  />
-                  <span className="text-[10px] text-gray-400">
-                    {new Date(proposal.updated_at).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </span>
-                </div>
+              {isInspecting && (
+                <span className="text-[10px] font-medium text-indigo-700 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200">
+                  Overlay on
+                </span>
+              )}
+            </div>
 
-                {/* Mandatory Rationale */}
-                <div className="text-xs text-gray-700 bg-gray-50 border border-gray-100 rounded-lg px-2.5 py-2 leading-relaxed">
-                  <span className="text-[10px] uppercase tracking-wider font-semibold text-gray-400 block mb-0.5">
-                    Rationale
-                  </span>
-                  {proposal.rationale}
-                </div>
+            <div className="relative shrink-0" data-proposal-menu>
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={isActionMenuOpen}
+                aria-label="More proposal actions"
+                onClick={() =>
+                  setOpenActionMenuId((cur) => (cur === proposal.id ? null : proposal.id))
+                }
+                className={`inline-flex items-center justify-center w-7 h-7 rounded-md border text-gray-600 transition-colors ${
+                  isActionMenuOpen
+                    ? 'bg-gray-100 border-gray-300 text-gray-900'
+                    : 'bg-white border-gray-200 hover:bg-gray-50 hover:text-gray-900'
+                }`}
+                title="More actions"
+              >
+                <MoreHorizontal className="w-3.5 h-3.5" />
+              </button>
 
-                {/* Visible Revision Requested Banner */}
-                {revisionNotes.length > 0 && (
-                  <div
-                    style={{
-                      backgroundColor: 'var(--cx-surface-subtle)',
-                      borderColor: 'var(--cx-border-strong)',
-                      color: 'var(--cx-text)',
+              {isActionMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-full mt-1 z-30 w-48 rounded-lg border border-gray-200 bg-white shadow-lg py-1 text-[11.5px] text-gray-700"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setInspectedProposalId(isInspecting ? null : proposal.id);
+                      setOpenActionMenuId(null);
                     }}
-                    className="rounded-lg border border-l-2 border-l-amber-500 px-2.5 py-2 text-xs space-y-1.5"
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-gray-50 transition-colors"
                   >
-                    <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider font-semibold text-amber-700">
-                      <RotateCcw className="w-3 h-3 shrink-0" />
-                      <span>
-                        Revision Requested{revisionNotes.length > 1 ? ` (${revisionNotes.length})` : ''}
-                      </span>
-                    </div>
-                    <ul className="space-y-1">
-                      {revisionNotes.map((note, idx) => (
-                        <li key={idx} className="leading-relaxed whitespace-pre-wrap break-words">
-                          {note}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {/* InkSync Verification Badges */}
-                <VerificationPillRow badges={proposal.verification_badges} />
-
-                {/* Clickable Files & Figures touched (1-click Virtual Proposal Preview Tabs) */}
-                {fileChanges.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
-                    <FileText className="w-3 h-3 text-gray-400 shrink-0" />
-                    {fileChanges.map((fc) => {
-                      const badgeCls =
-                        fc.changeKind === 'added'
-                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                          : fc.changeKind === 'deleted'
-                            ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
-                            : fc.kind === 'asset'
-                              ? 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
-                              : 'bg-gray-100 text-gray-700 border-gray-200 hover:bg-gray-200/70';
-                      const pillLabel =
-                        fc.kind === 'asset'
-                          ? fc.changeKind === 'added'
-                            ? 'NEW FIG'
-                            : fc.changeKind === 'deleted'
-                              ? 'DEL FIG'
-                              : 'UPD FIG'
-                          : fc.changeKind === 'added'
-                            ? 'NEW'
-                            : fc.changeKind === 'deleted'
-                              ? 'DEL'
-                              : 'MOD';
-                      const countText =
-                        fc.kind === 'asset'
-                          ? ''
-                          : fc.changeKind === 'added' && fc.addedLines > 0
-                            ? `+${fc.addedLines}`
-                            : fc.changeKind === 'deleted' && fc.deletedLines > 0
-                              ? `-${fc.deletedLines}`
-                              : fc.addedLines > 0 || fc.deletedLines > 0
-                                ? `+${fc.addedLines}/-${fc.deletedLines}`
-                                : '';
-                      return (
-                        <button
-                          key={fc.path}
-                          type="button"
-                          onClick={() =>
-                            openProposalFileTab({
-                              id: `prop:${proposal.id}:${fc.path}`,
-                              proposalId: proposal.id,
-                              proposalTitle: proposal.title,
-                              filePath: fc.path,
-                              kind: fc.kind,
-                              changeKind: fc.changeKind,
-                              asset: fc.asset,
-                            })
-                          }
-                          title="Open full read-only preview tab in editor"
-                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border transition-colors cursor-pointer ${badgeCls}`}
-                        >
-                          <span className="font-sans text-[9px] font-bold tracking-wide">
-                            {pillLabel}
-                          </span>
-                          <span>{fc.path}</span>
-                          {countText && <span className="opacity-75">{countText}</span>}
-                          <ExternalLink className="w-2.5 h-2.5 opacity-60 shrink-0" />
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Merge Warnings / No-Op Banners */}
-                <ProposalDetailInsights
-                  projectId={projectId}
-                  proposal={proposal}
-                  isOpen={isOpen}
-                  shouldLoad={
-                    isDiffExpanded ||
-                    isInspecting ||
-                    (isOpen && proposal.mergeability === 'auto_rebased')
-                  }
-                  onCloseAsAlreadyApplied={() =>
-                    void handleReject(proposal.id, false, 'Already applied on main.')
-                  }
-                  closingAlreadyApplied={rejectProposal.isPending}
-                />
-
-                {/* Expandable Diff Preview */}
-                {proposal.hunks && proposal.hunks.length > 0 && (
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => setExpandedDiffId(isDiffExpanded ? null : proposal.id)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:underline"
-                    >
-                      {isDiffExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                      {isDiffExpanded ? 'Hide Diff' : `View ${proposal.hunks.length} Hunk${proposal.hunks.length === 1 ? '' : 's'}`}
-                    </button>
-
-                    {isDiffExpanded && (
-                      <ProposalExpandedDiff
-                        projectId={projectId}
-                        proposal={proposal}
-                        diffLayout={diffLayout}
-                        fileChangeByPath={fileChangeByPath}
-                        onOpenFileTab={(filePath) => {
-                          const fileInfo = fileChangeByPath.get(filePath);
-                          openProposalFileTab({
-                            id: `prop:${proposal.id}:${filePath}`,
-                            proposalId: proposal.id,
-                            proposalTitle: proposal.title,
-                            filePath,
-                            kind: fileInfo?.kind ?? 'text',
-                            changeKind: fileInfo?.changeKind ?? 'modified',
-                            asset: fileInfo?.asset,
-                          });
-                        }}
-                      />
-                    )}
-                  </div>
-                )}
-
-                {/* Action Row */}
-                {isOpen && (
-                  <div className="pt-1 border-t border-gray-100 flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setInspectedProposalId(isInspecting ? null : proposal.id)}
-                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
-                        isInspecting
-                          ? 'bg-indigo-600 text-white border-indigo-600'
-                          : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
-                      }`}
-                    >
-                      {isInspecting ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                      {isInspecting ? 'Hide Overlay' : 'Overlay'}
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={previewLoadingId === proposal.id}
-                      onClick={() => void handlePdfPreview(proposal.id, 'proposal_preview')}
-                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
-                        daemon.previewingProposalId === proposal.id && daemon.pdfViewMode === 'proposal_preview'
-                          ? 'bg-indigo-100 border-indigo-300 text-indigo-800'
-                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                      }`}
-                    >
-                      <Layers className="w-3 h-3" />
-                      {previewLoadingId === proposal.id ? 'Building...' : 'PDF Preview'}
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={previewLoadingId === proposal.id}
-                      onClick={() => void handlePdfPreview(proposal.id, 'visual_diff')}
-                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
-                        daemon.previewingProposalId === proposal.id && daemon.pdfViewMode === 'visual_diff'
-                          ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
-                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                      }`}
-                      title="Compare rendered Base PDF vs Proposal PDF with pixel-level Visual Diff"
-                    >
-                      <ScanEye className="w-3 h-3" />
-                      Visual Diff
-                    </button>
-
-                    {isStaged && proposal.owner_user_id === currentPrincipal.id && (
-                      <button
-                        type="button"
-                        onClick={() => void handleShareStaged(proposal.id)}
-                        disabled={updateVisibility.isPending}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-50 border border-indigo-200 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100"
-                      >
-                        <Share2 className="w-3 h-3" />
-                        Share with Co-Authors
-                      </button>
-                    )}
-
-                    {isConflicted ? (
-                      <button
-                        type="button"
-                        onClick={() => setClashResolverProposalId(proposal.id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-600 text-white text-[11px] font-medium hover:bg-red-700"
-                      >
-                        <Zap className="w-3 h-3" />
-                        Resolve Clash
-                      </button>
+                    {isInspecting ? (
+                      <EyeOff className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => void handleAccept(proposal)}
-                        disabled={mergeProposal.isPending}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 disabled:opacity-50"
-                      >
-                        <Check className="w-3 h-3" />
-                        Accept
-                      </button>
+                      <Eye className="w-3.5 h-3.5 text-gray-500 shrink-0" />
                     )}
+                    <span>{isInspecting ? 'Hide Overlay' : 'Overlay in Editor'}</span>
+                  </button>
 
-                    <button
-                      type="button"
-                      disabled={isOpeningDiscussion}
-                      onClick={() => void handleDiscussProposal(proposal, linkedDiscussion)}
-                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                        linkedDiscussion
-                          ? 'bg-indigo-50 border-indigo-200 text-indigo-800 hover:bg-indigo-100'
-                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                      }`}
-                      title={
-                        linkedDiscussion
-                          ? `Open linked discussion: ${linkedDiscussion.title}`
-                          : 'Start a linked discussion thread for this proposal'
-                      }
-                    >
-                      <MessagesSquare className="w-3 h-3" />
-                      {isOpeningDiscussion
-                        ? 'Opening...'
-                        : linkedDiscussion
-                          ? 'Discussion'
-                          : 'Discuss'}
-                    </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={previewLoadingId === proposal.id}
+                    onClick={() => {
+                      setOpenActionMenuId(null);
+                      void handlePdfPreview(proposal.id, 'proposal_preview');
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-gray-50 disabled:opacity-50 transition-colors"
+                  >
+                    <Layers className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                    <span>
+                      {previewLoadingId === proposal.id ? 'Building PDF...' : 'PDF Preview'}
+                    </span>
+                  </button>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isRevising) {
-                          setRevisingProposalId(null);
-                          setRevisionReason('');
-                        } else {
-                          setRevisingProposalId(proposal.id);
-                          setRevisionReason('');
-                        }
-                      }}
-                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
-                        isRevising
-                          ? 'bg-amber-100 border-amber-300 text-amber-900'
-                          : 'border-gray-200 text-gray-600 hover:bg-gray-50'
-                      }`}
-                      title="Request revision from author or agent"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      Revise
-                    </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={previewLoadingId === proposal.id}
+                    onClick={() => {
+                      setOpenActionMenuId(null);
+                      void handlePdfPreview(proposal.id, 'visual_diff');
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-gray-50 disabled:opacity-50 transition-colors"
+                  >
+                    <ScanEye className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                    <span>Visual Diff</span>
+                  </button>
 
-                    <button
-                      type="button"
-                      onClick={() => void handleReject(proposal.id, false)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 text-[11px] text-red-600 hover:bg-red-50"
-                      title="Reject proposal"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-                )}
-
-                {/* Closed Proposal Discussion Link */}
-                {!isOpen && (
-                  <div className="pt-1.5 border-t border-gray-100 flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      disabled={isOpeningDiscussion}
-                      onClick={() => void handleDiscussProposal(proposal, linkedDiscussion)}
-                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                        linkedDiscussion
-                          ? 'bg-indigo-50 border-indigo-200 text-indigo-800 hover:bg-indigo-100'
-                          : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
-                      }`}
-                      title={
-                        linkedDiscussion
-                          ? `Open linked discussion: ${linkedDiscussion.title}`
-                          : 'Start a discussion thread referencing this proposal'
-                      }
-                    >
-                      <MessagesSquare className="w-3 h-3" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isOpeningDiscussion}
+                    onClick={() => {
+                      setOpenActionMenuId(null);
+                      void handleDiscussProposal(proposal, linkedDiscussion);
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-gray-50 disabled:opacity-50 transition-colors"
+                  >
+                    <MessagesSquare className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                    <span>
                       {isOpeningDiscussion
                         ? 'Opening...'
                         : linkedDiscussion
                           ? 'Open Discussion'
                           : 'Discuss'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      if (isRevising) {
+                        setRevisingProposalId(null);
+                        setRevisionReason('');
+                      } else {
+                        setRevisingProposalId(proposal.id);
+                        setRevisionReason('');
+                      }
+                      setOpenActionMenuId(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-gray-50 transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                    <span>Request Revision</span>
+                  </button>
+
+                  {isStaged && proposal.owner_user_id === currentPrincipal.id && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={updateVisibility.isPending}
+                      onClick={() => {
+                        setOpenActionMenuId(null);
+                        void handleShareStaged(proposal.id);
+                      }}
+                      className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 transition-colors"
+                    >
+                      <Share2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Share with Co-Authors</span>
                     </button>
-                  </div>
-                )}
+                  )}
+
+                  <div className="my-1 border-t border-gray-100" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenActionMenuId(null);
+                      void handleReject(proposal.id, false);
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-red-600 hover:bg-red-50 transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5 shrink-0" />
+                    <span>Reject</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Closed Proposal Footer */}
+        {!isOpen && (
+          <div className="pt-1.5 border-t border-gray-100 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              {hasHunks && (
+                <button
+                  type="button"
+                  onClick={() => setExpandedDiffId(isDiffExpanded ? null : proposal.id)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
+                    isDiffExpanded
+                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                      : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                  }`}
+                >
+                  {isDiffExpanded ? (
+                    <ChevronUp className="w-3 h-3" />
+                  ) : (
+                    <ChevronDown className="w-3 h-3" />
+                  )}
+                  Diff
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isOpeningDiscussion}
+                onClick={() => void handleDiscussProposal(proposal, linkedDiscussion)}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                  linkedDiscussion
+                    ? 'bg-indigo-50 border-indigo-200 text-indigo-800 hover:bg-indigo-100'
+                    : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                }`}
+                title={
+                  linkedDiscussion
+                    ? `Open linked discussion: ${linkedDiscussion.title}`
+                    : 'Start a discussion thread referencing this proposal'
+                }
+              >
+                <MessagesSquare className="w-3 h-3" />
+                {isOpeningDiscussion
+                  ? 'Opening...'
+                  : linkedDiscussion
+                    ? 'Open Discussion'
+                    : 'Discuss'}
+              </button>
+            </div>
+          </div>
+        )}
 
                 {/* Inline Request Revision Form */}
                 {isOpen && isRevising && (
