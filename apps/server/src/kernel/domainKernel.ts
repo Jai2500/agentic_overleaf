@@ -1595,6 +1595,18 @@ export class DomainKernel {
       );
     }
 
+    // Prevent reactivating a revoked agent if another active/paused agent now owns the handle
+    if (agent.status === 'revoked' && req.status && req.status !== 'revoked') {
+      const handleHolder = this.sqlite.getAgentByProjectAndHandle(projectId, agent.handle);
+      if (handleHolder && handleHolder.id !== agent.id) {
+        throw new AppError(
+          409,
+          'handle_already_exists',
+          `Agent handle @${agent.handle} is already in use by another active or paused agent in project ${projectId}`,
+        );
+      }
+    }
+
     const nextScope = req.scope
       ? {
           project_id: projectId,

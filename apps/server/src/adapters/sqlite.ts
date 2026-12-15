@@ -527,7 +527,13 @@ export class SqliteStore {
   getAgentByProjectAndHandle(projectId: string, handle: string): PrincipalWithAvatar | null {
     const row = this.db
       .prepare(
-        `SELECT * FROM principals WHERE kind = 'agent' AND project_id = ? AND lower(handle) = lower(?) LIMIT 1`,
+        `SELECT * FROM principals
+         WHERE kind = 'agent'
+           AND project_id = ?
+           AND lower(handle) = lower(?)
+           AND status != 'revoked'
+         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, created_at DESC
+         LIMIT 1`,
       )
       .get(projectId, handle) as Record<string, unknown> | undefined;
     return row ? this.mapPrincipal(row) : null;

@@ -797,6 +797,162 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     expect(eveJoin.data.project.id).toBe(pid);
   });
 
+  it('allows reusing an agent @handle after revoking access while preserving revoked provenance and blocking active/paused duplicates', async () => {
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice', display_name: 'Alice Chen' } },
+    );
+    expect(alice.status).toBe(200);
+
+    const proj = await apiJson<{ project: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'Handle Reuse Paper' } },
+    );
+    expect(proj.status).toBe(201);
+    const pid = proj.data.project.id;
+
+    // 1. Register @claude-co-author
+    const first = await apiJson<{
+      principal: { id: string; handle: string; display_name: string; status: string };
+      agent_token: string;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/agents`, {
+      method: 'POST',
+      token: alice.data.token,
+      body: {
+        handle: 'claude-co-author',
+        display_name: 'Claude Co-Author v1',
+        capability: 'proposer',
+        harness_hint: 'claude-code',
+      },
+    });
+    expect(first.status).toBe(201);
+    expect(first.data.principal.handle).toBe('claude-co-author');
+    expect(first.data.principal.status).toBe('active');
+
+    // 2. Duplicate while active -> 409 handle_already_exists (including case-insensitive)
+    const dupActive = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          handle: 'Claude-Co-Author',
+          display_name: 'Duplicate Active',
+          capability: 'reviewer',
+        },
+      },
+    );
+    expect(dupActive.status).toBe(409);
+    expect(dupActive.data.error.code).toBe('handle_already_exists');
+
+    // 3. Pause agent -> duplicate while paused MUST still return 409 handle_already_exists
+    const paused = await apiJson<{ principal: { status: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents/${first.data.principal.id}`,
+      {
+        method: 'PATCH',
+        token: alice.data.token,
+        body: { status: 'paused' },
+      },
+    );
+    expect(paused.status).toBe(200);
+    expect(paused.data.principal.status).toBe('paused');
+
+    const dupPaused = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          handle: 'claude-co-author',
+          display_name: 'Duplicate Paused',
+          capability: 'reviewer',
+        },
+      },
+    );
+    expect(dupPaused.status).toBe(409);
+    expect(dupPaused.data.error.code).toBe('handle_already_exists');
+
+    // 4. Revoke first agent
+    const revoked = await apiJson<{ principal: { status: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents/${first.data.principal.id}`,
+      {
+        method: 'PATCH',
+        token: alice.data.token,
+        body: { status: 'revoked' },
+      },
+    );
+    expect(revoked.status).toBe(200);
+    expect(revoked.data.principal.status).toBe('revoked');
+
+    // Old token is rejected
+    const oldTokenMe = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/me',
+      { token: first.data.agent_token },
+    );
+    expect(oldTokenMe.status).toBe(401);
+
+    // 5. Re-register @claude-co-author -> succeeds (201) with new principal ID & token
+    const second = await apiJson<{
+      principal: { id: string; handle: string; display_name: string; status: string };
+      agent_token: string;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/agents`, {
+      method: 'POST',
+      token: alice.data.token,
+      body: {
+        handle: 'claude-co-author',
+        display_name: 'Claude Co-Author v2',
+        capability: 'proposer',
+        harness_hint: 'claude-code',
+      },
+    });
+    expect(second.status).toBe(201);
+    expect(second.data.principal.id).not.toBe(first.data.principal.id);
+    expect(second.data.agent_token).not.toBe(first.data.agent_token);
+    expect(second.data.principal.handle).toBe('claude-co-author');
+    expect(second.data.principal.status).toBe('active');
+
+    // New token authenticates cleanly
+    const newTokenMe = await apiJson<{ principal: { id: string; handle: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/me',
+      { token: second.data.agent_token },
+    );
+    expect(newTokenMe.status).toBe(200);
+    expect(newTokenMe.data.principal.id).toBe(second.data.principal.id);
+
+    // Handle lookup prefers the new active agent; old revoked principal remains queryable by ID for provenance
+    const resolvedByHandle = harness.server.sqlite.getAgentByProjectAndHandle(
+      pid,
+      'claude-co-author',
+    );
+    expect(resolvedByHandle?.id).toBe(second.data.principal.id);
+
+    const oldRow = harness.server.sqlite.getPrincipalById(first.data.principal.id);
+    expect(oldRow).not.toBeNull();
+    expect(oldRow?.status).toBe('revoked');
+    expect(oldRow?.display_name).toBe('Claude Co-Author v1');
+
+    // Attempting to reactivate the old revoked principal while the new one is active -> 409
+    const reactivateConflict = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents/${first.data.principal.id}`,
+      {
+        method: 'PATCH',
+        token: alice.data.token,
+        body: { status: 'active' },
+      },
+    );
+    expect(reactivateConflict.status).toBe(409);
+    expect(reactivateConflict.data.error.code).toBe('handle_already_exists');
+  });
+
   it('serves static SPA index.html with no-cache headers and hashed /assets/* with immutable caching', async () => {
     const staticDir = mkdtempSync(path.join(os.tmpdir(), 'colatex-static-test-'));
     mkdirSync(path.join(staticDir, 'assets'), { recursive: true });
