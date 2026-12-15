@@ -194,7 +194,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   return (
     <header className="h-12 bg-white border-b border-gray-200 px-3 flex items-center justify-between gap-2 shrink-0 select-none relative z-20">
       {/* Left: Pane toggles + Project Breadcrumb + Project Actions + Share */}
-      <div className="flex items-center gap-1.5 min-w-0">
+      <div className="flex-1 min-w-0 flex items-center justify-start gap-1.5">
         <button
           type="button"
           onClick={() => setLeftPaneOpen(!leftPaneOpen)}
@@ -405,7 +405,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
       </div>
 
       {/* Center: Calmness Mode Selector + Breakpoint Digest Pill */}
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="shrink-0 flex items-center justify-center gap-2">
         <div
           className="inline-flex items-center rounded-lg bg-gray-100 p-0.5 border border-gray-200/80 shrink-0"
           role="group"
@@ -422,15 +422,15 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                 onClick={() => setCalmnessMode(mode)}
                 aria-label={info.shortLabel}
                 title={`${info.shortLabel} — ${info.description}`}
-                className={`group inline-flex items-center px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-all ${
+                className={`group inline-flex items-center px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
                   active
                     ? 'bg-white text-gray-900 shadow-xs'
                     : 'text-gray-500 hover:text-gray-800'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[96px] group-hover:opacity-100 group-hover:ml-1 group-focus-visible:max-w-[96px] group-focus-visible:opacity-100 group-focus-visible:ml-1 transition-all duration-150 ease-out whitespace-nowrap">
-                  {info.shortLabel}
+                <span className="cx-expand-label">
+                  <span className="cx-expand-label-inner">{info.shortLabel}</span>
                 </span>
               </button>
             );
@@ -496,7 +496,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
       </div>
 
       {/* Right: Presence Cluster, Connect Agent (Zero-Agent friendly), Compiler Pill */}
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex-1 min-w-0 flex items-center justify-end gap-2">
         {/* Presence Cluster */}
         {caps.showAgentPresence && (
           <div className="hidden md:flex items-center gap-1.5 pr-2 border-r border-gray-200">
@@ -568,8 +568,10 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
             title="Connect an external agent (MCP, CLI Worktree, or REST/SSE)"
           >
             <Bot className="w-3.5 h-3.5 shrink-0" />
-            <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[96px] group-hover:opacity-100 group-hover:ml-1.5 group-focus-visible:max-w-[96px] group-focus-visible:opacity-100 group-focus-visible:ml-1.5 transition-all duration-150 ease-out whitespace-nowrap">
-              {agents.length > 0 ? '+ Agent' : 'Connect Agent'}
+            <span className="cx-expand-label">
+              <span className="cx-expand-label-inner">
+                {agents.length > 0 ? '+ Agent' : 'Connect Agent'}
+              </span>
             </span>
           </button>
         )}
@@ -644,15 +646,15 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                 onClick={() => setViewMode(opt.id)}
                 title={opt.title}
                 aria-label={opt.title}
-                className={`group inline-flex items-center px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-all ${
+                className={`group inline-flex items-center px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
                   active
                     ? 'bg-white text-gray-900 shadow-xs'
                     : 'text-gray-500 hover:text-gray-800'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[48px] group-hover:opacity-100 group-hover:ml-1 group-focus-visible:max-w-[48px] group-focus-visible:opacity-100 group-focus-visible:ml-1 transition-all duration-150 ease-out whitespace-nowrap">
-                  {opt.label}
+                <span className="cx-expand-label">
+                  <span className="cx-expand-label-inner">{opt.label}</span>
                 </span>
               </button>
             );

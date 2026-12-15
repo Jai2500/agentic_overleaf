@@ -854,8 +854,8 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                   title="Direct collaborative editing"
                 >
                   <Pencil className="w-3 h-3 shrink-0" />
-                  <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[76px] group-hover:opacity-100 group-hover:ml-1 group-focus-visible:max-w-[76px] group-focus-visible:opacity-100 group-focus-visible:ml-1 transition-all duration-150 ease-out whitespace-nowrap">
-                    Editing
+                  <span className="cx-expand-label">
+                    <span className="cx-expand-label-inner">Editing</span>
                   </span>
                 </button>
                 <button
@@ -870,8 +870,8 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                   title="Track Changes (Suggesting Mode): records live CRDT suggestions without modifying canonical LaTeX"
                 >
                   <FileDiff className="w-3 h-3 shrink-0" />
-                  <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[76px] group-hover:opacity-100 group-hover:ml-1 group-focus-visible:max-w-[76px] group-focus-visible:opacity-100 group-focus-visible:ml-1 transition-all duration-150 ease-out whitespace-nowrap">
-                    Suggesting
+                  <span className="cx-expand-label">
+                    <span className="cx-expand-label-inner">Suggesting</span>
                   </span>
                 </button>
               </div>
