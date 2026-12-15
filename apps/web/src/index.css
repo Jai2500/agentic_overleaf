@@ -651,48 +651,99 @@ body,
   }
 }
 
+/* Clash Resolver Okabe-Ito color-blind safe palette (Ours = Cool Sky Blue, Theirs = Warm Terracotta/Peach, Custom = Soft Sage, Marker = Red) */
+:root {
+  --cx-clash-ours: #2e6da4;
+  --cx-clash-ours-bg: rgba(46, 109, 164, 0.11);
+  --cx-clash-ours-pane-bg: rgba(46, 109, 164, 0.055);
+  --cx-clash-ours-border: rgba(46, 109, 164, 0.30);
+  --cx-clash-ours-mark: rgba(46, 109, 164, 0.22);
+
+  --cx-clash-theirs: #b85d3b;
+  --cx-clash-theirs-bg: rgba(184, 93, 59, 0.12);
+  --cx-clash-theirs-pane-bg: rgba(184, 93, 59, 0.06);
+  --cx-clash-theirs-border: rgba(184, 93, 59, 0.32);
+  --cx-clash-theirs-mark: rgba(184, 93, 59, 0.22);
+
+  --cx-clash-custom: #3f7a65;
+  --cx-clash-custom-bg: rgba(63, 122, 101, 0.11);
+
+  --cx-clash-marker: #dc2626;
+  --cx-clash-marker-bg: rgba(220, 38, 38, 0.14);
+}
+
+[data-appearance='dark'] {
+  --cx-clash-ours: #6ba8dc;
+  --cx-clash-ours-bg: rgba(107, 168, 220, 0.16);
+  --cx-clash-ours-pane-bg: rgba(107, 168, 220, 0.08);
+  --cx-clash-ours-border: rgba(107, 168, 220, 0.36);
+  --cx-clash-ours-mark: rgba(107, 168, 220, 0.26);
+
+  --cx-clash-theirs: #e69973;
+  --cx-clash-theirs-bg: rgba(230, 153, 115, 0.18);
+  --cx-clash-theirs-pane-bg: rgba(230, 153, 115, 0.085);
+  --cx-clash-theirs-border: rgba(230, 153, 115, 0.38);
+  --cx-clash-theirs-mark: rgba(230, 153, 115, 0.28);
+
+  --cx-clash-custom: #86b89e;
+  --cx-clash-custom-bg: rgba(134, 184, 158, 0.17);
+
+  --cx-clash-marker: #f87171;
+  --cx-clash-marker-bg: rgba(239, 68, 68, 0.22);
+}
+
+.cx-clash-label-ours {
+  color: var(--cx-clash-ours);
+}
+
+.cx-clash-label-theirs {
+  color: var(--cx-clash-theirs);
+}
+
+.cx-clash-pane-ours {
+  background-color: var(--cx-clash-ours-pane-bg);
+  border: 1px solid var(--cx-clash-ours-border);
+  color: var(--cx-text);
+}
+
+.cx-clash-pane-theirs {
+  background-color: var(--cx-clash-theirs-pane-bg);
+  border: 1px solid var(--cx-clash-theirs-border);
+  color: var(--cx-text);
+}
+
+.cx-clash-mark-ours {
+  background-color: var(--cx-clash-ours-mark);
+  color: inherit;
+}
+
+.cx-clash-mark-theirs {
+  background-color: var(--cx-clash-theirs-mark);
+  color: inherit;
+}
+
 /* Clash Resolver Combined Result CM6 per-line origin highlights (VS Code–style subtle tint + left border) */
 .cm-clash-line-ours {
-  background-color: rgba(14, 116, 144, 0.08);
-  border-left: 3px solid rgba(14, 116, 144, 0.6);
+  background-color: var(--cx-clash-ours-bg);
+  border-left: 3px solid var(--cx-clash-ours);
   padding-left: 6px !important;
 }
 
 .cm-clash-line-theirs {
-  background-color: color-mix(in srgb, var(--cx-accent) 10%, transparent);
-  border-left: 3px solid color-mix(in srgb, var(--cx-accent) 72%, transparent);
+  background-color: var(--cx-clash-theirs-bg);
+  border-left: 3px solid var(--cx-clash-theirs);
   padding-left: 6px !important;
 }
 
 .cm-clash-line-custom {
-  background-color: rgba(217, 119, 6, 0.09);
-  border-left: 3px solid rgba(217, 119, 6, 0.65);
+  background-color: var(--cx-clash-custom-bg);
+  border-left: 3px solid var(--cx-clash-custom);
   padding-left: 6px !important;
 }
 
 .cm-clash-line-marker {
-  background-color: rgba(220, 38, 38, 0.14);
-  border-left: 3px solid rgba(220, 38, 38, 0.85);
+  background-color: var(--cx-clash-marker-bg);
+  border-left: 3px solid var(--cx-clash-marker);
   padding-left: 6px !important;
   font-weight: 700;
-}
-
-[data-appearance='dark'] .cm-clash-line-ours {
-  background-color: rgba(56, 189, 248, 0.13);
-  border-left-color: rgba(56, 189, 248, 0.72);
-}
-
-[data-appearance='dark'] .cm-clash-line-theirs {
-  background-color: color-mix(in srgb, var(--cx-accent) 17%, transparent);
-  border-left-color: color-mix(in srgb, var(--cx-accent) 82%, transparent);
-}
-
-[data-appearance='dark'] .cm-clash-line-custom {
-  background-color: rgba(251, 191, 36, 0.13);
-  border-left-color: rgba(251, 191, 36, 0.72);
-}
-
-[data-appearance='dark'] .cm-clash-line-marker {
-  background-color: rgba(239, 68, 68, 0.22);
-  border-left-color: rgba(248, 113, 113, 0.9);
 }

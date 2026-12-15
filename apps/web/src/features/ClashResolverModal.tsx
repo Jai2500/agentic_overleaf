@@ -109,8 +109,8 @@ const WordDiffHighlight: React.FC<{
   const tokens = computeWordDiffTokens(baseText, targetText);
   const addCls =
     accent === 'ours'
-      ? 'rounded-xs px-0.5 font-medium'
-      : 'rounded-xs px-0.5 font-medium';
+      ? 'cx-clash-mark-ours rounded-xs px-0.5 font-medium'
+      : 'cx-clash-mark-theirs rounded-xs px-0.5 font-medium';
 
   return (
     <>
@@ -120,17 +120,7 @@ const WordDiffHighlight: React.FC<{
         }
         if (tok.kind === 'add') {
           return (
-            <mark
-              key={i}
-              style={{
-                backgroundColor:
-                  accent === 'ours'
-                    ? 'rgba(16, 185, 129, 0.22)'
-                    : 'color-mix(in srgb, var(--cx-accent) 24%, transparent)',
-                color: 'inherit',
-              }}
-              className={addCls}
-            >
+            <mark key={i} className={addCls}>
               {tok.text}
             </mark>
           );
@@ -880,10 +870,14 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
               ) : (
                 <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-gray-200 overflow-hidden">
                   <div className="flex flex-col min-h-0 p-3 gap-1.5">
-                    <div className="text-[11px] font-semibold text-gray-700 uppercase tracking-wide shrink-0">
+                    <div className="cx-clash-label-ours inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide shrink-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-xs shrink-0"
+                        style={{ backgroundColor: 'var(--cx-clash-ours)' }}
+                      />
                       Current Live (Ours)
                     </div>
-                    <pre className="flex-1 min-h-0 overflow-y-auto p-3 rounded-lg bg-slate-50 border border-slate-200 font-mono text-xs text-gray-900 whitespace-pre-wrap break-words leading-relaxed">
+                    <pre className="cx-clash-pane-ours flex-1 min-h-0 overflow-y-auto p-3 rounded-lg font-mono text-xs whitespace-pre-wrap break-words leading-relaxed">
                       <WordDiffHighlight
                         baseText={activeHunk.base_text}
                         targetText={activeHunk.ours_text}
@@ -892,10 +886,14 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                     </pre>
                   </div>
                   <div className="flex flex-col min-h-0 p-3 gap-1.5">
-                    <div className="text-[11px] font-semibold text-indigo-700 uppercase tracking-wide shrink-0">
+                    <div className="cx-clash-label-theirs inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide shrink-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-xs shrink-0"
+                        style={{ backgroundColor: 'var(--cx-clash-theirs)' }}
+                      />
                       Incoming Proposal (Theirs)
                     </div>
-                    <pre className="flex-1 min-h-0 overflow-y-auto p-3 rounded-lg bg-indigo-50/50 border border-indigo-200 font-mono text-xs text-indigo-950 whitespace-pre-wrap break-words leading-relaxed">
+                    <pre className="cx-clash-pane-theirs flex-1 min-h-0 overflow-y-auto p-3 rounded-lg font-mono text-xs whitespace-pre-wrap break-words leading-relaxed">
                       <WordDiffHighlight
                         baseText={activeHunk.base_text}
                         targetText={activeHunk.theirs_text}
@@ -1096,22 +1094,22 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                     >
                       <span className="inline-flex items-center gap-1">
                         <span
-                          className="w-2 h-2 rounded-xs inline-block"
-                          style={{ backgroundColor: 'rgba(14, 116, 144, 0.7)' }}
+                          className="w-2.5 h-2.5 rounded-xs inline-block"
+                          style={{ backgroundColor: 'var(--cx-clash-ours)' }}
                         />
                         Current
                       </span>
                       <span className="inline-flex items-center gap-1">
                         <span
-                          className="w-2 h-2 rounded-xs inline-block"
-                          style={{ backgroundColor: 'var(--cx-accent)' }}
+                          className="w-2.5 h-2.5 rounded-xs inline-block"
+                          style={{ backgroundColor: 'var(--cx-clash-theirs)' }}
                         />
                         Incoming
                       </span>
                       <span className="inline-flex items-center gap-1">
                         <span
-                          className="w-2 h-2 rounded-xs inline-block"
-                          style={{ backgroundColor: 'rgba(217, 119, 6, 0.75)' }}
+                          className="w-2.5 h-2.5 rounded-xs inline-block"
+                          style={{ backgroundColor: 'var(--cx-clash-custom)' }}
                         />
                         Edited
                       </span>
