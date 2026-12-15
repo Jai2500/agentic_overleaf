@@ -305,45 +305,120 @@ body,
   font-weight: 500;
 }
 
-/* Proposal gutter pill markers */
+/* Compact VS Code–style Proposal / Conflict & Compiler Error gutters */
 .cm-proposal-gutter {
-  width: 44px;
-  padding-right: 4px;
+  width: 26px;
+  padding-right: 2px;
 }
 
-.cm-proposal-pill {
+.cm-error-gutter {
+  width: 20px;
+  padding-left: 2px;
+}
+
+.cm-proposal-gutter .cm-gutterElement,
+.cm-error-gutter .cm-gutterElement {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.cm-proposal-marker {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-family: var(--font-sans);
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1;
-  padding: 2px 5px;
   border-radius: 9999px;
   cursor: pointer;
   user-select: none;
+  padding: 0;
+  line-height: 1;
+  font-family: var(--font-sans);
   transition: transform 120ms ease, background-color 120ms ease;
 }
 
-.cm-proposal-pill-calm {
-  background: color-mix(in srgb, var(--cx-accent) 14%, var(--cx-surface));
+.cm-proposal-marker:hover {
+  transform: scale(1.08);
+}
+
+.cm-proposal-marker-dot {
+  width: 18px;
+  height: 18px;
+  border: none;
+  background: transparent;
+}
+
+.cm-proposal-marker-dot:hover {
+  background: color-mix(in srgb, var(--cx-accent) 14%, transparent);
+}
+
+.cm-proposal-dot-inner {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background: var(--cx-accent);
+  display: block;
+}
+
+.cm-proposal-marker-count {
+  width: 16px;
+  height: 16px;
+  font-size: 10px;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--cx-accent) 16%, var(--cx-surface));
   color: var(--cx-accent);
-  border: 1px solid color-mix(in srgb, var(--cx-accent) 35%, var(--cx-border));
+  border: 1px solid color-mix(in srgb, var(--cx-accent) 42%, var(--cx-border));
 }
 
-.cm-proposal-pill-calm:hover {
-  transform: scale(1.04);
-}
-
-.cm-proposal-pill-clash {
+.cm-proposal-marker-clash {
+  width: 18px;
+  height: 18px;
+  font-size: 11px;
+  font-weight: 700;
   background: rgba(220, 38, 38, 0.14);
   color: #dc2626;
   border: 1px solid rgba(220, 38, 38, 0.35);
 }
 
-.cm-proposal-pill-clash:hover {
-  transform: scale(1.04);
+[data-appearance='dark'] .cm-proposal-marker-clash {
+  background: rgba(239, 68, 68, 0.24);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.48);
+}
+
+.cm-error-marker {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  padding: 0;
+  line-height: 1;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 800;
+  cursor: pointer;
+  user-select: none;
+  background: rgba(220, 38, 38, 0.14);
+  color: #dc2626;
+  border: 1px solid rgba(220, 38, 38, 0.4);
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+
+.cm-error-marker:hover {
+  transform: scale(1.08);
+  background: rgba(220, 38, 38, 0.22);
+}
+
+[data-appearance='dark'] .cm-error-marker {
+  background: rgba(239, 68, 68, 0.24);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.5);
+}
+
+[data-appearance='dark'] .cm-error-marker:hover {
+  background: rgba(239, 68, 68, 0.34);
 }
 
 /* Non-destructive inline proposal diff decorations */

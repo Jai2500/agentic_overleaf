@@ -8,6 +8,8 @@ import {
   autocompletion,
   closeCompletion,
   moveCompletionSelection,
+  nextSnippetField,
+  prevSnippetField,
   startCompletion,
   type CompletionSource,
 } from '@codemirror/autocomplete';
@@ -44,6 +46,7 @@ import { useCreateComment, useCreateProposal, useProposalDetail } from '../api/q
 import { synctexForward, triggerLocalCompileFromStore } from '../api/daemon';
 import {
   createLatexCompletionSource,
+  createLatexMathPairExtension,
   createLatexThemeExtensions,
   latexLanguageSupport,
 } from './latexLanguage';
@@ -57,13 +60,17 @@ import { ProposalFilePreview } from '../components/ProposalFilePreview';
 import {
   buildCalmnessExtensions,
   calmnessCompartment,
+  compileErrorMarkersField,
   computeCommentHighlightRanges,
+  computeCompileErrorLineMarkers,
   computeProposalLineMarkers,
   createActiveTypingShieldExtension,
   createCompileDiagnosticsLinter,
+  createCompileErrorGutter,
   flashSyncTeXLineEffect,
   proposalMarkersField,
   setCommentHighlightsEffect,
+  setCompileErrorMarkersEffect,
   setProposalMarkersEffect,
   setProposalOverlayEffect,
   synctexFlashField,
@@ -110,12 +117,16 @@ export function buildAutocompleteExtensions(
   completionSource: CompletionSource,
   acceptKey: AutocompleteAcceptKey,
 ): Extension {
+  const acceptOrNextField = (view: EditorView) =>
+    acceptCompletion(view) || nextSnippetField(view);
+
   if (acceptKey === 'tab') {
     return [
       autocompletion({ override: [completionSource], defaultKeymap: false }),
       Prec.high(
         keymap.of([
-          { key: 'Tab', run: acceptCompletion },
+          { key: 'Tab', run: acceptOrNextField },
+          { key: 'Shift-Tab', run: prevSnippetField },
           { key: 'ArrowDown', run: moveCompletionSelection(true) },
           { key: 'ArrowUp', run: moveCompletionSelection(false) },
           { key: 'PageDown', run: moveCompletionSelection(true, 'page') },
@@ -127,12 +138,25 @@ export function buildAutocompleteExtensions(
     ];
   }
   if (acceptKey === 'enter') {
-    return autocompletion({ override: [completionSource], defaultKeymap: true });
+    return [
+      autocompletion({ override: [completionSource], defaultKeymap: true }),
+      Prec.high(
+        keymap.of([
+          { key: 'Tab', run: nextSnippetField },
+          { key: 'Shift-Tab', run: prevSnippetField },
+        ]),
+      ),
+    ];
   }
   // Default: 'tab_and_enter'
   return [
     autocompletion({ override: [completionSource], defaultKeymap: true }),
-    Prec.high(keymap.of([{ key: 'Tab', run: acceptCompletion }])),
+    Prec.high(
+      keymap.of([
+        { key: 'Tab', run: acceptOrNextField },
+        { key: 'Shift-Tab', run: prevSnippetField },
+      ]),
+    ),
   ];
 }
 
@@ -165,6 +189,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const activeCommentThreadId = useWorkspaceStore((s) => s.activeCommentThreadId);
   const setActiveCommentThreadId = useWorkspaceStore((s) => s.setActiveCommentThreadId);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
+  const setDiagnosticsDrawerOpen = useWorkspaceStore((s) => s.setDiagnosticsDrawerOpen);
   const setCursorPosition = useWorkspaceStore((s) => s.setCursorPosition);
   const editingMode = useWorkspaceStore((s) => s.editingMode);
   const setEditingMode = useWorkspaceStore((s) => s.setEditingMode);
@@ -230,19 +255,28 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     [inspectedProposal, existingFilePaths],
   );
 
-  // Keep latest diagnostics in ref for CM6 linter
+  // Keep latest diagnostics in ref for CM6 linter & sync compiler error gutter markers
   const activeFileDiagnosticsRef = useRef<CompileDiagnostic[]>([]);
   useEffect(() => {
+    const view = viewRef.current;
     if (!activeFile) {
       activeFileDiagnosticsRef.current = [];
+      if (view) {
+        view.dispatch({ effects: setCompileErrorMarkersEffect.of([]) });
+      }
       return;
     }
-    activeFileDiagnosticsRef.current = diagnostics.filter(
+    const filtered = diagnostics.filter(
       (d) =>
         d.file_id === activeFile.id ||
         d.path === activeFile.path ||
         d.path.endsWith(`/${activeFile.path}`),
     );
+    activeFileDiagnosticsRef.current = filtered;
+    if (view) {
+      const errorMarkers = computeCompileErrorLineMarkers(filtered, view.state.doc.lines);
+      view.dispatch({ effects: setCompileErrorMarkersEffect.of(errorMarkers) });
+    }
   }, [diagnostics, activeFile]);
 
   // Mount/re-mount CodeMirror 6 when switching active file
@@ -307,6 +341,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
           .filter((f) => f.path.endsWith('.tex'))
           .map((f) => yjsManager.getFileText(f.id) ?? '')
           .filter(Boolean),
+      getProjectFiles: () => files,
     });
     completionSourceRef.current = completionSource;
 
@@ -359,6 +394,9 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       extensions: [
         basicSetup,
         latexLanguageSupport,
+        createLatexMathPairExtension(
+          () => useWorkspaceStore.getState().editingMode === 'suggesting',
+        ),
         editorThemeCompartment.of(
           createLatexThemeExtensions(activeTheme, themeConfig.editorFontSize),
         ),
@@ -372,6 +410,8 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
           undoManager: managed.undoManager,
         }),
         proposalMarkersField,
+        compileErrorMarkersField,
+        createCompileErrorGutter(() => setDiagnosticsDrawerOpen(true)),
         synctexFlashField,
         trackedChangesField,
         createSuggestingTransactionFilter(() => ({
@@ -453,6 +493,11 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
 
     const view = new EditorView({ state, parent: container });
     viewRef.current = view;
+    view.dispatch({
+      effects: setCompileErrorMarkersEffect.of(
+        computeCompileErrorLineMarkers(activeFileDiagnosticsRef.current, view.state.doc.lines),
+      ),
+    });
     onActiveTextChange(managed.ytext.toString());
     publishLineMetrics(view);
 

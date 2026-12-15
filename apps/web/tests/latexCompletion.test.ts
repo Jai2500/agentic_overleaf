@@ -1,17 +1,31 @@
 import { describe, expect, it } from 'vitest';
-import { EditorState, type TransactionSpec } from '@codemirror/state';
+import { EditorState, Transaction, type TransactionSpec } from '@codemirror/state';
 import { indentWithTab } from '@codemirror/commands';
 import {
   CompletionContext,
   acceptCompletion,
+  nextSnippetField,
   type Completion,
 } from '@codemirror/autocomplete';
 import type { EditorView } from '@codemirror/view';
 import {
   COMMON_COMMANDS,
+  COMMON_ENVIRONMENTS,
+  computeMathDollarBackspace,
+  computeMathDollarEdit,
   createLatexCompletionSource,
+  extractCustomMacros,
 } from '../src/editor/latexLanguage';
 import { useWorkspaceStore } from '../src/stores/workspaceStore';
+
+const SAMPLE_PROJECT_FILES = [
+  { path: 'main.tex', kind: 'text' as const, deleted_at: null },
+  { path: 'sections/intro.tex', kind: 'text' as const, deleted_at: null },
+  { path: 'figures/arch.png', kind: 'binary' as const, deleted_at: null },
+  { path: 'figures/plot.pdf', kind: 'binary' as const, deleted_at: null },
+  { path: 'refs.bib', kind: 'text' as const, deleted_at: null },
+  { path: 'deleted.tex', kind: 'text' as const, deleted_at: '2026-12-01T00:00:00Z' },
+];
 
 /**
  * Lightweight mock EditorView backed by real CodeMirror 6 EditorState so we can
@@ -21,10 +35,15 @@ function runCompletion(
   doc: string,
   cursorPos: number,
   label: string,
-): { doc: string; cursor: number } {
+): { doc: string; cursor: number; state: EditorState; view: EditorView } {
   const source = createLatexCompletionSource({
-    getBibTexts: () => ['@article{kaplan2020, title={Scaling Laws}}'],
-    getTexTexts: () => ['\\label{eq:loss}'],
+    getBibTexts: () => [
+      '@article{kaplan2020, author={Jared Kaplan and Sam McCandlish}, year={2020}, title={Scaling Laws}}',
+    ],
+    getTexTexts: () => [
+      '\\newcommand{\\myLoss}[1]{\\mathcal{L}(#1)}\n\\DeclareMathOperator{\\argmin}{arg\\,min}\n\\label{eq:loss}',
+    ],
+    getProjectFiles: () => SAMPLE_PROJECT_FILES,
   });
   let state = EditorState.create({
     doc,
@@ -44,9 +63,13 @@ function runCompletion(
     get state() {
       return state;
     },
-    dispatch(...specs: TransactionSpec[]) {
-      const tr = state.update(...specs);
-      state = tr.state;
+    dispatch(...args: Array<Transaction | TransactionSpec>) {
+      if (args.length === 1 && args[0] instanceof Transaction) {
+        state = args[0].state;
+      } else {
+        const tr = state.update(...(args as TransactionSpec[]));
+        state = tr.state;
+      }
     },
   } as unknown as EditorView;
 
@@ -64,6 +87,8 @@ function runCompletion(
   return {
     doc: state.doc.toString(),
     cursor: state.selection.main.head,
+    state,
+    view: fakeView,
   };
 }
 
@@ -186,5 +211,119 @@ describe('LaTeX Autocomplete Ergonomics & Accept-Key Setting', () => {
     const unindented = indentWithTab.shift?.(fakeView);
     expect(unindented).toBe(true);
     expect(state.doc.toString()).toBe('\\item First bullet');
+  });
+
+  it('supports \\textcolor multi-arg Tab-stop snippet, xcolor palette, \\includegraphics figures, \\input/.bib files, and custom macros', () => {
+    // 1. \textcolor snippet places cursor in first {} and Tab jumps to second {}
+    const tc = runCompletion('\\textc', '\\textc'.length, '\\textcolor');
+    expect(tc.doc).toBe('\\textcolor{}{}');
+    expect(tc.doc.slice(0, tc.cursor)).toBe('\\textcolor{');
+    expect(nextSnippetField(tc.view)).toBe(true);
+    expect(tc.view.state.doc.toString().slice(0, tc.view.state.selection.main.head)).toBe(
+      '\\textcolor{}{',
+    );
+
+    // 2. Color palette completion inside \textcolor{bl|}
+    const color = runCompletion('\\textcolor{bl}{hello}', '\\textcolor{bl'.length, 'blue');
+    expect(color.doc).toBe('\\textcolor{blue}{hello}');
+
+    // 3. Figure path completion inside \includegraphics[width=0.8\linewidth]{fig|}
+    const fig = runCompletion(
+      '\\includegraphics[width=0.8\\linewidth]{fig}',
+      '\\includegraphics[width=0.8\\linewidth]{fig'.length,
+      'figures/arch.png',
+    );
+    expect(fig.doc).toBe('\\includegraphics[width=0.8\\linewidth]{figures/arch.png}');
+
+    // 4. \input{} suggests non-deleted .tex files & \bibliography{} suggests .bib stems
+    const inp = runCompletion('\\input{sec}', '\\input{sec'.length, 'sections/intro.tex');
+    expect(inp.doc).toBe('\\input{sections/intro.tex}');
+    const bib = runCompletion('\\bibliography{re}', '\\bibliography{re'.length, 'refs');
+    expect(bib.doc).toBe('\\bibliography{refs}');
+
+    // 5. \parencite & \Cref work with rich author+year detail
+    const source = createLatexCompletionSource({
+      getBibTexts: () => [
+        '@article{kaplan2020, author={Jared Kaplan and Sam McCandlish}, year={2020}, title={Scaling Laws}}',
+      ],
+      getTexTexts: () => ['\\label{eq:loss}'],
+      getProjectFiles: () => SAMPLE_PROJECT_FILES,
+    });
+    const citeRes = source(
+      new CompletionContext(EditorState.create({ doc: '\\parencite{kap}' }), '\\parencite{kap'.length, true),
+    );
+    expect(citeRes?.options[0].label).toBe('kaplan2020');
+    expect(citeRes?.options[0].detail).toContain('Kaplan et al. (2020)');
+
+    const crefRes = source(
+      new CompletionContext(EditorState.create({ doc: '\\Cref{eq:}' }), '\\Cref{eq:'.length, true),
+    );
+    expect(crefRes?.options.map((o) => o.label)).toContain('eq:loss');
+
+    // 6. Custom project macros extracted & merged into \ command completion
+    const macros = extractCustomMacros([
+      '\\newcommand{\\myLoss}[1]{\\mathcal{L}(#1)}\n\\DeclareMathOperator{\\argmin}{arg\\,min}',
+    ]);
+    expect(macros).toEqual([
+      { command: '\\myLoss', argCount: 1 },
+      { command: '\\argmin', argCount: 0 },
+    ]);
+    const myLoss = runCompletion('\\myL', '\\myL'.length, '\\myLoss');
+    expect(myLoss.doc).toBe('\\myLoss{}');
+    expect(myLoss.doc.slice(0, myLoss.cursor)).toBe('\\myLoss{');
+
+    // 7. Rich Overleaf dictionary & expanded environments coverage
+    expect(COMMON_COMMANDS.length).toBeGreaterThanOrEqual(140);
+    expect(COMMON_ENVIRONMENTS).toContain('gather*');
+    expect(COMMON_ENVIRONMENTS).toContain('bmatrix');
+    expect(COMMON_ENVIRONMENTS).toContain('tikzpicture');
+  });
+
+  it('handles smart $, $$, selection wrap, closing-$ skip-over, Backspace pair delete, and escaped \\$ safety', () => {
+    // Typing $ in plain text -> inserts $|$
+    expect(computeMathDollarEdit('Hello ', 6, 6)).toEqual({
+      from: 6,
+      to: 6,
+      insert: '$$',
+      cursor: 7,
+    });
+
+    // Typing $ inside empty $|$ -> upgrades cleanly to $$|$$
+    expect(computeMathDollarEdit('$$', 1, 1)).toEqual({
+      from: 1,
+      to: 1,
+      insert: '$$',
+      cursor: 2,
+    });
+
+    // Typing $ right before closing $ in $x|$ -> skips over closing $
+    expect(computeMathDollarEdit('$x$', 2, 2)).toEqual({
+      from: 2,
+      to: 2,
+      insert: '',
+      cursor: 3,
+    });
+
+    // Typing $ with selection -> wraps $selection$
+    expect(computeMathDollarEdit('let x + y be', 4, 9)).toEqual({
+      from: 4,
+      to: 9,
+      insert: '$x + y$',
+      cursor: 11,
+    });
+
+    // Escaped \$ is NEVER auto-closed (but \\$ IS unescaped after a LaTeX line break!)
+    expect(computeMathDollarEdit('cost \\', 6, 6)).toBeNull();
+    expect(computeMathDollarEdit('line \\\\', 7, 7)).toEqual({
+      from: 7,
+      to: 7,
+      insert: '$$',
+      cursor: 8,
+    });
+
+    // Backspace inside empty $|$ deletes both $; inside $$|$$ reverts to $|$
+    expect(computeMathDollarBackspace('$$', 1, 1)).toEqual({ from: 0, to: 2, cursor: 0 });
+    expect(computeMathDollarBackspace('$$$$', 2, 2)).toEqual({ from: 1, to: 3, cursor: 1 });
+    expect(computeMathDollarBackspace('\\$$', 2, 2)).toBeNull();
   });
 });

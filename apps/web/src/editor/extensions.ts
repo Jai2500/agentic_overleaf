@@ -24,13 +24,47 @@ import type {
 import { getCalmnessCapabilities } from '../stores/calmness';
 import { resolveAnchorOffsets } from '../stores/yjsManager';
 
-// ---- Proposal Gutter Pills (`◆ 2P` / `⚡Clash`) ----
+// ---- Compact Proposal & Conflict Gutter (`⚡` / dot / count) ----
 
 export interface ProposalLineMarkerData {
   line: number;
   count: number;
   hasClash: boolean;
   proposalIds: string[];
+}
+
+export interface ProposalGutterMarkerSpec {
+  variant: 'clash' | 'dot' | 'count';
+  text: string;
+  title: string;
+  ariaLabel: string;
+}
+
+export function formatProposalGutterMarker(
+  data: ProposalLineMarkerData,
+): ProposalGutterMarkerSpec {
+  if (data.hasClash) {
+    return {
+      variant: 'clash',
+      text: '⚡',
+      title: `Merge conflict on line ${data.line} — click to resolve`,
+      ariaLabel: `Merge conflict on line ${data.line} across ${data.count} proposal${data.count === 1 ? '' : 's'}`,
+    };
+  }
+  if (data.count <= 1) {
+    return {
+      variant: 'dot',
+      text: '',
+      title: `1 open proposal touching line ${data.line} — click to preview`,
+      ariaLabel: `1 open proposal touching line ${data.line}`,
+    };
+  }
+  return {
+    variant: 'count',
+    text: String(data.count),
+    title: `${data.count} open proposals touching line ${data.line} — click to preview`,
+    ariaLabel: `${data.count} open proposals touching line ${data.line}`,
+  };
 }
 
 export const setProposalMarkersEffect = StateEffect.define<ProposalLineMarkerData[]>();
@@ -45,23 +79,25 @@ class ProposalPillMarker extends GutterMarker {
   }
 
   override toDOM(): HTMLElement {
+    const spec = formatProposalGutterMarker(this.data);
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = this.data.hasClash
-      ? 'cm-proposal-pill cm-proposal-pill-clash'
-      : 'cm-proposal-pill cm-proposal-pill-calm';
-    btn.textContent = this.data.hasClash
-      ? '⚡Clash'
-      : this.quiet
-        ? `◆ ${this.data.count}P`
-        : `${this.data.count}P`;
-    btn.title = this.data.hasClash
-      ? `Merge clash across ${this.data.count} proposal(s) — click to resolve`
-      : `${this.data.count} open proposal(s) touching line ${this.data.line}`;
-    btn.setAttribute(
-      'aria-label',
-      `${this.data.count} open proposals on line ${this.data.line}${this.data.hasClash ? ' with clash' : ''}`,
-    );
+    btn.title = spec.title;
+    btn.setAttribute('aria-label', spec.ariaLabel);
+
+    if (spec.variant === 'clash') {
+      btn.className = 'cm-proposal-marker cm-proposal-marker-clash';
+      btn.textContent = spec.text;
+    } else if (spec.variant === 'dot') {
+      btn.className = 'cm-proposal-marker cm-proposal-marker-dot';
+      const dot = document.createElement('span');
+      dot.className = 'cm-proposal-dot-inner';
+      btn.appendChild(dot);
+    } else {
+      btn.className = 'cm-proposal-marker cm-proposal-marker-count';
+      btn.textContent = spec.text;
+    }
+
     btn.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -109,6 +145,116 @@ export function createProposalGutter(
     initialSpacer: () =>
       new ProposalPillMarker({ line: 1, count: 1, hasClash: false, proposalIds: [] }, quiet, onClick),
   });
+}
+
+// ---- Compiler Error Gutter (`!` on lines with LaTeX errors) ----
+
+export interface CompileErrorLineMarkerData {
+  line: number;
+  messages: string[];
+  count: number;
+}
+
+export const setCompileErrorMarkersEffect = StateEffect.define<CompileErrorLineMarkerData[]>();
+
+export const compileErrorMarkersField = StateField.define<CompileErrorLineMarkerData[]>({
+  create: () => [],
+  update(value, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setCompileErrorMarkersEffect)) {
+        return effect.value;
+      }
+    }
+    return value;
+  },
+});
+
+class CompileErrorGutterMarker extends GutterMarker {
+  constructor(
+    readonly data: CompileErrorLineMarkerData,
+    readonly onClick: (data: CompileErrorLineMarkerData) => void,
+  ) {
+    super();
+  }
+
+  override toDOM(): HTMLElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cm-error-marker';
+    btn.textContent = '!';
+    btn.title = this.data.messages.join('\n');
+    btn.setAttribute(
+      'aria-label',
+      `${this.data.count} compiler error${this.data.count === 1 ? '' : 's'} on line ${this.data.line}`,
+    );
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onClick(this.data);
+    };
+    return btn;
+  }
+
+  override eq(other: GutterMarker): boolean {
+    return (
+      other instanceof CompileErrorGutterMarker &&
+      other.data.line === this.data.line &&
+      other.data.count === this.data.count &&
+      other.data.messages.join('\n') === this.data.messages.join('\n')
+    );
+  }
+}
+
+export function createCompileErrorGutter(
+  onClick: (data: CompileErrorLineMarkerData) => void,
+): Extension {
+  return gutter({
+    class: 'cm-error-gutter',
+    lineMarker(view, line) {
+      const markers = view.state.field(compileErrorMarkersField, false);
+      if (!markers || markers.length === 0) return null;
+      const lineNo = view.state.doc.lineAt(line.from).number;
+      const found = markers.find((m) => m.line === lineNo);
+      return found ? new CompileErrorGutterMarker(found, onClick) : null;
+    },
+    initialSpacer: () =>
+      new CompileErrorGutterMarker({ line: 1, messages: ['Error'], count: 1 }, onClick),
+  });
+}
+
+export function computeCompileErrorLineMarkers(
+  diagnostics: readonly CompileDiagnostic[],
+  maxLines?: number,
+): CompileErrorLineMarkerData[] {
+  const byLine = new Map<number, { messages: string[]; seen: Set<string>; count: number }>();
+
+  for (const diag of diagnostics) {
+    if (diag.severity !== 'error') continue;
+    const rawLine =
+      typeof diag.line === 'number' && Number.isFinite(diag.line) && diag.line >= 1
+        ? Math.floor(diag.line)
+        : 1;
+    const line =
+      typeof maxLines === 'number' && Number.isFinite(maxLines) && maxLines >= 1
+        ? Math.max(1, Math.min(rawLine, Math.floor(maxLines)))
+        : rawLine;
+    const formatted = diag.hint ? `${diag.message} — ${diag.hint}` : diag.message;
+    const entry = byLine.get(line) ?? { messages: [], seen: new Set<string>(), count: 0 };
+    entry.count += 1;
+    if (formatted && !entry.seen.has(formatted)) {
+      entry.seen.add(formatted);
+      entry.messages.push(formatted);
+    }
+    byLine.set(line, entry);
+  }
+
+  return Array.from(byLine.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([line, entry]) => ({
+      line,
+      messages: entry.messages,
+      count: entry.count,
+    }));
 }
 
 // ---- Non-Destructive Proposal Inline Diff Overlay ----
