@@ -14,6 +14,7 @@ import {
   computeMathDollarBackspace,
   computeMathDollarEdit,
   createLatexCompletionSource,
+  extractBibKeys,
   extractCustomMacros,
 } from '../src/editor/latexLanguage';
 import { useWorkspaceStore } from '../src/stores/workspaceStore';
@@ -325,5 +326,56 @@ describe('LaTeX Autocomplete Ergonomics & Accept-Key Setting', () => {
     expect(computeMathDollarBackspace('$$', 1, 1)).toEqual({ from: 0, to: 2, cursor: 0 });
     expect(computeMathDollarBackspace('$$$$', 2, 2)).toEqual({ from: 1, to: 3, cursor: 1 });
     expect(computeMathDollarBackspace('\\$$', 2, 2)).toBeNull();
+  });
+
+  it('parses double-braced BibTeX titles/accented authors and searches \\cite{} by key, author, title word, and year', () => {
+    const bib = `
+@inproceedings{vaswani2017attention,
+  author = {Ashish Vaswani and Noam Shazeer and Niki Parmar},
+  title = {{Attention Is All You Need}},
+  year = {2017}
+}
+@article{lecun2015deep,
+  author = {Yann LeCun and Yoshua Bengio and Geoffrey Hinton},
+  title = {Deep learning with {\\'e}lan},
+  year = 2015
+}
+`;
+    const entries = extractBibKeys([bib]);
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({
+      key: 'vaswani2017attention',
+      title: 'Attention Is All You Need',
+      year: '2017',
+    });
+    expect(entries[1].title).toContain('Deep learning');
+    expect(entries[1].year).toBe('2015');
+
+    const source = createLatexCompletionSource({
+      getBibTexts: () => [bib],
+      getTexTexts: () => [],
+    });
+
+    const queryCite = (doc: string) =>
+      source(new CompletionContext(EditorState.create({ doc }), doc.length, true));
+
+    // Search by author name
+    const byAuthor = queryCite('\\cite{vaswani');
+    expect(byAuthor?.filter).toBe(false);
+    expect(byAuthor?.options.map((o) => o.label)).toEqual(['vaswani2017attention']);
+    expect(byAuthor?.options[0].info).toBe('Attention Is All You Need');
+
+    // Search by title word
+    const byTitle = queryCite('\\cite{attention');
+    expect(byTitle?.options.map((o) => o.label)).toEqual(['vaswani2017attention']);
+
+    // Search by year
+    const byYear = queryCite('\\cite{2015');
+    expect(byYear?.options.map((o) => o.label)).toEqual(['lecun2015deep']);
+
+    // Multi-citation comma search after space preserves leading space via `from`
+    const multi = queryCite('\\cite{vaswani2017attention, bengio');
+    expect(multi?.from).toBe('\\cite{vaswani2017attention, '.length);
+    expect(multi?.options.map((o) => o.label)).toEqual(['lecun2015deep']);
   });
 });

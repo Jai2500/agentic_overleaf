@@ -9,11 +9,11 @@
   --cx-text: #111827;
   --cx-text-secondary: #4b5563;
   --cx-text-muted: #6b7280;
-  --cx-accent: #4f46e5;
+  --cx-accent: #3f7a65;
   --cx-editor-bg: #ffffff;
   --cx-editor-fg: #1f2937;
   --cx-editor-gutter: #fbfcfd;
-  --cx-editor-active-line: rgba(79, 70, 229, 0.04);
+  --cx-editor-active-line: rgba(63, 122, 101, 0.05);
   --cx-pdf-backdrop: #f1f3f5;
   --cx-editor-font-size: 13.5px;
 
@@ -120,22 +120,64 @@ body,
   background-color: var(--cx-surface-subtle) !important;
 }
 
-/* Accent color binding across all themes (supports custom user accent!) */
+/* Accent color binding across ALL themes (supports Light, Sepia, Dark, Midnight & 1-click pastel swatches) */
 .bg-indigo-600 {
   background-color: var(--cx-accent) !important;
+}
+.hover\:bg-indigo-700:hover {
+  background-color: color-mix(in srgb, var(--cx-accent) 85%, #000000) !important;
+}
+.bg-indigo-50,
+.bg-indigo-50\/70,
+.bg-indigo-50\/60,
+.bg-indigo-50\/50,
+.bg-indigo-50\/40 {
+  background-color: color-mix(in srgb, var(--cx-accent) 10%, var(--cx-surface)) !important;
+}
+.bg-indigo-100,
+.hover\:bg-indigo-100:hover,
+.hover\:bg-indigo-50:hover {
+  background-color: color-mix(in srgb, var(--cx-accent) 16%, var(--cx-surface)) !important;
 }
 .text-indigo-600,
 .text-indigo-700 {
   color: var(--cx-accent) !important;
 }
-.border-indigo-600,
-.border-indigo-500 {
+.text-indigo-800,
+.text-indigo-900,
+.text-indigo-950 {
+  color: color-mix(in srgb, var(--cx-accent) 78%, var(--cx-text)) !important;
+}
+.border-indigo-100,
+.border-indigo-200,
+.border-indigo-300,
+.border-indigo-400 {
+  border-color: color-mix(in srgb, var(--cx-accent) 32%, var(--cx-border)) !important;
+}
+.border-indigo-500,
+.border-indigo-600 {
   border-color: var(--cx-accent) !important;
+}
+.ring-indigo-100,
+.ring-indigo-200,
+.ring-indigo-400,
+.ring-indigo-500,
+.hover\:ring-indigo-400:hover,
+.focus\:ring-indigo-500:focus {
+  --tw-ring-color: color-mix(in srgb, var(--cx-accent) 45%, transparent) !important;
 }
 
 /* Dark appearance high-contrast surface & badge adjustments */
 [data-appearance='dark'] {
   color-scheme: dark;
+}
+[data-appearance='dark'] .bg-indigo-600 {
+  background-color: var(--cx-accent) !important;
+  color: #0b0c0d !important;
+}
+[data-appearance='dark'] .hover\:bg-indigo-700:hover {
+  background-color: color-mix(in srgb, var(--cx-accent) 88%, #ffffff) !important;
+  color: #0b0c0d !important;
 }
 [data-appearance='dark'] .bg-indigo-50,
 [data-appearance='dark'] .bg-indigo-50\/70,
@@ -143,10 +185,11 @@ body,
 [data-appearance='dark'] .bg-indigo-50\/50,
 [data-appearance='dark'] .bg-indigo-50\/40,
 [data-appearance='dark'] .bg-indigo-100 {
-  background-color: color-mix(in srgb, var(--cx-accent) 18%, var(--cx-surface)) !important;
+  background-color: color-mix(in srgb, var(--cx-accent) 16%, var(--cx-surface)) !important;
 }
-[data-appearance='dark'] .hover\:bg-indigo-50:hover {
-  background-color: color-mix(in srgb, var(--cx-accent) 20%, var(--cx-surface)) !important;
+[data-appearance='dark'] .hover\:bg-indigo-50:hover,
+[data-appearance='dark'] .hover\:bg-indigo-100:hover {
+  background-color: color-mix(in srgb, var(--cx-accent) 22%, var(--cx-surface)) !important;
 }
 [data-appearance='dark'] .text-indigo-900,
 [data-appearance='dark'] .text-indigo-800,
@@ -155,7 +198,8 @@ body,
 }
 [data-appearance='dark'] .border-indigo-200,
 [data-appearance='dark'] .border-indigo-100,
-[data-appearance='dark'] .border-indigo-300 {
+[data-appearance='dark'] .border-indigo-300,
+[data-appearance='dark'] .border-indigo-400 {
   border-color: color-mix(in srgb, var(--cx-accent) 42%, var(--cx-border)) !important;
 }
 [data-appearance='dark'] .bg-sky-50,
@@ -256,6 +300,7 @@ body,
 }
 [data-appearance='dark'] .bg-gray-900 {
   background-color: var(--cx-accent) !important;
+  color: #0b0c0d !important;
 }
 [data-appearance='dark'] ::selection {
   background: rgba(129, 140, 248, 0.32);

@@ -4,6 +4,7 @@ import {
   DEFAULT_THEME_CONFIG,
   MAX_EDITOR_FONT_SIZE,
   MIN_EDITOR_FONT_SIZE,
+  PASTEL_ACCENT_SWATCHES,
   THEME_PRESETS,
   clampEditorFontSize,
   exportThemeJson,
@@ -17,13 +18,19 @@ import { useWorkspaceStore } from '../src/stores/workspaceStore';
 describe('Configurable Frontend Theme System', () => {
   it('resolves built-in presets (light, sepia, dark, midnight) and system preference', () => {
     expect(resolveActiveTheme(DEFAULT_THEME_CONFIG, false).id).toBe('light');
+    expect(resolveActiveTheme(DEFAULT_THEME_CONFIG, false).colors.accent).toBe('#3F7A65');
     expect(resolveActiveTheme({ ...DEFAULT_THEME_CONFIG, preset: 'sepia' }, true).id).toBe('sepia');
     expect(resolveActiveTheme({ ...DEFAULT_THEME_CONFIG, preset: 'dark' }, false).appearance).toBe(
       'dark',
     );
+    expect(resolveActiveTheme({ ...DEFAULT_THEME_CONFIG, preset: 'dark' }, false).colors.bg).toBe(
+      '#0C0C0D',
+    );
     expect(
       resolveActiveTheme({ ...DEFAULT_THEME_CONFIG, preset: 'midnight' }, false).colors.bg,
-    ).toBe('#05070B');
+    ).toBe('#050506');
+    expect(PASTEL_ACCENT_SWATCHES).toHaveLength(7);
+    expect(PASTEL_ACCENT_SWATCHES.every((s) => isValidCssColor(s.light) && isValidCssColor(s.dark))).toBe(true);
 
     // System preference follows prefers-color-scheme
     expect(resolveActiveTheme({ ...DEFAULT_THEME_CONFIG, preset: 'system' }, false).id).toBe(

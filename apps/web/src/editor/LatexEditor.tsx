@@ -213,6 +213,10 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const viewRef = useRef<EditorView | null>(null);
   const managedDocRef = useRef<ManagedFileDoc | null>(null);
   const completionSourceRef = useRef<CompletionSource | null>(null);
+  const filesRef = useRef<DocumentFile[]>(files);
+  filesRef.current = files;
+  const projectFileTextCacheRef = useRef<Map<string, string>>(new Map());
+  const cacheProjectIdRef = useRef<string>(projectId);
 
   const [selectionDraft, setSelectionDraft] = useState<SelectionDraft | null>(null);
   const [commentComposerOpen, setCommentComposerOpen] = useState(false);
@@ -254,6 +258,56 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         : [],
     [inspectedProposal, existingFilePaths],
   );
+
+  const indexableTextFiles = useMemo(
+    () =>
+      files.filter(
+        (f) =>
+          !f.deleted_at &&
+          f.kind === 'text' &&
+          (f.path.toLowerCase().endsWith('.bib') || f.path.toLowerCase().endsWith('.tex')),
+      ),
+    [files],
+  );
+  const textFileSignature = useMemo(
+    () => indexableTextFiles.map((f) => `${f.id}:${f.path}:${f.updated_at}`).join('|'),
+    [indexableTextFiles],
+  );
+
+  // Background-cache unopened .bib & .tex files so \cite{}, \ref{}, and custom macros work immediately
+  useEffect(() => {
+    if (cacheProjectIdRef.current !== projectId) {
+      projectFileTextCacheRef.current.clear();
+      cacheProjectIdRef.current = projectId;
+    }
+    let cancelled = false;
+
+    const bibFiles = indexableTextFiles.filter((f) => f.path.toLowerCase().endsWith('.bib'));
+    const texFiles = indexableTextFiles
+      .filter((f) => f.path.toLowerCase().endsWith('.tex'))
+      .slice(0, 30);
+    const ordered = [...bibFiles, ...texFiles];
+
+    const loadMissing = async () => {
+      for (const file of ordered) {
+        if (cancelled) return;
+        if (yjsManager?.getFileText(file.id)) continue;
+        try {
+          const res = await apiClient.readFile(projectId, file.path);
+          if (!cancelled && typeof res.content === 'string') {
+            projectFileTextCacheRef.current.set(file.id, res.content);
+          }
+        } catch {
+          // Ignore individual read failures; completion degrades gracefully
+        }
+      }
+    };
+
+    void loadMissing();
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, textFileSignature, indexableTextFiles, yjsManager]);
 
   // Keep latest diagnostics in ref for CM6 linter & sync compiler error gutter markers
   const activeFileDiagnosticsRef = useRef<CompileDiagnostic[]>([]);
@@ -332,16 +386,16 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
 
     const completionSource = createLatexCompletionSource({
       getBibTexts: () =>
-        files
-          .filter((f) => f.path.endsWith('.bib'))
-          .map((f) => yjsManager.getFileText(f.id) ?? '')
+        filesRef.current
+          .filter((f) => !f.deleted_at && f.path.toLowerCase().endsWith('.bib'))
+          .map((f) => yjsManager.getFileText(f.id) || projectFileTextCacheRef.current.get(f.id) || '')
           .filter(Boolean),
       getTexTexts: () =>
-        files
-          .filter((f) => f.path.endsWith('.tex'))
-          .map((f) => yjsManager.getFileText(f.id) ?? '')
+        filesRef.current
+          .filter((f) => !f.deleted_at && f.path.toLowerCase().endsWith('.tex'))
+          .map((f) => yjsManager.getFileText(f.id) || projectFileTextCacheRef.current.get(f.id) || '')
           .filter(Boolean),
-      getProjectFiles: () => files,
+      getProjectFiles: () => filesRef.current,
     });
     completionSourceRef.current = completionSource;
 

@@ -2244,6 +2244,45 @@ export class DomainKernel {
 
     this.sqlite.insertProposal(proposal);
 
+    // Immediately mark superseded open/draft proposals by the same author (or a human superseding
+    // their own / owned-agent proposal) as `superseded` so duplicate drafts don't linger in Open.
+    // Competing proposals by different authors remain open until merge.
+    for (const supId of proposal.supersedes_proposal_ids) {
+      if (supId === proposalId) continue;
+      const old = this.sqlite.getProposalById(projectId, supId);
+      if (!old || (old.status !== 'open' && old.status !== 'draft')) continue;
+      const canSupersedeImmediately =
+        old.author_principal_id === ctx.principal.id ||
+        (ctx.principal.kind === 'human' && old.owner_user_id === ctx.principal.id);
+      if (!canSupersedeImmediately) continue;
+
+      this.sqlite.updateProposal(projectId, old.id, {
+        status: 'superseded',
+        superseded_by_proposal_id: proposalId,
+        updated_at: now,
+      });
+      this.triggerProposalCleanup(projectId, old.id);
+
+      const oldVisibleTo =
+        old.visibility === 'owner_staged'
+          ? Array.from(new Set([old.owner_user_id, old.author_principal_id]))
+          : undefined;
+      this.eventBus.publish({
+        projectId,
+        type: 'proposal.updated',
+        actorPrincipalId: ctx.principal.id,
+        payload: {
+          proposal_id: old.id,
+          title: old.title,
+          revision_number: old.revision_number,
+          status: 'superseded',
+          superseded_by_proposal_id: proposalId,
+          mergeability: old.mergeability,
+          ...(oldVisibleTo ? { visible_to_principal_ids: oldVisibleTo } : {}),
+        },
+      });
+    }
+
     if (req.linked_discussion_id) {
       this.sqlite.addLinkedProposalToDiscussion(projectId, req.linked_discussion_id, proposalId);
     }

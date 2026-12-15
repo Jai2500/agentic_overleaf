@@ -536,6 +536,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
 
   const [filter, setFilter] = useState<'open' | 'staged' | 'history'>('open');
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
+  const [expandedSupersedesId, setExpandedSupersedesId] = useState<string | null>(null);
   const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -554,6 +555,10 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const existingFilePaths = useMemo(
     () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
     [files],
+  );
+  const proposalsById = useMemo(
+    () => new Map(proposals.map((p) => [p.id, p])),
+    [proposals],
   );
   const activeFile = useMemo(
     () => (activeFileId ? files.find((f) => f.id === activeFileId) ?? null : null),
@@ -1018,6 +1023,22 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                           Revision Requested
                         </span>
                       )}
+                      {proposal.supersedes_proposal_ids && proposal.supersedes_proposal_ids.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedSupersedesId((cur) =>
+                              cur === proposal.id ? null : proposal.id,
+                            )
+                          }
+                          className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 border border-gray-200 hover:border-indigo-300 hover:text-indigo-700 transition-colors"
+                          title="Inspect earlier superseded version(s)"
+                        >
+                          <RotateCcw className="w-2.5 h-2.5" />
+                          Replaces {proposal.supersedes_proposal_ids.length} earlier{' '}
+                          {proposal.supersedes_proposal_ids.length === 1 ? 'version' : 'versions'}
+                        </button>
+                      )}
                       {!isOpen && (
                         <span className="text-[10px] uppercase tracking-wide font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
                           {proposal.status}
@@ -1029,6 +1050,56 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                     </h3>
                   </div>
                 </div>
+
+                {/* Expandable Superseded History Preview */}
+                {expandedSupersedesId === proposal.id &&
+                  proposal.supersedes_proposal_ids &&
+                  proposal.supersedes_proposal_ids.length > 0 && (
+                    <div className="rounded-lg bg-gray-50 border border-gray-200 p-2 space-y-1.5 text-[11px]">
+                      <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-gray-500">
+                        <span>Superseded Earlier Version{proposal.supersedes_proposal_ids.length === 1 ? '' : 's'}</span>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedSupersedesId(null)}
+                          className="text-gray-400 hover:text-gray-700"
+                          aria-label="Close superseded preview"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                      {proposal.supersedes_proposal_ids.map((supId) => {
+                        const sup = proposalsById.get(supId);
+                        return (
+                          <div
+                            key={supId}
+                            className="rounded-md bg-white border border-gray-200 px-2 py-1.5 space-y-0.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-gray-800 truncate">
+                                {sup ? `v${sup.revision_number} · ${sup.title}` : supId}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFilter('history');
+                                  setExpandedDiffId(supId);
+                                  setExpandedSupersedesId(null);
+                                }}
+                                className="text-[10px] font-medium text-indigo-700 hover:underline whitespace-nowrap shrink-0"
+                              >
+                                View in Closed →
+                              </button>
+                            </div>
+                            {sup?.rationale && (
+                              <p className="text-[10.5px] text-gray-500 line-clamp-2 leading-snug">
+                                {sup.rationale}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
                 {/* Author */}
                 <div className="flex items-center justify-between gap-2">

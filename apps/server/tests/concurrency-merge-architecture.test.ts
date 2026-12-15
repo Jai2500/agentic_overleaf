@@ -920,4 +920,113 @@ describe('Concurrency & Merge Architecture (P0 + P1 + P2 — S1 to S8)', () => {
       unsub();
     }
   });
+
+  it('immediately supersedes same-author open proposals on createProposal(supersedes_proposal_ids) and emits proposal.updated while leaving other authors open until merge', async () => {
+    const { harness, pid, mainFileId, aliceToken, agentToken } = await setupProject();
+
+    // Register a second competing agent
+    const agent2 = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { handle: 'rival_bot', display_name: 'Rival Bot', capability: 'proposer' },
+      },
+    );
+    const baseText = harness.server.crdt.getFileText(pid, mainFileId);
+    const rev0 = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
+
+    // Agent 1 creates its v1 proposal; Agent 2 creates a rival open proposal
+    const ownOld = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentToken,
+        body: {
+          title: 'Agent 1 draft v1',
+          rationale: 'Initial pass',
+          base_revision_id: rev0,
+          edits: [{ path: 'main.tex', new_content: `${baseText}\n% v1\n` }],
+        },
+      },
+    );
+    expect(ownOld.status).toBe(201);
+
+    const rivalProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agent2.data.agent_token,
+        body: {
+          title: 'Rival agent draft',
+          rationale: 'Alternative framing',
+          base_revision_id: rev0,
+          edits: [{ path: 'main.tex', new_content: `${baseText}\n% rival\n` }],
+        },
+      },
+    );
+    expect(rivalProp.status).toBe(201);
+
+    const updatedEvents: Array<{
+      proposal_id?: string;
+      status?: string;
+      superseded_by_proposal_id?: string;
+    }> = [];
+    const unsub = harness.server.eventBus.subscribe(pid, (ev) => {
+      if (ev.type === 'proposal.updated') {
+        updatedEvents.push(
+          ev.payload as {
+            proposal_id?: string;
+            status?: string;
+            superseded_by_proposal_id?: string;
+          },
+        );
+      }
+    });
+
+    try {
+      // Agent 1 creates v2 superseding BOTH its own v1 AND the rival's proposal
+      const ownNew = await apiJson<{ proposal: { id: string; supersedes_proposal_ids: string[] } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/proposals`,
+        {
+          method: 'POST',
+          token: agentToken,
+          body: {
+            title: 'Agent 1 draft v2',
+            rationale: 'Improved replacement draft',
+            base_revision_id: rev0,
+            supersedes_proposal_ids: [ownOld.data.proposal.id, rivalProp.data.proposal.id],
+            edits: [{ path: 'main.tex', new_content: `${baseText}\n% v2\n` }],
+          },
+        },
+      );
+      expect(ownNew.status).toBe(201);
+
+      // Own v1 is IMMEDIATELY marked superseded with superseded_by_proposal_id === ownNew.id
+      const oldAfter = harness.server.sqlite.getProposalById(pid, ownOld.data.proposal.id)!;
+      expect(oldAfter.status).toBe('superseded');
+      expect(oldAfter.superseded_by_proposal_id).toBe(ownNew.data.proposal.id);
+
+      // proposal.updated event emitted for own v1
+      expect(
+        updatedEvents.some(
+          (e) =>
+            e.proposal_id === ownOld.data.proposal.id &&
+            e.status === 'superseded' &&
+            e.superseded_by_proposal_id === ownNew.data.proposal.id,
+        ),
+      ).toBe(true);
+
+      // Rival agent's proposal remains OPEN until merge (not silently closed by another agent!)
+      const rivalAfter = harness.server.sqlite.getProposalById(pid, rivalProp.data.proposal.id)!;
+      expect(rivalAfter.status).toBe('open');
+      expect(rivalAfter.superseded_by_proposal_id).toBeNull();
+    } finally {
+      unsub();
+    }
+  });
 });

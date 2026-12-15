@@ -201,6 +201,23 @@ export const latexLanguageSupport: Extension = [
   latexStreamLanguage,
   closeBrackets(),
   keymap.of(closeBracketsKeymap),
+  EditorView.updateListener.of((update) => {
+    if (!update.docChanged) return;
+    const isTyped = update.transactions.some((tr) => tr.isUserEvent('input.type'));
+    if (!isTyped) return;
+    const head = update.state.selection.main.head;
+    const line = update.state.doc.lineAt(head);
+    const before = line.text.slice(0, head - line.from);
+    if (
+      /\\(?:cite[a-z]*|parencite|textcite|autocite|nocite)\*?\{(?:[^}]*,)?\s*$/.test(before) ||
+      /\\(?:ref|eqref|autoref|cref|Cref|pageref|begin|textcolor|color|colorbox|input|include|bibliography)\{$/.test(
+        before,
+      ) ||
+      /\\includegraphics(?:\[[^\]]*\])?\{$/.test(before)
+    ) {
+      startCompletion(update.view);
+    }
+  }),
 ];
 
 // ---- Smart Math Delimiter Auto-Closing (`$...$` / `$$...$$` / `\$` safety) ----
@@ -978,6 +995,65 @@ function formatShortAuthor(rawAuthor: string): string {
   return parts.length > 1 ? `${lastName} et al.` : lastName;
 }
 
+function extractBalancedBibField(body: string, fieldName: string): string | undefined {
+  const fieldRe = new RegExp(`(?:^|[,\\s])${fieldName}\\s*=\\s*`, 'i');
+  const match = fieldRe.exec(body);
+  if (!match) return undefined;
+
+  let idx = match.index + match[0].length;
+  if (idx >= body.length) return undefined;
+
+  const opener = body[idx];
+  let raw = '';
+
+  if (opener === '{') {
+    let depth = 0;
+    const start = idx + 1;
+    while (idx < body.length) {
+      const ch = body[idx];
+      if (ch === '\\' && idx + 1 < body.length) {
+        idx += 2;
+        continue;
+      }
+      if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          raw = body.slice(start, idx);
+          break;
+        }
+      }
+      idx += 1;
+    }
+  } else if (opener === '"') {
+    const start = idx + 1;
+    idx += 1;
+    while (idx < body.length) {
+      const ch = body[idx];
+      if (ch === '\\' && idx + 1 < body.length) {
+        idx += 2;
+        continue;
+      }
+      if (ch === '"') {
+        raw = body.slice(start, idx);
+        break;
+      }
+      idx += 1;
+    }
+  } else {
+    const bareMatch = /^([^\s,}]+)/.exec(body.slice(idx));
+    raw = bareMatch?.[1] ?? '';
+  }
+
+  const cleaned = raw
+    .replace(/\{([^{}]*)\}/g, '$1')
+    .replace(/[{}]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || undefined;
+}
+
 export function extractBibKeys(bibTexts: readonly string[]): ExtractedBibEntry[] {
   const seen = new Map<string, ExtractedBibEntry>();
   const entryRe = /@\w+\s*\{\s*([^,\s}]+)\s*,([\s\S]*?)(?=\n\s*@|\s*$)/g;
@@ -989,12 +1065,9 @@ export function extractBibKeys(bibTexts: readonly string[]): ExtractedBibEntry[]
       const key = m[1].trim();
       if (!key) continue;
       const body = m[2] ?? '';
-      const titleMatch = body.match(/title\s*=\s*(?:\{([^}]+)\}|"([^"]+)")/i);
-      const authorMatch = body.match(/author\s*=\s*(?:\{([^}]+)\}|"([^"]+)")/i);
-      const yearMatch = body.match(/year\s*=\s*(?:\{([^}]+)\}|"([^"]+)"|(\d{4}))/i);
-      const title = (titleMatch?.[1] ?? titleMatch?.[2])?.replace(/\s+/g, ' ').trim();
-      const author = (authorMatch?.[1] ?? authorMatch?.[2])?.replace(/\s+/g, ' ').trim();
-      const year = (yearMatch?.[1] ?? yearMatch?.[2] ?? yearMatch?.[3])?.trim();
+      const title = extractBalancedBibField(body, 'title');
+      const author = extractBalancedBibField(body, 'author');
+      const year = extractBalancedBibField(body, 'year');
       seen.set(key, { key, title, author, year });
     }
   }
@@ -1003,19 +1076,28 @@ export function extractBibKeys(bibTexts: readonly string[]): ExtractedBibEntry[]
 }
 
 function formatBibEntryDetail(entry: ExtractedBibEntry): string {
-  const parts: string[] = [];
   const shortAuthor = entry.author ? formatShortAuthor(entry.author) : '';
   if (shortAuthor && entry.year) {
-    parts.push(`${shortAuthor} (${entry.year})`);
-  } else if (shortAuthor) {
-    parts.push(shortAuthor);
-  } else if (entry.year) {
-    parts.push(`(${entry.year})`);
+    return `${shortAuthor} (${entry.year})`;
   }
-  if (entry.title) {
-    parts.push(entry.title.slice(0, 48));
-  }
-  return parts.length > 0 ? parts.join(' · ') : 'BibTeX entry';
+  if (shortAuthor) return shortAuthor;
+  if (entry.year) return `(${entry.year})`;
+  return entry.title ? entry.title.slice(0, 48) : 'BibTeX entry';
+}
+
+function scoreBibMatch(entry: ExtractedBibEntry, query: string): number {
+  if (!query) return 0;
+  const keyLower = entry.key.toLowerCase();
+  const authorLower = (entry.author ?? '').toLowerCase();
+  const titleLower = (entry.title ?? '').toLowerCase();
+  const yearLower = (entry.year ?? '').toLowerCase();
+  if (keyLower === query) return 100;
+  if (keyLower.startsWith(query)) return 80;
+  if (keyLower.includes(query)) return 60;
+  if (authorLower.includes(query)) return 50;
+  if (yearLower === query) return 45;
+  if (titleLower.includes(query)) return 40;
+  return 20;
 }
 
 export function extractLabels(texTexts: readonly string[]): string[] {
@@ -1165,14 +1247,29 @@ export function createLatexCompletionSource(sources: LatexCompletionSources) {
       const braceIdx = citeMatch.text.lastIndexOf('{');
       const commaIdx = citeMatch.text.lastIndexOf(',');
       const tokenStart = Math.max(braceIdx, commaIdx) + 1;
-      const from = citeMatch.from + tokenStart;
+      const rawToken = citeMatch.text.slice(tokenStart);
+      const leadingWs = rawToken.length - rawToken.trimStart().length;
+      const from = citeMatch.from + tokenStart + leadingWs;
+      const query = rawToken.trim().toLowerCase();
+      const terms = query ? query.split(/\s+/).filter(Boolean) : [];
+
       const entries = extractBibKeys(sources.getBibTexts());
+      const matched = entries
+        .filter((e) => {
+          if (terms.length === 0) return true;
+          const haystack = `${e.key} ${e.author ?? ''} ${e.title ?? ''} ${e.year ?? ''}`.toLowerCase();
+          return terms.every((t) => haystack.includes(t));
+        })
+        .sort((a, b) => scoreBibMatch(b, query) - scoreBibMatch(a, query));
+
       return {
         from,
-        options: entries.map((e) => ({
+        filter: false,
+        options: matched.map((e) => ({
           label: e.key,
           type: 'constant',
           detail: formatBibEntryDetail(e),
+          ...(e.title ? { info: e.title } : {}),
         })),
       };
     }

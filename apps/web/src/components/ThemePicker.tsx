@@ -17,6 +17,7 @@ import {
   BUILTIN_THEME_ORDER,
   MAX_EDITOR_FONT_SIZE,
   MIN_EDITOR_FONT_SIZE,
+  PASTEL_ACCENT_SWATCHES,
   THEME_PRESETS,
   exportThemeJson,
   parseCustomThemeJson,
@@ -149,6 +150,54 @@ export const ThemePicker: React.FC = () => {
             </button>
           </div>
 
+          {/* 1-Click Pastel Accent Swatch Bar */}
+          <div className="space-y-1.5 pt-1 border-t border-gray-100">
+            <div className="flex items-center justify-between">
+              <span className="text-gray-700 font-medium">Accent Color</span>
+              {config.customAccent && (
+                <button
+                  type="button"
+                  onClick={() => setCustomAccent(null)}
+                  className="text-[10px] text-gray-500 hover:text-gray-900 underline"
+                >
+                  Default
+                </button>
+              )}
+            </div>
+            <div className="flex items-center justify-between gap-1.5" role="group" aria-label="Pastel accent swatches">
+              {PASTEL_ACCENT_SWATCHES.map((swatch) => {
+                const hex = activeTheme.appearance === 'dark' ? swatch.dark : swatch.light;
+                const currentAccent = activeTheme.colors.accent.toLowerCase();
+                const isSelected =
+                  currentAccent === swatch.light.toLowerCase() ||
+                  currentAccent === swatch.dark.toLowerCase();
+                return (
+                  <button
+                    key={swatch.id}
+                    type="button"
+                    onClick={() => setCustomAccent(hex)}
+                    title={`${swatch.label} (${hex})`}
+                    aria-label={`${swatch.label} accent`}
+                    aria-pressed={isSelected}
+                    style={{ backgroundColor: hex }}
+                    className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform ${
+                      isSelected
+                        ? 'scale-110 ring-2 ring-offset-2 ring-[var(--cx-text)] ring-offset-[var(--cx-surface)]'
+                        : 'opacity-85 hover:opacity-100 hover:scale-105'
+                    }`}
+                  >
+                    {isSelected && (
+                      <Check
+                        className="w-3 h-3"
+                        style={{ color: activeTheme.appearance === 'dark' ? '#0B0C0D' : '#FFFFFF' }}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Editor Font Size Stepper */}
           <div className="flex items-center justify-between pt-1 border-t border-gray-100">
             <span className="text-gray-700 font-medium">Editor Font Size</span>
@@ -247,7 +296,7 @@ export const ThemePicker: React.FC = () => {
                       value={
                         (config.customAccent ?? activeTheme.colors.accent).startsWith('#')
                           ? config.customAccent ?? activeTheme.colors.accent
-                          : '#4F46E5'
+                          : '#3F7A65'
                       }
                       onChange={(e) => setCustomAccent(e.target.value)}
                       className="w-6 h-6 rounded border border-gray-300 cursor-pointer p-0 bg-transparent"
