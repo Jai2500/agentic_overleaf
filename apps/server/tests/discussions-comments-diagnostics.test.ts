@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { truncateAtWordBoundary } from '../src/middleware/guardrails.js';
 import { apiJson, startTestServer, type TestHarness } from './helpers.js';
 
 describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnostics & SSE', () => {
@@ -1049,5 +1050,75 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
     } finally {
       unsubscribe();
     }
+  });
+
+  it('builds readable Synthesis Cards up to 600 chars and truncates longer messages at clean word boundaries with ellipsis', async () => {
+    // Direct helper verification
+    const mediumText =
+      'We evaluated all three baselines on the held-out benchmark and confirmed that the sparse attention variant reduces peak GPU memory by 38% while matching full-attention perplexity across every tested sequence length from 2k to 32k tokens.';
+    expect(mediumText.length).toBeGreaterThan(160);
+    expect(mediumText.length).toBeLessThan(600);
+    expect(truncateAtWordBoundary(mediumText)).toBe(mediumText);
+
+    const longWords = Array.from({ length: 120 }, (_, i) => `experiment${i}`).join(' ');
+    expect(longWords.length).toBeGreaterThan(600);
+    const truncated = truncateAtWordBoundary(longWords, 600);
+    expect(truncated.length).toBeLessThanOrEqual(600);
+    expect(truncated.endsWith('…')).toBe(true);
+    // Must not chop mid-word: the word before '…' is a complete `experiment<N>` token from longWords
+    const withoutEllipsis = truncated.slice(0, -1);
+    const lastToken = withoutEllipsis.split(' ').pop()!;
+    expect(longWords.split(' ')).toContain(lastToken);
+
+    // End-to-end verification via buildSynthesisCard through human stage transition to awaiting_human
+    const { pid, aliceToken, agentA } = await setupDeliberationEnv();
+    const disc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { title: 'Long Summary Readability', stage: 'open_qa' },
+      },
+    );
+    const tid = disc.data.discussion.id;
+
+    // Post a ~240-char evidence message (previously chopped mid-word at 160 chars) + >600-char question
+    await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${tid}/messages`, {
+      method: 'POST',
+      token: agentA.token,
+      body: { message_type: 'evidence', body_md: mediumText },
+    });
+    await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${tid}/messages`, {
+      method: 'POST',
+      token: agentA.token,
+      body: { message_type: 'question', body_md: longWords },
+    });
+
+    const stageRes = await apiJson<{
+      discussion: {
+        synthesis_card: {
+          consensus: string[];
+          open_human_questions: string[];
+        } | null;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${tid}/stage`, {
+      method: 'PATCH',
+      token: aliceToken,
+      body: { stage: 'awaiting_human' },
+    });
+    expect(stageRes.status).toBe(200);
+    const card = stageRes.data.discussion.synthesis_card!;
+    expect(card).not.toBeNull();
+    // Medium message (>160 chars, <600 chars) is preserved in full without truncation
+    expect(card.consensus[0]).toContain(mediumText);
+    expect(card.consensus[0].endsWith('…')).toBe(false);
+    // Long message (>600 chars) is truncated cleanly at a word boundary with '…'
+    const qItem = card.open_human_questions.find((q) => q.includes('experiment0'))!;
+    expect(qItem).toBeDefined();
+    expect(qItem.endsWith('…')).toBe(true);
+    const qBody = qItem.slice(qItem.indexOf(': ') + 2, -1);
+    expect(qBody.length).toBeLessThan(600);
+    expect(longWords.split(' ')).toContain(qBody.split(' ').pop()!);
   });
 });

@@ -12,17 +12,23 @@ import {
   Download,
   Link2,
   Loader2,
-  LogOut,
   MoreHorizontal,
   X,
   Code2,
   Columns2,
   FileText,
+  Feather,
+  PenLine,
+  Layers,
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import type { CalmnessMode, Principal, Project } from '@colatex/shared';
 import { apiClient } from '../api/client';
-import type { AwarenessPresenceUser, SyncConnectionState } from '../stores/yjsManager';
+import {
+  formatPresenceTooltip,
+  type AwarenessPresenceUser,
+  type SyncConnectionState,
+} from '../stores/yjsManager';
 import { useWorkspaceStore, type WorkspaceViewMode } from '../stores/workspaceStore';
 import {
   CALMNESS_MODES,
@@ -33,6 +39,12 @@ import {
 import { PrincipalAvatar, getPrincipalAvatarUrl } from './PrincipalBadge';
 import { ThemePicker } from './ThemePicker';
 
+const CALMNESS_MODE_ICONS: Record<CalmnessMode, React.ComponentType<{ className?: string }>> = {
+  focus: Feather,
+  co_writing: PenLine,
+  review_orchestration: Layers,
+};
+
 interface TopWorkspaceBarProps {
   project: Project;
   principals: Principal[];
@@ -40,7 +52,7 @@ interface TopWorkspaceBarProps {
   syncState: SyncConnectionState;
   onBackToProjects: () => void;
   onQuickCheckpoint: () => void;
-  onSignOut: () => void | Promise<void>;
+  onJumpToUser?: (user: AwarenessPresenceUser) => void;
 }
 
 export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
@@ -50,7 +62,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   syncState,
   onBackToProjects,
   onQuickCheckpoint,
-  onSignOut,
+  onJumpToUser,
 }) => {
   const leftPaneOpen = useWorkspaceStore((s) => s.leftPaneOpen);
   const setLeftPaneOpen = useWorkspaceStore((s) => s.setLeftPaneOpen);
@@ -401,20 +413,25 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
         >
           {CALMNESS_MODE_ORDER.map((mode: CalmnessMode) => {
             const info = CALMNESS_MODES[mode];
+            const Icon = CALMNESS_MODE_ICONS[mode];
             const active = calmnessMode === mode;
             return (
               <button
                 key={mode}
                 type="button"
                 onClick={() => setCalmnessMode(mode)}
-                title={info.description}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-all ${
+                aria-label={info.shortLabel}
+                title={`${info.shortLabel} — ${info.description}`}
+                className={`group inline-flex items-center px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-all ${
                   active
                     ? 'bg-white text-gray-900 shadow-xs'
                     : 'text-gray-500 hover:text-gray-800'
                 }`}
               >
-                {info.shortLabel}
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[96px] group-hover:opacity-100 group-hover:ml-1 group-focus-visible:max-w-[96px] group-focus-visible:opacity-100 group-focus-visible:ml-1 transition-all duration-150 ease-out whitespace-nowrap">
+                  {info.shortLabel}
+                </span>
               </button>
             );
           })}
@@ -482,18 +499,28 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
       <div className="flex items-center gap-2 shrink-0">
         {/* Presence Cluster */}
         {caps.showAgentPresence && (
-          <div className="hidden xl:flex items-center gap-1.5 pr-2 border-r border-gray-200">
+          <div className="hidden md:flex items-center gap-1.5 pr-2 border-r border-gray-200">
             <div className="flex -space-x-1.5">
-              {humanPresence.slice(0, 4).map((u) => (
-                <PrincipalAvatar
-                  key={u.principalId}
-                  kind="human"
-                  displayName={u.displayName}
-                  color={u.color}
-                  size="sm"
-                  title={`${u.displayName} (online)`}
-                />
-              ))}
+              {humanPresence.slice(0, 4).map((u) => {
+                const tooltip = formatPresenceTooltip(u);
+                return (
+                  <button
+                    key={u.principalId}
+                    type="button"
+                    onClick={() => onJumpToUser?.(u)}
+                    title={tooltip}
+                    aria-label={tooltip}
+                    className="rounded-full transition-shadow hover:ring-2 hover:ring-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                  >
+                    <PrincipalAvatar
+                      kind="human"
+                      displayName={u.displayName}
+                      color={u.color}
+                      size="sm"
+                    />
+                  </button>
+                );
+              })}
             </div>
             {/* Only show agent squircle cluster when 1+ agents are connected (Zero-Agent Parity!) */}
             {activeAgents.length > 0 && (
@@ -532,7 +559,8 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           <button
             type="button"
             onClick={() => setConnectAgentModalOpen(true)}
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+            aria-label={agents.length > 0 ? 'Add Agent' : 'Connect Agent'}
+            className={`group inline-flex items-center px-2 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
               agents.length > 0
                 ? 'border border-indigo-200 bg-indigo-50/70 text-indigo-800 hover:bg-indigo-100'
                 : 'border border-gray-200 bg-white text-gray-600 hover:bg-gray-50 hover:text-gray-900'
@@ -540,7 +568,9 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
             title="Connect an external agent (MCP, CLI Worktree, or REST/SSE)"
           >
             <Bot className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">{agents.length > 0 ? '+ Agent' : 'Connect Agent'}</span>
+            <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[96px] group-hover:opacity-100 group-hover:ml-1.5 group-focus-visible:max-w-[96px] group-focus-visible:opacity-100 group-focus-visible:ml-1.5 transition-all duration-150 ease-out whitespace-nowrap">
+              {agents.length > 0 ? '+ Agent' : 'Connect Agent'}
+            </span>
           </button>
         )}
 
@@ -613,14 +643,17 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                 type="button"
                 onClick={() => setViewMode(opt.id)}
                 title={opt.title}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-all ${
+                aria-label={opt.title}
+                className={`group inline-flex items-center px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-all ${
                   active
                     ? 'bg-white text-gray-900 shadow-xs'
                     : 'text-gray-500 hover:text-gray-800'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden lg:inline">{opt.label}</span>
+                <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[48px] group-hover:opacity-100 group-hover:ml-1 group-focus-visible:max-w-[48px] group-focus-visible:opacity-100 group-focus-visible:ml-1 transition-all duration-150 ease-out whitespace-nowrap">
+                  {opt.label}
+                </span>
               </button>
             );
           })}
@@ -649,17 +682,6 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
         </button>
 
         <ThemePicker />
-
-        {/* Compact Sign Out button */}
-        <button
-          type="button"
-          onClick={() => void onSignOut()}
-          className="p-1.5 rounded-md text-gray-500 hover:bg-gray-100 hover:text-gray-900 transition-colors"
-          title="Sign out"
-          aria-label="Sign out"
-        >
-          <LogOut className="w-4 h-4" />
-        </button>
       </div>
     </header>
   );

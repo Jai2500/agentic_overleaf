@@ -571,9 +571,12 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                 </button>
               )}
                       {isStaged && (
-                        <span className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300">
+                        <span
+                          className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300"
+                          title="Private agent draft visible only to you until shared"
+                        >
                           <Lock className="w-2.5 h-2.5" />
-                          Owner-Staged
+                          Private
                         </span>
                       )}
                       {isConflicted && isOpen && (
@@ -1165,12 +1168,13 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
           <button
             type="button"
             onClick={() => setFilter('staged')}
+            title="Private agent drafts visible only to you until shared"
             className={`px-2 py-1 rounded-md font-medium inline-flex items-center gap-1 ${
               filter === 'staged' ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
             }`}
           >
             <Lock className="w-3 h-3" />
-            Staged {stagedCount > 0 ? `(${stagedCount})` : ''}
+            Private {stagedCount > 0 ? `(${stagedCount})` : ''}
           </button>
           <button
             type="button"

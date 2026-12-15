@@ -10,6 +10,8 @@ import {
   Shield,
   KeyRound,
   GitBranch,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import type { AgentCapability, Principal, RegisterAgentResponse } from '@colatex/shared';
 import { useRegisterAgent } from '../api/queries';
@@ -68,13 +70,16 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
 
   const [displayName, setDisplayName] = useState('Claude Co-Author');
   const [handle, setHandle] = useState('claude-co-author');
-  const [roleTag, setRoleTag] = useState('reviewer');
+  const [handleCustomized, setHandleCustomized] = useState(false);
+  const [roleTag, setRoleTag] = useState('');
   const [capability, setCapability] = useState<AgentCapability>('proposer');
   const [harnessHint, setHarnessHint] = useState('claude-code');
   const [avatarColor, setAvatarColor] = useState<string>(AGENT_COLOR_SWATCHES[0].hex);
   const [avatarUrl, setAvatarUrl] = useState<string>(DEFAULT_HARNESS_AVATAR_URLS['claude-code']);
   const [allowPaths, setAllowPaths] = useState('**');
   const [denyPaths, setDenyPaths] = useState('figures/**');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [previewSetup, setPreviewSetup] = useState(false);
   const [activeTab, setActiveTab] = useState<HarnessTab>('mcp');
   const [minted, setMinted] = useState<RegisterAgentResponse | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -115,7 +120,7 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
     avatar_url: avatarUrl.trim() || null,
     owner_user_id: 'preview_owner',
     capability,
-    role_tag: roleTag.trim() || 'reviewer',
+    role_tag: roleTag.trim() || null,
     harness_hint: harnessHint || null,
     status: 'active',
     created_at: '',
@@ -159,7 +164,7 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
       const res = await registerAgent.mutateAsync({
         handle: handle.trim(),
         display_name: displayName.trim(),
-        role_tag: roleTag.trim() || 'reviewer',
+        role_tag: roleTag.trim() || capability,
         capability,
         harness_hint: harnessHint || null,
         avatar_color: avatarColor,
@@ -191,14 +196,16 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
     }
   };
 
+  const showSetupCommands = Boolean(minted) || previewSetup;
+
   return (
-    <div className="fixed inset-0 z-50 bg-gray-900/45 backdrop-blur-[1px] flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl border border-gray-200 shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
-          <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-gray-200 gap-3">
+          <div className="flex items-center gap-2 min-w-0">
             <div
-              className="w-7 h-7 rounded-lg border flex items-center justify-center"
+              className="w-7 h-7 rounded-lg border flex items-center justify-center shrink-0"
               style={{
                 backgroundColor: 'color-mix(in srgb, var(--cx-accent) 14%, var(--cx-surface))',
                 borderColor: 'color-mix(in srgb, var(--cx-accent) 38%, var(--cx-border))',
@@ -206,8 +213,8 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
             >
               <Bot className="w-4 h-4 text-indigo-600" />
             </div>
-            <div>
-              <h2 className="text-sm font-semibold text-gray-900">
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-gray-900 truncate">
                 Connect an External Agent to &ldquo;{projectName}&rdquo;
               </h2>
               <p className="text-[11px] text-gray-500">
@@ -215,57 +222,68 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1 rounded-md text-gray-400 hover:text-gray-700 hover:bg-gray-100"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <div
+              style={{
+                backgroundColor: 'var(--cx-surface-subtle)',
+                borderColor: 'var(--cx-border)',
+              }}
+              className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-lg border"
+              title="Live attribution badge preview"
+            >
+              <PrincipalBadge
+                principal={previewAgent}
+                principalsById={previewPrincipalsById}
+                size="xs"
+                showRole={Boolean(roleTag.trim())}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1 rounded-md text-gray-400 hover:text-gray-700 hover:bg-gray-100"
+              aria-label="Close connect agent modal"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          {/* Step 1: Identity, Capability & Path Scope */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {/* Step 1: Identity & Permissions */}
           <form onSubmit={(e) => void handleMint(e)} className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {/* Primary Row: Agent Name + Tool / Harness */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-[11px] font-medium text-gray-700 mb-1">
-                  Display Name
+                  Agent Name
                 </label>
                 <input
                   value={displayName}
                   onChange={(e) => {
-                    setDisplayName(e.target.value);
-                    setHandle(
-                      e.target.value
-                        .toLowerCase()
-                        .replace(/[^a-z0-9._-]+/g, '-')
-                        .replace(/^-+|-+$/g, ''),
-                    );
+                    const nextName = e.target.value;
+                    setDisplayName(nextName);
+                    if (!handleCustomized) {
+                      setHandle(
+                        nextName
+                          .toLowerCase()
+                          .replace(/[^a-z0-9._-]+/g, '-')
+                          .replace(/^-+|-+$/g, ''),
+                      );
+                    }
                   }}
                   required
-                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full rounded-lg border border-gray-300 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
               <div>
                 <label className="block text-[11px] font-medium text-gray-700 mb-1">
-                  @Handle
-                </label>
-                <input
-                  value={handle}
-                  onChange={(e) => setHandle(e.target.value)}
-                  required
-                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-medium text-gray-700 mb-1">
-                  Harness Hint <span className="text-gray-400">(audit badge)</span>
+                  Tool / Harness
                 </label>
                 <select
                   value={harnessHint}
                   onChange={(e) => handleHarnessChange(e.target.value)}
-                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full rounded-lg border border-gray-300 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
                   {AGENT_HARNESS_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
@@ -276,269 +294,297 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
               </div>
             </div>
 
-            {/* Customizable Agent Identity: Live Badge Preview + Color Swatches + Emoji / Image URL */}
+            {/* Permissions */}
+            <div className="space-y-1.5">
+              <span className="block text-[11px] font-medium text-gray-700">Permissions</span>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {(
+                  [
+                    {
+                      cap: 'observer' as const,
+                      title: 'Observer',
+                      desc: 'Read-only access to manuscript & diagnostics',
+                    },
+                    {
+                      cap: 'reviewer' as const,
+                      title: 'Reviewer',
+                      desc: 'Read + inline comments + Discussion Board',
+                    },
+                    {
+                      cap: 'proposer' as const,
+                      title: 'Proposer (Recommended)',
+                      desc: 'Isolated Git-backed Proposals; never edits live text',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const selected = capability === opt.cap;
+                  return (
+                    <label
+                      key={opt.cap}
+                      style={
+                        selected
+                          ? {
+                              backgroundColor:
+                                'color-mix(in srgb, var(--cx-accent) 14%, var(--cx-surface))',
+                              borderColor: 'var(--cx-accent)',
+                              color: 'var(--cx-text)',
+                            }
+                          : {
+                              backgroundColor: 'var(--cx-surface)',
+                              borderColor: 'var(--cx-border-strong)',
+                              color: 'var(--cx-text)',
+                            }
+                      }
+                      className="p-2.5 rounded-lg border cursor-pointer transition-colors"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="radio"
+                          name="capability"
+                          checked={selected}
+                          onChange={() => setCapability(opt.cap)}
+                          className="text-indigo-600"
+                        />
+                        <span
+                          className="text-xs font-semibold"
+                          style={{ color: 'var(--cx-text)' }}
+                        >
+                          {opt.title}
+                        </span>
+                      </div>
+                      <p
+                        className="text-[11px] mt-1 leading-snug"
+                        style={{ color: 'var(--cx-text-secondary)' }}
+                      >
+                        {opt.desc}
+                      </p>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Collapsible Advanced Options */}
             <div
               style={{
-                backgroundColor: 'var(--cx-surface-subtle)',
-                borderColor: 'var(--cx-border-strong)',
+                borderColor: 'var(--cx-border)',
+                backgroundColor: advancedOpen ? 'var(--cx-surface-subtle)' : 'transparent',
               }}
-              className="rounded-xl border p-3 space-y-2.5"
+              className="rounded-xl border overflow-hidden"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-gray-700">
-                  Agent Appearance &amp; Attribution Preview
+              <button
+                type="button"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((v) => !v)}
+                className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-[11px] font-medium text-gray-600 hover:text-gray-900 hover:bg-gray-50 transition-colors"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  {advancedOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>Advanced options</span>
+                  <span className="text-[10.5px] font-normal text-gray-400">
+                    — Customize @handle, icon, label &amp; file scope
+                  </span>
                 </span>
-                <div
-                  style={{
-                    backgroundColor: 'var(--cx-surface)',
-                    borderColor: 'var(--cx-border)',
-                  }}
-                  className="inline-flex items-center px-2.5 py-1 rounded-lg border"
-                >
-                  <PrincipalBadge
-                    principal={previewAgent}
-                    principalsById={previewPrincipalsById}
-                    size="sm"
-                    showRole
-                  />
-                </div>
-              </div>
+                <span className="font-mono text-[10px] text-gray-400 shrink-0">
+                  @{handle.trim() || 'agent'}
+                </span>
+              </button>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
-                {/* Color Swatches */}
-                <div className="space-y-1">
-                  <span className="block text-[10px] font-medium text-gray-500">Avatar Color</span>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {AGENT_COLOR_SWATCHES.map((swatch) => {
-                      const active = avatarColor.toLowerCase() === swatch.hex.toLowerCase();
-                      return (
-                        <button
-                          key={swatch.hex}
-                          type="button"
-                          onClick={() => setAvatarColor(swatch.hex)}
-                          title={`${swatch.label} (${swatch.hex})`}
-                          aria-label={`Select ${swatch.label} avatar color`}
-                          aria-pressed={active}
-                          style={{ backgroundColor: swatch.hex }}
-                          className={`w-5 h-5 rounded-md transition-transform ${
-                            active
-                              ? 'ring-2 ring-offset-1 ring-gray-900 scale-110'
-                              : 'opacity-80 hover:opacity-100 hover:scale-105'
-                          }`}
-                        />
-                      );
-                    })}
+              {advancedOpen && (
+                <div className="px-3 pb-3 pt-2 space-y-3 border-t border-gray-200">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-medium text-gray-700 mb-1">
+                        @Handle
+                      </label>
+                      <input
+                        value={handle}
+                        onChange={(e) => {
+                          setHandleCustomized(true);
+                          setHandle(e.target.value);
+                        }}
+                        required
+                        className="w-full rounded-lg border border-gray-300 bg-[var(--cx-surface)] text-[var(--cx-text)] px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-gray-700 mb-1">
+                        Custom label <span className="font-normal text-gray-400">(optional, cosmetic only)</span>
+                      </label>
+                      <input
+                        value={roleTag}
+                        onChange={(e) => setRoleTag(e.target.value)}
+                        placeholder="e.g., copyeditor, citation-checker"
+                        className="w-full rounded-lg border border-gray-300 bg-[var(--cx-surface)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
                   </div>
-                </div>
 
-                {/* Brand Icon & Emoji Presets */}
-                <div className="space-y-1">
-                  <span className="block text-[10px] font-medium text-gray-500">Badge Icon / Emoji</span>
-                  <div className="flex items-center gap-1 flex-wrap">
-                    {defaultBrandUrl && (
-                      <button
-                        type="button"
-                        onClick={() => setAvatarUrl(defaultBrandUrl)}
-                        title="Use official harness brand icon"
-                        aria-label="Use harness brand icon"
-                        aria-pressed={avatarUrl.trim() === defaultBrandUrl}
-                        style={
-                          avatarUrl.trim() === defaultBrandUrl
-                            ? {
-                                borderColor: avatarColor,
-                                backgroundColor: 'rgba(255, 255, 255, 0.96)',
-                                boxShadow: `0 0 0 1px ${avatarColor}`,
+                  {/* Appearance: Color Swatches + Badge Icon/Emoji + Custom Image URL */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
+                    <div className="space-y-1">
+                      <span className="block text-[10px] font-medium text-gray-500">Avatar Color</span>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {AGENT_COLOR_SWATCHES.map((swatch) => {
+                          const active = avatarColor.toLowerCase() === swatch.hex.toLowerCase();
+                          return (
+                            <button
+                              key={swatch.hex}
+                              type="button"
+                              onClick={() => setAvatarColor(swatch.hex)}
+                              title={`${swatch.label} (${swatch.hex})`}
+                              aria-label={`Select ${swatch.label} avatar color`}
+                              aria-pressed={active}
+                              style={{ backgroundColor: swatch.hex }}
+                              className={`w-5 h-5 rounded-md transition-transform ${
+                                active
+                                  ? 'ring-2 ring-offset-1 ring-gray-900 scale-110'
+                                  : 'opacity-80 hover:opacity-100 hover:scale-105'
+                              }`}
+                            />
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <span className="block text-[10px] font-medium text-gray-500">Badge Icon / Emoji</span>
+                      <div className="flex items-center gap-1 flex-wrap">
+                        {defaultBrandUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setAvatarUrl(defaultBrandUrl)}
+                            title="Use official harness brand icon"
+                            aria-label="Use harness brand icon"
+                            aria-pressed={avatarUrl.trim() === defaultBrandUrl}
+                            style={
+                              avatarUrl.trim() === defaultBrandUrl
+                                ? {
+                                    borderColor: avatarColor,
+                                    backgroundColor: 'rgba(255, 255, 255, 0.96)',
+                                    boxShadow: `0 0 0 1px ${avatarColor}`,
+                                  }
+                                : {
+                                    borderColor: 'var(--cx-border)',
+                                    backgroundColor: 'rgba(255, 255, 255, 0.96)',
+                                  }
+                            }
+                            className="w-6 h-6 rounded-md border p-0.5 flex items-center justify-center transition-colors shrink-0"
+                          >
+                            <img
+                              src={defaultBrandUrl}
+                              alt="Brand icon"
+                              className="w-full h-full object-contain"
+                            />
+                          </button>
+                        )}
+                        {AGENT_EMOJI_PRESETS.map((emoji) => {
+                          const token = `emoji:${emoji}`;
+                          const active = avatarUrl.trim() === token;
+                          return (
+                            <button
+                              key={emoji}
+                              type="button"
+                              onClick={() => setAvatarUrl(token)}
+                              aria-label={`Use ${emoji} avatar`}
+                              aria-pressed={active}
+                              style={
+                                active
+                                  ? {
+                                      borderColor: avatarColor,
+                                      backgroundColor: `color-mix(in srgb, ${avatarColor} 16%, var(--cx-surface))`,
+                                    }
+                                  : {
+                                      borderColor: 'var(--cx-border)',
+                                      backgroundColor: 'var(--cx-surface)',
+                                    }
                               }
-                            : {
-                                borderColor: 'var(--cx-border)',
-                                backgroundColor: 'rgba(255, 255, 255, 0.96)',
-                              }
-                        }
-                        className="w-6 h-6 rounded-md border p-0.5 flex items-center justify-center transition-colors shrink-0"
-                      >
-                        <img
-                          src={defaultBrandUrl}
-                          alt="Brand icon"
-                          className="w-full h-full object-contain"
-                        />
-                      </button>
-                    )}
-                    {AGENT_EMOJI_PRESETS.map((emoji) => {
-                      const token = `emoji:${emoji}`;
-                      const active = avatarUrl.trim() === token;
-                      return (
+                              className="w-6 h-6 rounded-md border text-xs flex items-center justify-center transition-colors"
+                            >
+                              {emoji}
+                            </button>
+                          );
+                        })}
                         <button
-                          key={emoji}
                           type="button"
-                          onClick={() => setAvatarUrl(token)}
-                          aria-label={`Use ${emoji} avatar`}
-                          aria-pressed={active}
+                          onClick={() => setAvatarUrl('')}
+                          title="Use default harness glyph"
                           style={
-                            active
+                            !avatarUrl.trim()
                               ? {
                                   borderColor: avatarColor,
                                   backgroundColor: `color-mix(in srgb, ${avatarColor} 16%, var(--cx-surface))`,
+                                  color: avatarColor,
                                 }
                               : {
                                   borderColor: 'var(--cx-border)',
                                   backgroundColor: 'var(--cx-surface)',
                                 }
                           }
-                          className="w-6 h-6 rounded-md border text-xs flex items-center justify-center transition-colors"
+                          className="px-1.5 h-6 rounded-md border text-[10px] font-medium text-gray-600"
                         >
-                          {emoji}
+                          Glyph
                         </button>
-                      );
-                    })}
-                    <button
-                      type="button"
-                      onClick={() => setAvatarUrl('')}
-                      title="Use default harness glyph"
-                      style={
-                        !avatarUrl.trim()
-                          ? {
-                              borderColor: avatarColor,
-                              backgroundColor: `color-mix(in srgb, ${avatarColor} 16%, var(--cx-surface))`,
-                              color: avatarColor,
-                            }
-                          : {
-                              borderColor: 'var(--cx-border)',
-                              backgroundColor: 'var(--cx-surface)',
-                            }
-                      }
-                      className="px-1.5 h-6 rounded-md border text-[10px] font-medium text-gray-600"
-                    >
-                      Glyph
-                    </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-medium text-gray-500">
+                        Custom Image URL <span className="opacity-70">(optional)</span>
+                      </label>
+                      <input
+                        value={isCustomImageUrl ? avatarUrl : ''}
+                        onChange={(e) => setAvatarUrl(e.target.value)}
+                        placeholder="https://... or data:image/..."
+                        className="w-full rounded-md border border-gray-300 bg-[var(--cx-surface)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2 py-1 text-[11px] font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                  </div>
+
+                  {/* File Path Scope */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-medium text-gray-700 mb-1">
+                        Allowed Paths (glob, comma-sep)
+                      </label>
+                      <input
+                        value={allowPaths}
+                        onChange={(e) => setAllowPaths(e.target.value)}
+                        className="w-full rounded-lg border border-gray-300 bg-[var(--cx-surface)] text-[var(--cx-text)] px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-gray-700 mb-1">
+                        Denied Paths
+                      </label>
+                      <input
+                        value={denyPaths}
+                        onChange={(e) => setDenyPaths(e.target.value)}
+                        className="w-full rounded-lg border border-gray-300 bg-[var(--cx-surface)] text-[var(--cx-text)] px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
                   </div>
                 </div>
-
-                {/* Optional Custom Image URL */}
-                <div className="space-y-1">
-                  <label className="block text-[10px] font-medium text-gray-500">
-                    Custom Image URL <span className="opacity-70">(optional)</span>
-                  </label>
-                  <input
-                    value={isCustomImageUrl ? avatarUrl : ''}
-                    onChange={(e) => setAvatarUrl(e.target.value)}
-                    placeholder="https://... or data:image/..."
-                    className="w-full rounded-md border border-gray-300 px-2 py-1 text-[11px] font-mono bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              {(
-                [
-                  {
-                    cap: 'observer' as const,
-                    title: 'Observer',
-                    desc: 'Read-only access to manuscript & diagnostics',
-                  },
-                  {
-                    cap: 'reviewer' as const,
-                    title: 'Reviewer',
-                    desc: 'Read + inline comments + Discussion Board',
-                  },
-                  {
-                    cap: 'proposer' as const,
-                    title: 'Proposer (Recommended)',
-                    desc: 'Isolated Git-backed Proposals; never edits live text',
-                  },
-                ] as const
-              ).map((opt) => {
-                const selected = capability === opt.cap;
-                return (
-                  <label
-                    key={opt.cap}
-                    style={
-                      selected
-                        ? {
-                            backgroundColor:
-                              'color-mix(in srgb, var(--cx-accent) 14%, var(--cx-surface))',
-                            borderColor: 'var(--cx-accent)',
-                            color: 'var(--cx-text)',
-                          }
-                        : {
-                            backgroundColor: 'var(--cx-surface)',
-                            borderColor: 'var(--cx-border-strong)',
-                            color: 'var(--cx-text)',
-                          }
-                    }
-                    className="p-2.5 rounded-lg border cursor-pointer transition-colors"
-                  >
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="radio"
-                        name="capability"
-                        checked={selected}
-                        onChange={() => setCapability(opt.cap)}
-                        className="text-indigo-600"
-                      />
-                      <span
-                        className="text-xs font-semibold"
-                        style={{ color: 'var(--cx-text)' }}
-                      >
-                        {opt.title}
-                      </span>
-                    </div>
-                    <p
-                      className="text-[11px] mt-1 leading-snug"
-                      style={{ color: 'var(--cx-text-secondary)' }}
-                    >
-                      {opt.desc}
-                    </p>
-                  </label>
-                );
-              })}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
-                <label className="block text-[11px] font-medium text-gray-700 mb-1">
-                  Role Tag
-                </label>
-                <input
-                  value={roleTag}
-                  onChange={(e) => setRoleTag(e.target.value)}
-                  placeholder="reviewer / copyeditor"
-                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-medium text-gray-700 mb-1">
-                  Allow Paths (glob, comma-sep)
-                </label>
-                <input
-                  value={allowPaths}
-                  onChange={(e) => setAllowPaths(e.target.value)}
-                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-medium text-gray-700 mb-1">
-                  Deny Paths
-                </label>
-                <input
-                  value={denyPaths}
-                  onChange={(e) => setDenyPaths(e.target.value)}
-                  className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
+              )}
             </div>
 
             <div
-              className="flex items-center justify-between gap-3 border rounded-lg px-3 py-2 text-[11px]"
+              className="flex flex-wrap items-center justify-between gap-3 border rounded-lg px-3 py-2 text-[11px]"
               style={{
                 backgroundColor: 'var(--cx-surface-subtle)',
                 borderColor: 'var(--cx-border-strong)',
                 color: 'var(--cx-text-secondary)',
               }}
             >
-              <span className="inline-flex items-center gap-1.5">
+              <span className="inline-flex items-center gap-1.5 min-w-0 flex-1">
                 <Shield className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                Guardrails active: mandatory rationale, max 5 open proposals, max 6 turns/thread, no direct merge.
+                <span>
+                  Guardrails active: mandatory rationale, max 5 open proposals, max 6 turns/thread, no direct merge.
+                </span>
               </span>
               <button
                 type="submit"
@@ -588,35 +634,67 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
             )}
           </form>
 
-          {/* Step 2: 3-Tab Harness Connection Config */}
-          <div className="space-y-2.5">
-            <div className="flex items-center gap-1 border-b border-gray-200">
-              {(
-                [
-                  { id: 'mcp' as const, label: 'MCP Streamable HTTP / stdio', icon: Cpu },
-                  { id: 'cli' as const, label: 'Local CLI Git Worktree', icon: Terminal },
-                  { id: 'rest' as const, label: 'REST + SSE API', icon: Globe },
-                ] as const
-              ).map((tab) => {
-                const Icon = tab.icon;
-                const active = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors ${
-                      active
-                        ? 'border-indigo-600 text-indigo-700'
-                        : 'border-transparent text-gray-500 hover:text-gray-800'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                    {tab.label}
-                  </button>
-                );
-              })}
+          {/* Step 2: 3-Tab Harness Connection Config (shown after minting, or on preview toggle) */}
+          {!showSetupCommands ? (
+            <div
+              style={{
+                backgroundColor: 'var(--cx-surface-subtle)',
+                borderColor: 'var(--cx-border)',
+                color: 'var(--cx-text-secondary)',
+              }}
+              className="rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <span>
+                After creating the agent, copy-paste setup commands for MCP, Git, CLI, and REST will appear here.
+              </span>
+              <button
+                type="button"
+                onClick={() => setPreviewSetup(true)}
+                className="text-[11px] font-medium text-indigo-700 hover:underline whitespace-nowrap shrink-0"
+              >
+                Preview setup commands
+              </button>
             </div>
+          ) : (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 border-b border-gray-200">
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      { id: 'mcp' as const, label: 'MCP Streamable HTTP / stdio', icon: Cpu },
+                      { id: 'cli' as const, label: 'Local CLI Git Worktree', icon: Terminal },
+                      { id: 'rest' as const, label: 'REST + SSE API', icon: Globe },
+                    ] as const
+                  ).map((tab) => {
+                    const Icon = tab.icon;
+                    const active = activeTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setActiveTab(tab.id)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors ${
+                          active
+                            ? 'border-indigo-600 text-indigo-700'
+                            : 'border-transparent text-gray-500 hover:text-gray-800'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {!minted && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewSetup(false)}
+                    className="text-[11px] text-gray-500 hover:text-gray-800 px-2 py-1 shrink-0"
+                  >
+                    Hide preview
+                  </button>
+                )}
+              </div>
 
             {activeTab === 'mcp' && (
               <div className="space-y-3">
@@ -828,6 +906,7 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
               </div>
             )}
           </div>
+          )}
         </div>
 
         <div className="px-5 py-3 border-t border-gray-200 bg-gray-50 flex justify-end">

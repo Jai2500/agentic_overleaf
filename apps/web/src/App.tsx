@@ -20,6 +20,7 @@ import {
   ProjectYjsManager,
   clearTrackedIndexedDbNames,
   getTrackedIndexedDbNames,
+  resolvePresenceJumpTarget,
   type AwarenessPresenceUser,
   type SyncConnectionState,
 } from './stores/yjsManager';
@@ -78,6 +79,7 @@ const ProjectWorkspace: React.FC<{
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const mainRef = useRef<HTMLElement | null>(null);
   const openFile = useWorkspaceStore((s) => s.openFile);
+  const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
   const cursorLine = useWorkspaceStore((s) => s.cursorLine);
   const cursorCol = useWorkspaceStore((s) => s.cursorCol);
   const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
@@ -152,6 +154,45 @@ const ProjectWorkspace: React.FC<{
 
   const manifest = manifestQuery.data;
   const files = manifest?.files ?? [];
+  const activeFile = useMemo(
+    () => files.find((f) => f.id === activeFileId) ?? null,
+    [files, activeFileId],
+  );
+  const activeFilePath = activeFile?.path ?? null;
+
+  // Sync active file awareness immediately when switching files
+  useEffect(() => {
+    if (!yjsManager) return;
+    const { cursorLine: line, cursorCol: col } = useWorkspaceStore.getState();
+    yjsManager.updateLocalAwareness({
+      activeFileId: activeFileId ?? null,
+      activeFilePath,
+      cursorLine: activeFileId ? line : null,
+      cursorCol: activeFileId ? col : null,
+    });
+  }, [yjsManager, activeFileId, activeFilePath]);
+
+  // Lightly debounce cursor position awareness updates while moving/typing
+  useEffect(() => {
+    if (!yjsManager || !activeFileId) return;
+    const timer = window.setTimeout(() => {
+      yjsManager.updateLocalAwareness({
+        cursorLine,
+        cursorCol,
+      });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [yjsManager, activeFileId, cursorLine, cursorCol]);
+
+  const handleJumpToUser = (user: AwarenessPresenceUser) => {
+    const target = resolvePresenceJumpTarget(user, files);
+    if (!target) return;
+    openFile(target.fileId);
+    jumpToEditorLine(target.filePath, target.line, target.col);
+    if (useWorkspaceStore.getState().viewMode === 'pdf_only') {
+      setViewMode('split');
+    }
+  };
   const principals = manifest?.principals ?? [];
   const principalsById = useMemo(
     () => new Map(principals.map((p) => [p.id, p])),
@@ -296,7 +337,7 @@ const ProjectWorkspace: React.FC<{
         syncState={syncState}
         onBackToProjects={onBackToProjects}
         onQuickCheckpoint={() => void handleQuickCheckpoint()}
-        onSignOut={onSignOut}
+        onJumpToUser={handleJumpToUser}
       />
 
       {/* Workspace + Single-Instance Dockable / Floating Local Terminal Container */}
@@ -381,7 +422,12 @@ const ProjectWorkspace: React.FC<{
               <button
                 type="button"
                 onClick={() => setViewMode('split')}
-                className="absolute bottom-11 left-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/95 border border-gray-300 shadow-sm text-xs font-medium text-gray-800 hover:border-indigo-400 hover:text-indigo-700"
+                style={{
+                  backgroundColor: 'var(--cx-surface)',
+                  borderColor: 'var(--cx-border-strong)',
+                  color: 'var(--cx-text)',
+                }}
+                className="absolute bottom-11 left-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border shadow-sm text-xs font-medium hover:border-indigo-400 hover:text-indigo-700 transition-colors"
                 title="Restore Split Editor & PDF view"
               >
                 <Columns2 className="w-3.5 h-3.5" />

@@ -20,8 +20,71 @@ export interface AwarenessPresenceUser {
   color: string;
   colorLight: string;
   activeFileId?: string | null;
+  activeFilePath?: string | null;
   activeSection?: string | null;
+  cursorLine?: number | null;
+  cursorCol?: number | null;
   status?: 'online' | 'working' | 'preempted';
+}
+
+export interface LocalAwarenessPatch {
+  activeFileId?: string | null;
+  activeFilePath?: string | null;
+  activeSection?: string | null;
+  cursorLine?: number | null;
+  cursorCol?: number | null;
+}
+
+export interface PresenceJumpTarget {
+  fileId: string;
+  filePath: string;
+  line: number;
+  col: number;
+}
+
+export function resolvePresenceJumpTarget(
+  user: Pick<AwarenessPresenceUser, 'activeFileId' | 'activeFilePath' | 'cursorLine' | 'cursorCol'>,
+  files: ReadonlyArray<{ id: string; path: string; deleted_at?: string | null }>,
+): PresenceJumpTarget | null {
+  const activeFiles = files.filter((f) => !f.deleted_at);
+  const byId = user.activeFileId
+    ? activeFiles.find((f) => f.id === user.activeFileId) ?? null
+    : null;
+  const byPath =
+    !byId && user.activeFilePath
+      ? activeFiles.find((f) => f.path === user.activeFilePath) ?? null
+      : null;
+  const target = byId ?? byPath;
+  if (!target) return null;
+
+  const line =
+    typeof user.cursorLine === 'number' && Number.isFinite(user.cursorLine) && user.cursorLine >= 1
+      ? Math.floor(user.cursorLine)
+      : 1;
+  const col =
+    typeof user.cursorCol === 'number' && Number.isFinite(user.cursorCol) && user.cursorCol >= 1
+      ? Math.floor(user.cursorCol)
+      : 1;
+
+  return {
+    fileId: target.id,
+    filePath: target.path,
+    line,
+    col,
+  };
+}
+
+export function formatPresenceTooltip(
+  user: Pick<AwarenessPresenceUser, 'displayName' | 'activeFilePath' | 'cursorLine'>,
+): string {
+  if (user.activeFilePath) {
+    const loc =
+      typeof user.cursorLine === 'number' && Number.isFinite(user.cursorLine) && user.cursorLine >= 1
+        ? `${user.activeFilePath}:${Math.floor(user.cursorLine)}`
+        : user.activeFilePath;
+    return `${user.displayName} — ${loc} (click to jump)`;
+  }
+  return `${user.displayName} (online)`;
 }
 
 export interface ManagedFileDoc {
@@ -78,6 +141,13 @@ export class ProjectYjsManager {
   private connectionListeners = new Set<(state: SyncConnectionState) => void>();
   private presenceListeners = new Set<(users: AwarenessPresenceUser[]) => void>();
   private connectionState: SyncConnectionState = 'connecting';
+  private lastLocalAwareness: Required<LocalAwarenessPatch> = {
+    activeFileId: null,
+    activeFilePath: null,
+    activeSection: null,
+    cursorLine: null,
+    cursorCol: null,
+  };
   private destroyed = false;
   private handlePageUnload = (): void => {
     this.destroy();
@@ -161,7 +231,24 @@ export class ProjectYjsManager {
     }
   }
 
-  updateLocalAwareness(patch: { activeFileId?: string | null; activeSection?: string | null }): void {
+  updateLocalAwareness(patch: LocalAwarenessPatch): void {
+    this.lastLocalAwareness = {
+      activeFileId:
+        patch.activeFileId !== undefined ? patch.activeFileId : this.lastLocalAwareness.activeFileId,
+      activeFilePath:
+        patch.activeFilePath !== undefined
+          ? patch.activeFilePath
+          : this.lastLocalAwareness.activeFilePath,
+      activeSection:
+        patch.activeSection !== undefined
+          ? patch.activeSection
+          : this.lastLocalAwareness.activeSection,
+      cursorLine:
+        patch.cursorLine !== undefined ? patch.cursorLine : this.lastLocalAwareness.cursorLine,
+      cursorCol:
+        patch.cursorCol !== undefined ? patch.cursorCol : this.lastLocalAwareness.cursorCol,
+    };
+
     const color = this.principal.avatar_color || '#4F46E5';
     const userState = {
       name: this.principal.display_name,
@@ -172,8 +259,11 @@ export class ProjectYjsManager {
       ownerDisplayName: null,
       color,
       colorLight: lightenHex(color),
-      activeFileId: patch.activeFileId ?? null,
-      activeSection: patch.activeSection ?? null,
+      activeFileId: this.lastLocalAwareness.activeFileId,
+      activeFilePath: this.lastLocalAwareness.activeFilePath,
+      activeSection: this.lastLocalAwareness.activeSection,
+      cursorLine: this.lastLocalAwareness.cursorLine,
+      cursorCol: this.lastLocalAwareness.cursorCol,
       status: 'online' as const,
     };
 
@@ -206,7 +296,16 @@ export class ProjectYjsManager {
             ? user.colorLight
             : lightenHex(typeof user.color === 'string' ? user.color : '#4F46E5'),
         activeFileId: typeof user.activeFileId === 'string' ? user.activeFileId : null,
+        activeFilePath: typeof user.activeFilePath === 'string' ? user.activeFilePath : null,
         activeSection: typeof user.activeSection === 'string' ? user.activeSection : null,
+        cursorLine:
+          typeof user.cursorLine === 'number' && Number.isFinite(user.cursorLine)
+            ? user.cursorLine
+            : null,
+        cursorCol:
+          typeof user.cursorCol === 'number' && Number.isFinite(user.cursorCol)
+            ? user.cursorCol
+            : null,
         status:
           user.status === 'working' || user.status === 'preempted' ? user.status : 'online',
       });
@@ -254,6 +353,10 @@ export class ProjectYjsManager {
       color,
       colorLight: lightenHex(color),
       activeFileId: fileId,
+      activeFilePath: this.lastLocalAwareness.activeFilePath,
+      activeSection: this.lastLocalAwareness.activeSection,
+      cursorLine: this.lastLocalAwareness.cursorLine,
+      cursorCol: this.lastLocalAwareness.cursorCol,
       status: 'online',
     });
 

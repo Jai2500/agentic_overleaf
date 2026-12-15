@@ -36,6 +36,33 @@ export interface AuthorizedAccess {
   ownerRole: HumanProjectRole;
 }
 
+const MAX_SYNTHESIS_SNIPPET_CHARS = 600;
+
+/**
+ * Normalize whitespace and truncate long text at a clean word boundary with `'…'`
+ * so Thread Summary items stay readable without chopping mid-word.
+ */
+export function truncateAtWordBoundary(
+  text: string,
+  maxChars = MAX_SYNTHESIS_SNIPPET_CHARS,
+): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxChars) {
+    return normalized;
+  }
+  const budget = Math.max(1, maxChars - 1); // reserve 1 char for '…'
+  const slice = normalized.slice(0, budget);
+  if (normalized[budget] === ' ') {
+    return `${slice.trimEnd()}…`;
+  }
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut =
+    lastSpace >= Math.floor(budget * 0.5)
+      ? slice.slice(0, lastSpace).trimEnd()
+      : slice.trimEnd();
+  return `${cut}…`;
+}
+
 type GlobToken =
   | { kind: 'globstar_slash' }
   | { kind: 'globstar' }
@@ -506,7 +533,7 @@ export class MiddlewarePipeline {
       for (const pid of m.linked_proposal_ids) proposals.add(pid);
       const author = principalsById.get(m.author_principal_id);
       const label = author ? `@${author.handle}` : m.author_principal_id;
-      const snippet = m.body_md.replace(/\s+/g, ' ').trim().slice(0, 160);
+      const snippet = truncateAtWordBoundary(m.body_md, MAX_SYNTHESIS_SNIPPET_CHARS);
 
       if (m.message_type === 'proposal') {
         options.push({

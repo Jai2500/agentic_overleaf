@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   MessagesSquare,
   Plus,
@@ -9,6 +9,10 @@ import {
   PlayCircle,
   GitPullRequest,
   ChevronLeft,
+  ChevronDown,
+  ChevronRight,
+  MoreHorizontal,
+  AlertTriangle,
   Send,
   EyeOff,
   Eye,
@@ -26,6 +30,7 @@ import type {
   Principal,
   Project,
   Proposal,
+  SynthesisCard,
 } from '@colatex/shared';
 import {
   useCreateDiscussion,
@@ -74,6 +79,9 @@ export function buildDiscussionAgentPrompt(
   return `Run \`colatex workspace sync\`, read discussion \`${thread.id}\` ("${thread.title}") in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), and reply via MCP \`post_discussion\`.`;
 }
 
+const STAGE_PILL_BASE =
+  'inline-flex items-center justify-center whitespace-nowrap shrink-0 leading-none px-2 py-1 rounded-full border text-[10px] font-semibold';
+
 const STAGE_STYLES: Record<DiscussionStage, { label: string; className: string }> = {
   framing: { label: 'Framing', className: 'bg-slate-100 text-slate-700 border-slate-200' },
   blind_propose: {
@@ -90,14 +98,35 @@ const STAGE_STYLES: Record<DiscussionStage, { label: string; className: string }
   open_qa: { label: 'Open Q&A', className: 'bg-sky-50 text-sky-800 border-sky-200' },
 };
 
-const MESSAGE_TYPES: readonly DiscussionMessageType[] = [
-  'comment',
-  'proposal',
-  'critique',
-  'evidence',
-  'question',
-  'decision',
-];
+export function formatMessageTypeBadge(type: DiscussionMessageType): string | null {
+  switch (type) {
+    case 'comment':
+      return null;
+    case 'decision':
+      return 'Decision';
+    case 'question':
+      return 'Question';
+    case 'synthesis':
+      return 'Summary';
+    case 'proposal':
+      return 'Proposal';
+    case 'critique':
+      return 'Critique';
+    case 'evidence':
+      return 'Evidence';
+    default:
+      return null;
+  }
+}
+
+export function countSynthesisPoints(card: SynthesisCard): number {
+  return (
+    card.consensus.length +
+    card.unresolved_tradeoffs.length +
+    card.options.length +
+    (card.open_human_questions?.length ?? 0)
+  );
+}
 
 const ThreadDetailView: React.FC<{
   project: Project;
@@ -133,11 +162,35 @@ const ThreadDetailView: React.FC<{
   const [msgType, setMsgType] = useState<DiscussionMessageType>('comment');
   const [body, setBody] = useState('');
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [spawnTitle, setSpawnTitle] = useState(`Proposal from: ${thread.title}`);
   const [spawnRationale, setSpawnRationale] = useState('');
   const [spawnFilePath, setSpawnFilePath] = useState(files[0]?.path ?? 'main.tex');
   const [spawnReplacement, setSpawnReplacement] = useState('');
+
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [menuOpen]);
 
   const messages = messagesQuery.data ?? [];
   const closed = isDiscussionClosed(thread);
@@ -181,6 +234,7 @@ const ThreadDetailView: React.FC<{
       linked_proposal_ids: [],
     });
     setBody('');
+    setMsgType('comment');
   };
 
   const handleSpawnProposal = async (e: React.FormEvent) => {
@@ -222,44 +276,20 @@ const ThreadDetailView: React.FC<{
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex items-center gap-1 text-xs text-gray-600 hover:text-gray-900 font-medium"
+            className="inline-flex items-center gap-1 text-xs text-gray-600 hover:text-gray-900 font-medium whitespace-nowrap shrink-0"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
             All Topics
           </button>
-          <div className="flex items-center gap-1.5">
-            {isHuman && (
-              <button
-                type="button"
-                disabled={updateStage.isPending}
-                onClick={() =>
-                  void updateStage.mutateAsync({ stage: closed ? 'open_qa' : 'closed' })
-                }
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors disabled:opacity-50"
-                style={{
-                  backgroundColor: 'var(--cx-surface-subtle)',
-                  borderColor: 'var(--cx-border-strong)',
-                  color: 'var(--cx-text)',
-                }}
-                title={closed ? 'Reopen this discussion' : 'Close this discussion'}
-              >
-                {closed ? (
-                  <>
-                    <RotateCcw className="w-3 h-3" />
-                    Reopen
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 className="w-3 h-3" />
-                    Close
-                  </>
-                )}
-              </button>
-            )}
+
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className={`${STAGE_PILL_BASE} ${stageMeta.className}`}>
+              {stageMeta.label}
+            </span>
             <button
               type="button"
               onClick={() => void handleCopyAgentPrompt()}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors ${
                 copiedPrompt
                   ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
                   : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-indigo-50 hover:border-indigo-300 hover:text-indigo-800'
@@ -267,15 +297,123 @@ const ThreadDetailView: React.FC<{
               title="Copy a ready-to-paste prompt for Claude Code, agy, or Codex"
             >
               {copiedPrompt ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-              {copiedPrompt ? 'Copied!' : 'Copy Agent Prompt'}
+              {copiedPrompt ? 'Copied!' : 'Copy Prompt'}
             </button>
-            <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${stageMeta.className}`}>
-              {stageMeta.label}
-            </span>
+
+            <div ref={menuRef} className="relative shrink-0">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                aria-label="Discussion options"
+                onClick={() => setMenuOpen((v) => !v)}
+                className="inline-flex items-center justify-center p-1 rounded-md border border-gray-200 bg-gray-50 text-gray-600 hover:text-gray-900 hover:bg-gray-100 transition-colors"
+                title="Discussion options"
+              >
+                <MoreHorizontal className="w-3.5 h-3.5" />
+              </button>
+
+              {menuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-full mt-1 z-30 w-56 rounded-xl border border-gray-200 bg-white shadow-lg py-1.5 text-xs"
+                >
+                  {isHuman && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={updateStage.isPending}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void updateStage.mutateAsync({ stage: closed ? 'open_qa' : 'closed' });
+                      }}
+                      className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                    >
+                      {closed ? (
+                        <>
+                          <RotateCcw className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                          <span>Reopen Discussion</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                          <span>Close Discussion</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={updatePolicy.isPending}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void updatePolicy.mutateAsync({ agents_paused: !agentsPaused });
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                  >
+                    {agentsPaused ? (
+                      <>
+                        <PlayCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>Resume Agents</span>
+                      </>
+                    ) : (
+                      <>
+                        <PauseCircle className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                        <span>Pause Agents</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={collapseAgentChatter}
+                    onClick={() => {
+                      setCollapseAgentChatter(!collapseAgentChatter);
+                      setMenuOpen(false);
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-gray-700 hover:bg-gray-50"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      {collapseAgentChatter ? (
+                        <EyeOff className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                      )}
+                      <span>Collapse Agent Replies</span>
+                    </span>
+                    {collapseAgentChatter && (
+                      <Check className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    )}
+                  </button>
+
+                  <div className="my-1.5 border-t border-gray-200" />
+
+                  <div className="px-3 py-1 space-y-1.5 text-[11px]">
+                    <div className="flex items-center justify-between text-gray-500">
+                      <span>Agent Turns</span>
+                      <strong className="text-gray-800">
+                        {thread.agent_turns_since_human}/{thread.max_agent_turns_without_human}
+                      </strong>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-gray-200 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${budgetPct >= 100 ? 'bg-red-500' : 'bg-indigo-600'}`}
+                        style={{ width: `${budgetPct}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
-        <h3 className="text-xs font-semibold text-gray-900 leading-snug">{thread.title}</h3>
+        <h3 className="text-xs font-semibold text-gray-900 leading-snug break-words">
+          {thread.title}
+        </h3>
 
         {linkedProposalId && (
           <div className="flex items-center">
@@ -293,61 +431,28 @@ const ThreadDetailView: React.FC<{
           </div>
         )}
 
-        {/* Turn Budget Meter + Pause Agents + Collapse A2A Chatter */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-          <div className="flex items-center gap-2">
-            <span className="text-gray-500">
-              Agent turns:{' '}
-              <strong className="text-gray-800">
-                {thread.agent_turns_since_human}/{thread.max_agent_turns_without_human}
-              </strong>
-            </span>
-            <div className="w-14 h-1.5 rounded-full bg-gray-200 overflow-hidden">
-              <div
-                className={`h-full rounded-full ${budgetPct >= 100 ? 'bg-red-500' : 'bg-indigo-600'}`}
-                style={{ width: `${budgetPct}%` }}
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() =>
-                void updatePolicy.mutateAsync({ agents_paused: !agentsPaused })
-              }
-              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium ${
-                agentsPaused
-                  ? 'bg-red-50 border-red-200 text-red-700'
-                  : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100'
-              }`}
-              title="Pause or resume all agents in this project"
-            >
-              {agentsPaused ? (
-                <>
-                  <PlayCircle className="w-3 h-3" />
-                  Resume Agents
-                </>
-              ) : (
-                <>
-                  <PauseCircle className="w-3 h-3" />
-                  Pause Agents
-                </>
-              )}
-            </button>
+        {(agentsPaused || budgetPct >= 100) && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {agentsPaused && (
+              <button
+                type="button"
+                disabled={updatePolicy.isPending}
+                onClick={() => void updatePolicy.mutateAsync({ agents_paused: false })}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border bg-red-50 border-red-200 text-red-700 text-[10px] font-medium hover:bg-red-100 disabled:opacity-50"
+                title="Click to resume agents in this project"
+              >
+                <PlayCircle className="w-3 h-3 shrink-0" />
+                Agents Paused · Resume
+              </button>
+            )}
+            {budgetPct >= 100 && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border bg-amber-50 border-amber-200 text-amber-800 text-[10px] font-medium">
+                <AlertTriangle className="w-3 h-3 shrink-0" />
+                Agent turn limit ({thread.agent_turns_since_human}/{thread.max_agent_turns_without_human})
+              </span>
+            )}
           </div>
-
-          <button
-            type="button"
-            onClick={() => setCollapseAgentChatter(!collapseAgentChatter)}
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium ${
-              collapseAgentChatter
-                ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
-                : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
-            }`}
-            title="Collapse raw agent-to-agent critiques behind Synthesis Cards and human posts"
-          >
-            {collapseAgentChatter ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-            Collapse A2A
-          </button>
-        </div>
+        )}
       </div>
 
       {/* Scrollable Thread Content */}
@@ -379,61 +484,107 @@ const ThreadDetailView: React.FC<{
           </div>
         )}
 
-        {/* Pinned Co-STORM Synthesis Card */}
-        {thread.synthesis_card && (
-          <div className="rounded-xl bg-indigo-50/70 border border-indigo-200 p-3 space-y-2 text-xs">
-            <div className="flex items-center justify-between text-indigo-900 font-semibold">
-              <span className="inline-flex items-center gap-1.5">
-                <Pin className="w-3.5 h-3.5 text-indigo-600" />
-                Co-STORM Synthesis Card
-              </span>
-              <span className="text-[10px] font-normal text-indigo-700">
-                {new Date(thread.synthesis_card.generated_at).toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </span>
-            </div>
+        {/* Collapsible Thread Summary */}
+        {thread.synthesis_card && (() => {
+          const card = thread.synthesis_card;
+          const pointCount = countSynthesisPoints(card);
+          return (
+            <div className="rounded-xl bg-indigo-50/70 border border-indigo-200 overflow-hidden text-xs">
+              <button
+                type="button"
+                aria-expanded={summaryExpanded}
+                onClick={() => setSummaryExpanded((v) => !v)}
+                className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-indigo-900 font-semibold hover:bg-indigo-50 transition-colors"
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  {summaryExpanded ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  )}
+                  <Pin className="w-3 h-3 text-indigo-600 shrink-0" />
+                  <span className="truncate">Thread Summary</span>
+                  {pointCount > 0 && (
+                    <span className="text-[10px] font-normal text-indigo-700 shrink-0">
+                      · {pointCount} {pointCount === 1 ? 'point' : 'points'}
+                    </span>
+                  )}
+                </span>
+                <span className="text-[10px] font-normal text-indigo-700 shrink-0">
+                  {new Date(card.generated_at).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
+              </button>
 
-            {thread.synthesis_card.consensus.length > 0 && (
-              <div>
-                <div className="text-[10px] uppercase font-semibold text-indigo-700">Consensus</div>
-                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-indigo-950">
-                  {thread.synthesis_card.consensus.map((c, i) => (
-                    <li key={i}>{c}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
+              {summaryExpanded && (
+                <div className="px-3 pb-3 pt-1 space-y-2.5 border-t border-indigo-200/70">
+                  {card.consensus.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10px] uppercase font-semibold text-indigo-700">
+                        Consensus
+                      </div>
+                      <ul className="list-disc pl-4 space-y-1 text-[11px] text-indigo-950">
+                        {card.consensus.map((c, i) => (
+                          <li key={i} className="whitespace-pre-wrap break-words leading-relaxed">
+                            {c}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
 
-            {thread.synthesis_card.unresolved_tradeoffs.length > 0 && (
-              <div>
-                <div className="text-[10px] uppercase font-semibold text-amber-800">
-                  Unresolved Trade-offs
+                  {card.unresolved_tradeoffs.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10px] uppercase font-semibold text-amber-800">
+                        Unresolved Trade-offs
+                      </div>
+                      <ul className="list-disc pl-4 space-y-1 text-[11px] text-gray-800">
+                        {card.unresolved_tradeoffs.map((t, i) => (
+                          <li key={i} className="whitespace-pre-wrap break-words leading-relaxed">
+                            {t}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {card.options.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] uppercase font-semibold text-indigo-700">
+                        Options
+                      </div>
+                      {card.options.map((opt, i) => (
+                        <div
+                          key={i}
+                          className="rounded-lg bg-[var(--cx-surface)] border border-indigo-100 px-2.5 py-1.5 text-[11px] text-gray-800 whitespace-pre-wrap break-words leading-relaxed"
+                        >
+                          <strong className="text-gray-900">{opt.label}:</strong> {opt.summary}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {card.open_human_questions && card.open_human_questions.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10px] uppercase font-semibold text-indigo-700">
+                        Open Questions
+                      </div>
+                      <ul className="list-disc pl-4 space-y-1 text-[11px] text-gray-800">
+                        {card.open_human_questions.map((q, i) => (
+                          <li key={i} className="whitespace-pre-wrap break-words leading-relaxed">
+                            {q}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
-                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-gray-800">
-                  {thread.synthesis_card.unresolved_tradeoffs.map((t, i) => (
-                    <li key={i}>{t}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {thread.synthesis_card.options.length > 0 && (
-              <div className="space-y-1">
-                <div className="text-[10px] uppercase font-semibold text-indigo-700">Options</div>
-                {thread.synthesis_card.options.map((opt, i) => (
-                  <div
-                    key={i}
-                    className="rounded bg-white/80 border border-indigo-100 px-2 py-1 text-[11px]"
-                  >
-                    <strong className="text-gray-900">{opt.label}:</strong> {opt.summary}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+              )}
+            </div>
+          );
+        })()}
 
         {hiddenAgentCount > 0 && (
           <div className="rounded-lg bg-gray-100 border border-gray-200 px-3 py-1.5 text-[11px] text-gray-600 flex items-center justify-between">
@@ -454,6 +605,7 @@ const ThreadDetailView: React.FC<{
         {visibleMessages.map((msg) => {
           const author = principalsById.get(msg.author_principal_id);
           const isDecision = msg.message_type === 'decision';
+          const badgeLabel = formatMessageTypeBadge(msg.message_type);
 
           return (
             <div
@@ -469,18 +621,20 @@ const ThreadDetailView: React.FC<{
                   fallbackId={msg.author_principal_id}
                   size="xs"
                 />
-                <span
-                  className={`text-[10px] uppercase tracking-wide font-semibold px-1.5 py-0.5 rounded ${
-                    isDecision
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : 'bg-gray-100 text-gray-600'
-                  }`}
-                >
-                  {msg.message_type}
-                </span>
+                {badgeLabel && (
+                  <span
+                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap shrink-0 ${
+                      isDecision
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-gray-100 text-gray-600'
+                    }`}
+                  >
+                    {badgeLabel}
+                  </span>
+                )}
               </div>
 
-              <p className="text-xs text-gray-800 whitespace-pre-wrap leading-relaxed">
+              <p className="text-xs text-gray-800 whitespace-pre-wrap break-words leading-relaxed">
                 {msg.body_md}
               </p>
 
@@ -535,19 +689,19 @@ const ThreadDetailView: React.FC<{
               onChange={(e) => setSpawnTitle(e.target.value)}
               placeholder="Proposal title"
               required
-              className="w-full rounded border border-indigo-200 bg-white px-2 py-1 text-xs"
+              className="w-full rounded border border-indigo-200 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2 py-1 text-xs"
             />
             <input
               value={spawnRationale}
               onChange={(e) => setSpawnRationale(e.target.value)}
               placeholder="Mandatory rationale"
               required
-              className="w-full rounded border border-indigo-200 bg-white px-2 py-1 text-xs"
+              className="w-full rounded border border-indigo-200 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2 py-1 text-xs"
             />
             <select
               value={spawnFilePath}
               onChange={(e) => setSpawnFilePath(e.target.value)}
-              className="w-full rounded border border-indigo-200 bg-white px-2 py-1 text-xs font-mono"
+              className="w-full rounded border border-indigo-200 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] px-2 py-1 text-xs font-mono"
             >
               {files
                 .filter((f) => f.kind === 'text')
@@ -563,7 +717,7 @@ const ThreadDetailView: React.FC<{
               placeholder="Updated file content for the proposal..."
               rows={3}
               required
-              className="w-full rounded border border-indigo-200 bg-white px-2 py-1 text-xs font-mono"
+              className="w-full rounded border border-indigo-200 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2 py-1 text-xs font-mono"
             />
             <div className="flex justify-end gap-1.5">
               <button
@@ -622,22 +776,26 @@ const ThreadDetailView: React.FC<{
           className="p-2.5 border-t border-gray-200 bg-white space-y-2 shrink-0"
         >
           <div className="flex items-center justify-between gap-2">
-            <select
-              value={msgType}
-              onChange={(e) => setMsgType(e.target.value as DiscussionMessageType)}
-              className="rounded-md border border-gray-200 bg-gray-50 px-2 py-1 text-[11px] font-medium text-gray-700"
+            <label
+              className="inline-flex items-center gap-1.5 text-[11px] text-gray-700 cursor-pointer select-none"
+              title="Marks this reply as the final decision and closes the thread"
             >
-              {MESSAGE_TYPES.map((t) => (
-                <option key={t} value={t}>
-                  Act: {t}
-                </option>
-              ))}
-            </select>
+              <input
+                type="checkbox"
+                checked={msgType === 'decision'}
+                onChange={(e) => setMsgType(e.target.checked ? 'decision' : 'comment')}
+                className="rounded border-gray-300 text-indigo-600"
+              />
+              <span className="font-medium">Mark as Decision</span>
+              {msgType === 'decision' && (
+                <span className="text-[10px] text-gray-500">(closes thread)</span>
+              )}
+            </label>
 
             <button
               type="button"
               onClick={() => setSpawnOpen((v) => !v)}
-              className="inline-flex items-center gap-1 text-[11px] text-indigo-700 hover:underline font-medium"
+              className="inline-flex items-center gap-1 text-[11px] text-indigo-700 hover:underline font-medium shrink-0"
             >
               <GitPullRequest className="w-3 h-3" />
               Spawn Proposal
@@ -651,8 +809,8 @@ const ThreadDetailView: React.FC<{
               principalsById={principalsById}
               popupPlacement="top"
               rows={2}
-              placeholder="Write a reply (@handle to mention; human reply intercepts queued agent turns)..."
-              className="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              placeholder="Write a reply (@handle to mention)..."
+              className="w-full rounded-lg border border-gray-300 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
             />
             <button
               type="submit"
@@ -710,6 +868,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
     const linkedProposal = linkedProposalId ? proposalsById.get(linkedProposalId) ?? null : null;
     return (
       <ThreadDetailView
+        key={selectedThread.id}
         project={project}
         isHuman={isHuman}
         files={files}
@@ -797,17 +956,17 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
             onChange={(e) => setNewTitle(e.target.value)}
             placeholder="Topic title (e.g., Move Ablation Table 2 to Appendix?)"
             required
-            className="w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-xs"
+            className="w-full rounded-md border border-gray-300 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2.5 py-1.5 text-xs"
             autoFocus
           />
           <select
             value={newStage}
             onChange={(e) => setNewStage(e.target.value as DiscussionStage)}
-            className="w-full rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs"
+            className="w-full rounded-md border border-gray-300 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] px-2.5 py-1 text-xs"
           >
-            <option value="open_qa">Fast Path: Open Q&amp;A</option>
-            <option value="framing">5-Stage SOP: Framing</option>
-            <option value="blind_propose">5-Stage SOP: Blind Round-1 (Independent Proposals)</option>
+            <option value="open_qa">Open Discussion</option>
+            <option value="framing">Structured Framing</option>
+            <option value="blind_propose">Independent Agent Round (Blind)</option>
           </select>
           <MentionTextarea
             value={newBody}
@@ -816,7 +975,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
             popupPlacement="bottom"
             rows={2}
             placeholder="Opening question or framing note (@handle to invite specific reviewers)..."
-            className="w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="w-full rounded-md border border-gray-300 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
           />
           <div className="flex justify-end gap-1.5">
             <button
@@ -886,7 +1045,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
                 className="w-full text-left rounded-xl border border-gray-200 hover:border-indigo-300 bg-white p-3 space-y-1.5 transition-colors cursor-pointer"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full border ${stageMeta.className}`}>
+                  <span className={`${STAGE_PILL_BASE} ${stageMeta.className}`}>
                     {stageMeta.label}
                   </span>
                   <span className="text-[10px] text-gray-400">
@@ -916,7 +1075,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
                   {thread.synthesis_card && (
                     <div className="inline-flex items-center gap-1 text-[10px] text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
                       <Pin className="w-2.5 h-2.5" />
-                      Synthesis Card Ready
+                      Summary
                     </div>
                   )}
                 </div>

@@ -137,7 +137,7 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-gray-900/55 flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl border border-gray-200 shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-gray-200 flex items-center justify-between gap-3">
@@ -255,7 +255,7 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                   )}
 
                   {/* Quick Resolution Actions */}
-                  <div className="px-4 py-2.5 bg-gray-50/80 border-y border-gray-200 flex flex-wrap items-center gap-2">
+                  <div className="px-4 py-2.5 bg-gray-50 border-y border-gray-200 flex flex-wrap items-center gap-2">
                     <span className="text-[11px] font-semibold text-gray-500 uppercase tracking-wide mr-1">
                       Resolve:
                     </span>
@@ -264,7 +264,7 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                       onClick={() => setHunkChoice(hunk.id, { kind: 'accept_canonical' })}
                       className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
                         choice?.kind === 'accept_canonical'
-                          ? 'bg-gray-900 text-white border-gray-900'
+                          ? 'bg-[var(--cx-text)] text-[var(--cx-surface)] border-[var(--cx-text)]'
                           : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
                       }`}
                     >
@@ -333,7 +333,7 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                             instruction: choice.instruction,
                           });
                         }}
-                        className="rounded-md border border-violet-300 bg-white px-2 py-1 text-xs"
+                        className="rounded-md border border-violet-300 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] px-2 py-1 text-xs"
                       >
                         {activeAgents.map((a) => (
                           <option key={a.id} value={a.id}>
@@ -352,7 +352,7 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                           });
                         }}
                         placeholder="Optional guidance (e.g., keep Eq. 1 wording and new citations)"
-                        className="flex-1 min-w-[200px] rounded-md border border-violet-300 bg-white px-2.5 py-1 text-xs"
+                        className="flex-1 min-w-[200px] rounded-md border border-violet-300 bg-[var(--cx-surface-subtle)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2.5 py-1 text-xs"
                       />
                     </div>
                   )}
@@ -386,8 +386,8 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                       rows={4}
                       className={`w-full font-mono text-xs rounded-lg border p-2.5 focus:outline-none focus:ring-2 ${
                         preview.syntaxCheck.valid
-                          ? 'border-gray-300 focus:ring-indigo-500'
-                          : 'border-red-300 bg-red-50/30 focus:ring-red-400'
+                          ? 'bg-[var(--cx-editor-bg)] text-[var(--cx-editor-fg)] border-gray-300 focus:ring-indigo-500'
+                          : 'bg-red-50/30 text-[var(--cx-editor-fg)] border-red-300 focus:ring-red-400'
                       }`}
                     />
                   </div>

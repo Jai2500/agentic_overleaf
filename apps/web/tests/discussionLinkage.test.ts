@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { DiscussionThread, Proposal } from '@colatex/shared';
 import {
   buildDiscussionAgentPrompt,
+  countSynthesisPoints,
+  formatMessageTypeBadge,
   isDiscussionClosed,
   resolveDiscussionLinkedProposalId,
 } from '../src/features/DiscussionsPanel';
@@ -148,5 +150,30 @@ describe('Proposal ↔ Discussion Linkage & Agent Prompt Builder', () => {
     expect(isDiscussionClosed({ status: 'open', stage: 'closed' })).toBe(true);
     expect(isDiscussionClosed({ status: 'resolved', stage: 'open_qa' })).toBe(true);
     expect(isDiscussionClosed({ status: 'resolved', stage: 'closed' })).toBe(true);
+  });
+
+  it('hides redundant comment badges and formats human-friendly labels for other message types', () => {
+    expect(formatMessageTypeBadge('comment')).toBeNull();
+    expect(formatMessageTypeBadge('decision')).toBe('Decision');
+    expect(formatMessageTypeBadge('question')).toBe('Question');
+    expect(formatMessageTypeBadge('synthesis')).toBe('Summary');
+    expect(formatMessageTypeBadge('proposal')).toBe('Proposal');
+    expect(formatMessageTypeBadge('critique')).toBe('Critique');
+    expect(formatMessageTypeBadge('evidence')).toBe('Evidence');
+  });
+
+  it('counts all Thread Summary points including open_human_questions', () => {
+    const now = new Date().toISOString();
+    expect(
+      countSynthesisPoints({
+        generated_at: now,
+        generated_by_principal_id: null,
+        consensus: ['Keep Theorem 1 in main body'],
+        unresolved_tradeoffs: ['Table 2 space vs. detail'],
+        options: [{ label: 'Option A', summary: 'Move ablation to appendix' }],
+        open_human_questions: ['Should we include runtime numbers?', 'Confirm page budget'],
+        linked_proposal_ids: [],
+      }),
+    ).toBe(5);
   });
 });

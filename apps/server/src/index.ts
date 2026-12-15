@@ -55,7 +55,12 @@ export {
   type RateLimitResult,
   type RateLimitRule,
 } from './middleware/rateLimit.js';
-export { MiddlewarePipeline, matchGlob, isPathAllowedByScope } from './middleware/guardrails.js';
+export {
+  MiddlewarePipeline,
+  matchGlob,
+  isPathAllowedByScope,
+  truncateAtWordBoundary,
+} from './middleware/guardrails.js';
 export {
   SignedTokenService,
   GIT_SIGNED_TOKEN_PREFIX,

@@ -845,7 +845,8 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                 <button
                   type="button"
                   onClick={() => setEditingMode('editing')}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  aria-label="Editing"
+                  className={`group inline-flex items-center px-2 py-0.5 rounded font-medium whitespace-nowrap shrink-0 transition-colors ${
                     editingMode === 'editing'
                       ? 'bg-white text-gray-900 shadow-2xs'
                       : 'text-gray-500 hover:text-gray-800'
@@ -853,12 +854,15 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                   title="Direct collaborative editing"
                 >
                   <Pencil className="w-3 h-3 shrink-0" />
-                  <span className="hidden md:inline">Editing</span>
+                  <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[76px] group-hover:opacity-100 group-hover:ml-1 group-focus-visible:max-w-[76px] group-focus-visible:opacity-100 group-focus-visible:ml-1 transition-all duration-150 ease-out whitespace-nowrap">
+                    Editing
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setEditingMode('suggesting')}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  aria-label="Suggesting"
+                  className={`group inline-flex items-center px-2 py-0.5 rounded font-medium whitespace-nowrap shrink-0 transition-colors ${
                     editingMode === 'suggesting'
                       ? 'bg-emerald-600 text-white shadow-2xs'
                       : 'text-gray-500 hover:text-emerald-700'
@@ -866,7 +870,9 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                   title="Track Changes (Suggesting Mode): records live CRDT suggestions without modifying canonical LaTeX"
                 >
                   <FileDiff className="w-3 h-3 shrink-0" />
-                  <span className="hidden md:inline">Suggesting</span>
+                  <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[76px] group-hover:opacity-100 group-hover:ml-1 group-focus-visible:max-w-[76px] group-focus-visible:opacity-100 group-focus-visible:ml-1 transition-all duration-150 ease-out whitespace-nowrap">
+                    Suggesting
+                  </span>
                 </button>
               </div>
 
