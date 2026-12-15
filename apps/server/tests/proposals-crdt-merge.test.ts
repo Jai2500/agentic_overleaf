@@ -459,8 +459,110 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
     expect(conflictCheck.data.conflicts).toHaveLength(1);
     const hunkId = conflictCheck.data.conflicts[0].id;
 
-    // 1) Test request_synthesis -> emits synthesis.requested without mutating main
-    const synthRes = await apiJson<{ delegated_synthesis: boolean; synthesis_event_id: string }>(
+    // 1) Test delegate_agent_synthesis -> creates/links persistent Discussion thread & structured message without mutating main
+    const synthRes = await apiJson<{
+      delegated_synthesis: boolean;
+      synthesis_event_id: string;
+      discussion_id: string;
+      proposal: { id: string; linked_discussion_id: string | null };
+    }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${clashProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          hunk_resolutions: {
+            [hunkId]: {
+              kind: 'delegate_agent_synthesis',
+              target_agent_id: agentAId,
+              instruction: 'Combine neural and classical baseline mentions',
+            },
+          },
+        },
+      },
+    );
+    expect(synthRes.status).toBe(200);
+    expect(synthRes.data.delegated_synthesis).toBe(true);
+    expect(synthRes.data.discussion_id).toMatch(/^dsc_/);
+    expect(synthRes.data.proposal.linked_discussion_id).toBe(synthRes.data.discussion_id);
+    expect(harness.server.crdt.getFileText(pid, mainFileId)).toContain('classical baseline');
+
+    // Verify persistent Discussion thread + structured conflict message are visible via REST & MCP
+    const discussionsList = await apiJson<{
+      discussions: Array<{
+        id: string;
+        title: string;
+        stage: string;
+        scope_type: string;
+        scope_ref: string | null;
+        linked_proposal_ids: string[];
+      }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: agentAToken });
+    expect(discussionsList.status).toBe(200);
+    const synthThread = discussionsList.data.discussions.find(
+      (t) => t.id === synthRes.data.discussion_id,
+    );
+    expect(synthThread).toBeDefined();
+    expect(synthThread!.stage).toBe('synthesize');
+    expect(synthThread!.scope_type).toBe('proposal');
+    expect(synthThread!.scope_ref).toBe(clashProp.data.proposal.id);
+    expect(synthThread!.linked_proposal_ids).toContain(clashProp.data.proposal.id);
+
+    const synthMsgs = await apiJson<{
+      messages: Array<{
+        message_type: string;
+        body_md: string;
+        mentions: string[];
+        linked_proposal_ids: string[];
+      }>;
+    }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${synthRes.data.discussion_id}/messages`,
+      { token: agentAToken },
+    );
+    expect(synthMsgs.status).toBe(200);
+    expect(synthMsgs.data.messages).toHaveLength(1);
+    const firstMsg = synthMsgs.data.messages[0];
+    expect(firstMsg.message_type).toBe('question');
+    expect(firstMsg.mentions).toContain('clarity-bot');
+    expect(firstMsg.body_md).toContain('@clarity-bot');
+    expect(firstMsg.body_md).toContain('Combine neural and classical baseline mentions');
+    expect(firstMsg.body_md).toContain('main.tex');
+    expect(firstMsg.body_md).toContain('classical baseline');
+    expect(firstMsg.body_md).toContain('neural baseline');
+    expect(firstMsg.body_md).toContain('update_proposal');
+
+    // Verify MCP list_discussions exposes the synthesis thread directly to the agent
+    const mcpListRes = await fetch(
+      `${harness.baseUrl}/mcp?project=${encodeURIComponent(pid)}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${agentAToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 42,
+          method: 'tools/call',
+          params: { name: 'list_discussions', arguments: {} },
+        }),
+      },
+    );
+    expect(mcpListRes.status).toBe(200);
+    const mcpListBody = (await mcpListRes.json()) as {
+      result?: { content?: Array<{ text: string }> };
+    };
+    expect(mcpListBody.result?.content?.[0]?.text).toContain(synthRes.data.discussion_id);
+    expect(mcpListBody.result?.content?.[0]?.text).toContain('Synthesis Request:');
+
+    // Re-invoking request_synthesis reuses the same linked open thread without creating duplicates
+    const synthRes2 = await apiJson<{
+      delegated_synthesis: boolean;
+      discussion_id: string;
+    }>(
       harness.baseUrl,
       `/api/v1/projects/${pid}/proposals/${clashProp.data.proposal.id}/merge`,
       {
@@ -471,15 +573,21 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
             [hunkId]: {
               kind: 'request_synthesis',
               target_agent_id: agentAId,
-              instruction: 'Combine neural and classical baseline mentions',
+              instruction: 'Keep both metrics concise',
             },
           },
         },
       },
     );
-    expect(synthRes.status).toBe(200);
-    expect(synthRes.data.delegated_synthesis).toBe(true);
-    expect(harness.server.crdt.getFileText(pid, mainFileId)).toContain('classical baseline');
+    expect(synthRes2.status).toBe(200);
+    expect(synthRes2.data.discussion_id).toBe(synthRes.data.discussion_id);
+    const synthMsgsAfter = await apiJson<{ messages: Array<{ body_md: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${synthRes.data.discussion_id}/messages`,
+      { token: agentAToken },
+    );
+    expect(synthMsgsAfter.data.messages).toHaveLength(2);
+    expect(synthMsgsAfter.data.messages[1].body_md).toContain('Keep both metrics concise');
 
     // 2) Test optimistic head vector guard: stale vector returns 409
     const staleRes = await apiJson<{ error: { code: string } }>(

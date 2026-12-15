@@ -19,7 +19,12 @@ import {
 } from '@colatex/shared';
 import type { RealtimeEventBus } from '../adapters/eventBus.js';
 import type { BareGitStore } from '../adapters/git.js';
-import type { ProposalInternal, SqliteStore } from '../adapters/sqlite.js';
+import type {
+  DiscussionMessageInternal,
+  DiscussionThreadInternal,
+  ProposalInternal,
+  SqliteStore,
+} from '../adapters/sqlite.js';
 import type { CrdtManager } from '../crdt/hocuspocus.js';
 import { AppError } from '../errors.js';
 import type { AuthContext } from '../middleware/auth.js';
@@ -65,6 +70,56 @@ export interface MergeProposalResult {
   proposal: ProposalInternal;
   revision?: Revision;
   synthesis_event_id?: string;
+  discussion_id?: string;
+}
+
+function truncateSynthesisSnippet(text: string, maxChars = 1200): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`;
+}
+
+function formatSynthesisRequestBody(params: {
+  mentionHandle: string;
+  proposalId: string;
+  proposalTitle: string;
+  instruction?: string;
+  conflicts: ConflictHunk[];
+}): string {
+  const { mentionHandle, proposalId, proposalTitle, instruction, conflicts } = params;
+  const parts: string[] = [
+    `@${mentionHandle} Please synthesize the merge conflict(s) on Proposal \`${proposalId}\` ("${proposalTitle}").`,
+  ];
+  if (instruction && instruction.trim().length > 0) {
+    parts.push(`**Guidance:** ${instruction.trim()}`);
+  }
+  if (conflicts.length > 0) {
+    const maxConflictsShown = 8;
+    const shown = conflicts.slice(0, maxConflictsShown);
+    for (let i = 0; i < shown.length; i++) {
+      const c = shown[i];
+      parts.push(
+        [
+          `### Conflict ${i + 1}: \`${c.file_path}:${c.start_line}-${c.end_line}\` (\`${c.id}\`)`,
+          '**Current Live Canonical:**',
+          '```latex',
+          truncateSynthesisSnippet(c.ours_text),
+          '```',
+          '**Incoming Proposal:**',
+          '```latex',
+          truncateSynthesisSnippet(c.theirs_text),
+          '```',
+        ].join('\n'),
+      );
+    }
+    if (conflicts.length > maxConflictsShown) {
+      parts.push(`*(and ${conflicts.length - maxConflictsShown} additional conflict hunk(s))*`);
+    }
+  }
+  parts.push(
+    `Update proposal \`${proposalId}\` via \`update_proposal\` (or submit a new proposal with \`supersedes_proposal_ids: ["${proposalId}"]\`), then reply on this thread.`,
+  );
+  const combined = parts.join('\n\n');
+  return combined.length > 15_000 ? `${combined.slice(0, 14_950)}\n\n... [truncated]` : combined;
 }
 
 function deterministicConflictHunkId(
@@ -763,29 +818,179 @@ export class MergeEngine {
         const instruction = 'instruction' in act ? act.instruction : undefined;
 
         const evaluation = await this.evaluateProposal(projectId, proposalId, ctx.principal);
+        const now = new Date().toISOString();
+        const targetAgent = this.sqlite.getPrincipalById(targetAgentId);
+        const mentionHandle = targetAgent?.handle ?? targetAgentId;
+        const mentionNormalized = mentionHandle.toLowerCase();
+        const competingProposalIds = Array.from(
+          new Set([proposalId, ...evaluation.competingOpenProposals]),
+        );
+        const stagedVisibleTo =
+          proposal.visibility === 'owner_staged'
+            ? Array.from(new Set([proposal.owner_user_id, proposal.author_principal_id]))
+            : undefined;
+
+        // Reuse an existing open linked proposal discussion, or create a dedicated synthesis thread
+        let thread: DiscussionThreadInternal | null = null;
+        if (proposal.linked_discussion_id) {
+          const linked = this.sqlite.getDiscussionThreadById(
+            projectId,
+            proposal.linked_discussion_id,
+          );
+          if (linked && linked.status === 'open' && linked.stage !== 'closed') {
+            thread = linked;
+          }
+        }
+        if (!thread) {
+          thread =
+            this.sqlite
+              .listDiscussionThreads(projectId)
+              .find(
+                (t) =>
+                  t.scope_type === 'proposal' &&
+                  t.scope_ref === proposalId &&
+                  t.status === 'open' &&
+                  t.stage !== 'closed',
+              ) ?? null;
+        }
+
+        let threadId: string;
+        if (!thread) {
+          const project = this.sqlite.getProjectById(projectId);
+          threadId = createPrefixedId('dsc');
+          const newThread: DiscussionThreadInternal = {
+            id: threadId,
+            project_id: projectId,
+            scope_type: 'proposal',
+            scope_ref: proposalId,
+            title: `Synthesis Request: ${proposal.title}`.slice(0, 200),
+            topics: ['synthesis', 'clash-resolution'],
+            status: 'open',
+            stage: 'synthesize',
+            blind_round_deadline: null,
+            invited_handles: targetAgent?.handle ? [targetAgent.handle.toLowerCase()] : [],
+            synthesis_card: null,
+            promoted_from_comment_thread_id: null,
+            max_agent_turns_without_human: project?.policy.max_agent_turns_without_human ?? 6,
+            max_turns_per_agent_per_round: project?.policy.max_turns_per_agent_per_round ?? 2,
+            agent_turns_since_human: 0,
+            impasse_detected: false,
+            linked_proposal_ids: competingProposalIds,
+            created_by_principal_id: ctx.principal.id,
+            created_at: now,
+            updated_at: now,
+          };
+          this.sqlite.insertDiscussionThread(newThread);
+          this.sqlite.setProposalLinkedDiscussionId(projectId, proposalId, threadId);
+
+          this.eventBus.publish({
+            projectId,
+            type: 'discussion.created',
+            actorPrincipalId: ctx.principal.id,
+            payload: {
+              thread_id: threadId,
+              title: newThread.title,
+              stage: newThread.stage,
+              scope_type: newThread.scope_type,
+              scope_ref: newThread.scope_ref,
+              ...(stagedVisibleTo ? { visible_to_principal_ids: stagedVisibleTo } : {}),
+            },
+          });
+          this.eventBus.publish({
+            projectId,
+            type: 'proposal.updated',
+            actorPrincipalId: ctx.principal.id,
+            payload: {
+              proposal_id: proposalId,
+              linked_discussion_id: threadId,
+              ...(stagedVisibleTo ? { visible_to_principal_ids: stagedVisibleTo } : {}),
+            },
+          });
+        } else {
+          threadId = thread.id;
+          if (proposal.linked_discussion_id !== threadId) {
+            this.sqlite.setProposalLinkedDiscussionId(projectId, proposalId, threadId);
+          }
+          for (const linkedPid of competingProposalIds) {
+            this.sqlite.addLinkedProposalToDiscussion(projectId, threadId, linkedPid);
+          }
+          this.sqlite.updateDiscussionThread(projectId, threadId, {
+            stage: 'synthesize',
+            agent_turns_since_human: 0,
+            impasse_detected: false,
+            updated_at: now,
+          });
+        }
+
+        const bodyMd = formatSynthesisRequestBody({
+          mentionHandle,
+          proposalId,
+          proposalTitle: proposal.title,
+          instruction,
+          conflicts: evaluation.conflicts,
+        });
+        const message: DiscussionMessageInternal = {
+          id: createPrefixedId('msg'),
+          thread_id: threadId,
+          in_reply_to_id: null,
+          author_principal_id: ctx.principal.id,
+          message_type: 'question',
+          body_md: bodyMd,
+          blind_round_hidden: false,
+          endorsements: [],
+          mentions: [mentionNormalized],
+          referenced_hunk_ids: evaluation.conflicts.map((c) => c.id),
+          linked_proposal_ids: competingProposalIds,
+          artifact_hash: null,
+          created_at: now,
+        };
+        this.sqlite.insertDiscussionMessage(message);
+
+        this.eventBus.publish({
+          projectId,
+          type: 'discussion.message_posted',
+          actorPrincipalId: ctx.principal.id,
+          payload: {
+            thread_id: threadId,
+            message_id: message.id,
+            message_type: message.message_type,
+            author_principal_id: message.author_principal_id,
+            body_md: message.body_md,
+            mentions: message.mentions,
+            ...(stagedVisibleTo ? { visible_to_principal_ids: stagedVisibleTo } : {}),
+          },
+          mentions: Array.from(new Set([mentionNormalized, targetAgentId])),
+        });
+
         const event = this.eventBus.publish({
           projectId,
           type: 'synthesis.requested',
           actorPrincipalId: ctx.principal.id,
           payload: {
             proposal_id: proposalId,
+            discussion_id: threadId,
             target_agent_id: targetAgentId,
             instruction: instruction ?? 'Synthesize conflicting edits into a new child proposal.',
-            competing_proposal_ids: [proposalId, ...evaluation.competingOpenProposals],
+            competing_proposal_ids: competingProposalIds,
             conflicts: evaluation.conflicts,
+            ...(stagedVisibleTo ? { visible_to_principal_ids: stagedVisibleTo } : {}),
           },
-          mentions: [targetAgentId],
+          mentions: Array.from(new Set([mentionNormalized, targetAgentId])),
         });
 
         this.middleware.logAudit(ctx, projectId, 'proposal.request_synthesis', 'proposal', proposalId, {
           target_agent_id: targetAgentId,
+          discussion_id: threadId,
           event_id: event.id,
         });
 
+        const updatedProposal = this.sqlite.getProposalById(projectId, proposalId) ?? proposal;
+
         return {
           delegated_synthesis: true,
-          proposal,
+          proposal: updatedProposal,
           synthesis_event_id: event.id,
+          discussion_id: threadId,
         };
       }
 

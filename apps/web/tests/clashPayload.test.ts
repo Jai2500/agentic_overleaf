@@ -8,6 +8,7 @@ import {
   resolveHunkPreviewText,
   type HunkChoiceMap,
 } from '../src/stores/clashPayload';
+import { buildConflictCheckKey } from '../src/features/ClashResolverModal';
 
 const sampleHunk: ConflictHunk = {
   id: 'hunk_1',
@@ -127,5 +128,21 @@ describe('3-Way Clash Resolver Payload Builders & Syntax Guard', () => {
     expect(raw).toContain('||||||| BASE');
     expect(raw).toContain('=======');
     expect(raw).toContain('>>>>>>> P-17');
+  });
+
+  it('keeps conflict-check key stable across refetched proposal object references with identical id', () => {
+    const ref1 = { id: 'prp_42', title: 'Draft 1', updated_at: '2026-05-01T00:00:00Z' };
+    const ref2 = { id: 'prp_42', title: 'Draft 1', updated_at: '2026-05-01T00:00:10Z' };
+
+    expect(buildConflictCheckKey('prj_1', ref1.id, 0)).toBe(
+      buildConflictCheckKey('prj_1', ref2.id, 0),
+    );
+    expect(buildConflictCheckKey('prj_1', ref1.id, 1)).not.toBe(
+      buildConflictCheckKey('prj_1', ref1.id, 0),
+    );
+    expect(buildConflictCheckKey('prj_1', 'prp_99', 0)).not.toBe(
+      buildConflictCheckKey('prj_1', ref1.id, 0),
+    );
+    expect(buildConflictCheckKey('prj_1', null, 0)).toBeNull();
   });
 });

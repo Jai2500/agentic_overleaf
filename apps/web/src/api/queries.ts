@@ -247,6 +247,7 @@ export function useMergeProposal(projectId: string) {
       void qc.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
       void qc.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
       void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
     },
   });
 }

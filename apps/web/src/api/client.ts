@@ -106,6 +106,13 @@ export interface ProposalDetail extends Proposal {
   files?: Record<string, { base: string; proposed: string; current?: string }>;
 }
 
+export interface MergeProposalResponse {
+  proposal?: Proposal;
+  revision?: Revision;
+  delegated_synthesis?: boolean;
+  discussion_id?: string;
+}
+
 export interface RevisionDiffResponse {
   from_revision_id: string;
   to_revision_id: string;
@@ -693,8 +700,8 @@ export const apiClient = {
     projectId: string,
     proposalId: string,
     input: MergeProposalRequest,
-  ): Promise<{ proposal: Proposal; revision?: Revision }> {
-    return apiRequest<{ proposal: Proposal; revision?: Revision }>(
+  ): Promise<MergeProposalResponse> {
+    return apiRequest<MergeProposalResponse>(
       buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}/merge`),
       {
         method: 'POST',

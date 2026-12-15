@@ -7,10 +7,12 @@ import {
   Sparkles,
   Code2,
   Check,
+  RefreshCw,
 } from 'lucide-react';
 import type { ConflictHunk, HunkResolutionAction, Principal, Proposal } from '@colatex/shared';
 import { apiClient, type ProposalConflictReport } from '../api/client';
 import { useMergeProposal } from '../api/queries';
+import { useWorkspaceStore } from '../stores/workspaceStore';
 import {
   buildMergeResolutionPayload,
   evaluateHunkPreview,
@@ -26,6 +28,21 @@ interface ClashResolverModalProps {
   onClose: () => void;
 }
 
+/**
+ * Stable identity key governing when `ClashResolverModal` triggers a backend
+ * conflict evaluation. Intentionally excludes `proposal` object identity and
+ * `agents` array identity so background query refetches never reset choices
+ * or cause flicker loops.
+ */
+export function buildConflictCheckKey(
+  projectId: string,
+  proposalId: string | null,
+  recheckNonce: number,
+): string | null {
+  if (!proposalId) return null;
+  return `${projectId}:${proposalId}:${recheckNonce}`;
+}
+
 export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
   projectId,
   proposal,
@@ -33,6 +50,7 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
   onClose,
 }) => {
   const mergeProposal = useMergeProposal(projectId);
+  const openDiscussionThread = useWorkspaceStore((s) => s.openDiscussionThread);
 
   const [loading, setLoading] = useState(false);
   const [report, setReport] = useState<ProposalConflictReport | null>(null);
@@ -41,27 +59,40 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
   const [synthesisAgentId, setSynthesisAgentId] = useState<string>('');
   const [synthesisNote, setSynthesisNote] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [recheckNonce, setRecheckNonce] = useState(0);
+
+  const proposalId = proposal?.id ?? null;
 
   const activeAgents = useMemo(
     () => agents.filter((a) => a.status === 'active'),
     [agents],
   );
+  const firstActiveAgentId = activeAgents[0]?.id ?? '';
 
   useEffect(() => {
-    if (!proposal) return;
+    if (!synthesisAgentId && firstActiveAgentId) {
+      setSynthesisAgentId(firstActiveAgentId);
+    }
+  }, [synthesisAgentId, firstActiveAgentId]);
+
+  useEffect(() => {
+    if (!proposalId) {
+      setReport(null);
+      setChoices({});
+      setError(null);
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setError(null);
     setChoices({});
 
     apiClient
-      .checkProposalConflicts(projectId, proposal.id)
+      .checkProposalConflicts(projectId, proposalId)
       .then((res) => {
         if (cancelled) return;
         setReport(res);
-        if (activeAgents[0]) {
-          setSynthesisAgentId(activeAgents[0].id);
-        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -75,7 +106,7 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [projectId, proposal, activeAgents]);
+  }, [projectId, proposalId, recheckNonce]);
 
   if (!proposal) return null;
 
@@ -95,15 +126,18 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
         expectedLiveHeadVector: report?.live_head_vector,
         commitMessage: `Resolve clash and merge proposal: ${proposal.title}`,
       });
-      await mergeProposal.mutateAsync({ proposalId: proposal.id, input: payload });
+      const res = await mergeProposal.mutateAsync({ proposalId: proposal.id, input: payload });
       onClose();
+      if (res?.delegated_synthesis && res.discussion_id) {
+        openDiscussionThread(res.discussion_id);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to apply merged resolution');
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-gray-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-gray-900/55 flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl border border-gray-200 shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-gray-200 flex items-center justify-between gap-3">
@@ -122,7 +156,17 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <label className="inline-flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer px-2.5 py-1 rounded-md border border-gray-200 hover:bg-gray-50">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => setRecheckNonce((n) => n + 1)}
+              className="inline-flex items-center gap-1 text-xs text-gray-600 px-2.5 py-1 rounded-md border border-gray-200 hover:bg-gray-50 disabled:opacity-50 whitespace-nowrap"
+              title="Re-evaluate conflicts against latest canonical manuscript"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Re-check
+            </button>
+            <label className="inline-flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer px-2.5 py-1 rounded-md border border-gray-200 hover:bg-gray-50 whitespace-nowrap">
               <input
                 type="checkbox"
                 checked={rawView}
@@ -387,9 +431,11 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
             >
               <Check className="w-3.5 h-3.5" />
               {mergeProposal.isPending
-                ? 'Applying...'
+                ? readiness.hasSynthesisDelegation
+                  ? 'Sending Synthesis Request...'
+                  : 'Applying...'
                 : readiness.hasSynthesisDelegation
-                  ? 'Request Agent Synthesis'
+                  ? 'Send Synthesis Request to Agent'
                   : 'Apply Merged Resolution'}
             </button>
           </div>
