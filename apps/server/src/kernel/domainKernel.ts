@@ -1,5 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { parseLatexOutline, type LatexSection } from '@colatex/latex-merge';
+import {
+  parseLatexOutline,
+  threeWayBibMerge,
+  threeWayTextMerge,
+  type LatexSection,
+} from '@colatex/latex-merge';
 import {
   CANONICAL_MAIN_REF,
   COMPILE_ERROR_STORM_DELAY_MS,
@@ -25,6 +30,7 @@ import {
   type DiscussionThread,
   type DocumentFile,
   type EndorseMessageRequest,
+  type MergeWarning,
   type PostDiscussionMessageRequest,
   type Principal,
   type ProjectManifestResponse,
@@ -41,6 +47,7 @@ import {
   type RenameFileRequest,
   type Revision,
   type SoftLease,
+  type TrackChangeOverlap,
   type UpdateAgentRequest,
   type UpdateCommentStatusRequest,
   type UpdateDiscussionStageRequest,
@@ -96,9 +103,23 @@ import {
 } from '../vcs/merge.js';
 import { getProjectTemplate } from './templates.js';
 
+export interface ProposalDetailFileEntry {
+  base: string;
+  proposed: string;
+  current: string;
+  merged: string;
+  merged_hash: string;
+  has_drift: boolean;
+  no_op_merge: boolean;
+}
+
 export interface ProposalDetailResponse extends Proposal {
   conflicts: ConflictHunk[];
-  files: Record<string, { base: string; proposed: string; current: string }>;
+  files: Record<string, ProposalDetailFileEntry>;
+  live_head_oid: string | null;
+  live_head_vector: Record<string, string>;
+  merge_warnings: MergeWarning[];
+  track_change_overlaps: TrackChangeOverlap[];
 }
 
 export interface RevisionDiffFileEntry {
@@ -220,9 +241,22 @@ export function normalizeRelativePath(raw: string): string {
   return cleaned;
 }
 
+function sha256Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 function applyFileEditSpec(baseContent: string, edit: ProposalFileEditInput): string {
-  if (edit.new_content !== undefined) {
-    return edit.new_content.replace(/\r\n/g, '\n');
+  const hasNewContent = edit.new_content !== undefined;
+  const hasHunks = Boolean(edit.hunks && edit.hunks.length > 0);
+  if (hasNewContent && hasHunks) {
+    throw new AppError(
+      400,
+      'invalid_proposal_edit',
+      `Edit for '${edit.path}' cannot specify both 'new_content' and 'hunks' on the same file`,
+    );
+  }
+  if (hasNewContent) {
+    return edit.new_content!.replace(/\r\n/g, '\n');
   }
   if (!edit.hunks || edit.hunks.length === 0) {
     throw new AppError(
@@ -1327,10 +1361,17 @@ export class DomainKernel {
       if (edits.length === 0) {
         throw new AppError(400, 'no_changes', 'Target revision matches current canonical files');
       }
+      const liveHead = await this.crdt.snapshotToGit(projectId, {
+        kind: 'auto',
+        summary: 'Auto-snapshot before revision restore proposal',
+        authorPrincipal: ctx.principal,
+      });
       const proposal = await this.createProposal(ctx, projectId, {
         title: `Restore checkpoint ${targetRev.label ?? targetRev.id.slice(0, 12)}`,
         rationale: `Restore document contents to revision ${targetRev.id} (${targetRev.git_commit_oid.slice(0, 8)}).`,
         description_md: '',
+        base_revision_id: liveHead.id,
+        conflict_policy: 'stage_with_conflicts',
         supersedes_proposal_ids: [],
         edits,
       });
@@ -1789,12 +1830,24 @@ export class DomainKernel {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
     this.assertProposalVisibleTo(ctx, proposal);
-    this.assertProposalVisibleTo(ctx, proposal);
 
     let conflicts: ConflictHunk[] = [];
+    let resolvedFiles: Record<string, string> = {};
+    let mergedHashes: Record<string, string> = {};
+    let liveHeadOid: string | null = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
+    let liveHeadVector: Record<string, string> = this.crdt.getProjectStateVectors(projectId);
+    let mergeWarnings: MergeWarning[] = [];
+    let trackChangeOverlaps: TrackChangeOverlap[] = [];
+
     if (proposal.status === 'open' || proposal.status === 'draft') {
       const evaluation = await this.mergeEngine.evaluateProposal(projectId, proposalId, ctx.principal);
       conflicts = evaluation.conflicts;
+      resolvedFiles = evaluation.resolvedFiles;
+      mergedHashes = evaluation.mergedHashes;
+      liveHeadOid = evaluation.liveHeadOid;
+      liveHeadVector = evaluation.liveHeadVector;
+      mergeWarnings = evaluation.warnings;
+      trackChangeOverlaps = evaluation.trackChangeOverlaps;
     }
 
     const refreshed = this.sqlite.getProposalById(projectId, proposalId) ?? proposal;
@@ -1806,17 +1859,24 @@ export class DomainKernel {
         .filter((f) => f.kind === 'binary')
         .map((f) => f.path),
     );
-    const files: Record<string, { base: string; proposed: string; current: string }> = {};
+    const files: Record<string, ProposalDetailFileEntry> = {};
 
     for (const filePath of refreshed.files_touched) {
       if (assetPaths.has(filePath) || binaryPaths.has(filePath)) continue;
       const base = (await this.git.readFileAtCommit(projectId, refreshed.base_commit_oid, filePath)) ?? '';
       const proposed =
         (await this.git.readFileAtCommit(projectId, refreshed.head_commit_oid, filePath)) ?? '';
+      const current = currentFiles[filePath] ?? base;
+      const merged = resolvedFiles[filePath] ?? proposed;
+      const mergedHash = mergedHashes[filePath] ?? sha256Hex(merged);
       files[filePath] = {
         base,
         proposed,
-        current: currentFiles[filePath] ?? base,
+        current,
+        merged,
+        merged_hash: mergedHash,
+        has_drift: base !== current,
+        no_op_merge: merged === current,
       };
     }
 
@@ -1825,6 +1885,10 @@ export class DomainKernel {
       proposed_assets: refreshed.proposed_assets ?? [],
       conflicts,
       files,
+      live_head_oid: liveHeadOid,
+      live_head_vector: liveHeadVector,
+      merge_warnings: mergeWarnings,
+      track_change_overlaps: trackChangeOverlaps,
     };
   }
 
@@ -1936,6 +2000,44 @@ export class DomainKernel {
       authorPrincipal: snapAuthor,
     });
 
+    const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
+    const fileByPath = new Map(activeFiles.map((f) => [f.path, f]));
+    const fileIdByPath = new Map(activeFiles.map((f) => [f.path, f.id]));
+    const binaryPathSet = new Set([
+      ...activeFiles.filter((f) => f.kind === 'binary').map((f) => f.path),
+      ...assetPathSet,
+    ]);
+
+    const rawLiveFiles = await this.git.readAllTextFilesAtCommit(projectId, liveHeadRev.git_commit_oid);
+    const liveFiles: Record<string, string> = {};
+    for (const [p, content] of Object.entries(rawLiveFiles)) {
+      if (!binaryPathSet.has(p)) {
+        liveFiles[p] = content;
+      }
+    }
+
+    // Enforce causal anchoring: never silently anchor full-file `new_content` (or empty-expected_text hunks)
+    // on existing files to `liveHeadRev`, which would erase concurrent human edits!
+    if (!req.base_revision_id) {
+      for (const edit of edits) {
+        const cleanPath = normalizeRelativePath(edit.path);
+        const existsOnMain = Object.prototype.hasOwnProperty.call(liveFiles, cleanPath);
+        if (!existsOnMain) continue;
+        const usesFullContent = edit.new_content !== undefined;
+        const usesUnanchoredHunk = Boolean(
+          edit.hunks && edit.hunks.some((h) => h.expected_text.length === 0),
+        );
+        if (usesFullContent || usesUnanchoredHunk) {
+          throw new AppError(
+            422,
+            'missing_base_revision',
+            `Missing base_revision_id / base_rev_id for edit to existing file '${cleanPath}'. Pass rev_id from read_document so concurrent human edits are never overwritten.`,
+            { path: cleanPath, current_rev_id: liveHeadRev.id },
+          );
+        }
+      }
+    }
+
     let baseRev = liveHeadRev;
     if (req.base_revision_id) {
       const found =
@@ -1947,26 +2049,98 @@ export class DomainKernel {
       baseRev = found;
     }
 
-    const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
-    const fileByPath = new Map(activeFiles.map((f) => [f.path, f]));
-    const binaryPathSet = new Set([
-      ...activeFiles.filter((f) => f.kind === 'binary').map((f) => f.path),
-      ...assetPathSet,
-    ]);
-
-    const rawBaseFiles = await this.git.readAllTextFilesAtCommit(projectId, baseRev.git_commit_oid);
+    const rawBaseFiles =
+      baseRev.git_commit_oid === liveHeadRev.git_commit_oid
+        ? rawLiveFiles
+        : await this.git.readAllTextFilesAtCommit(projectId, baseRev.git_commit_oid);
     const baseFiles: Record<string, string> = {};
     for (const [p, content] of Object.entries(rawBaseFiles)) {
       if (!binaryPathSet.has(p)) {
         baseFiles[p] = content;
       }
     }
+
+    // Optional per-file base ETag defense-in-depth verification
+    // Accepts both the 16-char quoted ETag returned by `read_document` and full 64-char SHA-256 hex digests.
+    if (req.base_etags) {
+      for (const [rawPath, expectedRaw] of Object.entries(req.base_etags)) {
+        const cleanPath = normalizeRelativePath(rawPath);
+        const expectedHex = expectedRaw.trim().replace(/^W\//i, '').replace(/^"|"$/g, '').toLowerCase();
+        const actualFullHex = sha256Hex(baseFiles[cleanPath] ?? '').toLowerCase();
+        const actualShortHex = actualFullHex.slice(0, 16);
+        if (expectedHex && expectedHex !== actualFullHex && expectedHex !== actualShortHex) {
+          throw new AppError(
+            409,
+            'base_etag_mismatch',
+            `Base ETag mismatch for '${cleanPath}' at revision ${baseRev.id}`,
+            {
+              path: cleanPath,
+              base_rev_id: baseRev.id,
+              expected_etag: expectedRaw,
+              actual_etag: `"${actualShortHex}"`,
+            },
+          );
+        }
+      }
+    }
+
     const proposedFiles: Record<string, string> = { ...baseFiles };
 
     for (const edit of edits) {
       const cleanPath = normalizeRelativePath(edit.path);
       const baseText = baseFiles[cleanPath] ?? '';
       proposedFiles[cleanPath] = applyFileEditSpec(baseText, { ...edit, path: cleanPath });
+    }
+
+    const uniqueTextTouchedPaths = Array.from(
+      new Set(textTouchedPaths.filter((p) => !assetPathSet.has(p))),
+    );
+
+    // Pre-submission conflict policy (`reject_on_conflict` default on MCP):
+    // evaluate candidate 3-way merge + structural guards BEFORE persisting any Git ref or SQLite row!
+    if (
+      req.conflict_policy === 'reject_on_conflict' &&
+      baseRev.git_commit_oid !== liveHeadRev.git_commit_oid &&
+      uniqueTextTouchedPaths.length > 0
+    ) {
+      const cand = this.mergeEngine.evaluateCandidateFiles({
+        projectId,
+        proposalId: 'prp_candidate',
+        baseFiles,
+        liveFiles,
+        proposedFiles,
+        touchedPaths: uniqueTextTouchedPaths,
+        fileIdByPath,
+        baseDiffersFromLiveHead: true,
+      });
+      const blockingWarnings = cand.warnings.filter((w) => w.severity === 'blocking');
+      const adjacentWarnings = cand.warnings.filter((w) => w.kind === 'adjacent_sentence_coedit');
+      if (cand.conflicts.length > 0 || blockingWarnings.length > 0 || adjacentWarnings.length > 0) {
+        const currentEtags: Record<string, string> = {};
+        for (const p of uniqueTextTouchedPaths) {
+          currentEtags[p] = `"${sha256Hex(liveFiles[p] ?? '').slice(0, 16)}"`;
+        }
+        const escalationReasons = Array.from(
+          new Set([
+            ...(cand.conflicts.length > 0 ? ['same_sentence_conflict'] : []),
+            ...blockingWarnings.map((w) => w.kind),
+            ...adjacentWarnings.map((w) => w.kind),
+          ]),
+        );
+        throw new AppError(
+          409,
+          'stale_base_conflict',
+          `${uniqueTextTouchedPaths.join(', ')} changed in an overlapping or adjacent region since ${baseRev.id}. Re-read with read_document and reconcile against ${liveHeadRev.id}, or pass conflict_policy: 'stage_with_conflicts'.`,
+          {
+            base_rev_id: baseRev.id,
+            current_rev_id: liveHeadRev.id,
+            current_etags: currentEtags,
+            escalation_reasons: escalationReasons,
+            conflicts: cand.conflicts,
+            warnings: cand.warnings,
+          },
+        );
+      }
     }
 
     // Diff oscillation guard: include both text edits and proposed asset digests in contentHash
@@ -2213,20 +2387,49 @@ export class DomainKernel {
         ? ctx.principal
         : (this.sqlite.getPrincipalById(ctx.principal.owner_user_id!) ?? ctx.principal);
 
-    if (req.rebase_to_latest) {
-      const liveHead = await this.crdt.snapshotToGit(projectId, {
-        kind: 'auto',
-        summary: 'Auto-snapshot for proposal rebase',
-        authorPrincipal: snapAuthor,
-      });
-      nextBaseRevId = liveHead.id;
-      nextBaseOid = liveHead.git_commit_oid;
-    }
-
     const hasEdits = Boolean(req.edits && req.edits.length > 0);
     const hasAssets = Boolean(req.assets && req.assets.length > 0);
 
-    if (hasEdits || hasAssets) {
+    if (req.rebase_to_latest && !req.base_revision_id && hasEdits) {
+      throw new AppError(
+        400,
+        'invalid_rebase_with_edits',
+        'Cannot combine rebase_to_latest with edits without base_revision_id. Pass base_revision_id from read_document instead.',
+      );
+    }
+
+    const liveHead = await this.crdt.snapshotToGit(projectId, {
+      kind: 'auto',
+      summary: 'Auto-snapshot before proposal update',
+      authorPrincipal: snapAuthor,
+    });
+
+    let explicitNewBaseRev: Revision | null = null;
+    if (req.base_revision_id) {
+      const found =
+        this.sqlite.getRevisionById(projectId, req.base_revision_id) ??
+        this.sqlite.getRevisionByOid(projectId, req.base_revision_id);
+      if (!found) {
+        throw new AppError(
+          404,
+          'base_revision_not_found',
+          `Base revision ${req.base_revision_id} not found`,
+        );
+      }
+      explicitNewBaseRev = found;
+    } else if (req.rebase_to_latest) {
+      explicitNewBaseRev = liveHead;
+    }
+
+    const isBaseAdvancing = Boolean(
+      explicitNewBaseRev && explicitNewBaseRev.git_commit_oid !== existing.base_commit_oid,
+    );
+    if (explicitNewBaseRev) {
+      nextBaseRevId = explicitNewBaseRev.id;
+      nextBaseOid = explicitNewBaseRev.git_commit_oid;
+    }
+
+    if (hasEdits || hasAssets || isBaseAdvancing) {
       const mergedAssetList = [...nextProposedAssets, ...(req.assets ?? [])];
       const { assets: validatedAssets, buffers: assetBuffers } =
         await this.normalizeAndValidateProposedAssets(projectId, mergedAssetList);
@@ -2235,31 +2438,140 @@ export class DomainKernel {
 
       const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
       const fileByPath = new Map(activeFiles.map((f) => [f.path, f]));
+      const fileIdByPath = new Map(activeFiles.map((f) => [f.path, f.id]));
       const binaryPathSet = new Set([
         ...activeFiles.filter((f) => f.kind === 'binary').map((f) => f.path),
         ...assetPathSet,
       ]);
 
-      const rawBaseFiles = await this.git.readAllTextFilesAtCommit(projectId, nextBaseOid);
-      const baseFiles: Record<string, string> = {};
-      for (const [p, c] of Object.entries(rawBaseFiles)) {
-        if (!binaryPathSet.has(p)) baseFiles[p] = c;
-      }
+      const filterText = (raw: Record<string, string>): Record<string, string> => {
+        const out: Record<string, string> = {};
+        for (const [p, c] of Object.entries(raw)) {
+          if (!binaryPathSet.has(p)) out[p] = c;
+        }
+        return out;
+      };
 
-      const rawPrevFiles = req.rebase_to_latest
-        ? baseFiles
-        : await this.git.readAllTextFilesAtCommit(projectId, existing.head_commit_oid);
-      const updatedFiles: Record<string, string> = {};
-      for (const [p, c] of Object.entries(rawPrevFiles)) {
-        if (!binaryPathSet.has(p)) updatedFiles[p] = c;
+      const oldBaseFiles = filterText(
+        await this.git.readAllTextFilesAtCommit(projectId, existing.base_commit_oid),
+      );
+      const oldHeadFiles = filterText(
+        await this.git.readAllTextFilesAtCommit(projectId, existing.head_commit_oid),
+      );
+      const newBaseFiles = isBaseAdvancing
+        ? filterText(await this.git.readAllTextFilesAtCommit(projectId, nextBaseOid))
+        : oldBaseFiles;
+      const liveFiles =
+        liveHead.git_commit_oid === nextBaseOid
+          ? newBaseFiles
+          : filterText(await this.git.readAllTextFilesAtCommit(projectId, liveHead.git_commit_oid));
+
+      const updatedFiles: Record<string, string> = isBaseAdvancing
+        ? { ...newBaseFiles }
+        : req.apply_to === 'base'
+          ? { ...oldBaseFiles }
+          : { ...oldHeadFiles };
+
+      const editPathSet = new Set(editPaths);
+
+      // When advancing base_revision_id (or pure server rebase_to_latest), 3-way carry-forward
+      // previously touched text files NOT explicitly overwritten in req.edits!
+      if (isBaseAdvancing) {
+        for (const prevPath of existing.files_touched) {
+          if (binaryPathSet.has(prevPath) || editPathSet.has(prevPath)) continue;
+          const oldBaseText = oldBaseFiles[prevPath] ?? '';
+          const newBaseText = newBaseFiles[prevPath] ?? '';
+          const oldHeadText = oldHeadFiles[prevPath] ?? '';
+          if (oldBaseText === oldHeadText) {
+            updatedFiles[prevPath] = newBaseText;
+            continue;
+          }
+          const carry = prevPath.toLowerCase().endsWith('.bib')
+            ? threeWayBibMerge(oldBaseText, newBaseText, oldHeadText, {
+                filePath: prevPath,
+                fileId: fileIdByPath.get(prevPath) ?? null,
+              })
+            : threeWayTextMerge(oldBaseText, newBaseText, oldHeadText, {
+                filePath: prevPath,
+                fileId: fileIdByPath.get(prevPath) ?? null,
+              });
+          if (!carry.clean) {
+            throw new AppError(
+              409,
+              'rebase_conflict_on_untouched_file',
+              `Rebasing proposal ${proposalId} to ${nextBaseRevId} conflicted on untouched file '${prevPath}'. Include an explicit edit for '${prevPath}' reconciled against ${nextBaseRevId}.`,
+              {
+                proposal_id: proposalId,
+                file_path: prevPath,
+                base_rev_id: nextBaseRevId,
+                conflicts: carry.conflicts,
+              },
+            );
+          }
+          updatedFiles[prevPath] = carry.mergedText;
+        }
       }
 
       for (const edit of req.edits ?? []) {
         const cleanPath = normalizeRelativePath(edit.path);
-        updatedFiles[cleanPath] = applyFileEditSpec(updatedFiles[cleanPath] ?? '', {
+        const sourceText = isBaseAdvancing
+          ? (newBaseFiles[cleanPath] ?? '')
+          : req.apply_to === 'base'
+            ? (oldBaseFiles[cleanPath] ?? '')
+            : (updatedFiles[cleanPath] ?? '');
+        updatedFiles[cleanPath] = applyFileEditSpec(sourceText, {
           ...edit,
           path: cleanPath,
         });
+      }
+
+      const candidateFilesTouched = Array.from(new Set([...existing.files_touched, ...touchedPaths]));
+      const candidateTextTouched = candidateFilesTouched.filter((p) => !binaryPathSet.has(p));
+
+      // Enforce conflict_policy: 'reject_on_conflict' against any newer liveHead edits BEFORE persisting!
+      if (
+        req.conflict_policy === 'reject_on_conflict' &&
+        nextBaseOid !== liveHead.git_commit_oid &&
+        candidateTextTouched.length > 0
+      ) {
+        const cand = this.mergeEngine.evaluateCandidateFiles({
+          projectId,
+          proposalId,
+          baseFiles: newBaseFiles,
+          liveFiles,
+          proposedFiles: updatedFiles,
+          touchedPaths: candidateTextTouched,
+          fileIdByPath,
+          baseDiffersFromLiveHead: true,
+        });
+        const blockingWarnings = cand.warnings.filter((w) => w.severity === 'blocking');
+        const adjacentWarnings = cand.warnings.filter((w) => w.kind === 'adjacent_sentence_coedit');
+        if (cand.conflicts.length > 0 || blockingWarnings.length > 0 || adjacentWarnings.length > 0) {
+          const currentEtags: Record<string, string> = {};
+          for (const p of candidateTextTouched) {
+            currentEtags[p] = `"${sha256Hex(liveFiles[p] ?? '').slice(0, 16)}"`;
+          }
+          const escalationReasons = Array.from(
+            new Set([
+              ...(cand.conflicts.length > 0 ? ['same_sentence_conflict'] : []),
+              ...blockingWarnings.map((w) => w.kind),
+              ...adjacentWarnings.map((w) => w.kind),
+            ]),
+          );
+          throw new AppError(
+            409,
+            'stale_base_conflict',
+            `${candidateTextTouched.join(', ')} changed in an overlapping or adjacent region since ${nextBaseRevId}. Re-read with read_document and reconcile against ${liveHead.id}, or pass conflict_policy: 'stage_with_conflicts'.`,
+            {
+              base_rev_id: nextBaseRevId,
+              current_rev_id: liveHead.id,
+              current_etags: currentEtags,
+              escalation_reasons: escalationReasons,
+              conflicts: cand.conflicts,
+              warnings: cand.warnings,
+            },
+          );
+        }
       }
 
       const hashInputs: Record<string, string> = { ...updatedFiles };
@@ -2290,9 +2602,15 @@ export class DomainKernel {
         ? `${existing.rationale}\n\n[v${nextRevisionNum}] ${req.rationale_append}`
         : existing.rationale;
 
+      // Write a 2-parent rebase commit `[newBaseOid, existing.head_commit_oid]` when base advanced
+      const commitParents =
+        isBaseAdvancing && nextBaseOid !== existing.head_commit_oid
+          ? [nextBaseOid, existing.head_commit_oid]
+          : [existing.head_commit_oid];
+
       nextHeadOid = await this.git.commitTree(projectId, {
         treeOid,
-        parents: [existing.head_commit_oid],
+        parents: commitParents,
         message: `${req.title ?? existing.title} (v${nextRevisionNum})\n\n${nextRationale}`,
         authorName: ctx.principal.display_name,
         authorEmail: `${ctx.principal.handle}@colatex.local`,
@@ -2300,22 +2618,35 @@ export class DomainKernel {
       });
       await this.git.updateRef(projectId, existing.git_ref, nextHeadOid);
 
-      nextFilesTouched = Array.from(new Set([...existing.files_touched, ...touchedPaths]));
-      nextBadges = computeVerificationBadges(baseFiles, updatedFiles, null);
+      nextFilesTouched = candidateFilesTouched;
+      nextBadges = computeVerificationBadges(newBaseFiles, updatedFiles, null);
 
       const hunks: ProposalHunk[] = [];
       for (const filePath of nextFilesTouched) {
         if (binaryPathSet.has(filePath)) continue;
         const docFile = fileByPath.get(filePath);
-        hunks.push(
-          ...computeSimpleFileHunks(
-            proposalId,
-            docFile?.id ?? filePath,
-            filePath,
-            baseFiles[filePath] ?? '',
-            updatedFiles[filePath] ?? '',
-          ),
+        const fileHunks = computeSimpleFileHunks(
+          proposalId,
+          docFile?.id ?? filePath,
+          filePath,
+          newBaseFiles[filePath] ?? '',
+          updatedFiles[filePath] ?? '',
         );
+        if (docFile && docFile.kind === 'text') {
+          const liveText = this.crdt.getFileText(projectId, docFile.id);
+          for (const h of fileHunks) {
+            const bounds = computeQuoteBoundsInText(liveText, h.base_text, h.start_line, h.end_line);
+            const rel = this.crdt.computeRelativeAnchor(
+              projectId,
+              docFile.id,
+              bounds.startIdx,
+              bounds.endIdx,
+            );
+            h.base_start_relpos = rel.startRelPos;
+            h.base_end_relpos = rel.endRelPos;
+          }
+        }
+        hunks.push(...fileHunks);
       }
       this.sqlite.replaceProposalHunks(proposalId, hunks);
     }
@@ -2516,6 +2847,10 @@ export class DomainKernel {
     clash_groups: ClashGroup[];
     competing_open_proposals: string[];
     live_head_vector: Record<string, string>;
+    merged_hashes: Record<string, string>;
+    merge_warnings: MergeWarning[];
+    track_change_overlaps: TrackChangeOverlap[];
+    no_op_merge: boolean;
   }> {
     this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'observer',
@@ -2529,18 +2864,23 @@ export class DomainKernel {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
     this.assertProposalVisibleTo(ctx, proposal);
-    this.assertProposalVisibleTo(ctx, proposal);
 
     const evaluation = await this.mergeEngine.evaluateProposal(projectId, proposalId, ctx.principal);
     return {
       proposal_id: proposalId,
       mergeability: evaluation.mergeability,
-      clean_auto_rebase: evaluation.conflicts.length === 0,
+      clean_auto_rebase:
+        evaluation.conflicts.length === 0 &&
+        !evaluation.warnings.some((w) => w.severity === 'blocking'),
       head_rev: evaluation.liveHeadOid,
       conflicts: evaluation.conflicts,
       clash_groups: evaluation.clashGroups,
       competing_open_proposals: evaluation.competingOpenProposals,
       live_head_vector: evaluation.liveHeadVector,
+      merged_hashes: evaluation.mergedHashes,
+      merge_warnings: evaluation.warnings,
+      track_change_overlaps: evaluation.trackChangeOverlaps,
+      no_op_merge: evaluation.noOpMerge,
     };
   }
 

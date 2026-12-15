@@ -5,6 +5,7 @@ import {
   acceptTrackedChange,
   buildProposedTextFromTrackedChanges,
   computeBackwardTrimmedText,
+  getTrackChangesMap,
   listResolvedTrackedChanges,
   recordTrackedDeletion,
   recordTrackedInsertion,
@@ -123,7 +124,7 @@ describe('CRDT Human Track Changes (Suggesting Mode)', () => {
     expect(ytext.toString()).toBe('\\section{Intro}\nOld claim here.');
 
     // Accepting the replacement updates Y.Text accurately and removes the tracked record
-    expect(acceptTrackedChange(ydoc, ytext, rep!.id)).toBe(true);
+    expect(acceptTrackedChange(ydoc, ytext, rep!.id)).toEqual({ ok: true });
     expect(ytext.toString()).toBe('\\section{Intro}\nVerified theorem here.');
     expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(0);
   });
@@ -293,5 +294,59 @@ describe('CRDT Human Track Changes (Suggesting Mode)', () => {
     expect(rev.record?.deletedText).toBe('canonical');
     expect(rev.record?.insertedText).toBe('');
     expect(ytext.toString()).toBe('Existing canonical text.');
+  });
+
+  it('refuses silent deletion when tracked change is marked staleAfterMerge or live span no longer matches deletedText', () => {
+    const { ydoc, ytext } = createDoc('Alpha original claim Beta.');
+    const start = ytext.toString().indexOf('original claim');
+    const end = start + 'original claim'.length;
+
+    const rep = recordTrackedReplacement(
+      ydoc,
+      ytext,
+      start,
+      end,
+      'human suggestion',
+      ALICE,
+      FILE_META,
+    )!;
+
+    // Case 1: Server merge marks suggestion staleAfterMerge
+    const map = getTrackChangesMap(ydoc);
+    map.set(rep.id, {
+      ...rep,
+      staleAfterMerge: {
+        proposalId: 'prp_agent_1',
+        mergedAt: new Date().toISOString(),
+        priorCanonicalText: 'original claim',
+      },
+    });
+    expect(acceptTrackedChange(ydoc, ytext, rep.id)).toEqual({
+      ok: false,
+      reason: 'stale_target_text',
+    });
+    // Canonical text and record remain untouched (never corrupted)
+    expect(ytext.toString()).toBe('Alpha original claim Beta.');
+    expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(1);
+    expect(acceptAllTrackedChanges(ydoc, ytext)).toBe(0);
+    expect(ytext.toString()).toBe('Alpha original claim Beta.');
+
+    // Case 2: Clear staleAfterMerge, then mutate canonical text under the span directly
+    map.set(rep.id, rep);
+    ytext.delete(start, 'original claim'.length);
+    ytext.insert(start, 'newly merged agent theorem');
+
+    const resolved = listResolvedTrackedChanges(ydoc, ytext);
+    expect(resolved[0].targetTextMismatched).toBe(true);
+    expect(acceptTrackedChange(ydoc, ytext, rep.id)).toEqual({
+      ok: false,
+      reason: 'stale_target_text',
+    });
+    expect(ytext.toString()).toBe('Alpha newly merged agent theorem Beta.');
+
+    // Explicit discard/reject cleans up the stale suggestion safely
+    expect(rejectTrackedChange(ydoc, rep.id)).toBe(true);
+    expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(0);
+    expect(ytext.toString()).toBe('Alpha newly merged agent theorem Beta.');
   });
 });

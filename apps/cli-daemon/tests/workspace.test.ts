@@ -1272,6 +1272,7 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     const createdProposals: Array<{
       id: string;
       base_revision_id?: string;
+      conflict_policy?: string;
       edits: Array<{ path: string; new_content?: string; hunks?: Array<{ start_line: number; expected_text: string; replacement_text: string }> }>;
     }> = [];
     let patchCalls = 0;
@@ -1328,6 +1329,7 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
           title: string;
           rationale: string;
           base_revision_id?: string;
+          conflict_policy?: string;
           edits: Array<{
             path: string;
             new_content?: string;
@@ -1335,7 +1337,12 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
           }>;
         };
         const id = `prp_${createdProposals.length + 1}`;
-        createdProposals.push({ id, base_revision_id: body.base_revision_id, edits: body.edits });
+        createdProposals.push({
+          id,
+          base_revision_id: body.base_revision_id,
+          conflict_policy: body.conflict_policy,
+          edits: body.edits,
+        });
         res.writeHead(201, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -1489,17 +1496,15 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     expect(finalLocal).toContain('Agent round-1 method.');
     expect(finalLocal).toContain('Agent round-2 conclusion.');
 
-    // prp_2 contains ONLY the agent's round-2 Conclusion edit against rev_2!
+    // prp_2 anchors full-file new_content cleanly against rev_2 (never sending both new_content and hunks)
     expect(createdProposals[1].base_revision_id).toBe('rev_2');
+    expect(createdProposals[1].conflict_policy).toBe('stage_with_conflicts');
     expect(createdProposals[1].edits).toHaveLength(1);
-    expect(createdProposals[1].edits[0].hunks).toEqual([
-      {
-        start_line: 7,
-        end_line: 7,
-        expected_text: 'Original conclusion line.',
-        replacement_text: 'Agent round-2 conclusion.',
-      },
-    ]);
+    expect(createdProposals[1].edits[0].hunks).toBeUndefined();
+    expect(createdProposals[1].edits[0].new_content).toContain('Human edited intro line.');
+    expect(createdProposals[1].edits[0].new_content).toContain('Agent round-1 method.');
+    expect(createdProposals[1].edits[0].new_content).toContain('Agent round-2 conclusion.');
+    expect(createdProposals[1].edits[0].new_content).not.toContain('Original conclusion line.');
 
     // Step 4: Conflicting workspace sync preserves local working copy untouched and writes CONFLICTS.md
     currentRev = 'rev_3';
@@ -1720,5 +1725,270 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
     expect(md).toContain(
       '## Proposal: Scope ref only (`dsc_scope_only`)\n- **Linked Proposal(s):** `prp_scope_only`',
     );
+  });
+
+  it('pins openWorkspace & syncWorkspace GET /files to ?rev= and passes base_revision_id + conflict_policy on updateProposal without dual new_content+hunks', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-revpin-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    let headRev = 'rev_100';
+    const filesByRev: Record<string, Record<string, string>> = {
+      rev_100: {
+        'main.tex':
+          '\\documentclass{article}\n\\begin{document}\nIntro sentence one. Intro sentence two.\n\\end{document}\n',
+        'refs.bib': '@article{base2025,\n  title={Base Paper},\n  year={2025}\n}\n',
+      },
+      rev_101: {
+        'main.tex':
+          '\\documentclass{article}\n\\begin{document}\n\\textcolor{blue}{Human} intro sentence one. Intro sentence two.\n\\end{document}\n',
+        'refs.bib':
+          '@article{base2025,\n  title={Base Paper},\n  year={2025}\n}\n\n@article{human2026,\n  title={Human Citation},\n  year={2026}\n}\n',
+      },
+    };
+
+    const observedGetFiles: Array<{ path: string; rev: string | null }> = [];
+    const createdBodies: Array<Record<string, unknown>> = [];
+    const updatedBodies: Array<Record<string, unknown>> = [];
+
+    const mockHub = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_pin/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_pin',
+              name: 'Pinned Snapshot Paper',
+              root_tex_file_id: 'fil_main',
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_pin.git',
+              head_revision_id: headRev,
+              policy: {},
+              created_at: '2026-12-14T00:00:00.000Z',
+              updated_at: '2026-12-14T00:00:00.000Z',
+            },
+            latest_revision_id: headRev,
+            files: [
+              {
+                id: 'fil_main',
+                project_id: 'prj_pin',
+                path: 'main.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_pin:file:fil_main',
+                blob_sha256: null,
+                size_bytes: 100,
+                deleted_at: null,
+                updated_at: '2026-12-14T00:00:00.000Z',
+              },
+              {
+                id: 'fil_bib',
+                project_id: 'prj_pin',
+                path: 'refs.bib',
+                kind: 'text',
+                mime_type: 'application/x-bibtex',
+                yjs_doc_key: 'prj_pin:file:fil_bib',
+                blob_sha256: null,
+                size_bytes: 80,
+                deleted_at: null,
+                updated_at: '2026-12-14T00:00:00.000Z',
+              },
+            ],
+            principals: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname.startsWith('/api/v1/projects/prj_pin/files/')) {
+        const relPath = decodeURIComponent(
+          url.pathname.slice('/api/v1/projects/prj_pin/files/'.length),
+        );
+        const rev = url.searchParams.get('rev');
+        observedGetFiles.push({ path: relPath, rev });
+        const snap = filesByRev[rev ?? headRev] ?? filesByRev[headRev];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ path: relPath, content: snap[relPath] ?? '', rev_id: rev ?? headRev }));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_pin/proposals') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        createdBodies.push(body);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_pin_1',
+            project_id: 'prj_pin',
+            author_principal_id: 'agt_1',
+            title: body.title,
+            rationale: body.rationale,
+            description_md: '',
+            status: 'open',
+            visibility: 'shared',
+            mergeability: 'clean',
+            base_revision_id: body.base_revision_id ?? headRev,
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: ['main.tex', 'refs.bib'],
+            created_at: '2026-12-14T00:00:00.000Z',
+            updated_at: '2026-12-14T00:00:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'PATCH' && url.pathname === '/api/v1/projects/prj_pin/proposals/prp_pin_1') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        updatedBodies.push(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_pin_1',
+            project_id: 'prj_pin',
+            author_principal_id: 'agt_1',
+            title: 'Pinned proposal',
+            rationale: 'Updated after sync',
+            description_md: '',
+            status: 'open',
+            visibility: 'shared',
+            mergeability: 'clean',
+            base_revision_id: body.base_revision_id ?? headRev,
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: ['main.tex', 'refs.bib'],
+            created_at: '2026-12-14T00:00:00.000Z',
+            updated_at: '2026-12-14T00:01:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_pin/proposals/prp_pin_1') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_pin_1',
+            project_id: 'prj_pin',
+            author_principal_id: 'agt_1',
+            title: 'Pinned proposal',
+            rationale: 'Initial',
+            description_md: '',
+            status: 'open',
+            visibility: 'shared',
+            mergeability: 'clean',
+            base_revision_id: 'rev_100',
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: ['main.tex', 'refs.bib'],
+            created_at: '2026-12-14T00:00:00.000Z',
+            updated_at: '2026-12-14T00:00:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname.endsWith('/diagnostics/latest')) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[]');
+    });
+
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const hubUrl = `http://127.0.0.1:${(mockHub.address() as AddressInfo).port}`;
+
+    const wsDir = path.join(tmp, 'ws');
+    await openWorkspace({
+      hubUrl,
+      projectId: 'prj_pin',
+      token: 'colatex_agt_pin123',
+      dir: wsDir,
+    });
+
+    // 1. openWorkspace pinned every GET /files to rev_100
+    expect(observedGetFiles).toEqual([
+      { path: 'main.tex', rev: 'rev_100' },
+      { path: 'refs.bib', rev: 'rev_100' },
+    ]);
+
+    // 2. Agent edits Sentence 2 on the SAME LINE as Human's upcoming Sentence 1 edit,
+    //    AND appends a new BibTeX entry at EOF (same EOF as Human's upcoming entry!).
+    await fs.writeFile(
+      path.join(wsDir, 'main.tex'),
+      '\\documentclass{article}\n\\begin{document}\nIntro sentence one. Agent improved sentence two.\n\\end{document}\n',
+    );
+    await fs.writeFile(
+      path.join(wsDir, 'refs.bib'),
+      '@article{base2025,\n  title={Base Paper},\n  year={2025}\n}\n\n@article{agent2026,\n  title={Agent Citation},\n  year={2026}\n}\n',
+    );
+
+    const created = await proposeWorkspace({
+      dir: wsDir,
+      title: 'Sentence 2 & citation',
+      rationale: 'Improves sentence two and adds citation.',
+    });
+    expect(created.action).toBe('created');
+    expect(createdBodies).toHaveLength(1);
+    expect(createdBodies[0].base_revision_id).toBe('rev_100');
+    expect(createdBodies[0].conflict_policy).toBe('stage_with_conflicts');
+    for (const edit of createdBodies[0].edits as Array<Record<string, unknown>>) {
+      expect(typeof edit.new_content).toBe('string');
+      expect(edit.hunks).toBeUndefined();
+    }
+
+    // 3. Human advances main to rev_101 (editing Sentence 1 on the SAME line & adding human2026 at EOF of refs.bib)
+    headRev = 'rev_101';
+    observedGetFiles.length = 0;
+
+    const synced = await syncWorkspace({ dir: wsDir });
+    expect(synced.conflictedFiles).toEqual([]);
+    expect(synced.hasConflicts).toBe(false);
+    expect(synced.rebased).toBe(true);
+    expect(observedGetFiles).toEqual([
+      { path: 'main.tex', rev: 'rev_101' },
+      { path: 'refs.bib', rev: 'rev_101' },
+    ]);
+
+    // Semantic LaTeX merge preserved BOTH Sentence 1 (Human) AND Sentence 2 (Agent) on the SAME line!
+    const rebasedTex = await fs.readFile(path.join(wsDir, 'main.tex'), 'utf8');
+    expect(rebasedTex).toContain('\\textcolor{blue}{Human} intro sentence one.');
+    expect(rebasedTex).toContain('Agent improved sentence two.');
+
+    // BibTeX entry-level merge preserved BOTH human2026 AND agent2026 without EOF conflict!
+    const rebasedBib = await fs.readFile(path.join(wsDir, 'refs.bib'), 'utf8');
+    expect(rebasedBib).toContain('@article{base2025');
+    expect(rebasedBib).toContain('@article{human2026');
+    expect(rebasedBib).toContain('@article{agent2026');
+
+    // 4. Subsequent proposeWorkspace updates prp_pin_1 anchored to the new base_revision_id (rev_101)
+    const updated = await proposeWorkspace({
+      dir: wsDir,
+      rationale: 'Rebased onto rev_101.',
+    });
+    expect(updated.action).toBe('updated');
+    expect(updatedBodies).toHaveLength(1);
+    expect(updatedBodies[0].base_revision_id).toBe('rev_101');
+    expect(updatedBodies[0].conflict_policy).toBe('stage_with_conflicts');
+    for (const edit of updatedBodies[0].edits as Array<Record<string, unknown>>) {
+      expect(typeof edit.new_content).toBe('string');
+      expect(edit.hunks).toBeUndefined();
+    }
   });
 });

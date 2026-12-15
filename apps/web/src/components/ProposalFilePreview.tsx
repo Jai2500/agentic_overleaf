@@ -9,18 +9,33 @@ import {
   Check,
   X,
   Lock,
+  AlertTriangle,
+  GitMerge,
 } from 'lucide-react';
-import type { DocumentFile, Proposal } from '@colatex/shared';
+import type { DocumentFile, Proposal, TrackChangeOverlap } from '@colatex/shared';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   useWorkspaceStore,
   type ProposalPreviewTab,
 } from '../stores/workspaceStore';
 import {
+  ApiClientError,
+  apiClient,
+} from '../api/client';
+import {
+  queryKeys,
   useMergeProposal,
   useProposalDetail,
+  useRejectProposal,
 } from '../api/queries';
 import { buildProposalPreview } from '../api/daemon';
-import { computeLineDiff } from '../features/lineDiff';
+import {
+  computeLineDiff,
+  extractExpectedMergedHashes,
+  isProposalAllNoOp,
+  resolveProposalFileDiffView,
+  type ProposalDiffLens,
+} from '../features/lineDiff';
 import { BinaryAssetViewer } from './BinaryAssetViewer';
 
 interface ProposalFilePreviewProps {
@@ -34,53 +49,67 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
   tab,
   proposal,
 }) => {
+  const qc = useQueryClient();
   const daemon = useWorkspaceStore((s) => s.daemon);
   const setProposalPreview = useWorkspaceStore((s) => s.setProposalPreview);
   const closeProposalFileTab = useWorkspaceStore((s) => s.closeProposalFileTab);
   const closeProposalTabsForProposal = useWorkspaceStore((s) => s.closeProposalTabsForProposal);
   const setClashResolverProposalId = useWorkspaceStore((s) => s.setClashResolverProposalId);
   const setInspectedProposalId = useWorkspaceStore((s) => s.setInspectedProposalId);
+  const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
 
   const detailQuery = useProposalDetail(projectId, tab.proposalId);
   const mergeProposal = useMergeProposal(projectId);
+  const rejectProposal = useRejectProposal(projectId);
 
   const [textView, setTextView] = useState<'full' | 'diff'>(
     tab.changeKind === 'added' ? 'full' : 'diff',
   );
+  const [preferredLens, setPreferredLens] = useState<ProposalDiffLens | undefined>(undefined);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [pendingOverlaps, setPendingOverlaps] = useState<TrackChangeOverlap[] | null>(null);
 
   const activeProposal = detailQuery.data ?? proposal ?? null;
   const isOpen =
     activeProposal?.status === 'open' || activeProposal?.status === 'draft';
+  const mergeWarnings = detailQuery.data?.merge_warnings ?? [];
+  const blockingWarnings = mergeWarnings.filter((w) => w.severity === 'blocking');
+  const advisoryWarnings = mergeWarnings.filter((w) => w.severity !== 'blocking');
+  const allNoOp = isProposalAllNoOp(detailQuery.data);
 
-  const { baseText, proposedText } = useMemo(() => {
+  const diffView = useMemo(() => {
     const fileDetail = detailQuery.data?.files?.[tab.filePath];
     if (fileDetail) {
-      return {
-        baseText: fileDetail.base ?? '',
-        proposedText: fileDetail.proposed ?? '',
-      };
+      return resolveProposalFileDiffView(fileDetail, preferredLens);
     }
     const matchingHunks = (activeProposal?.hunks ?? []).filter(
       (h) => h.file_path === tab.filePath,
     );
+    const baseText = matchingHunks.map((h) => h.base_text).join('\n');
+    const proposedText = matchingHunks.map((h) => h.proposed_text).join('\n');
     return {
-      baseText: matchingHunks.map((h) => h.base_text).join('\n'),
-      proposedText: matchingHunks.map((h) => h.proposed_text).join('\n'),
+      lens: 'author_diff' as const,
+      hasDrift: false,
+      canToggleLens: false,
+      oldText: baseText,
+      newText: proposedText,
+      fullPreviewText: proposedText,
+      noOpMerge: false,
     };
-  }, [detailQuery.data, activeProposal, tab.filePath]);
+  }, [detailQuery.data, activeProposal, tab.filePath, preferredLens]);
 
   const diffLines = useMemo(
-    () => (tab.kind === 'text' ? computeLineDiff(baseText, proposedText, 1) : []),
-    [tab.kind, baseText, proposedText],
+    () => (tab.kind === 'text' ? computeLineDiff(diffView.oldText, diffView.newText, 1) : []),
+    [tab.kind, diffView.oldText, diffView.newText],
   );
 
   const proposedLines = useMemo(() => {
     if (tab.kind !== 'text') return [];
-    const normalized = proposedText.replace(/\r\n?/g, '\n');
+    const normalized = diffView.fullPreviewText.replace(/\r\n?/g, '\n');
     return normalized.length === 0 ? [] : normalized.split('\n');
-  }, [tab.kind, proposedText]);
+  }, [tab.kind, diffView.fullPreviewText]);
 
   const virtualAssetFile = useMemo<DocumentFile | null>(() => {
     if (tab.kind !== 'asset' || !tab.asset) return null;
@@ -154,26 +183,86 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
     }
   };
 
-  const handleAcceptProposal = async () => {
+  const handleAcceptProposal = async (trackChangePolicy?: 'block_on_overlap' | 'mark_stale') => {
     setActionError(null);
+    setActionNotice(null);
+    setPendingOverlaps(null);
     if (activeProposal?.mergeability === 'conflicted') {
       setClashResolverProposalId(tab.proposalId);
       return;
     }
     try {
+      const detail = detailQuery.data ?? (await apiClient.getProposal(projectId, tab.proposalId));
+      if (detail.mergeability === 'conflicted') {
+        setClashResolverProposalId(tab.proposalId);
+        return;
+      }
+      const expectedMergedHashes = extractExpectedMergedHashes(detail);
       await mergeProposal.mutateAsync({
         proposalId: tab.proposalId,
-        input: { hunk_resolutions: {} },
+        input: {
+          hunk_resolutions: {},
+          ...(detail.live_head_vector ? { expected_live_head_vector: detail.live_head_vector } : {}),
+          ...(expectedMergedHashes ? { expected_merged_hashes: expectedMergedHashes } : {}),
+          ...(advisoryWarnings.length > 0 ? { acknowledge_warnings: true } : {}),
+          ...(trackChangePolicy ? { track_change_policy: trackChangePolicy } : {}),
+        },
       });
       setInspectedProposalId(null);
       closeProposalTabsForProposal(tab.proposalId);
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        if (err.code === 'live_head_changed') {
+          await qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+          await qc.invalidateQueries({
+            queryKey: queryKeys.proposal(projectId, tab.proposalId),
+          });
+          const refreshed = await detailQuery.refetch();
+          if (
+            refreshed.data?.mergeability === 'conflicted' ||
+            (refreshed.data?.conflicts?.length ?? 0) > 0
+          ) {
+            setClashResolverProposalId(tab.proposalId);
+          } else {
+            setActionNotice(
+              'Manuscript updated while reviewing — refreshed Merge Preview. Review and confirm.',
+            );
+          }
+          return;
+        }
+        if (err.code === 'track_change_overlap') {
+          const raw = err.details?.track_change_overlaps;
+          setPendingOverlaps(
+            Array.isArray(raw)
+              ? (raw as TrackChangeOverlap[])
+              : detailQuery.data?.track_change_overlaps ?? [],
+          );
+          return;
+        }
+      }
       const msg = err instanceof Error ? err.message : 'Merge failed';
       if (/conflict|clash|409/i.test(msg)) {
         setClashResolverProposalId(tab.proposalId);
       } else {
         setActionError(msg);
       }
+    }
+  };
+
+  const handleCloseAsAlreadyApplied = async () => {
+    setActionError(null);
+    try {
+      await rejectProposal.mutateAsync({
+        proposalId: tab.proposalId,
+        input: {
+          request_revision: false,
+          reason: 'Already applied on main.',
+        },
+      });
+      setInspectedProposalId(null);
+      closeProposalTabsForProposal(tab.proposalId);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to close proposal');
     }
   };
 
@@ -198,9 +287,49 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
             <Lock className="w-2.5 h-2.5" />
             Read-Only · Not Yet on main
           </span>
+          {activeProposal?.mergeability === 'auto_rebased' && (
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-sky-800 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded shrink-0">
+              <GitMerge className="w-2.5 h-2.5" />
+              Auto-rebased
+            </span>
+          )}
+          {allNoOp && (
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded shrink-0">
+              Already on main
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {tab.kind === 'text' && diffView.canToggleLens && (
+            <div className="inline-flex rounded-md border border-indigo-200 bg-indigo-50/60 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setPreferredLens('merge_preview')}
+                className={`px-2 py-0.5 rounded font-medium ${
+                  diffView.lens === 'merge_preview'
+                    ? 'bg-white text-indigo-800 shadow-xs'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+                title="Diff current live file against post-merge result (preserves recent human edits as context)"
+              >
+                Merge Preview
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreferredLens('author_diff')}
+                className={`px-2 py-0.5 rounded font-medium ${
+                  diffView.lens === 'author_diff'
+                    ? 'bg-white text-gray-900 shadow-xs'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+                title="Diff original base snapshot against raw proposed content"
+              >
+                Author&apos;s Diff
+              </button>
+            </div>
+          )}
+
           {tab.kind === 'text' && (
             <div className="inline-flex rounded-md border border-gray-200 bg-gray-100 p-0.5 text-[11px]">
               <button
@@ -212,7 +341,7 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
                     : 'text-gray-600 hover:text-gray-900'
                 }`}
               >
-                Full Proposed File
+                {diffView.lens === 'merge_preview' ? 'After Merge' : 'Full Proposed File'}
               </button>
               <button
                 type="button"
@@ -248,7 +377,19 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
             Visual Diff
           </button>
 
-          {isOpen && (
+          {isOpen && allNoOp && (
+            <button
+              type="button"
+              disabled={rejectProposal.isPending}
+              onClick={() => void handleCloseAsAlreadyApplied()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-800 text-[11px] font-medium hover:bg-emerald-100 disabled:opacity-50"
+            >
+              <Check className="w-3 h-3" />
+              Close as Already Applied
+            </button>
+          )}
+
+          {isOpen && !allNoOp && (
             <button
               type="button"
               disabled={mergeProposal.isPending}
@@ -271,6 +412,68 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
           </button>
         </div>
       </div>
+
+      {actionNotice && (
+        <div className="px-3 py-1.5 bg-amber-50 border-b border-amber-200 text-xs text-amber-800 flex items-center justify-between gap-2 shrink-0">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            {actionNotice}
+          </span>
+          <button type="button" onClick={() => setActionNotice(null)}>
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {pendingOverlaps && (
+        <div className="px-3 py-2 bg-amber-50 border-b border-amber-300 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+            <span>
+              {pendingOverlaps.length} open Track Change{pendingOverlaps.length === 1 ? '' : 's'} overlap this merge.
+            </span>
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => openDrawerTab('comments')}
+              className="px-2 py-0.5 rounded border border-amber-300 bg-[var(--cx-surface)] text-[var(--cx-text)] text-[11px] font-medium hover:bg-amber-100"
+            >
+              Review Track Changes First
+            </button>
+            <button
+              type="button"
+              disabled={mergeProposal.isPending}
+              onClick={() => void handleAcceptProposal('mark_stale')}
+              className="px-2 py-0.5 rounded bg-amber-600 text-white text-[11px] font-medium hover:bg-amber-700 disabled:opacity-50"
+            >
+              Merge &amp; Flag Suggestions Stale
+            </button>
+          </div>
+        </div>
+      )}
+
+      {blockingWarnings.length > 0 && (
+        <div className="px-3 py-1.5 bg-red-50 border-b border-red-200 text-xs text-red-700 space-y-0.5 shrink-0">
+          {blockingWarnings.map((w, i) => (
+            <div key={i} className="flex items-start gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{w.message}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {advisoryWarnings.length > 0 && (
+        <div className="px-3 py-1.5 bg-amber-50 border-b border-amber-200 text-xs text-amber-800 space-y-0.5 shrink-0">
+          {advisoryWarnings.map((w, i) => (
+            <div key={i} className="flex items-start gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{w.message}</span>
+            </div>
+          ))}
+        </div>
+      )}
 
       {actionError && (
         <div className="px-3 py-1.5 bg-red-50 border-b border-red-200 text-xs text-red-700 flex items-center justify-between shrink-0">
@@ -300,7 +503,7 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
             Asset metadata unavailable.
           </div>
         )
-      ) : detailQuery.isLoading && !proposedText && !baseText ? (
+      ) : detailQuery.isLoading && !diffView.newText && !diffView.oldText ? (
         <div className="flex-1 flex items-center justify-center text-xs text-gray-500">
           Loading proposed file contents...
         </div>

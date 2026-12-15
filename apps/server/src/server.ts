@@ -240,6 +240,22 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   const middleware = new MiddlewarePipeline(sqlite);
   const rateLimiter = new RateLimiter({ enabled: config.rateLimitEnabled !== false });
   const signedTokens = new SignedTokenService(config.signingSecret ?? config.pdfSigningSecret);
+  let mergeEngineRef: MergeEngine | null = null;
+  const autoSnapshotReevalTimers = new Map<string, NodeJS.Timeout>();
+  const scheduleOpenProposalReevaluation = (projectId: string, actorPrincipalId: string) => {
+    const existing = autoSnapshotReevalTimers.get(projectId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      autoSnapshotReevalTimers.delete(projectId);
+      if (!mergeEngineRef) return;
+      void mergeEngineRef
+        .reEvaluateOpenProposalsForProject(projectId, actorPrincipalId)
+        .catch(() => undefined);
+    }, 50);
+    timer.unref?.();
+    autoSnapshotReevalTimers.set(projectId, timer);
+  };
+
   const crdt = new CrdtManager({
     sqlite,
     git,
@@ -263,9 +279,11 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
           summary: revision.summary,
         },
       });
+      scheduleOpenProposalReevaluation(projectId, revision.created_by_principal_id);
     },
   });
   const mergeEngine = new MergeEngine({ sqlite, git, crdt, eventBus, middleware });
+  mergeEngineRef = mergeEngine;
   const kernel = new DomainKernel({
     sqlite,
     blobs,
@@ -420,6 +438,10 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
 
   // Flush any pending dirty CRDT snapshots before Fastify closes
   app.addHook('onClose', async () => {
+    for (const timer of autoSnapshotReevalTimers.values()) {
+      clearTimeout(timer);
+    }
+    autoSnapshotReevalTimers.clear();
     await crdt.flushAllDirtySnapshots();
   });
 

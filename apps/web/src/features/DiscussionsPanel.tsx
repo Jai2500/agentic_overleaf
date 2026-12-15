@@ -32,6 +32,7 @@ import type {
   Proposal,
   SynthesisCard,
 } from '@colatex/shared';
+import { apiClient } from '../api/client';
 import {
   useCreateDiscussion,
   useCreateProposal,
@@ -240,11 +241,20 @@ const ThreadDetailView: React.FC<{
   const handleSpawnProposal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!spawnTitle.trim() || !spawnRationale.trim() || !spawnReplacement.trim()) return;
+    let baseRevisionId: string | undefined;
+    try {
+      const snapshot = await apiClient.readFile(project.id, spawnFilePath);
+      baseRevisionId = snapshot.rev_id;
+    } catch {
+      // File may be new or unavailable; let server validate
+    }
     await createProposal.mutateAsync({
       title: spawnTitle.trim(),
       rationale: spawnRationale.trim(),
       description_md: `Spawned from Discussion #${thread.id}`,
       linked_discussion_id: thread.id,
+      ...(baseRevisionId ? { base_revision_id: baseRevisionId } : {}),
+      conflict_policy: 'stage_with_conflicts',
       supersedes_proposal_ids: [],
       edits: [
         {

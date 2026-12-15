@@ -23,20 +23,30 @@ import {
   MapPin,
   RefreshCw,
   MessagesSquare,
+  GitMerge,
 } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
 import type {
   DiscussionThread,
   DocumentFile,
   Principal,
   Proposal,
+  TrackChangeOverlap,
   VerificationBadges,
 } from '@colatex/shared';
 import type { ProjectYjsManager } from '../stores/yjsManager';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import {
+  ApiClientError,
+  apiClient,
+  type ProposalDetail,
+} from '../api/client';
+import {
+  queryKeys,
   useCreateDiscussion,
   useCreateProposal,
   useMergeProposal,
+  useProposalDetail,
   useRejectProposal,
   useUpdateProposalVisibility,
 } from '../api/queries';
@@ -56,6 +66,11 @@ import {
   classifyProposalFileChanges,
   collapseDiffContext,
   computeLineDiff,
+  extractExpectedMergedHashes,
+  isProposalAllNoOp,
+  resolveProposalFileDiffView,
+  type ProposalDiffLens,
+  type ProposalFileChangeSummary,
 } from './lineDiff';
 
 interface ProposalsPanelProps {
@@ -147,6 +162,339 @@ const VerificationPillRow: React.FC<{ badges: VerificationBadges }> = ({ badges 
   );
 };
 
+const ProposalDetailInsights: React.FC<{
+  projectId: string;
+  proposal: Proposal;
+  isOpen: boolean;
+  shouldLoad: boolean;
+  onCloseAsAlreadyApplied: () => void;
+  closingAlreadyApplied: boolean;
+}> = ({
+  projectId,
+  proposal,
+  isOpen,
+  shouldLoad,
+  onCloseAsAlreadyApplied,
+  closingAlreadyApplied,
+}) => {
+  const detailQuery = useProposalDetail(projectId, shouldLoad ? proposal.id : null);
+  const detail = detailQuery.data;
+  if (!detail) return null;
+
+  const warnings = detail.merge_warnings ?? [];
+  const blocking = warnings.filter((w) => w.severity === 'blocking');
+  const advisory = warnings.filter((w) => w.severity !== 'blocking');
+  const allNoOp = isProposalAllNoOp(detail);
+
+  if (blocking.length === 0 && advisory.length === 0 && !allNoOp) {
+    return null;
+  }
+
+  return (
+    <div className="space-y-1.5">
+      {allNoOp && isOpen && (
+        <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-2 text-[11px] text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+            Already on main — all proposed edits are already present.
+          </span>
+          <button
+            type="button"
+            disabled={closingAlreadyApplied}
+            onClick={onCloseAsAlreadyApplied}
+            className="px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10.5px] font-medium hover:bg-emerald-700 disabled:opacity-50"
+          >
+            Close as Already Applied
+          </button>
+        </div>
+      )}
+
+      {blocking.length > 0 && (
+        <div className="rounded-lg bg-red-50 border border-red-200 px-2.5 py-2 text-[11px] text-red-700 space-y-1">
+          {blocking.map((w, i) => (
+            <div key={i} className="flex items-start gap-1.5 leading-snug">
+              <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{w.message}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {advisory.length > 0 && (
+        <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-2 text-[11px] text-amber-800 space-y-1">
+          {advisory.map((w, i) => (
+            <div key={i} className="flex items-start gap-1.5 leading-snug">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{w.message}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const ProposalExpandedDiff: React.FC<{
+  projectId: string;
+  proposal: Proposal;
+  diffLayout: 'inline' | 'side-by-side';
+  fileChangeByPath: Map<string, ProposalFileChangeSummary>;
+  onOpenFileTab: (filePath: string) => void;
+}> = ({ projectId, proposal, diffLayout, fileChangeByPath, onOpenFileTab }) => {
+  const detailQuery = useProposalDetail(projectId, proposal.id);
+  const [preferredLens, setPreferredLens] = useState<ProposalDiffLens | undefined>(undefined);
+
+  const fileEntries = useMemo(() => {
+    const files = detailQuery.data?.files;
+    if (!files) return null;
+    return Object.entries(files).map(([filePath, fileDetail]) => ({
+      filePath,
+      view: resolveProposalFileDiffView(fileDetail, preferredLens),
+    }));
+  }, [detailQuery.data, preferredLens]);
+
+  const anyCanToggleLens = Boolean(fileEntries?.some((e) => e.view.canToggleLens));
+  const activeLens: ProposalDiffLens =
+    anyCanToggleLens ? (preferredLens ?? 'merge_preview') : 'author_diff';
+
+  const renderDiffBlock = (
+    key: string,
+    filePath: string,
+    oldText: string,
+    newText: string,
+    startLine: number,
+    statusLabel: string,
+    noOpBadge?: boolean,
+  ) => {
+    const diffLines = computeLineDiff(oldText, newText, startLine);
+    const displayRows = collapseDiffContext(diffLines, 2);
+    const hasDiffChanges = diffLines.some((l) => l.kind !== 'context');
+    const fileInfo = fileChangeByPath.get(filePath);
+    const isNewFile = fileInfo?.changeKind === 'added';
+    const isDeletedFile = fileInfo?.changeKind === 'deleted';
+    const addCount = diffLines.filter((l) => l.kind === 'add').length;
+    const delCount = diffLines.filter((l) => l.kind === 'del').length;
+
+    return (
+      <div
+        key={key}
+        className="rounded-lg border border-gray-200 overflow-hidden text-[11px] font-mono"
+      >
+        <div className="px-2 py-1 bg-gray-50 border-b border-gray-200 text-[10px] text-gray-600 flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 min-w-0 truncate">
+            <span className="font-semibold text-gray-800 truncate">
+              {filePath}
+              {!isNewFile && !isDeletedFile && startLine > 1 ? `:${startLine}` : ''}
+            </span>
+            {noOpBadge && (
+              <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 shrink-0">
+                ALREADY ON MAIN
+              </span>
+            )}
+            {isNewFile && (
+              <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 shrink-0">
+                NEW FILE · +{addCount} line{addCount === 1 ? '' : 's'}
+              </span>
+            )}
+            {isDeletedFile && (
+              <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-red-100 text-red-700 shrink-0">
+                DELETED FILE · -{delCount} line{delCount === 1 ? '' : 's'}
+              </span>
+            )}
+            {!isNewFile && !isDeletedFile && !noOpBadge && (
+              <span className="text-[10px] text-gray-400 shrink-0">
+                +{addCount}/-{delCount}
+              </span>
+            )}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onOpenFileTab(filePath)}
+              className="font-sans text-[10px] font-medium text-indigo-700 hover:underline inline-flex items-center gap-0.5"
+            >
+              <ExternalLink className="w-2.5 h-2.5" />
+              Open Full Tab
+            </button>
+            <span>{statusLabel}</span>
+          </div>
+        </div>
+        {!hasDiffChanges ? (
+          <div className="px-2.5 py-2 text-[11px] text-gray-500 bg-white font-sans">
+            {noOpBadge
+              ? 'No remaining changes — this file already matches main.'
+              : 'No textual line changes (line endings normalized).'}
+          </div>
+        ) : diffLayout === 'side-by-side' ? (
+          <div className="max-h-72 overflow-y-auto divide-y divide-gray-100 bg-white">
+            {buildSideBySideRows(displayRows).map((row, idx) => {
+              if (row.kind === 'collapsed') {
+                return (
+                  <div
+                    key={`col-${idx}`}
+                    className="px-2 py-0.5 bg-gray-50 text-[10px] text-gray-400 text-center select-none"
+                  >
+                    ⋯ {row.hiddenCount} unchanged line{row.hiddenCount === 1 ? '' : 's'} ⋯
+                  </div>
+                );
+              }
+              if (row.kind === 'context') {
+                return (
+                  <div
+                    key={`ctx-${idx}`}
+                    className="grid grid-cols-2 divide-x divide-gray-200 text-gray-600"
+                  >
+                    <div className="flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words">
+                      <span className="w-6 text-right text-gray-400 select-none shrink-0">
+                        {row.oldLine ?? ''}
+                      </span>
+                      <span className="min-w-0 flex-1">{row.text || ' '}</span>
+                    </div>
+                    <div className="flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words">
+                      <span className="w-6 text-right text-gray-400 select-none shrink-0">
+                        {row.newLine ?? ''}
+                      </span>
+                      <span className="min-w-0 flex-1">{row.text || ' '}</span>
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <div key={`chg-${idx}`} className="grid grid-cols-2 divide-x divide-gray-200">
+                  <div
+                    className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
+                      row.left ? 'bg-red-50/80 text-red-900' : 'bg-gray-50/40 text-gray-300'
+                    }`}
+                  >
+                    <span className="w-6 text-right text-red-400 select-none shrink-0">
+                      {row.left?.line ?? ''}
+                    </span>
+                    <span className="min-w-0 flex-1">{row.left ? row.left.text || ' ' : ''}</span>
+                  </div>
+                  <div
+                    className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
+                      row.right
+                        ? 'bg-emerald-50/80 text-emerald-900'
+                        : 'bg-gray-50/40 text-gray-300'
+                    }`}
+                  >
+                    <span className="w-6 text-right text-emerald-500 select-none shrink-0">
+                      {row.right?.line ?? ''}
+                    </span>
+                    <span className="min-w-0 flex-1">{row.right ? row.right.text || ' ' : ''}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="max-h-72 overflow-y-auto bg-white divide-y divide-gray-100/60">
+            {displayRows.map((row, idx) => {
+              if (row.kind === 'collapsed') {
+                return (
+                  <div
+                    key={`ucol-${idx}`}
+                    className="px-2 py-0.5 bg-gray-50 text-[10px] text-gray-400 text-center select-none"
+                  >
+                    ⋯ {row.hiddenCount} unchanged line{row.hiddenCount === 1 ? '' : 's'} ⋯
+                  </div>
+                );
+              }
+              const isDel = row.kind === 'del';
+              const isAdd = row.kind === 'add';
+              return (
+                <div
+                  key={`uln-${idx}`}
+                  className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
+                    isDel
+                      ? 'bg-red-50/80 text-red-900'
+                      : isAdd
+                        ? 'bg-emerald-50/80 text-emerald-900'
+                        : 'text-gray-600'
+                  }`}
+                >
+                  <span className="w-6 text-right text-gray-400 select-none shrink-0">
+                    {isAdd ? row.newLine ?? '' : row.oldLine ?? ''}
+                  </span>
+                  <span
+                    className={`w-3 select-none shrink-0 font-semibold ${
+                      isDel ? 'text-red-600' : isAdd ? 'text-emerald-600' : 'text-gray-300'
+                    }`}
+                  >
+                    {isDel ? '-' : isAdd ? '+' : ' '}
+                  </span>
+                  <span className="min-w-0 flex-1">{row.text || ' '}</span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="mt-2 space-y-2">
+      {anyCanToggleLens && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-indigo-50/50 border border-indigo-200 px-2 py-1 text-[10.5px]">
+          <span className="text-indigo-900 font-medium">
+            {activeLens === 'merge_preview'
+              ? 'Merge Preview (Live → After Merge)'
+              : "Author's Diff (Base → Proposed)"}
+          </span>
+          <div className="inline-flex rounded-md border border-indigo-200 bg-[var(--cx-surface)] p-0.5 text-[10px]">
+            <button
+              type="button"
+              onClick={() => setPreferredLens('merge_preview')}
+              className={`px-1.5 py-0.5 rounded font-medium ${
+                activeLens === 'merge_preview'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              Merge Preview
+            </button>
+            <button
+              type="button"
+              onClick={() => setPreferredLens('author_diff')}
+              className={`px-1.5 py-0.5 rounded font-medium ${
+                activeLens === 'author_diff'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              Author&apos;s Diff
+            </button>
+          </div>
+        </div>
+      )}
+
+      {fileEntries && fileEntries.length > 0
+        ? fileEntries.map(({ filePath, view }) =>
+            renderDiffBlock(
+              filePath,
+              filePath,
+              view.oldText,
+              view.newText,
+              1,
+              view.lens === 'merge_preview' ? 'live → merged' : 'base → proposed',
+              view.noOpMerge,
+            ),
+          )
+        : (proposal.hunks ?? []).map((hunk) =>
+            renderDiffBlock(
+              hunk.id,
+              hunk.file_path,
+              hunk.base_text,
+              hunk.proposed_text,
+              hunk.start_line ?? 1,
+              hunk.status,
+            ),
+          )}
+    </div>
+  );
+};
+
 export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   projectId,
   currentPrincipal,
@@ -160,6 +508,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   loadError = null,
   onRefresh,
 }) => {
+  const qc = useQueryClient();
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const inspectedProposalId = useWorkspaceStore((s) => s.inspectedProposalId);
   const setInspectedProposalId = useWorkspaceStore((s) => s.setInspectedProposalId);
@@ -168,6 +517,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const openProposalFileTab = useWorkspaceStore((s) => s.openProposalFileTab);
   const closeProposalTabsForProposal = useWorkspaceStore((s) => s.closeProposalTabsForProposal);
   const openDiscussionThread = useWorkspaceStore((s) => s.openDiscussionThread);
+  const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
   const reviewAlignmentMode = useWorkspaceStore((s) => s.reviewAlignmentMode);
   const setReviewAlignmentMode = useWorkspaceStore((s) => s.setReviewAlignmentMode);
   const activeTrackedChangeId = useWorkspaceStore((s) => s.activeTrackedChangeId);
@@ -188,6 +538,11 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
   const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [overlapPrompt, setOverlapPrompt] = useState<{
+    proposal: Proposal;
+    overlaps: TrackChangeOverlap[];
+  } | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const [openingDiscussionForId, setOpeningDiscussionForId] = useState<string | null>(null);
   const [revisingProposalId, setRevisingProposalId] = useState<string | null>(null);
@@ -328,7 +683,13 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const handleAcceptTracked = (change: ResolvedTrackedChange) => {
     if (!yjsManager || !activeFileId) return;
     const managed = yjsManager.getOrOpenFileDoc(activeFileId);
-    acceptTrackedChange(managed.ydoc, managed.ytext, change.id);
+    const res = acceptTrackedChange(managed.ydoc, managed.ytext, change.id);
+    if (!res.ok && res.reason === 'stale_target_text') {
+      setActionError(
+        'Target text changed after merge — review the updated source and discard this stale suggestion.',
+      );
+      return;
+    }
     if (activeTrackedChangeId === change.id) setActiveTrackedChangeId(null);
   };
 
@@ -367,10 +728,13 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
       return;
     }
     try {
+      const fileSnapshot = await apiClient.readFile(projectId, activeFile.path);
       const created = await createProposal.mutateAsync({
         title: promoteTcTitle.trim(),
         rationale: promoteTcRationale.trim(),
         description_md: '',
+        ...(fileSnapshot.rev_id ? { base_revision_id: fileSnapshot.rev_id } : {}),
+        conflict_policy: 'stage_with_conflicts',
         supersedes_proposal_ids: [],
         edits: [
           {
@@ -395,22 +759,76 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
       p.owner_user_id === currentPrincipal.id,
   ).length;
 
-  const handleAccept = async (proposal: Proposal) => {
+  const handleAccept = async (
+    proposal: Proposal,
+    trackChangePolicy?: 'block_on_overlap' | 'mark_stale',
+  ) => {
     setActionError(null);
+    setActionNotice(null);
+    setOverlapPrompt(null);
     if (proposal.mergeability === 'conflicted') {
       setClashResolverProposalId(proposal.id);
       return;
     }
     try {
+      const cachedDetail = qc.getQueryData<ProposalDetail>(
+        queryKeys.proposal(projectId, proposal.id),
+      );
+      const detail = cachedDetail ?? (await apiClient.getProposal(projectId, proposal.id));
+      if (detail.mergeability === 'conflicted' || (detail.conflicts?.length ?? 0) > 0) {
+        setClashResolverProposalId(proposal.id);
+        return;
+      }
+      const expectedMergedHashes = extractExpectedMergedHashes(detail);
+      const hasNonBlockingWarnings = (detail.merge_warnings ?? []).some(
+        (w) => w.severity !== 'blocking',
+      );
       await mergeProposal.mutateAsync({
         proposalId: proposal.id,
-        input: { hunk_resolutions: {} },
+        input: {
+          hunk_resolutions: {},
+          ...(detail.live_head_vector ? { expected_live_head_vector: detail.live_head_vector } : {}),
+          ...(expectedMergedHashes ? { expected_merged_hashes: expectedMergedHashes } : {}),
+          ...(hasNonBlockingWarnings ? { acknowledge_warnings: true } : {}),
+          ...(trackChangePolicy ? { track_change_policy: trackChangePolicy } : {}),
+        },
       });
       if (inspectedProposalId === proposal.id) {
         setInspectedProposalId(null);
       }
       closeProposalTabsForProposal(proposal.id);
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        if (err.code === 'live_head_changed') {
+          await qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+          await qc.invalidateQueries({
+            queryKey: queryKeys.proposal(projectId, proposal.id),
+          });
+          try {
+            const refreshed = await apiClient.getProposal(projectId, proposal.id);
+            qc.setQueryData(queryKeys.proposal(projectId, proposal.id), refreshed);
+            if (refreshed.mergeability === 'conflicted' || (refreshed.conflicts?.length ?? 0) > 0) {
+              setClashResolverProposalId(proposal.id);
+              return;
+            }
+          } catch {
+            // Fall through to notice
+          }
+          setExpandedDiffId(proposal.id);
+          setActionNotice(
+            'Manuscript updated while reviewing — refreshed Merge Preview. Review and confirm.',
+          );
+          return;
+        }
+        if (err.code === 'track_change_overlap') {
+          const raw = err.details?.track_change_overlaps;
+          setOverlapPrompt({
+            proposal,
+            overlaps: Array.isArray(raw) ? (raw as TrackChangeOverlap[]) : [],
+          });
+          return;
+        }
+      }
       // If server reports 409 conflict, open 3-Way Clash Resolver immediately
       const msg = err instanceof Error ? err.message : 'Merge failed';
       if (/conflict|clash|409/i.test(msg)) {
@@ -431,7 +849,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
           request_revision: requestRevision,
           reason: requestRevision
             ? trimmedReason || 'Please revise and re-submit.'
-            : 'Rejected during review.',
+            : trimmedReason || 'Rejected during review.',
         },
       });
       if (requestRevision) {
@@ -585,6 +1003,15 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                           Clash
                         </span>
                       )}
+                      {proposal.mergeability === 'auto_rebased' && isOpen && (
+                        <span
+                          className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200"
+                          title="Cleanly auto-rebased onto recent canonical edits"
+                        >
+                          <GitMerge className="w-2.5 h-2.5" />
+                          Auto-rebased
+                        </span>
+                      )}
                       {revisionNotes.length > 0 && isOpen && (
                         <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-300">
                           <RotateCcw className="w-2.5 h-2.5" />
@@ -721,6 +1148,22 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                   </div>
                 )}
 
+                {/* Merge Warnings / No-Op Banners */}
+                <ProposalDetailInsights
+                  projectId={projectId}
+                  proposal={proposal}
+                  isOpen={isOpen}
+                  shouldLoad={
+                    isDiffExpanded ||
+                    isInspecting ||
+                    (isOpen && proposal.mergeability === 'auto_rebased')
+                  }
+                  onCloseAsAlreadyApplied={() =>
+                    void handleReject(proposal.id, false, 'Already applied on main.')
+                  }
+                  closingAlreadyApplied={rejectProposal.isPending}
+                />
+
                 {/* Expandable Diff Preview */}
                 {proposal.hunks && proposal.hunks.length > 0 && (
                   <div>
@@ -734,200 +1177,24 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                     </button>
 
                     {isDiffExpanded && (
-                      <div className="mt-2 space-y-2">
-                        {proposal.hunks.map((hunk) => {
-                          const startLine = hunk.start_line ?? 1;
-                          const diffLines = computeLineDiff(
-                            hunk.base_text,
-                            hunk.proposed_text,
-                            startLine,
-                          );
-                          const displayRows = collapseDiffContext(diffLines, 2);
-                          const hasDiffChanges = diffLines.some((l) => l.kind !== 'context');
-                          const fileInfo = fileChangeByPath.get(hunk.file_path);
-                          const isNewFile = fileInfo?.changeKind === 'added';
-                          const isDeletedFile = fileInfo?.changeKind === 'deleted';
-                          const addCount = diffLines.filter((l) => l.kind === 'add').length;
-                          const delCount = diffLines.filter((l) => l.kind === 'del').length;
-
-                          return (
-                            <div
-                              key={hunk.id}
-                              className="rounded-lg border border-gray-200 overflow-hidden text-[11px] font-mono"
-                            >
-                              <div className="px-2 py-1 bg-gray-50 border-b border-gray-200 text-[10px] text-gray-600 flex items-center justify-between gap-2">
-                                <span className="flex items-center gap-1.5 min-w-0 truncate">
-                                  <span className="font-semibold text-gray-800 truncate">
-                                    {hunk.file_path}
-                                    {!isNewFile && !isDeletedFile && hunk.start_line
-                                      ? `:${hunk.start_line}`
-                                      : ''}
-                                  </span>
-                                  {isNewFile && (
-                                    <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 shrink-0">
-                                      NEW FILE · +{addCount} line{addCount === 1 ? '' : 's'}
-                                    </span>
-                                  )}
-                                  {isDeletedFile && (
-                                    <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-red-100 text-red-700 shrink-0">
-                                      DELETED FILE · -{delCount} line{delCount === 1 ? '' : 's'}
-                                    </span>
-                                  )}
-                                  {!isNewFile && !isDeletedFile && (
-                                    <span className="text-[10px] text-gray-400 shrink-0">
-                                      +{addCount}/-{delCount}
-                                    </span>
-                                  )}
-                                </span>
-                                <div className="flex items-center gap-2 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      openProposalFileTab({
-                                        id: `prop:${proposal.id}:${hunk.file_path}`,
-                                        proposalId: proposal.id,
-                                        proposalTitle: proposal.title,
-                                        filePath: hunk.file_path,
-                                        kind: fileInfo?.kind ?? 'text',
-                                        changeKind: fileInfo?.changeKind ?? 'modified',
-                                        asset: fileInfo?.asset,
-                                      })
-                                    }
-                                    className="font-sans text-[10px] font-medium text-indigo-700 hover:underline inline-flex items-center gap-0.5"
-                                  >
-                                    <ExternalLink className="w-2.5 h-2.5" />
-                                    Open Full Tab
-                                  </button>
-                                  <span>{hunk.status}</span>
-                                </div>
-                              </div>
-                              {!hasDiffChanges ? (
-                                <div className="px-2.5 py-2 text-[11px] text-gray-500 bg-white font-sans">
-                                  No textual line changes (line endings normalized).
-                                </div>
-                              ) : diffLayout === 'side-by-side' ? (
-                                <div className="max-h-72 overflow-y-auto divide-y divide-gray-100 bg-white">
-                                  {buildSideBySideRows(displayRows).map((row, idx) => {
-                                    if (row.kind === 'collapsed') {
-                                      return (
-                                        <div
-                                          key={`col-${idx}`}
-                                          className="px-2 py-0.5 bg-gray-50 text-[10px] text-gray-400 text-center select-none"
-                                        >
-                                          ⋯ {row.hiddenCount} unchanged line
-                                          {row.hiddenCount === 1 ? '' : 's'} ⋯
-                                        </div>
-                                      );
-                                    }
-                                    if (row.kind === 'context') {
-                                      return (
-                                        <div
-                                          key={`ctx-${idx}`}
-                                          className="grid grid-cols-2 divide-x divide-gray-200 text-gray-600"
-                                        >
-                                          <div className="flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words">
-                                            <span className="w-6 text-right text-gray-400 select-none shrink-0">
-                                              {row.oldLine ?? ''}
-                                            </span>
-                                            <span className="min-w-0 flex-1">{row.text || ' '}</span>
-                                          </div>
-                                          <div className="flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words">
-                                            <span className="w-6 text-right text-gray-400 select-none shrink-0">
-                                              {row.newLine ?? ''}
-                                            </span>
-                                            <span className="min-w-0 flex-1">{row.text || ' '}</span>
-                                          </div>
-                                        </div>
-                                      );
-                                    }
-                                    return (
-                                      <div
-                                        key={`chg-${idx}`}
-                                        className="grid grid-cols-2 divide-x divide-gray-200"
-                                      >
-                                        <div
-                                          className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
-                                            row.left
-                                              ? 'bg-red-50/80 text-red-900'
-                                              : 'bg-gray-50/40 text-gray-300'
-                                          }`}
-                                        >
-                                          <span className="w-6 text-right text-red-400 select-none shrink-0">
-                                            {row.left?.line ?? ''}
-                                          </span>
-                                          <span className="min-w-0 flex-1">
-                                            {row.left ? row.left.text || ' ' : ''}
-                                          </span>
-                                        </div>
-                                        <div
-                                          className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
-                                            row.right
-                                              ? 'bg-emerald-50/80 text-emerald-900'
-                                              : 'bg-gray-50/40 text-gray-300'
-                                          }`}
-                                        >
-                                          <span className="w-6 text-right text-emerald-500 select-none shrink-0">
-                                            {row.right?.line ?? ''}
-                                          </span>
-                                          <span className="min-w-0 flex-1">
-                                            {row.right ? row.right.text || ' ' : ''}
-                                          </span>
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              ) : (
-                                <div className="max-h-72 overflow-y-auto bg-white divide-y divide-gray-100/60">
-                                  {displayRows.map((row, idx) => {
-                                    if (row.kind === 'collapsed') {
-                                      return (
-                                        <div
-                                          key={`ucol-${idx}`}
-                                          className="px-2 py-0.5 bg-gray-50 text-[10px] text-gray-400 text-center select-none"
-                                        >
-                                          ⋯ {row.hiddenCount} unchanged line
-                                          {row.hiddenCount === 1 ? '' : 's'} ⋯
-                                        </div>
-                                      );
-                                    }
-                                    const isDel = row.kind === 'del';
-                                    const isAdd = row.kind === 'add';
-                                    return (
-                                      <div
-                                        key={`uln-${idx}`}
-                                        className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
-                                          isDel
-                                            ? 'bg-red-50/80 text-red-900'
-                                            : isAdd
-                                              ? 'bg-emerald-50/80 text-emerald-900'
-                                              : 'text-gray-600'
-                                        }`}
-                                      >
-                                        <span className="w-6 text-right text-gray-400 select-none shrink-0">
-                                          {isAdd ? row.newLine ?? '' : row.oldLine ?? ''}
-                                        </span>
-                                        <span
-                                          className={`w-3 select-none shrink-0 font-semibold ${
-                                            isDel
-                                              ? 'text-red-600'
-                                              : isAdd
-                                                ? 'text-emerald-600'
-                                                : 'text-gray-300'
-                                          }`}
-                                        >
-                                          {isDel ? '-' : isAdd ? '+' : ' '}
-                                        </span>
-                                        <span className="min-w-0 flex-1">{row.text || ' '}</span>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
+                      <ProposalExpandedDiff
+                        projectId={projectId}
+                        proposal={proposal}
+                        diffLayout={diffLayout}
+                        fileChangeByPath={fileChangeByPath}
+                        onOpenFileTab={(filePath) => {
+                          const fileInfo = fileChangeByPath.get(filePath);
+                          openProposalFileTab({
+                            id: `prop:${proposal.id}:${filePath}`,
+                            proposalId: proposal.id,
+                            proposalTitle: proposal.title,
+                            filePath,
+                            kind: fileInfo?.kind ?? 'text',
+                            changeKind: fileInfo?.changeKind ?? 'modified',
+                            asset: fileInfo?.asset,
+                          });
+                        }}
+                      />
                     )}
                   </div>
                 )}
@@ -1312,6 +1579,59 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
               Retry
             </button>
           )}
+        </div>
+      )}
+
+      {actionNotice && (
+        <div className="mx-3 mt-2 px-2.5 py-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex items-start justify-between gap-2 shrink-0">
+          <span className="inline-flex items-start gap-1.5 leading-snug">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>{actionNotice}</span>
+          </span>
+          <button type="button" onClick={() => setActionNotice(null)}>
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {overlapPrompt && (
+        <div className="mx-3 mt-2 p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-900 space-y-2 shrink-0">
+          <div className="flex items-start justify-between gap-2">
+            <span className="inline-flex items-start gap-1.5 leading-snug">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+              <span>
+                <strong>
+                  {overlapPrompt.overlaps.length || 'Open'} Track Change
+                  {overlapPrompt.overlaps.length === 1 ? '' : 's'} overlap &ldquo;
+                  {overlapPrompt.proposal.title}&rdquo;.
+                </strong>{' '}
+                Review human suggestions first, or merge and flag overlapping suggestions stale.
+              </span>
+            </span>
+            <button type="button" onClick={() => setOverlapPrompt(null)}>
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 pl-5">
+            <button
+              type="button"
+              onClick={() => {
+                setOverlapPrompt(null);
+                openDrawerTab('comments');
+              }}
+              className="px-2 py-1 rounded-md border border-amber-300 bg-[var(--cx-surface)] text-[var(--cx-text)] text-[10.5px] font-medium hover:bg-amber-100"
+            >
+              Review Track Changes First
+            </button>
+            <button
+              type="button"
+              disabled={mergeProposal.isPending}
+              onClick={() => void handleAccept(overlapPrompt.proposal, 'mark_stale')}
+              className="px-2 py-1 rounded-md bg-amber-600 text-white text-[10.5px] font-medium hover:bg-amber-700 disabled:opacity-50"
+            >
+              Merge &amp; Flag Suggestions Stale
+            </button>
+          </div>
         </div>
       )}
 

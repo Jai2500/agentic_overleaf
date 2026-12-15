@@ -34,6 +34,7 @@ import {
   RevisionKindSchema,
 } from './project.js';
 import {
+  ConflictPolicySchema,
   HunkResolutionActionSchema,
   ProposalAssetSchema,
   ProposalStatusSchema,
@@ -170,6 +171,8 @@ export const CreateProposalRequestSchema = z
     rationale: z.string().trim().min(1, 'Proposal rationale is mandatory').max(4000),
     description_md: z.string().max(10000).default(''),
     base_revision_id: z.string().min(1).optional(),
+    base_etags: z.record(z.string(), z.string()).optional(),
+    conflict_policy: ConflictPolicySchema.optional(),
     visibility: ProposalVisibilitySchema.optional(),
     linked_discussion_id: z.string().min(1).optional(),
     linked_comment_id: z.string().min(1).optional(),
@@ -190,6 +193,9 @@ export type CreateProposalRequest = z.infer<typeof CreateProposalRequestSchema>;
 export const UpdateProposalRequestSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   rationale_append: z.string().trim().min(1).max(2000).optional(),
+  base_revision_id: z.string().min(1).optional(),
+  apply_to: z.enum(['proposal_head', 'base']).optional(),
+  conflict_policy: ConflictPolicySchema.optional(),
   rebase_to_latest: z.boolean().optional(),
   edits: z.array(ProposalFileEditInputSchema).optional(),
   assets: z.array(ProposalAssetSchema).optional(),
@@ -207,6 +213,9 @@ export type UpdateProposalVisibilityRequest = z.infer<
 
 export const MergeProposalRequestSchema = z.object({
   expected_live_head_vector: z.record(z.string(), z.string()).optional(),
+  expected_merged_hashes: z.record(z.string(), z.string()).optional(),
+  acknowledge_warnings: z.boolean().optional(),
+  track_change_policy: z.enum(['block_on_overlap', 'mark_stale']).optional(),
   hunk_resolutions: z.record(z.string(), HunkResolutionActionSchema).default({}),
   commit_message: z.string().max(1000).optional(),
   idempotency_key: z.string().min(1).max(128).optional(),

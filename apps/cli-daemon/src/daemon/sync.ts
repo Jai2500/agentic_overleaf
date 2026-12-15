@@ -45,6 +45,10 @@ export type HubProposalFileEntry =
       base?: string;
       proposed: string;
       current?: string;
+      merged?: string;
+      merged_hash?: string;
+      has_drift?: boolean;
+      no_op_merge?: boolean;
     };
 
 export interface HubProposalDetail extends Proposal {
@@ -71,11 +75,20 @@ export interface HubTrackChange {
   context_excerpt?: string;
 }
 
-function extractProposedFileContent(entry: HubProposalFileEntry | unknown): string | null {
+function extractProposedFileContent(
+  entry: HubProposalFileEntry | unknown,
+  preferMerged = false,
+): string | null {
   if (typeof entry === 'string') return entry;
-  if (entry && typeof entry === 'object' && 'proposed' in entry) {
-    const proposed = (entry as { proposed?: unknown }).proposed;
-    if (typeof proposed === 'string') return proposed;
+  if (entry && typeof entry === 'object') {
+    if (preferMerged && 'merged' in entry) {
+      const merged = (entry as { merged?: unknown }).merged;
+      if (typeof merged === 'string') return merged;
+    }
+    if ('proposed' in entry) {
+      const proposed = (entry as { proposed?: unknown }).proposed;
+      if (typeof proposed === 'string') return proposed;
+    }
   }
   return null;
 }
@@ -820,12 +833,13 @@ export class ProjectMirror {
     );
     const proposedAssetPaths = new Set<string>(proposedAssets.map((a) => a.path));
 
+    const preferMerged = proposal.mergeability !== 'conflicted';
     const directFiles = proposal.files ?? proposal.file_contents;
     let wroteTextFromDirect = false;
     if (directFiles && Object.keys(directFiles).length > 0) {
       for (const [relPath, entry] of Object.entries(directFiles)) {
         if (proposedAssetPaths.has(relPath) || isForbiddenProjectFilePath(relPath)) continue;
-        const content = extractProposedFileContent(entry);
+        const content = extractProposedFileContent(entry, preferMerged);
         if (content === null) continue;
         const dst = resolveSafeProjectPath(previewWorkDir, relPath);
         await atomicWriteFile(dst, content, { baseDir: previewWorkDir });

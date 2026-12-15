@@ -831,6 +831,8 @@ export function registerGitHttpRoutes(
             ? await kernel.updateProposal(auth.ctx, projectId, targetProposalId, {
                 title,
                 rationale_append: rationale,
+                base_revision_id: baseOid,
+                conflict_policy: 'stage_with_conflicts',
                 edits: edits.length > 0 ? edits : undefined,
                 assets: proposedAssets.length > 0 ? proposedAssets : undefined,
               })
@@ -838,6 +840,8 @@ export function registerGitHttpRoutes(
                 title,
                 rationale,
                 description_md: '',
+                base_revision_id: baseOid,
+                conflict_policy: 'stage_with_conflicts',
                 supersedes_proposal_ids: [],
                 edits,
                 assets: proposedAssets.length > 0 ? proposedAssets : undefined,
@@ -850,6 +854,7 @@ export function registerGitHttpRoutes(
             .header('Content-Type', 'application/x-git-receive-pack-result')
             .header('Cache-Control', 'no-cache')
             .header('X-Colatex-Proposal-Id', proposal.id)
+            .header('X-Colatex-Mergeability', proposal.mergeability)
             .send(receivePackStdout);
         } catch (err) {
           if (isAppError(err)) {

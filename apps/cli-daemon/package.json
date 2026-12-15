@@ -14,6 +14,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@colatex/latex-merge": "0.1.0",
     "@colatex/shared": "0.1.0",
     "@colatex/tex-log-parser": "0.1.0",
     "@hocuspocus/provider": "^2.15.2",

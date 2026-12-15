@@ -2024,9 +2024,31 @@ export class ServerCompiler {
 
       const proposedAssetPaths = new Set((proposal.proposed_assets ?? []).map((a) => a.path));
 
-      // Overlay touched text files from proposal's Git head commit
+      // For open/draft proposals, evaluate 3-way merge so PDF Preview & Visual Diff render the
+      // exact post-merge document (`merged` text) whenever the proposal is non-conflicted.
+      let mergedOverlay: Record<string, string> | null = null;
+      if (proposal.status === 'open' || proposal.status === 'draft') {
+        try {
+          const evaluation = await this.kernel.mergeEngine.evaluateProposal(
+            projectId,
+            proposal.id,
+            ctx.principal,
+          );
+          if (evaluation.mergeability !== 'conflicted') {
+            mergedOverlay = evaluation.resolvedFiles;
+          }
+        } catch {
+          mergedOverlay = null;
+        }
+      }
+
+      // Overlay touched text files (preferring 3-way merged text when non-conflicted; else proposal head)
       for (const touchedPath of proposal.files_touched) {
         if (proposedAssetPaths.has(touchedPath)) continue;
+        if (mergedOverlay && Object.prototype.hasOwnProperty.call(mergedOverlay, touchedPath)) {
+          textFiles[touchedPath] = mergedOverlay[touchedPath];
+          continue;
+        }
         const proposedContent = await this.kernel.git.readFileAtCommit(
           projectId,
           proposal.head_commit_oid,

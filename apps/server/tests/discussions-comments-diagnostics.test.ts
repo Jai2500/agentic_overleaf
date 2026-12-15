@@ -498,6 +498,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
   it('updates proposal verification_badges.compile_status (success->pass, warnings->warn, failed->fail) and broadcasts proposal.updated on proposal CompileReport', async () => {
     const { pid, aliceToken, agentA } = await setupDeliberationEnv();
 
+    const baseRevId = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
     const propRes = await apiJson<{
       proposal: { id: string; verification_badges: { compile_status: string } };
     }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
@@ -506,6 +507,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
       body: {
         title: 'Add ablation subsection',
         rationale: 'Documents ablation settings clearly',
+        base_revision_id: baseRevId,
         edits: [
           {
             path: 'main.tex',
@@ -602,6 +604,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
     const agentToken = agentA.token;
 
     // 1. Create a team-visible proposal
+    const baseRevId = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
     const prop1Res = await apiJson<{
       proposal: { id: string; linked_discussion_id: string | null };
     }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
@@ -610,6 +613,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
       body: {
         title: 'Refine introduction framing',
         rationale: 'Tighten the problem statement before review.',
+        base_revision_id: baseRevId,
         visibility: 'team_visible',
         edits: [
           {
@@ -634,6 +638,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
         body: {
           title: 'Private staged draft',
           rationale: 'Staged for Alice before sharing.',
+          base_revision_id: baseRevId,
           visibility: 'owner_staged',
           edits: [
             {
@@ -747,6 +752,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
       body: {
         title: 'Revised introduction after discussion',
         rationale: 'Incorporate reviewer feedback from linked thread.',
+        base_revision_id: baseRevId,
         linked_discussion_id: discussionId,
         edits: [
           {
@@ -861,6 +867,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
     expect(projDiscRes.status).toBe(201);
     const projectThreadId = projDiscRes.data.discussion.id;
 
+    const baseRevId = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
     const prop1Res = await apiJson<{ proposal: { id: string } }>(
       harness.baseUrl,
       `/api/v1/projects/${pid}/proposals`,
@@ -870,6 +877,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
         body: {
           title: 'Mergeable intro refinement',
           rationale: 'Polish opening sentence.',
+          base_revision_id: baseRevId,
           linked_discussion_id: projectThreadId,
           edits: [
             {
@@ -958,6 +966,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
       expect(reopenRes.data.discussion.agent_turns_since_human).toBe(0);
 
       // 2. Create Proposal 2 + proposal-scoped discussion -> test request_revision vs full reject
+      const latestRevId = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
       const prop2Res = await apiJson<{ proposal: { id: string } }>(
         harness.baseUrl,
         `/api/v1/projects/${pid}/proposals`,
@@ -967,6 +976,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
           body: {
             title: 'Speculative appendix claim',
             rationale: 'Add preliminary claim.',
+            base_revision_id: latestRevId,
             edits: [
               {
                 path: 'main.tex',

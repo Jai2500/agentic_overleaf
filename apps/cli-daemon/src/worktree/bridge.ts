@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkLatexSyntax, threeWayTextMerge } from '@colatex/latex-merge';
 import {
   DEFAULT_DAEMON_URL,
   MCP_ENDPOINT_PATH,
@@ -161,6 +162,7 @@ export interface WorkspaceFileDiff {
   status: 'modified' | 'added';
   baseContent: string;
   currentContent: string;
+  hunks?: ProposalEditHunkInput[];
   edit: ProposalFileEditInput;
 }
 
@@ -1019,6 +1021,20 @@ export function threeWayMergeLines(
   return { clean: true, merged: out.join('\n') };
 }
 
+const LATEX_OR_BIB_EXTENSIONS = new Set([
+  '.tex',
+  '.bib',
+  '.sty',
+  '.cls',
+  '.ltx',
+  '.dtx',
+  '.ins',
+]);
+
+function isLatexOrBibFile(filePath: string): boolean {
+  return LATEX_OR_BIB_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+}
+
 function formatRebaseConflictsMarkdown(conflicts: RebaseConflictChunk[]): string {
   const lines: string[] = [
     '# Local Workspace Rebase Conflicts',
@@ -1330,6 +1346,7 @@ export async function openWorkspace(
   await fs.mkdir(baseDir, { recursive: true, mode: 0o700 });
 
   const manifest = await hub.getManifest({ ensureSnapshot: true });
+  const baseRevisionId = extractManifestLatestRevisionId(manifest);
   const activeTextFiles = manifest.files.filter(
     (f) => !f.deleted_at && f.kind === 'text' && !isForbiddenProjectFilePath(f.path),
   );
@@ -1344,7 +1361,10 @@ export async function openWorkspace(
     if (manifest.project.root_tex_file_id && file.id === manifest.project.root_tex_file_id) {
       rootTex = file.path;
     }
-    const fetched = await hub.getFile(file.path);
+    const fetched = await hub.getFile(
+      file.path,
+      baseRevisionId ? { rev: baseRevisionId } : undefined,
+    );
     const workPath = resolveSafeProjectPath(workspaceDir, file.path);
     const basePath = resolveSafeProjectPath(baseDir, file.path);
     await atomicWriteFile(workPath, fetched.content);
@@ -1382,7 +1402,7 @@ export async function openWorkspace(
     version: 1,
     hub_url: hub.hubUrl,
     project_id: hub.projectId,
-    base_revision_id: manifest.project.head_revision_id ?? null,
+    base_revision_id: baseRevisionId,
     active_proposal_id: options.proposalId ?? null,
     root_tex: rootTex,
     file_paths: syncedFiles.sort(),
@@ -1590,6 +1610,8 @@ export async function syncWorkspace(
   let rootTex = metadata.root_tex;
   const syncedTextPaths = new Set<string>(metadata.file_paths);
 
+  const latestRevId = extractManifestLatestRevisionId(manifest);
+
   if (manifest) {
     const activeTextFiles = manifest.files.filter(
       (f) => !f.deleted_at && f.kind === 'text' && !isForbiddenProjectFilePath(f.path),
@@ -1606,7 +1628,10 @@ export async function syncWorkspace(
 
       let newMainText: string;
       try {
-        const fetched = await hub.getFile(file.path);
+        const fetched = await hub.getFile(
+          file.path,
+          latestRevId ? { rev: latestRevId } : undefined,
+        );
         newMainText = normalizeLineEndings(fetched.content);
       } catch {
         continue;
@@ -1641,8 +1666,11 @@ export async function syncWorkspace(
           const entry = mergedProposalDetail.files?.[file.path];
           if (typeof entry === 'string') {
             proposedText = normalizeLineEndings(entry);
-          } else if (entry && typeof entry === 'object' && typeof entry.proposed === 'string') {
-            proposedText = normalizeLineEndings(entry.proposed);
+          } else if (entry && typeof entry === 'object') {
+            const preferred = typeof entry.merged === 'string' ? entry.merged : entry.proposed;
+            if (typeof preferred === 'string') {
+              proposedText = normalizeLineEndings(preferred);
+            }
           }
         }
         if (proposedText !== null) {
@@ -1681,21 +1709,66 @@ export async function syncWorkspace(
         continue;
       }
 
-      // Case 4: Both local and main modified -> clean line-level 3-way merge
-      const mergeResult = threeWayMergeLines(
-        file.path,
-        effectiveBaseText ?? '',
-        newMainText,
-        localText,
-      );
-      if (mergeResult.clean) {
-        await atomicWriteFile(workPath, mergeResult.merged);
-        await atomicWriteFile(basePath, newMainText);
-        updatedFiles.push(file.path);
+      // Case 4: Both local and main modified -> semantic 3-way merge via @colatex/latex-merge for
+      // LaTeX/BibTeX files, falling back to line-level 3-way merge for other plain-text files.
+      if (isLatexOrBibFile(file.path)) {
+        const semanticMerge = threeWayTextMerge(
+          effectiveBaseText ?? '',
+          newMainText,
+          localText,
+          { filePath: file.path, mode: 'auto' },
+        );
+        const introducedSyntaxError =
+          semanticMerge.clean &&
+          !semanticMerge.syntaxCheck.valid &&
+          checkLatexSyntax(newMainText).valid &&
+          checkLatexSyntax(localText).valid;
+
+        if (semanticMerge.clean && semanticMerge.conflicts.length === 0 && !introducedSyntaxError) {
+          await atomicWriteFile(workPath, semanticMerge.mergedText);
+          await atomicWriteFile(basePath, newMainText);
+          updatedFiles.push(file.path);
+        } else {
+          // NEVER overwrite local working file on conflict; keep .base untouched for this file
+          conflictedFiles.push(file.path);
+          if (semanticMerge.conflicts.length > 0) {
+            for (const c of semanticMerge.conflicts) {
+              rebaseConflicts.push({
+                filePath: c.file_path || file.path,
+                startLine: c.start_line,
+                endLine: c.end_line,
+                baseText: c.base_text,
+                mainText: c.ours_text,
+                localText: c.theirs_text,
+              });
+            }
+          } else {
+            rebaseConflicts.push({
+              filePath: file.path,
+              startLine: 1,
+              endLine: Math.max(1, newMainText.split('\n').length),
+              baseText: effectiveBaseText ?? '',
+              mainText: newMainText,
+              localText,
+            });
+          }
+        }
       } else {
-        // NEVER overwrite local working file on conflict; keep .base untouched for this file
-        conflictedFiles.push(file.path);
-        rebaseConflicts.push(...mergeResult.conflicts);
+        const mergeResult = threeWayMergeLines(
+          file.path,
+          effectiveBaseText ?? '',
+          newMainText,
+          localText,
+        );
+        if (mergeResult.clean) {
+          await atomicWriteFile(workPath, mergeResult.merged);
+          await atomicWriteFile(basePath, newMainText);
+          updatedFiles.push(file.path);
+        } else {
+          // NEVER overwrite local working file on conflict; keep .base untouched for this file
+          conflictedFiles.push(file.path);
+          rebaseConflicts.push(...mergeResult.conflicts);
+        }
       }
     }
 
@@ -1748,7 +1821,6 @@ export async function syncWorkspace(
   }
 
   const now = new Date().toISOString();
-  const latestRevId = extractManifestLatestRevisionId(manifest);
   const nextBaseRevisionId =
     conflictedFiles.length === 0 && latestRevId ? latestRevId : metadata.base_revision_id;
   const rebased =
@@ -2027,10 +2099,11 @@ export async function diffWorkspace(dir: string): Promise<WorkspaceDiffResult> {
     }
 
     const hunks = isNew ? undefined : computeMinimalLineHunks(normBase, normCurrent);
+    // Hub API enforces mutual exclusion between `new_content` and `hunks` on each file edit.
+    // Workspace proposals always anchor full-file `new_content` against `base_revision_id`.
     const edit: ProposalFileEditInput = {
       path: relPath,
       new_content: normCurrent,
-      ...(hunks && hunks.length > 0 ? { hunks } : {}),
     };
 
     changedFiles.push({
@@ -2038,6 +2111,7 @@ export async function diffWorkspace(dir: string): Promise<WorkspaceDiffResult> {
       status: isNew ? 'added' : 'modified',
       baseContent,
       currentContent,
+      ...(hunks && hunks.length > 0 ? { hunks } : {}),
       edit,
     });
   }
@@ -2183,6 +2257,7 @@ export async function proposeWorkspace(
       rationale,
       description_md: '',
       ...(metadata.base_revision_id ? { base_revision_id: metadata.base_revision_id } : {}),
+      conflict_policy: 'stage_with_conflicts',
       supersedes_proposal_ids: [],
       edits: diff.edits,
       ...(assetBatch.assets.length > 0 ? { assets: assetBatch.assets } : {}),
@@ -2198,6 +2273,8 @@ export async function proposeWorkspace(
       proposal = await hub.updateProposal(targetProposalId, {
         ...(options.title ? { title: options.title } : {}),
         ...(options.rationale ? { rationale_append: options.rationale } : {}),
+        ...(metadata.base_revision_id ? { base_revision_id: metadata.base_revision_id } : {}),
+        conflict_policy: 'stage_with_conflicts',
         ...(diff.edits.length > 0 ? { edits: diff.edits } : {}),
         ...(assetBatch.assets.length > 0 ? { assets: assetBatch.assets } : {}),
         idempotency_key: crypto.randomUUID(),

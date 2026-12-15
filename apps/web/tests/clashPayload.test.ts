@@ -5,6 +5,8 @@ import {
   evaluateHunkPreview,
   evaluateResolutionReadiness,
   formatRawConflictPreview,
+  getDefaultKeepBothSeparator,
+  preserveChoicesOnRefresh,
   resolveHunkPreviewText,
   type HunkChoiceMap,
 } from '../src/stores/clashPayload';
@@ -144,5 +146,40 @@ describe('3-Way Clash Resolver Payload Builders & Syntax Guard', () => {
       buildConflictCheckKey('prj_1', ref1.id, 0),
     );
     expect(buildConflictCheckKey('prj_1', null, 0)).toBeNull();
+  });
+
+  it('selects unit-aware Keep Both separators and preserves surviving choices on conflict refresh', () => {
+    expect(getDefaultKeepBothSeparator('sentence')).toBe(' ');
+    expect(getDefaultKeepBothSeparator('paragraph')).toBe('\n\n');
+    expect(getDefaultKeepBothSeparator('bib_entry')).toBe('\n\n');
+    expect(getDefaultKeepBothSeparator('latex_block')).toBe('\n\n');
+    expect(getDefaultKeepBothSeparator('line')).toBe('\n');
+
+    expect(
+      resolveHunkPreviewText(sampleHunk, {
+        kind: 'accept_both',
+        order: 'canonical_first',
+      }),
+    ).toBe(`${sampleHunk.ours_text} ${sampleHunk.theirs_text}`);
+
+    const prevChoices: HunkChoiceMap = {
+      hunk_1: { kind: 'accept_incoming' },
+      hunk_removed: { kind: 'accept_canonical' },
+    };
+    expect(preserveChoicesOnRefresh(prevChoices, [sampleHunk])).toEqual({
+      hunk_1: { kind: 'accept_incoming' },
+    });
+
+    const payload = buildMergeResolutionPayload({
+      hunks: [sampleHunk],
+      choices: { hunk_1: { kind: 'accept_incoming' } },
+      expectedLiveHeadVector: { fil_01: 'vec1' },
+      expectedMergedHashes: { 'sections/method.tex': 'sha256_abc' },
+      acknowledgeWarnings: true,
+      trackChangePolicy: 'mark_stale',
+    });
+    expect(payload.expected_merged_hashes).toEqual({ 'sections/method.tex': 'sha256_abc' });
+    expect(payload.acknowledge_warnings).toBe(true);
+    expect(payload.track_change_policy).toBe('mark_stale');
   });
 });

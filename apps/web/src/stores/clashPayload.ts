@@ -16,6 +16,41 @@ export interface HunkPreviewState {
 }
 
 /**
+ * Selects a unit-aware separator when combining canonical and incoming text via `Keep Both`.
+ */
+export function getDefaultKeepBothSeparator(unitKind: ConflictHunk['unit_kind']): string {
+  switch (unitKind) {
+    case 'sentence':
+      return ' ';
+    case 'bib_entry':
+    case 'paragraph':
+    case 'latex_block':
+      return '\n\n';
+    case 'line':
+    default:
+      return '\n';
+  }
+}
+
+/**
+ * Preserves existing user resolution choices across a conflict-report refresh
+ * (e.g. after `409 live_head_changed`) for any hunk IDs still present in the refreshed report.
+ */
+export function preserveChoicesOnRefresh(
+  prevChoices: HunkChoiceMap,
+  nextHunks: readonly ConflictHunk[],
+): HunkChoiceMap {
+  const nextIds = new Set(nextHunks.map((h) => h.id));
+  const preserved: HunkChoiceMap = {};
+  for (const [id, choice] of Object.entries(prevChoices)) {
+    if (nextIds.has(id)) {
+      preserved[id] = choice;
+    }
+  }
+  return preserved;
+}
+
+/**
  * Computes the resolved preview text for a single conflict hunk given a chosen action.
  * Never mutates the live CRDT document; strictly for preview & payload construction.
  */
@@ -32,7 +67,7 @@ export function resolveHunkPreviewText(
     case 'accept_incoming':
       return hunk.theirs_text;
     case 'accept_both': {
-      const sep = action.separator ?? '\n';
+      const sep = action.separator ?? getDefaultKeepBothSeparator(hunk.unit_kind);
       return action.order === 'canonical_first'
         ? `${hunk.ours_text}${sep}${hunk.theirs_text}`
         : `${hunk.theirs_text}${sep}${hunk.ours_text}`;
@@ -103,10 +138,22 @@ export function buildMergeResolutionPayload(params: {
   hunks: readonly ConflictHunk[];
   choices: HunkChoiceMap;
   expectedLiveHeadVector?: Record<string, string>;
+  expectedMergedHashes?: Record<string, string>;
+  acknowledgeWarnings?: boolean;
+  trackChangePolicy?: 'block_on_overlap' | 'mark_stale';
   commitMessage?: string;
   idempotencyKey?: string;
 }): MergeProposalRequest {
-  const { hunks, choices, expectedLiveHeadVector, commitMessage, idempotencyKey } = params;
+  const {
+    hunks,
+    choices,
+    expectedLiveHeadVector,
+    expectedMergedHashes,
+    acknowledgeWarnings,
+    trackChangePolicy,
+    commitMessage,
+    idempotencyKey,
+  } = params;
   const hunkResolutions: Record<string, HunkResolutionAction> = {};
 
   for (const hunk of hunks) {
@@ -120,6 +167,11 @@ export function buildMergeResolutionPayload(params: {
   return {
     hunk_resolutions: hunkResolutions,
     ...(expectedLiveHeadVector ? { expected_live_head_vector: expectedLiveHeadVector } : {}),
+    ...(expectedMergedHashes && Object.keys(expectedMergedHashes).length > 0
+      ? { expected_merged_hashes: expectedMergedHashes }
+      : {}),
+    ...(acknowledgeWarnings !== undefined ? { acknowledge_warnings: acknowledgeWarnings } : {}),
+    ...(trackChangePolicy ? { track_change_policy: trackChangePolicy } : {}),
     ...(commitMessage?.trim() ? { commit_message: commitMessage.trim() } : {}),
     ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
   };

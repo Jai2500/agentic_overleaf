@@ -8,9 +8,21 @@ import {
   Code2,
   Check,
   RefreshCw,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
-import type { ConflictHunk, HunkResolutionAction, Principal, Proposal } from '@colatex/shared';
-import { apiClient, type ProposalConflictReport } from '../api/client';
+import type {
+  ConflictHunk,
+  HunkResolutionAction,
+  Principal,
+  Proposal,
+  TrackChangeOverlap,
+} from '@colatex/shared';
+import {
+  ApiClientError,
+  apiClient,
+  type ProposalConflictReport,
+} from '../api/client';
 import { useMergeProposal } from '../api/queries';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import {
@@ -18,8 +30,11 @@ import {
   evaluateHunkPreview,
   evaluateResolutionReadiness,
   formatRawConflictPreview,
+  getDefaultKeepBothSeparator,
+  preserveChoicesOnRefresh,
   type HunkChoiceMap,
 } from '../stores/clashPayload';
+import { computeWordDiffTokens } from './lineDiff';
 
 interface ClashResolverModalProps {
   projectId: string;
@@ -43,6 +58,65 @@ export function buildConflictCheckKey(
   return `${projectId}:${proposalId}:${recheckNonce}`;
 }
 
+function shouldAutoExpandBase(hunk: ConflictHunk): boolean {
+  const base = hunk.base_text.trim();
+  if (!base) return false;
+  const ours = hunk.ours_text.trim();
+  const theirs = hunk.theirs_text.trim();
+  return !ours || !theirs || ours.length < base.length * 0.7 || theirs.length < base.length * 0.7;
+}
+
+const WordDiffHighlight: React.FC<{
+  baseText: string;
+  targetText: string;
+  accent: 'ours' | 'theirs';
+}> = ({ baseText, targetText, accent }) => {
+  if (!targetText) {
+    return <span className="italic opacity-65">(deleted / empty)</span>;
+  }
+  const tokens = computeWordDiffTokens(baseText, targetText);
+  const addCls =
+    accent === 'ours'
+      ? 'bg-emerald-500/20 text-emerald-900 dark:text-emerald-200 rounded-xs px-0.5'
+      : 'bg-indigo-500/20 text-indigo-950 rounded-xs px-0.5';
+
+  return (
+    <>
+      {tokens.map((tok, i) => {
+        if (tok.kind === 'same') {
+          return <React.Fragment key={i}>{tok.text}</React.Fragment>;
+        }
+        if (tok.kind === 'add') {
+          return (
+            <mark
+              key={i}
+              style={{
+                backgroundColor:
+                  accent === 'ours'
+                    ? 'rgba(16, 185, 129, 0.22)'
+                    : 'color-mix(in srgb, var(--cx-accent) 22%, transparent)',
+                color: 'inherit',
+              }}
+              className={`${addCls} font-medium`}
+            >
+              {tok.text}
+            </mark>
+          );
+        }
+        return (
+          <del
+            key={i}
+            style={{ backgroundColor: 'rgba(239, 68, 68, 0.16)' }}
+            className="text-red-700 line-through rounded-xs px-0.5 opacity-85"
+          >
+            {tok.text}
+          </del>
+        );
+      })}
+    </>
+  );
+};
+
 export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
   projectId,
   proposal,
@@ -51,14 +125,18 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
 }) => {
   const mergeProposal = useMergeProposal(projectId);
   const openDiscussionThread = useWorkspaceStore((s) => s.openDiscussionThread);
+  const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
 
   const [loading, setLoading] = useState(false);
   const [report, setReport] = useState<ProposalConflictReport | null>(null);
   const [choices, setChoices] = useState<HunkChoiceMap>({});
+  const [baseExpandedMap, setBaseExpandedMap] = useState<Record<string, boolean>>({});
   const [rawView, setRawView] = useState(false);
   const [synthesisAgentId, setSynthesisAgentId] = useState<string>('');
   const [synthesisNote, setSynthesisNote] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [refreshNotice, setRefreshNotice] = useState<string | null>(null);
+  const [pendingOverlaps, setPendingOverlaps] = useState<TrackChangeOverlap[] | null>(null);
   const [recheckNonce, setRecheckNonce] = useState(0);
 
   const proposalId = proposal?.id ?? null;
@@ -79,20 +157,33 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
     if (!proposalId) {
       setReport(null);
       setChoices({});
+      setBaseExpandedMap({});
       setError(null);
+      setRefreshNotice(null);
+      setPendingOverlaps(null);
       setLoading(false);
       return;
     }
     let cancelled = false;
     setLoading(true);
     setError(null);
-    setChoices({});
+    setPendingOverlaps(null);
 
     apiClient
       .checkProposalConflicts(projectId, proposalId)
       .then((res) => {
         if (cancelled) return;
         setReport(res);
+        setChoices((prev) => (recheckNonce > 0 ? preserveChoicesOnRefresh(prev, res.conflicts ?? []) : {}));
+        setBaseExpandedMap((prev) => {
+          const next = { ...prev };
+          for (const h of res.conflicts ?? []) {
+            if (next[h.id] === undefined) {
+              next[h.id] = shouldAutoExpandBase(h);
+            }
+          }
+          return next;
+        });
       })
       .catch((err) => {
         if (!cancelled) {
@@ -112,18 +203,27 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
 
   const hunks: ConflictHunk[] = report?.conflicts ?? [];
   const readiness = evaluateResolutionReadiness(hunks, choices);
+  const overlapsToDisplay =
+    pendingOverlaps ??
+    (report?.track_change_overlaps && report.track_change_overlaps.length > 0
+      ? report.track_change_overlaps
+      : null);
 
   const setHunkChoice = (hunkId: string, action: HunkResolutionAction) => {
     setChoices((prev) => ({ ...prev, [hunkId]: action }));
   };
 
-  const handleApply = async () => {
+  const handleApply = async (trackChangePolicy?: 'block_on_overlap' | 'mark_stale') => {
     setError(null);
+    setRefreshNotice(null);
     try {
       const payload = buildMergeResolutionPayload({
         hunks,
         choices,
         expectedLiveHeadVector: report?.live_head_vector,
+        expectedMergedHashes: report?.merged_hashes,
+        acknowledgeWarnings: true,
+        trackChangePolicy,
         commitMessage: `Resolve clash and merge proposal: ${proposal.title}`,
       });
       const res = await mergeProposal.mutateAsync({ proposalId: proposal.id, input: payload });
@@ -132,6 +232,30 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
         openDiscussionThread(res.discussion_id);
       }
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        if (err.code === 'live_head_changed') {
+          try {
+            const refreshed = await apiClient.checkProposalConflicts(projectId, proposal.id);
+            setReport(refreshed);
+            setChoices((prev) => preserveChoicesOnRefresh(prev, refreshed.conflicts ?? []));
+            setRefreshNotice(
+              'Manuscript updated while resolving — conflicts refreshed and surviving choices were preserved. Please review and apply.',
+            );
+            return;
+          } catch {
+            // Fall through to error message
+          }
+        }
+        if (err.code === 'track_change_overlap') {
+          const rawOverlaps = err.details?.track_change_overlaps;
+          setPendingOverlaps(
+            Array.isArray(rawOverlaps)
+              ? (rawOverlaps as TrackChangeOverlap[])
+              : report?.track_change_overlaps ?? [],
+          );
+          return;
+        }
+      }
       setError(err instanceof Error ? err.message : 'Failed to apply merged resolution');
     }
   };
@@ -188,6 +312,49 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5 bg-[#F8F9FA]">
+          {refreshNotice && (
+            <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-800 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{refreshNotice}</span>
+            </div>
+          )}
+
+          {overlapsToDisplay && overlapsToDisplay.length > 0 && (
+            <div className="rounded-xl bg-amber-50 border border-amber-300 p-3 text-xs text-amber-900 space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="font-semibold">
+                    {overlapsToDisplay.length} open Track Change{overlapsToDisplay.length === 1 ? '' : 's'} overlap this merge
+                  </div>
+                  <p className="text-[11px] opacity-90">
+                    Review human suggestions first, or proceed to merge and flag overlapping suggestions as stale so they cannot silently overwrite merged text.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pl-6">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    openDrawerTab('comments');
+                  }}
+                  className="px-2.5 py-1 rounded-md border border-amber-300 bg-[var(--cx-surface)] text-[var(--cx-text)] text-[11px] font-medium hover:bg-amber-100"
+                >
+                  Review Track Changes First
+                </button>
+                <button
+                  type="button"
+                  disabled={!readiness.allResolved || mergeProposal.isPending}
+                  onClick={() => void handleApply('mark_stale')}
+                  className="px-2.5 py-1 rounded-md bg-amber-600 text-white text-[11px] font-medium hover:bg-amber-700 disabled:opacity-40"
+                >
+                  Merge &amp; Flag Suggestions Stale
+                </button>
+              </div>
+            </div>
+          )}
+
           {loading ? (
             <div className="py-12 text-center text-xs text-gray-500">
               Running Stage-2 LaTeX semantic 3-way merge check...
@@ -234,22 +401,68 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                       {formatRawConflictPreview(hunk, 'CURRENT LIVE', proposal.title)}
                     </pre>
                   ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-gray-200">
-                      <div className="p-3.5 space-y-1.5">
-                        <div className="text-[11px] font-semibold text-gray-700 uppercase tracking-wide">
-                          Current Live Canonical
-                        </div>
-                        <pre className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 font-mono text-xs text-gray-900 whitespace-pre-wrap break-words leading-relaxed">
-                          {hunk.ours_text || '(empty)'}
-                        </pre>
+                    <div>
+                      {/* Collapsible Common Base (at draft time) */}
+                      <div className="border-b border-gray-200 bg-[var(--cx-surface-subtle)]">
+                        <button
+                          type="button"
+                          aria-expanded={Boolean(baseExpandedMap[hunk.id])}
+                          onClick={() =>
+                            setBaseExpandedMap((prev) => ({
+                              ...prev,
+                              [hunk.id]: !prev[hunk.id],
+                            }))
+                          }
+                          className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-left text-[11px] font-medium text-gray-600 hover:text-gray-900 transition-colors"
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            {baseExpandedMap[hunk.id] ? (
+                              <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span className="uppercase tracking-wide font-semibold">
+                              Common Base (at draft time)
+                            </span>
+                          </span>
+                          <span className="text-[10px] text-gray-400">
+                            {baseExpandedMap[hunk.id] ? 'Hide base' : 'Show base'}
+                          </span>
+                        </button>
+                        {baseExpandedMap[hunk.id] && (
+                          <div className="px-3.5 pb-3">
+                            <pre className="p-2.5 rounded-lg bg-[var(--cx-surface)] border border-gray-200 font-mono text-xs text-gray-700 whitespace-pre-wrap break-words leading-relaxed">
+                              {hunk.base_text || '(empty in base)'}
+                            </pre>
+                          </div>
+                        )}
                       </div>
-                      <div className="p-3.5 space-y-1.5">
-                        <div className="text-[11px] font-semibold text-indigo-700 uppercase tracking-wide">
-                          Incoming Proposal
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-gray-200">
+                        <div className="p-3.5 space-y-1.5">
+                          <div className="text-[11px] font-semibold text-gray-700 uppercase tracking-wide">
+                            Current Live (Ours)
+                          </div>
+                          <pre className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 font-mono text-xs text-gray-900 whitespace-pre-wrap break-words leading-relaxed">
+                            <WordDiffHighlight
+                              baseText={hunk.base_text}
+                              targetText={hunk.ours_text}
+                              accent="ours"
+                            />
+                          </pre>
                         </div>
-                        <pre className="p-2.5 rounded-lg bg-indigo-50/50 border border-indigo-200 font-mono text-xs text-indigo-950 whitespace-pre-wrap break-words leading-relaxed">
-                          {hunk.theirs_text || '(empty)'}
-                        </pre>
+                        <div className="p-3.5 space-y-1.5">
+                          <div className="text-[11px] font-semibold text-indigo-700 uppercase tracking-wide">
+                            Incoming Proposal (Theirs)
+                          </div>
+                          <pre className="p-2.5 rounded-lg bg-indigo-50/50 border border-indigo-200 font-mono text-xs text-indigo-950 whitespace-pre-wrap break-words leading-relaxed">
+                            <WordDiffHighlight
+                              baseText={hunk.base_text}
+                              targetText={hunk.theirs_text}
+                              accent="theirs"
+                            />
+                          </pre>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -286,8 +499,11 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                       onClick={() =>
                         setHunkChoice(hunk.id, {
                           kind: 'accept_both',
-                          order: 'canonical_first',
-                          separator: '\n',
+                          order:
+                            choice?.kind === 'accept_both'
+                              ? choice.order
+                              : 'canonical_first',
+                          separator: getDefaultKeepBothSeparator(hunk.unit_kind),
                         })
                       }
                       className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
@@ -298,6 +514,46 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                     >
                       3. Keep Both
                     </button>
+                    {choice?.kind === 'accept_both' && (
+                      <div
+                        className="inline-flex items-center rounded-md border border-emerald-300 bg-[var(--cx-surface)] p-0.5 text-[10.5px]"
+                        role="group"
+                        aria-label="Keep Both order"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setHunkChoice(hunk.id, {
+                              ...choice,
+                              order: 'canonical_first',
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded font-medium transition-colors ${
+                            choice.order === 'canonical_first'
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-gray-600 hover:text-gray-900'
+                          }`}
+                        >
+                          Current first
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setHunkChoice(hunk.id, {
+                              ...choice,
+                              order: 'incoming_first',
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded font-medium transition-colors ${
+                            choice.order === 'incoming_first'
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-gray-600 hover:text-gray-900'
+                          }`}
+                        >
+                          Incoming first
+                        </button>
+                      </div>
+                    )}
                     {activeAgents.length > 0 && (
                       <button
                         type="button"

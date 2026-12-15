@@ -17,6 +17,7 @@ import {
   type DocumentFile,
   type EndorseMessageRequest,
   type MergeProposalRequest,
+  type MergeWarning,
   type PostDiscussionMessageRequest,
   type Principal,
   type Project,
@@ -31,6 +32,7 @@ import {
   type Revision,
   type SyncTeXForwardResult,
   type SyncTeXInverseResult,
+  type TrackChangeOverlap,
   type UpdateAgentRequest,
   type UpdateCommentStatusRequest,
   type UpdateDiscussionStageRequest,
@@ -93,17 +95,42 @@ export interface HubCompileOptions {
   fastDraft?: boolean;
 }
 
+export interface ProposalFileDetail {
+  base: string;
+  proposed: string;
+  current?: string;
+  merged?: string;
+  merged_hash?: string;
+  has_drift?: boolean;
+  no_op_merge?: boolean;
+}
+
 export interface ProposalConflictReport {
   proposal_id: string;
   mergeability: Proposal['mergeability'];
   conflicts: ConflictHunk[];
   clash_groups?: ClashGroup[];
   live_head_vector?: Record<string, string>;
+  merged_hashes?: Record<string, string>;
+  merge_warnings?: MergeWarning[];
+  track_change_overlaps?: TrackChangeOverlap[];
+  no_op_merge?: boolean;
 }
 
 export interface ProposalDetail extends Proposal {
   conflicts?: ConflictHunk[];
-  files?: Record<string, { base: string; proposed: string; current?: string }>;
+  files?: Record<string, ProposalFileDetail>;
+  live_head_oid?: string | null;
+  live_head_vector?: Record<string, string>;
+  merge_warnings?: MergeWarning[];
+  track_change_overlaps?: TrackChangeOverlap[];
+}
+
+export interface ReadFileResponse {
+  content: string;
+  rev_id?: string;
+  etag?: string;
+  path?: string;
 }
 
 export interface MergeProposalResponse {
@@ -599,21 +626,38 @@ export const apiClient = {
     });
   },
 
-  async getFileContent(
+  async readFile(
     projectId: string,
     filePath: string,
     params?: { rev?: string; proposal_id?: string },
-  ): Promise<string> {
+  ): Promise<ReadFileResponse> {
     const qs = new URLSearchParams();
     if (params?.rev) qs.set('rev', params.rev);
     if (params?.proposal_id) qs.set('proposal_id', params.proposal_id);
     const suffix = `/files/${filePath.split('/').map(encodeURIComponent).join('/')}${qs.toString() ? `?${qs.toString()}` : ''}`;
     const res = await apiRequest<unknown>(buildProjectUrl(projectId, suffix));
-    if (typeof res === 'string') return res;
-    if (res && typeof res === 'object' && 'content' in res) {
-      return String((res as { content: unknown }).content ?? '');
+    if (typeof res === 'string') {
+      return { content: res, path: filePath };
     }
-    return '';
+    if (res && typeof res === 'object') {
+      const obj = res as Record<string, unknown>;
+      return {
+        content: String(obj.content ?? ''),
+        rev_id: typeof obj.rev_id === 'string' ? obj.rev_id : undefined,
+        etag: typeof obj.etag === 'string' ? obj.etag : undefined,
+        path: typeof obj.path === 'string' ? obj.path : filePath,
+      };
+    }
+    return { content: '', path: filePath };
+  },
+
+  async getFileContent(
+    projectId: string,
+    filePath: string,
+    params?: { rev?: string; proposal_id?: string },
+  ): Promise<string> {
+    const res = await this.readFile(projectId, filePath, params);
+    return res.content;
   },
 
   async uploadBlob(projectId: string, file: File): Promise<BlobUploadResponse> {

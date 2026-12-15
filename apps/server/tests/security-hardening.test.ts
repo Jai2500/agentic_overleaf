@@ -514,6 +514,7 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
         body: {
           title: 'Edit main',
           rationale: 'Minor tweak',
+          base_revision_id: harness.server.sqlite.getProjectById(pid)!.head_revision_id!,
           edits: [{ path: 'main.tex', new_content: '\\documentclass{article}\\begin{document}V2\\end{document}' }],
         },
       },
@@ -719,6 +720,7 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
         body: {
           title: 'Private staged draft',
           rationale: 'Keep private until Alice reviews',
+          base_revision_id: harness.server.sqlite.getProjectById(pidA)!.head_revision_id!,
           visibility: 'owner_staged',
           edits: [
             {
@@ -1056,6 +1058,7 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
         body: {
           title: 'TOP SECRET STAGED TITLE',
           rationale: 'Private sponsor rationale',
+          base_revision_id: publicHarness.server.sqlite.getProjectById(pid)!.head_revision_id!,
           visibility: 'owner_staged',
           edits: [{ path: 'main.tex', new_content: '\\section{Secret Staged}\n' }],
         },

@@ -1,5 +1,22 @@
-import { createPrefixedId, type ConflictHunk, type HunkUnitKind } from '@colatex/shared';
+import {
+  createPrefixedId,
+  type ConflictHunk,
+  type HunkUnitKind,
+  type MergeWarning,
+} from '@colatex/shared';
 import { type LatexSyntaxCheckResult, checkLatexSyntax } from './syntaxCheck.js';
+
+export type LatexMergeWarning = MergeWarning;
+
+export type MergeSegment =
+  | { kind: 'clean'; text: string }
+  | {
+      kind: 'conflict';
+      conflictIndex: number;
+      baseText: string;
+      oursText: string;
+      theirsText: string;
+    };
 
 export interface ThreeWayMergeOptions {
   filePath?: string;
@@ -12,7 +29,31 @@ export interface ThreeWayMergeResult {
   clean: boolean;
   mergedText: string;
   conflicts: ConflictHunk[];
+  segments: MergeSegment[];
+  warnings: LatexMergeWarning[];
   syntaxCheck: LatexSyntaxCheckResult;
+}
+
+/**
+ * Assemble a resolved document deterministically from structured `MergeSegment[]`
+ * without fragile substring searching (`indexOf`). Handles duplicate strings and
+ * pure delete-vs-modify conflicts with 100% positional accuracy.
+ */
+export function assembleResolvedMerge(
+  segments: readonly MergeSegment[],
+  conflicts: readonly ConflictHunk[],
+  pickReplacement: (conflict: ConflictHunk, conflictIndex: number) => string,
+): string {
+  const parts: string[] = [];
+  for (const seg of segments) {
+    if (seg.kind === 'clean') {
+      parts.push(seg.text);
+    } else {
+      const conflict = conflicts[seg.conflictIndex];
+      parts.push(conflict ? pickReplacement(conflict, seg.conflictIndex) : seg.oursText);
+    }
+  }
+  return parts.join('');
 }
 
 // ---- BibTeX Entry-Level Parser & 3-Way Merger ----
@@ -151,7 +192,24 @@ export function threeWayBibMerge(
   const theirsBib = parseBibFile(theirs);
 
   const conflicts: ConflictHunk[] = [];
-  const mergedEntries: string[] = [];
+  const segments: MergeSegment[] = [];
+  const cleanBuf: string[] = [];
+  let hasEmittedUnit = false;
+
+  const flushClean = () => {
+    if (cleanBuf.length > 0) {
+      segments.push({ kind: 'clean', text: cleanBuf.join('') });
+      cleanBuf.length = 0;
+    }
+  };
+
+  const pushCleanEntry = (entryText: string) => {
+    if (hasEmittedUnit) {
+      cleanBuf.push('\n\n');
+    }
+    cleanBuf.push(entryText);
+    hasEmittedUnit = true;
+  };
 
   // Preserve preamble (prefer changed side if only one changed)
   const mergedPreamble =
@@ -161,7 +219,7 @@ export function threeWayBibMerge(
         ? theirsBib.preamble
         : oursBib.preamble;
   if (mergedPreamble) {
-    mergedEntries.push(mergedPreamble);
+    pushCleanEntry(mergedPreamble);
   }
 
   // Deterministic key order: base order -> newly added in ours -> newly added in theirs
@@ -195,7 +253,7 @@ export function threeWayBibMerge(
 
     if (o === t) {
       if (o !== null) {
-        mergedEntries.push(o);
+        pushCleanEntry(o);
         currentLine += o.split('\n').length + 1;
       }
       continue;
@@ -204,7 +262,7 @@ export function threeWayBibMerge(
     if (o === b) {
       // Only theirs changed (added, updated, or deleted)
       if (t !== null) {
-        mergedEntries.push(t);
+        pushCleanEntry(t);
         currentLine += t.split('\n').length + 1;
       }
       continue;
@@ -213,15 +271,20 @@ export function threeWayBibMerge(
     if (t === b) {
       // Only ours changed (added, updated, or deleted)
       if (o !== null) {
-        mergedEntries.push(o);
+        pushCleanEntry(o);
         currentLine += o.split('\n').length + 1;
       }
       continue;
     }
 
     // True conflict on the same BibTeX citation key
-    const chosenForOutput = o ?? t ?? '';
-    const endLine = currentLine + Math.max(0, chosenForOutput.split('\n').length - 1);
+    const oursText = o ?? '';
+    const theirsText = t ?? '';
+    const baseText = b ?? '';
+    const chosenForLineCalc = oursText || theirsText;
+    const endLine = currentLine + Math.max(0, chosenForLineCalc.split('\n').length - 1);
+    const conflictIndex = conflicts.length;
+
     conflicts.push({
       id: createPrefixedId('hnk'),
       file_id: fileId,
@@ -230,23 +293,42 @@ export function threeWayBibMerge(
       unit_kind: 'bib_entry',
       start_line: currentLine,
       end_line: endLine,
-      base_text: b ?? '',
-      ours_text: o ?? '',
-      theirs_text: t ?? '',
+      base_text: baseText,
+      ours_text: oursText,
+      theirs_text: theirsText,
       syntax_risk: 'citation_changed',
     });
 
-    if (chosenForOutput) {
-      mergedEntries.push(chosenForOutput);
-      currentLine += chosenForOutput.split('\n').length + 1;
+    if (hasEmittedUnit) {
+      cleanBuf.push('\n\n');
+    }
+    flushClean();
+    segments.push({
+      kind: 'conflict',
+      conflictIndex,
+      baseText,
+      oursText,
+      theirsText,
+    });
+    hasEmittedUnit = true;
+
+    if (oursText) {
+      currentLine += oursText.split('\n').length + 1;
     }
   }
 
-  const mergedText = mergedEntries.length > 0 ? `${mergedEntries.join('\n\n')}\n` : '';
+  if (hasEmittedUnit) {
+    cleanBuf.push('\n');
+  }
+  flushClean();
+
+  const mergedText = assembleResolvedMerge(segments, conflicts, (c) => c.ours_text);
   return {
     clean: conflicts.length === 0,
     mergedText,
     conflicts,
+    segments,
+    warnings: [],
     syntaxCheck: checkLatexSyntax(mergedText),
   };
 }
@@ -293,7 +375,7 @@ const ACADEMIC_ABBREVIATIONS = new Set([
   'approx.',
 ]);
 
-const ATOMIC_ENV_NAMES = new Set([
+const MATH_ATOMIC_ENV_NAMES = new Set([
   'equation',
   'equation*',
   'align',
@@ -302,30 +384,67 @@ const ATOMIC_ENV_NAMES = new Set([
   'gather*',
   'multline',
   'multline*',
-  'eqnarray',
-  'eqnarray*',
   'flalign',
   'flalign*',
-  'tabular',
-  'tabular*',
+  'alignat',
+  'alignat*',
+  'eqnarray',
+  'eqnarray*',
+  'split',
+  'cases',
+]);
+
+const VERBATIM_ATOMIC_ENV_NAMES = new Set([
   'verbatim',
   'verbatim*',
   'lstlisting',
   'minted',
 ]);
 
-const ATOMIC_ENV_START_RE =
-  /\\begin\{(equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?|flalign\*?|tabular\*?|verbatim\*?|lstlisting|minted)\}/y;
+const ATOMIC_ENV_NAMES = new Set([
+  ...MATH_ATOMIC_ENV_NAMES,
+  ...VERBATIM_ATOMIC_ENV_NAMES,
+  // Tables & figures
+  'tabular',
+  'tabular*',
+  'tabularx',
+  'longtable',
+  'table',
+  'table*',
+  'figure',
+  'figure*',
+  'tikzpicture',
+  // Formal math/CS blocks
+  'theorem',
+  'lemma',
+  'proposition',
+  'corollary',
+  'definition',
+  'remark',
+  'example',
+  'proof',
+  'algorithm',
+  'algorithmic',
+]);
+
+const BEGIN_ENV_START_RE = /\\begin\{([A-Za-z]+\*?)\}/y;
+
+const PREAMBLE_MACRO_DEF_RE =
+  /\\(?:newcommand|renewcommand|providecommand|DeclareMathOperator)\*?(?=\s*[\{\\])/y;
 
 const STANDALONE_STRUCTURAL_RE =
-  /\\(?:documentclass|usepackage|title|author|date|maketitle|part|chapter|section|subsection|subsubsection|paragraph|begin|end|label|bibliography|bibliographystyle|addbibresource|input|include|newcommand|renewcommand|DeclareMathOperator)\b/y;
+  /\\(?:documentclass|usepackage|title|author|date|maketitle|part|chapter|section|subsection|subsubsection|paragraph|begin|end|label|bibliography|bibliographystyle|addbibresource|input|include|newcommand|renewcommand|providecommand|DeclareMathOperator)\b/y;
 
 const PROSE_BREAK_CMD_RE =
-  /\\(?:part|chapter|section|subsection|subsubsection|paragraph|begin|end|label|bibliography|input|include|item)\b/y;
+  /\\(?:part|chapter|section|subsection|subsubsection|paragraph|begin|end|label|bibliography|input|include|item|newcommand|renewcommand|providecommand|DeclareMathOperator)\b/y;
 
-interface SemanticUnit {
+const MAX_ENV_NESTING_DEPTH = 64;
+const MAX_MACRO_DEF_SCAN_LEN = 16_384;
+
+export interface SemanticUnit {
   text: string;
   kind: HunkUnitKind;
+  paragraphIndex: number;
 }
 
 function endsWithAcademicAbbreviation(segment: string): boolean {
@@ -352,11 +471,184 @@ function endsWithAcademicAbbreviationAt(tex: string, start: number, end: number)
   return endsWithAcademicAbbreviation(segment);
 }
 
+function isInsideTexComment(tex: string, pos: number): boolean {
+  const lineStart = tex.lastIndexOf('\n', pos - 1) + 1;
+  let pct = tex.indexOf('%', lineStart);
+  while (pct !== -1 && pct < pos) {
+    let bs = 0;
+    for (let k = pct - 1; k >= lineStart && tex.charCodeAt(k) === 92; k--) {
+      bs += 1;
+    }
+    if (bs % 2 === 0) return true;
+    pct = tex.indexOf('%', pct + 1);
+  }
+  return false;
+}
+
+function findNextUncommentedMarker(
+  tex: string,
+  marker: string,
+  from: number,
+  limit = tex.length,
+): number {
+  let cursor = from;
+  while (cursor < limit) {
+    const idx = tex.indexOf(marker, cursor);
+    if (idx === -1 || idx >= limit) return -1;
+    if (!isInsideTexComment(tex, idx)) return idx;
+    cursor = idx + marker.length;
+  }
+  return -1;
+}
+
+/**
+ * Locate the matching `\end{envName}` for a `\begin{envName}` using a balanced
+ * nesting counter (ignoring commented markers and handling verbatim environments).
+ */
+function findBalancedEnvironmentEnd(
+  tex: string,
+  envName: string,
+  bodyStart: number,
+  missingEndMarkers: Set<string>,
+): number {
+  const endMarker = `\\end{${envName}}`;
+  if (missingEndMarkers.has(endMarker)) return -1;
+
+  if (VERBATIM_ATOMIC_ENV_NAMES.has(envName)) {
+    const endPos = tex.indexOf(endMarker, bodyStart);
+    if (endPos === -1) {
+      missingEndMarkers.add(endMarker);
+      return -1;
+    }
+    return endPos + endMarker.length;
+  }
+
+  const beginMarker = `\\begin{${envName}}`;
+  let depth = 1;
+  let cursor = bodyStart;
+
+  while (cursor < tex.length) {
+    const nextEnd = findNextUncommentedMarker(tex, endMarker, cursor);
+    if (nextEnd === -1) {
+      if (depth === 1) {
+        missingEndMarkers.add(endMarker);
+      }
+      return -1;
+    }
+
+    const nextBegin = findNextUncommentedMarker(tex, beginMarker, cursor, nextEnd);
+    if (nextBegin !== -1) {
+      depth += 1;
+      if (depth > MAX_ENV_NESTING_DEPTH) return -1;
+      cursor = nextBegin + beginMarker.length;
+      continue;
+    }
+
+    depth -= 1;
+    cursor = nextEnd + endMarker.length;
+    if (depth === 0) {
+      return cursor;
+    }
+  }
+
+  return -1;
+}
+
+/**
+ * Scan a preamble macro definition (`\newcommand`, `\renewcommand`, `\providecommand`,
+ * `\DeclareMathOperator`) across balanced braces/optional args so multi-line macro
+ * definitions stay atomic during 3-way merges.
+ */
+function findPreambleMacroDefEnd(tex: string, cmdEnd: number): number {
+  const maxPos = Math.min(tex.length, cmdEnd + MAX_MACRO_DEF_SCAN_LEN);
+  let p = cmdEnd;
+
+  const skipWsAndComments = () => {
+    while (p < maxPos) {
+      const ch = tex[p];
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+        p += 1;
+        continue;
+      }
+      if (ch === '%') {
+        const nl = tex.indexOf('\n', p + 1);
+        p = nl === -1 || nl >= maxPos ? maxPos : nl + 1;
+        continue;
+      }
+      break;
+    }
+  };
+
+  const scanBalanced = (openCh: '{' | '[', closeCh: '}' | ']'): boolean => {
+    if (p >= maxPos || tex[p] !== openCh) return false;
+    let depth = 0;
+    while (p < maxPos) {
+      const ch = tex[p];
+      if (ch === '\\') {
+        p += 2;
+        continue;
+      }
+      if (ch === '%') {
+        const nl = tex.indexOf('\n', p + 1);
+        p = nl === -1 || nl >= maxPos ? maxPos : nl + 1;
+        continue;
+      }
+      if (ch === openCh) {
+        depth += 1;
+      } else if (ch === closeCh) {
+        depth -= 1;
+        if (depth === 0) {
+          p += 1;
+          return true;
+        }
+      }
+      p += 1;
+    }
+    return false;
+  };
+
+  // 1. Target command name: `{\foo}` or `\foo`
+  skipWsAndComments();
+  if (p >= maxPos) return -1;
+  if (tex[p] === '{') {
+    if (!scanBalanced('{', '}')) return -1;
+  } else if (tex[p] === '\\') {
+    p += 1;
+    if (p < maxPos && /[A-Za-z@]/.test(tex[p])) {
+      while (p < maxPos && /[A-Za-z@]/.test(tex[p])) p += 1;
+    } else if (p < maxPos) {
+      p += 1;
+    }
+  } else {
+    return -1;
+  }
+
+  // 2. Up to two optional `[argCount][default]` specs
+  for (let opt = 0; opt < 2; opt++) {
+    skipWsAndComments();
+    if (p < maxPos && tex[p] === '[') {
+      if (!scanBalanced('[', ']')) return -1;
+    } else {
+      break;
+    }
+  }
+
+  // 3. Required `{definition body}`
+  skipWsAndComments();
+  if (!scanBalanced('{', '}')) return -1;
+
+  // Include trailing horizontal spaces / single newline cleanly
+  while (p < tex.length && (tex[p] === ' ' || tex[p] === '\t')) p += 1;
+  if (p < tex.length && tex[p] === '\r') p += 1;
+  if (p < tex.length && tex[p] === '\n') p += 1;
+  return p;
+}
+
 /**
  * Tokenize a LaTeX `.tex` document into semantic merge units:
- * - Protected atomic blocks (`\begin{equation}...\end{equation}`, `\[...\]`, `$$...$$`, `\begin{tabular}...`)
+ * - Protected atomic blocks (balanced math, tables, figures, theorems, proofs, algorithms, code, preamble macros)
  * - Structural lines (`\section{...}`, `\begin{...}`, `\end{...}`, `% comments`, blank lines)
- * - Academic sentences inside prose paragraphs (keeping `$...$`, `\cite{...}`, `\ref{...}` intact)
+ * - Academic sentences inside prose paragraphs (keeping `$...$`, `\cite{...}`, `\ref{...}`, `\textcolor{...}{...}` intact)
  *
  * Invariant: `tokenizeLatexSemantic(tex).map(u => u.text).join('') === tex`!
  */
@@ -365,13 +657,15 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
   const len = tex.length;
   const missingEndMarkers = new Set<string>();
   let i = 0;
+  let paragraphIndex = 0;
 
   while (i < len) {
     // 1. Blank line separators (2+ newlines, or leading newline)
     if (tex[i] === '\n') {
       let j = i;
       while (j < len && (tex[j] === '\n' || tex[j] === '\r')) j += 1;
-      units.push({ text: tex.slice(i, j), kind: 'line' });
+      units.push({ text: tex.slice(i, j), kind: 'line', paragraphIndex });
+      paragraphIndex += 1;
       i = j;
       continue;
     }
@@ -385,71 +679,96 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
       if (ws < len && tex[ws] === '%') {
         let nl = tex.indexOf('\n', ws);
         nl = nl === -1 ? len : nl + 1;
-        units.push({ text: tex.slice(i, nl), kind: 'line' });
+        units.push({ text: tex.slice(i, nl), kind: 'line', paragraphIndex });
         i = nl;
         continue;
       }
 
-      // 3. Atomic environments: \begin{equation}...\end{equation}, \begin{tabular}...
+      // 3. Atomic environments with balanced nesting stack
       if (ws < len && tex.charCodeAt(ws) === 92) {
-        ATOMIC_ENV_START_RE.lastIndex = ws;
-        const envStartMatch = ATOMIC_ENV_START_RE.exec(tex);
+        BEGIN_ENV_START_RE.lastIndex = ws;
+        const envStartMatch = BEGIN_ENV_START_RE.exec(tex);
         if (envStartMatch && ATOMIC_ENV_NAMES.has(envStartMatch[1])) {
           const envName = envStartMatch[1];
-          const endMarker = `\\end{${envName}}`;
-          if (!missingEndMarkers.has(endMarker)) {
-            const endPos = tex.indexOf(endMarker, ws + envStartMatch[0].length);
-            if (endPos !== -1) {
-              let afterEnd = endPos + endMarker.length;
-              if (afterEnd < len && tex[afterEnd] === '\n') afterEnd += 1;
-              const isMath =
-                !envName.startsWith('tabular') &&
-                !envName.startsWith('verbatim') &&
-                envName !== 'lstlisting' &&
-                envName !== 'minted';
-              units.push({
-                text: tex.slice(i, afterEnd),
-                kind: isMath ? 'math_env' : 'latex_block',
-              });
-              i = afterEnd;
-              continue;
-            }
-            missingEndMarkers.add(endMarker);
+          const bodyEnd = findBalancedEnvironmentEnd(
+            tex,
+            envName,
+            ws + envStartMatch[0].length,
+            missingEndMarkers,
+          );
+          if (bodyEnd !== -1) {
+            let afterEnd = bodyEnd;
+            if (afterEnd < len && tex[afterEnd] === '\r') afterEnd += 1;
+            if (afterEnd < len && tex[afterEnd] === '\n') afterEnd += 1;
+            const isMath = MATH_ATOMIC_ENV_NAMES.has(envName);
+            paragraphIndex += 1;
+            units.push({
+              text: tex.slice(i, afterEnd),
+              kind: isMath ? 'math_env' : 'latex_block',
+              paragraphIndex,
+            });
+            paragraphIndex += 1;
+            i = afterEnd;
+            continue;
           }
         }
       }
 
       // 4. Display math blocks `\[ ... \]` or `$$ ... $$`
       if (tex.startsWith('\\[', ws) && !missingEndMarkers.has('\\]')) {
-        const endPos = tex.indexOf('\\]', ws + 2);
+        const endPos = findNextUncommentedMarker(tex, '\\]', ws + 2);
         if (endPos !== -1) {
           let afterEnd = endPos + 2;
+          if (afterEnd < len && tex[afterEnd] === '\r') afterEnd += 1;
           if (afterEnd < len && tex[afterEnd] === '\n') afterEnd += 1;
-          units.push({ text: tex.slice(i, afterEnd), kind: 'math_env' });
+          paragraphIndex += 1;
+          units.push({ text: tex.slice(i, afterEnd), kind: 'math_env', paragraphIndex });
+          paragraphIndex += 1;
           i = afterEnd;
           continue;
         }
         missingEndMarkers.add('\\]');
       }
       if (tex.startsWith('$$', ws) && !missingEndMarkers.has('$$')) {
-        const endPos = tex.indexOf('$$', ws + 2);
+        const endPos = findNextUncommentedMarker(tex, '$$', ws + 2);
         if (endPos !== -1) {
           let afterEnd = endPos + 2;
+          if (afterEnd < len && tex[afterEnd] === '\r') afterEnd += 1;
           if (afterEnd < len && tex[afterEnd] === '\n') afterEnd += 1;
-          units.push({ text: tex.slice(i, afterEnd), kind: 'math_env' });
+          paragraphIndex += 1;
+          units.push({ text: tex.slice(i, afterEnd), kind: 'math_env', paragraphIndex });
+          paragraphIndex += 1;
           i = afterEnd;
           continue;
         }
         missingEndMarkers.add('$$');
       }
 
-      // 5. Standalone structural lines (\documentclass, \usepackage, \section, \begin, \end, \label, \item)
+      // 5a. Preamble macro definitions (\newcommand, \renewcommand, \providecommand, \DeclareMathOperator)
+      if (ws < len && tex.charCodeAt(ws) === 92) {
+        PREAMBLE_MACRO_DEF_RE.lastIndex = ws;
+        const macroMatch = PREAMBLE_MACRO_DEF_RE.exec(tex);
+        if (macroMatch) {
+          const macroEnd = findPreambleMacroDefEnd(tex, ws + macroMatch[0].length);
+          if (macroEnd !== -1) {
+            paragraphIndex += 1;
+            units.push({ text: tex.slice(i, macroEnd), kind: 'latex_block', paragraphIndex });
+            paragraphIndex += 1;
+            i = macroEnd;
+            continue;
+          }
+        }
+      }
+
+      // 5b. Standalone structural lines (\documentclass, \usepackage, \section, \begin, \end, \label, etc.)
       if (ws < len && tex.charCodeAt(ws) === 92) {
         STANDALONE_STRUCTURAL_RE.lastIndex = ws;
         if (STANDALONE_STRUCTURAL_RE.test(tex)) {
           let nl = tex.indexOf('\n', ws);
           nl = nl === -1 ? len : nl + 1;
-          units.push({ text: tex.slice(i, nl), kind: 'latex_block' });
+          paragraphIndex += 1;
+          units.push({ text: tex.slice(i, nl), kind: 'latex_block', paragraphIndex });
+          paragraphIndex += 1;
           i = nl;
           continue;
         }
@@ -515,7 +834,10 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
       if (braceDepth === 0 && !inInlineMath && (ch === '.' || ch === '!' || ch === '?')) {
         let end = i + 1;
         // Include closing quotes/parens right after punctuation
-        while (end < len && (tex[end] === ')' || tex[end] === ']' || tex[end] === "'" || tex[end] === '"')) {
+        while (
+          end < len &&
+          (tex[end] === ')' || tex[end] === ']' || tex[end] === "'" || tex[end] === '"')
+        ) {
           end += 1;
         }
         // Must be followed by whitespace (not `~` non-breaking space or letter) or EOF
@@ -536,7 +858,7 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
     }
 
     if (i > start) {
-      units.push({ text: tex.slice(start, i), kind: 'sentence' });
+      units.push({ text: tex.slice(start, i), kind: 'sentence', paragraphIndex });
     }
   }
 
@@ -708,12 +1030,293 @@ function countLines(text: string): number {
   return count;
 }
 
+// ---- Structural & Prose Co-Edit Detectors ----
+
+const STRUCTURAL_BLOCK_RE =
+  /\\(?:part|chapter|section|subsection|subsubsection|begin)\*?[\s\[{]/;
+
+function tokenizeWordsForJaccard(text: string): Set<string> {
+  const tokens = text.match(/\\[A-Za-z@]+\*?|[A-Za-z0-9_]+/g);
+  const set = new Set<string>();
+  if (tokens) {
+    for (const tok of tokens) {
+      set.add(tok.toLowerCase());
+    }
+  }
+  return set;
+}
+
+function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
+  for (const item of smaller) {
+    if (larger.has(item)) intersection += 1;
+  }
+  const union = a.size + b.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+function isSubstantialMultiLineBlock(text: string, wordSet: Set<string>): boolean {
+  if (wordSet.size < 3) return false;
+  return countLines(text) >= 1 || STRUCTURAL_BLOCK_RE.test(text);
+}
+
+interface NonConflictingSpanRecord {
+  side: 'ours' | 'theirs';
+  span: EditSpan;
+  startLine: number;
+  endLine: number;
+}
+
+interface ConflictClusterRecord {
+  conflictIndex: number;
+  clusterStart: number;
+  clusterEnd: number;
+  baseText: string;
+  oursText: string;
+  theirsText: string;
+  startLine: number;
+  endLine: number;
+  oCluster: EditSpan[];
+  tCluster: EditSpan[];
+}
+
+function paragraphIndicesForSpan(
+  span: EditSpan,
+  baseUnits: readonly SemanticUnit[],
+): number[] {
+  const found = new Set<number>();
+  if (span.baseStart < span.baseEnd) {
+    for (let idx = span.baseStart; idx < span.baseEnd && idx < baseUnits.length; idx++) {
+      if (baseUnits[idx].kind === 'sentence') {
+        found.add(baseUnits[idx].paragraphIndex);
+      }
+    }
+  } else {
+    // Pure insertion: associate with neighboring prose sentence in the same paragraph
+    const prev = span.baseStart > 0 ? baseUnits[span.baseStart - 1] : null;
+    const next = span.baseStart < baseUnits.length ? baseUnits[span.baseStart] : null;
+    if (prev && prev.kind === 'sentence') {
+      found.add(prev.paragraphIndex);
+    }
+    if (next && next.kind === 'sentence') {
+      found.add(next.paragraphIndex);
+    }
+  }
+  return Array.from(found);
+}
+
+function detectSameParagraphCoeditWarnings(
+  records: readonly NonConflictingSpanRecord[],
+  baseUnits: readonly SemanticUnit[],
+  filePath: string,
+): LatexMergeWarning[] {
+  const byParagraph = new Map<number, NonConflictingSpanRecord[]>();
+  for (const rec of records) {
+    const paraIndices = paragraphIndicesForSpan(rec.span, baseUnits);
+    for (const paraIdx of paraIndices) {
+      const list = byParagraph.get(paraIdx);
+      if (list) list.push(rec);
+      else byParagraph.set(paraIdx, [rec]);
+    }
+  }
+
+  const warnings: LatexMergeWarning[] = [];
+
+  for (const [paraIdx, edits] of byParagraph.entries()) {
+    let hasOurs = false;
+    let hasTheirs = false;
+    for (const e of edits) {
+      if (e.side === 'ours') hasOurs = true;
+      else hasTheirs = true;
+    }
+    if (!hasOurs || !hasTheirs) continue;
+
+    edits.sort((a, b) =>
+      a.span.baseStart !== b.span.baseStart
+        ? a.span.baseStart - b.span.baseStart
+        : a.span.baseEnd - b.span.baseEnd,
+    );
+
+    let minUntouchedSentences = Number.POSITIVE_INFINITY;
+    let startLine = Number.POSITIVE_INFINITY;
+    let endLine = 1;
+
+    for (const e of edits) {
+      startLine = Math.min(startLine, e.startLine);
+      endLine = Math.max(endLine, e.endLine);
+    }
+
+    for (let idx = 0; idx < edits.length - 1; idx++) {
+      const left = edits[idx];
+      const right = edits[idx + 1];
+      if (left.side === right.side) continue;
+
+      let untouched = 0;
+      for (let b = left.span.baseEnd; b < right.span.baseStart; b++) {
+        if (baseUnits[b]?.paragraphIndex === paraIdx && baseUnits[b]?.kind === 'sentence') {
+          untouched += 1;
+        }
+      }
+      if (untouched < minUntouchedSentences) {
+        minUntouchedSentences = untouched;
+      }
+    }
+
+    const clampedStart = Number.isFinite(startLine) ? Math.max(1, startLine) : 1;
+    const clampedEnd = Math.max(clampedStart, endLine);
+
+    if (minUntouchedSentences === 0) {
+      warnings.push({
+        kind: 'adjacent_sentence_coedit',
+        severity: 'warn',
+        file_path: filePath,
+        start_line: clampedStart,
+        end_line: clampedEnd,
+        message:
+          'Adjacent sentences in the same paragraph were edited concurrently; verify prose flow and transitions.',
+        details: {
+          paragraph_index: paraIdx,
+          untouched_sentences_between: 0,
+        },
+      });
+    } else {
+      warnings.push({
+        kind: 'same_paragraph_coedit',
+        severity: 'warn',
+        file_path: filePath,
+        start_line: clampedStart,
+        end_line: clampedEnd,
+        message:
+          'Distinct sentences in the same paragraph were edited concurrently; verify rhetorical coherence.',
+        details: {
+          paragraph_index: paraIdx,
+          untouched_sentences_between: minUntouchedSentences,
+        },
+      });
+    }
+  }
+
+  return warnings;
+}
+
+function detectMoveVsEditWarnings(
+  conflictRecords: readonly ConflictClusterRecord[],
+  ourSpans: readonly EditSpan[],
+  theirSpans: readonly EditSpan[],
+  baseTokens: readonly string[],
+  conflicts: readonly ConflictHunk[],
+  filePath: string,
+): LatexMergeWarning[] {
+  const warnings: LatexMergeWarning[] = [];
+  const reportedConflicts = new Set<number>();
+
+  const checkDirection = (
+    rec: ConflictClusterRecord,
+    movedBy: 'ours' | 'theirs',
+    deletingSideSpans: readonly EditSpan[],
+    deletedClusterSpans: readonly EditSpan[],
+    deletingSideText: string,
+  ) => {
+    if (reportedConflicts.has(rec.conflictIndex)) return;
+
+    // Candidate deleted text: either the full conflict baseText (when deleting side wiped it)
+    // or a pure-deletion span inside the conflict cluster.
+    const candidateDeletedTexts: string[] = [];
+    if (deletingSideText.trim().length === 0 && rec.baseText.trim().length > 0) {
+      candidateDeletedTexts.push(rec.baseText);
+    }
+    for (const s of deletedClusterSpans) {
+      if (s.baseEnd > s.baseStart && s.replacement.join('').trim().length === 0) {
+        const spanText = baseTokens.slice(s.baseStart, s.baseEnd).join('');
+        if (spanText && spanText !== rec.baseText) {
+          candidateDeletedTexts.push(spanText);
+        }
+      }
+    }
+
+    for (const deletedText of candidateDeletedTexts) {
+      const deletedWords = tokenizeWordsForJaccard(deletedText);
+      if (!isSubstantialMultiLineBlock(deletedText, deletedWords)) continue;
+
+      let bestSim = 0;
+      for (const otherSpan of deletingSideSpans) {
+        // Ignore spans inside the same conflict cluster
+        if (
+          otherSpan.baseStart >= rec.clusterStart &&
+          otherSpan.baseEnd <= rec.clusterEnd
+        ) {
+          continue;
+        }
+        if (otherSpan.replacement.length === 0) continue;
+
+        // Trim boundary tokens that only differed in trailing whitespace from the replaced base tokens
+        let repStart = 0;
+        let repEnd = otherSpan.replacement.length;
+        let baseStart = otherSpan.baseStart;
+        let baseEnd = otherSpan.baseEnd;
+        while (
+          repStart < repEnd &&
+          baseStart < baseEnd &&
+          otherSpan.replacement[repStart].trim() === baseTokens[baseStart].trim()
+        ) {
+          repStart += 1;
+          baseStart += 1;
+        }
+        while (
+          repEnd > repStart &&
+          baseEnd > baseStart &&
+          otherSpan.replacement[repEnd - 1].trim() === baseTokens[baseEnd - 1].trim()
+        ) {
+          repEnd -= 1;
+          baseEnd -= 1;
+        }
+
+        if (repStart >= repEnd) continue;
+        const insertedText = otherSpan.replacement.slice(repStart, repEnd).join('');
+        const insertedWords = tokenizeWordsForJaccard(insertedText);
+        if (insertedWords.size < 3) continue;
+
+        const sim = jaccardSimilarity(deletedWords, insertedWords);
+        if (sim > bestSim) bestSim = sim;
+      }
+
+      if (bestSim >= 0.8) {
+        reportedConflicts.add(rec.conflictIndex);
+        warnings.push({
+          kind: 'block_moved_or_deleted',
+          severity: 'blocking',
+          file_path: filePath,
+          start_line: rec.startLine,
+          end_line: rec.endLine,
+          message:
+            'A multi-line block or section was moved/deleted by one side while concurrently edited by the other.',
+          details: {
+            moved_by: movedBy,
+            similarity: Number(bestSim.toFixed(3)),
+            conflict_id: conflicts[rec.conflictIndex]?.id ?? null,
+          },
+        });
+        return;
+      }
+    }
+  };
+
+  for (const rec of conflictRecords) {
+    checkDirection(rec, 'ours', ourSpans, rec.oCluster, rec.oursText);
+    checkDirection(rec, 'theirs', theirSpans, rec.tCluster, rec.theirsText);
+  }
+
+  return warnings;
+}
+
 /**
  * Clean LaTeX sentence/block-aware 3-way merge (with automatic `.bib` entry-level merge support).
  *
- * Returns `{ clean, mergedText, conflicts, syntaxCheck }`.
+ * Returns `{ clean, mergedText, conflicts, segments, warnings, syntaxCheck }`.
  * Never injects `<<<<<<<` conflict markers into `mergedText` (keeps `ours` in conflicted spans
- * and reports structured `ConflictHunk[]` for the 3-Way Clash Resolver UI).
+ * and reports structured `ConflictHunk[]` + positional `MergeSegment[]` for exact resolution).
  */
 export function threeWayTextMerge(
   base: string,
@@ -735,6 +1338,8 @@ export function threeWayTextMerge(
       clean: true,
       mergedText: ours,
       conflicts: [],
+      segments: ours.length > 0 ? [{ kind: 'clean', text: ours }] : [],
+      warnings: [],
       syntaxCheck: checkLatexSyntax(ours),
     };
   }
@@ -743,6 +1348,8 @@ export function threeWayTextMerge(
       clean: true,
       mergedText: theirs,
       conflicts: [],
+      segments: theirs.length > 0 ? [{ kind: 'clean', text: theirs }] : [],
+      warnings: [],
       syntaxCheck: checkLatexSyntax(theirs),
     };
   }
@@ -751,6 +1358,8 @@ export function threeWayTextMerge(
       clean: true,
       mergedText: ours,
       conflicts: [],
+      segments: ours.length > 0 ? [{ kind: 'clean', text: ours }] : [],
+      warnings: [],
       syntaxCheck: checkLatexSyntax(ours),
     };
   }
@@ -768,15 +1377,27 @@ export function threeWayTextMerge(
 
   const outTokens: string[] = [];
   const conflicts: ConflictHunk[] = [];
+  const segments: MergeSegment[] = [];
+  const cleanBuf: string[] = [];
+  const nonConflictingRecords: NonConflictingSpanRecord[] = [];
+  const conflictRecords: ConflictClusterRecord[] = [];
 
   let bIdx = 0;
   let oIdx = 0;
   let tIdx = 0;
   let currentLine = 1;
 
-  const appendTokens = (tokens: readonly string[]) => {
+  const flushClean = () => {
+    if (cleanBuf.length > 0) {
+      segments.push({ kind: 'clean', text: cleanBuf.join('') });
+      cleanBuf.length = 0;
+    }
+  };
+
+  const appendCleanTokens = (tokens: readonly string[]) => {
     for (const tok of tokens) {
       outTokens.push(tok);
+      cleanBuf.push(tok);
       currentLine += countLines(tok);
     }
   };
@@ -787,8 +1408,16 @@ export function threeWayTextMerge(
 
     if (oSpan && (!tSpan || (!spansOverlap(oSpan, tSpan) && oSpan.baseStart < tSpan.baseStart))) {
       // Only ours changed here
-      appendTokens(baseTokens.slice(bIdx, oSpan.baseStart));
-      appendTokens(oSpan.replacement);
+      appendCleanTokens(baseTokens.slice(bIdx, oSpan.baseStart));
+      const editStartLine = currentLine;
+      appendCleanTokens(oSpan.replacement);
+      const editEndLine = Math.max(editStartLine, currentLine);
+      nonConflictingRecords.push({
+        side: 'ours',
+        span: oSpan,
+        startLine: editStartLine,
+        endLine: editEndLine,
+      });
       bIdx = oSpan.baseEnd;
       oIdx += 1;
       continue;
@@ -796,8 +1425,16 @@ export function threeWayTextMerge(
 
     if (tSpan && (!oSpan || (!spansOverlap(oSpan, tSpan) && tSpan.baseStart < oSpan.baseStart))) {
       // Only theirs changed here
-      appendTokens(baseTokens.slice(bIdx, tSpan.baseStart));
-      appendTokens(tSpan.replacement);
+      appendCleanTokens(baseTokens.slice(bIdx, tSpan.baseStart));
+      const editStartLine = currentLine;
+      appendCleanTokens(tSpan.replacement);
+      const editEndLine = Math.max(editStartLine, currentLine);
+      nonConflictingRecords.push({
+        side: 'theirs',
+        span: tSpan,
+        startLine: editStartLine,
+        endLine: editEndLine,
+      });
       bIdx = tSpan.baseEnd;
       tIdx += 1;
       continue;
@@ -816,7 +1453,11 @@ export function threeWayTextMerge(
       expanded = false;
       while (oIdx < ourSpans.length && ourSpans[oIdx].baseStart <= clusterEnd) {
         const next = ourSpans[oIdx];
-        if (next.baseStart === clusterEnd && next.baseEnd > next.baseStart && clusterEnd > clusterStart) {
+        if (
+          next.baseStart === clusterEnd &&
+          next.baseEnd > next.baseStart &&
+          clusterEnd > clusterStart
+        ) {
           break;
         }
         oCluster.push(next);
@@ -826,7 +1467,11 @@ export function threeWayTextMerge(
       }
       while (tIdx < theirSpans.length && theirSpans[tIdx].baseStart <= clusterEnd) {
         const next = theirSpans[tIdx];
-        if (next.baseStart === clusterEnd && next.baseEnd > next.baseStart && clusterEnd > clusterStart) {
+        if (
+          next.baseStart === clusterEnd &&
+          next.baseEnd > next.baseStart &&
+          clusterEnd > clusterStart
+        ) {
           break;
         }
         tCluster.push(next);
@@ -837,7 +1482,7 @@ export function threeWayTextMerge(
     }
 
     // Flush untouched base tokens before the cluster
-    appendTokens(baseTokens.slice(bIdx, clusterStart));
+    appendCleanTokens(baseTokens.slice(bIdx, clusterStart));
 
     // Reconstruct ours and theirs across [clusterStart, clusterEnd)
     const reconstruct = (cluster: EditSpan[]): string[] => {
@@ -858,7 +1503,7 @@ export function threeWayTextMerge(
 
     if (arraysEqual(oursSlice, theirsSlice)) {
       // Convergent identical edit on both sides -> clean!
-      appendTokens(oursSlice);
+      appendCleanTokens(oursSlice);
     } else {
       const baseText = baseSlice.join('');
       const oursText = oursSlice.join('');
@@ -866,8 +1511,21 @@ export function threeWayTextMerge(
       const startLine = currentLine;
       const unitKind: HunkUnitKind = baseUnits[clusterStart]?.kind ?? 'sentence';
       const hunkSyntax = checkLatexSyntax(theirsText);
+      const conflictIndex = conflicts.length;
 
-      appendTokens(oursSlice);
+      flushClean();
+      segments.push({
+        kind: 'conflict',
+        conflictIndex,
+        baseText,
+        oursText,
+        theirsText,
+      });
+
+      for (const tok of oursSlice) {
+        outTokens.push(tok);
+        currentLine += countLines(tok);
+      }
       const endLine = Math.max(startLine, currentLine);
 
       conflicts.push({
@@ -883,19 +1541,78 @@ export function threeWayTextMerge(
         theirs_text: theirsText,
         syntax_risk: hunkSyntax.syntax_risk,
       });
+
+      conflictRecords.push({
+        conflictIndex,
+        clusterStart,
+        clusterEnd,
+        baseText,
+        oursText,
+        theirsText,
+        startLine,
+        endLine,
+        oCluster,
+        tCluster,
+      });
     }
 
     bIdx = clusterEnd;
   }
 
   // Flush remaining base tokens
-  appendTokens(baseTokens.slice(bIdx));
+  appendCleanTokens(baseTokens.slice(bIdx));
+  flushClean();
 
   const mergedText = outTokens.join('');
+  const warnings: LatexMergeWarning[] = [];
+
+  // 1. Same-paragraph / adjacent-sentence co-edit detection
+  warnings.push(
+    ...detectSameParagraphCoeditWarnings(nonConflictingRecords, baseUnits, filePath),
+  );
+
+  // 2. Move-vs-edit / delete-vs-edit structural detection
+  warnings.push(
+    ...detectMoveVsEditWarnings(
+      conflictRecords,
+      ourSpans,
+      theirSpans,
+      baseTokens,
+      conflicts,
+      filePath,
+    ),
+  );
+
+  // 3. Large rewrite on drifted base (>40% of base tokens altered/deleted in files >= 10 tokens)
+  if (baseTokens.length >= 10 && ourSpans.length > 0 && theirSpans.length > 0) {
+    let incomingAlteredBaseTokens = 0;
+    for (const span of theirSpans) {
+      incomingAlteredBaseTokens += span.baseEnd - span.baseStart;
+    }
+    const alteredRatio = incomingAlteredBaseTokens / baseTokens.length;
+    if (alteredRatio > 0.4) {
+      warnings.push({
+        kind: 'large_rewrite_on_drifted_base',
+        severity: 'warn',
+        file_path: filePath,
+        start_line: 1,
+        end_line: Math.max(1, countLines(mergedText) + 1),
+        message: `Incoming proposal alters ${Math.round(alteredRatio * 100)}% of base tokens while main also drifted.`,
+        details: {
+          altered_tokens: incomingAlteredBaseTokens,
+          total_base_tokens: baseTokens.length,
+          altered_ratio: Number(alteredRatio.toFixed(3)),
+        },
+      });
+    }
+  }
+
   return {
     clean: conflicts.length === 0,
     mergedText,
     conflicts,
+    segments,
+    warnings,
     syntaxCheck: checkLatexSyntax(mergedText),
   };
 }

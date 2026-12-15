@@ -19,6 +19,45 @@ export const MergeabilityStatusSchema = z.enum([
 ]);
 export type MergeabilityStatus = z.infer<typeof MergeabilityStatusSchema>;
 
+export const ConflictPolicySchema = z.enum(['reject_on_conflict', 'stage_with_conflicts']);
+export type ConflictPolicy = z.infer<typeof ConflictPolicySchema>;
+
+export const MergeWarningKindSchema = z.enum([
+  'same_paragraph_coedit',
+  'adjacent_sentence_coedit',
+  'track_change_overlap',
+  'ref_integrity_regression',
+  'post_merge_syntax_error',
+  'block_moved_or_deleted',
+  'large_rewrite_on_drifted_base',
+]);
+export type MergeWarningKind = z.infer<typeof MergeWarningKindSchema>;
+
+export const MergeWarningSeveritySchema = z.enum(['info', 'warn', 'blocking']);
+export type MergeWarningSeverity = z.infer<typeof MergeWarningSeveritySchema>;
+
+export const MergeWarningSchema = z.object({
+  kind: MergeWarningKindSchema,
+  severity: MergeWarningSeveritySchema,
+  file_path: z.string().min(1),
+  start_line: z.number().int().min(1),
+  end_line: z.number().int().min(1),
+  message: z.string().min(1),
+  details: z.record(z.string(), z.unknown()).optional(),
+});
+export type MergeWarning = z.infer<typeof MergeWarningSchema>;
+
+export const TrackChangeOverlapSchema = z.object({
+  change_id: z.string().min(1),
+  file_path: z.string().min(1),
+  kind: z.enum(['insert', 'delete', 'replace']),
+  author_principal_id: z.string().min(1),
+  from: z.number().int().nonnegative(),
+  to: z.number().int().nonnegative(),
+  summary: z.string(),
+});
+export type TrackChangeOverlap = z.infer<typeof TrackChangeOverlapSchema>;
+
 export const ProposalVisibilitySchema = z.enum(['team_visible', 'owner_staged']);
 export type ProposalVisibility = z.infer<typeof ProposalVisibilitySchema>;
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Check, X, MapPin } from 'lucide-react';
+import { AlertTriangle, Check, X, MapPin } from 'lucide-react';
 import type { ResolvedTrackedChange } from '../editor/trackChanges';
 import { PrincipalAvatar } from '../components/PrincipalBadge';
 
@@ -22,8 +22,15 @@ export const TrackedChangeCard: React.FC<TrackedChangeCardProps> = ({
   onAccept,
   onReject,
 }) => {
-  const kindMeta =
-    change.kind === 'insert'
+  const isStale = Boolean(change.staleAfterMerge) || Boolean(change.targetTextMismatched);
+
+  const kindMeta = isStale
+    ? {
+        label: 'Stale',
+        badgeCls: 'bg-amber-50 text-amber-800 border-amber-300',
+        accentColor: '#d97706',
+      }
+    : change.kind === 'insert'
       ? {
           label: 'Inserted',
           badgeCls: 'bg-emerald-50 text-emerald-800 border-emerald-200',
@@ -94,6 +101,16 @@ export const TrackedChangeCard: React.FC<TrackedChangeCardProps> = ({
         </button>
       </div>
 
+      {isStale && (
+        <div className="rounded-lg bg-amber-50 border border-amber-200 px-2 py-1.5 text-[10.5px] text-amber-800 flex items-start gap-1.5 leading-snug">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <span>
+            <strong>Target text changed after merge.</strong> Review the updated source before
+            discarding this suggestion so newly merged text isn&apos;t overwritten.
+          </span>
+        </div>
+      )}
+
       {/* Preview Snippet */}
       <div
         style={{
@@ -127,30 +144,47 @@ export const TrackedChangeCard: React.FC<TrackedChangeCardProps> = ({
           })}
         </span>
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onAccept();
-            }}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10.5px] font-medium hover:bg-emerald-700 transition-colors"
-            title="Accept tracked change into LaTeX source"
-          >
-            <Check className="w-3 h-3" />
-            Accept
-          </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onReject();
-            }}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-gray-200 bg-white text-gray-700 hover:bg-red-50 hover:text-red-700 hover:border-red-200 text-[10.5px] font-medium transition-colors"
-            title="Reject tracked change"
-          >
-            <X className="w-3 h-3" />
-            Reject
-          </button>
+          {isStale ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onReject();
+              }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 text-amber-800 hover:bg-red-50 hover:text-red-700 hover:border-red-200 text-[10.5px] font-medium transition-colors"
+              title="Discard stale tracked change without modifying canonical source"
+            >
+              <X className="w-3 h-3" />
+              Discard
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAccept();
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10.5px] font-medium hover:bg-emerald-700 transition-colors"
+                title="Accept tracked change into LaTeX source"
+              >
+                <Check className="w-3 h-3" />
+                Accept
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onReject();
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-gray-200 bg-white text-gray-700 hover:bg-red-50 hover:text-red-700 hover:border-red-200 text-[10.5px] font-medium transition-colors"
+                title="Reject tracked change"
+              >
+                <X className="w-3 h-3" />
+                Reject
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

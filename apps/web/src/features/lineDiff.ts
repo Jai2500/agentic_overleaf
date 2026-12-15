@@ -1,5 +1,9 @@
+import type * as Y from 'yjs';
 import type { Proposal, ProposalAsset } from '@colatex/shared';
+import type { ProposalDetail, ProposalFileDetail } from '../api/client';
 import type { ProposalOverlayHunk } from '../editor/extensions';
+import { offsetToLineNumber } from '../editor/trackChanges';
+import { resolveAnchorOffsets } from '../stores/yjsManager';
 
 export type ProposalFileChangeKind = 'added' | 'deleted' | 'modified';
 
@@ -431,4 +435,245 @@ export function classifyProposalFileChanges(
       deletedLines,
     };
   });
+}
+
+// ---- Two-Lens Proposal Merge Preview & Word-Level Diff Helpers ----
+
+export type ProposalDiffLens = 'merge_preview' | 'author_diff';
+
+export interface ResolvedProposalFileDiffView {
+  lens: ProposalDiffLens;
+  hasDrift: boolean;
+  canToggleLens: boolean;
+  oldText: string;
+  newText: string;
+  fullPreviewText: string;
+  noOpMerge: boolean;
+}
+
+/**
+ * Selects the exact old/new text pair for a proposal file under the Two-Lens Diff model:
+ * - When the file drifted since `base` AND `current`/`merged` are available, defaults to
+ *   `'merge_preview'` (`current -> merged`) so concurrent human edits remain intact context.
+ * - Allows switching to `'author_diff'` (`base -> proposed`) on demand.
+ */
+export function resolveProposalFileDiffView(
+  fileDetail: ProposalFileDetail,
+  preferredLens?: ProposalDiffLens,
+): ResolvedProposalFileDiffView {
+  const hasDrift = Boolean(
+    fileDetail.has_drift ??
+      (fileDetail.current !== undefined &&
+        normalizeLineEndings(fileDetail.base) !== normalizeLineEndings(fileDetail.current)),
+  );
+  const canToggleLens =
+    hasDrift && fileDetail.current !== undefined && fileDetail.merged !== undefined;
+
+  const lens: ProposalDiffLens = canToggleLens
+    ? (preferredLens ?? 'merge_preview')
+    : 'author_diff';
+
+  if (lens === 'merge_preview' && fileDetail.current !== undefined && fileDetail.merged !== undefined) {
+    return {
+      lens: 'merge_preview',
+      hasDrift,
+      canToggleLens,
+      oldText: fileDetail.current,
+      newText: fileDetail.merged,
+      fullPreviewText: fileDetail.merged,
+      noOpMerge: Boolean(fileDetail.no_op_merge),
+    };
+  }
+
+  return {
+    lens: 'author_diff',
+    hasDrift,
+    canToggleLens,
+    oldText: fileDetail.base,
+    newText: fileDetail.proposed,
+    fullPreviewText: fileDetail.proposed,
+    noOpMerge: Boolean(fileDetail.no_op_merge),
+  };
+}
+
+/**
+ * Extracts `filePath -> merged_hash` for OCC `expected_merged_hashes` on Accept.
+ */
+export function extractExpectedMergedHashes(
+  detail: Pick<ProposalDetail, 'files'> | null | undefined,
+): Record<string, string> | undefined {
+  if (!detail?.files) return undefined;
+  const out: Record<string, string> = {};
+  for (const [path, file] of Object.entries(detail.files)) {
+    if (file.merged_hash) {
+      out[path] = file.merged_hash;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Returns true when every touched text file in `detail` is already identical to `main`
+ * (`no_op_merge === true`) and there are no proposed binary asset changes.
+ */
+export function isProposalAllNoOp(
+  detail: Pick<ProposalDetail, 'files' | 'proposed_assets'> | null | undefined,
+): boolean {
+  if (!detail?.files) return false;
+  if ((detail.proposed_assets?.length ?? 0) > 0) return false;
+  const entries = Object.values(detail.files);
+  return entries.length > 0 && entries.every((f) => f.no_op_merge === true);
+}
+
+export interface WordDiffToken {
+  kind: 'same' | 'add' | 'del';
+  text: string;
+}
+
+function tokenizeWords(text: string): string[] {
+  if (!text) return [];
+  // Split into whitespace runs, LaTeX commands (\foo), words, and punctuation
+  return text.match(/\s+|\\[A-Za-z@]+|\w+|[^\s\w\\]+/g) ?? [text];
+}
+
+function mergeAdjacentWordTokens(tokens: WordDiffToken[]): WordDiffToken[] {
+  const out: WordDiffToken[] = [];
+  for (const tok of tokens) {
+    if (!tok.text) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.kind === tok.kind) {
+      prev.text += tok.text;
+    } else {
+      out.push({ ...tok });
+    }
+  }
+  return out;
+}
+
+/**
+ * Computes a lightweight word-level LCS diff between `baseText` and `targetText`
+ * for inline highlighting inside the 3-Way Clash Resolver.
+ */
+export function computeWordDiffTokens(baseText: string, targetText: string): WordDiffToken[] {
+  const oldTokens = tokenizeWords(baseText);
+  const newTokens = tokenizeWords(targetText);
+  if (oldTokens.length === 0 && newTokens.length === 0) return [];
+  if (oldTokens.length === 0) return [{ kind: 'add', text: targetText }];
+  if (newTokens.length === 0) return [{ kind: 'del', text: baseText }];
+
+  let prefix = 0;
+  const minLen = Math.min(oldTokens.length, newTokens.length);
+  while (prefix < minLen && oldTokens[prefix] === newTokens[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    oldTokens[oldTokens.length - 1 - suffix] === newTokens[newTokens.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const out: WordDiffToken[] = [];
+  for (let i = 0; i < prefix; i += 1) {
+    out.push({ kind: 'same', text: oldTokens[i] });
+  }
+
+  const midOld = oldTokens.slice(prefix, oldTokens.length - suffix);
+  const midNew = newTokens.slice(prefix, newTokens.length - suffix);
+  const n = midOld.length;
+  const m = midNew.length;
+
+  if (n === 0) {
+    for (const t of midNew) out.push({ kind: 'add', text: t });
+  } else if (m === 0) {
+    for (const t of midOld) out.push({ kind: 'del', text: t });
+  } else if (n * m <= 250_000) {
+    const width = m + 1;
+    const dp = new Int32Array((n + 1) * width);
+    for (let i = n - 1; i >= 0; i -= 1) {
+      const rowOffset = i * width;
+      const nextRowOffset = (i + 1) * width;
+      const oldVal = midOld[i];
+      for (let j = m - 1; j >= 0; j -= 1) {
+        if (oldVal === midNew[j]) {
+          dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
+        } else {
+          const down = dp[nextRowOffset + j];
+          const right = dp[rowOffset + j + 1];
+          dp[rowOffset + j] = down >= right ? down : right;
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (midOld[i] === midNew[j]) {
+        out.push({ kind: 'same', text: midOld[i] });
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * width + j] >= dp[i * width + j + 1]) {
+        out.push({ kind: 'del', text: midOld[i] });
+        i += 1;
+      } else {
+        out.push({ kind: 'add', text: midNew[j] });
+        j += 1;
+      }
+    }
+    while (i < n) out.push({ kind: 'del', text: midOld[i++] });
+    while (j < m) out.push({ kind: 'add', text: midNew[j++] });
+  } else {
+    for (const t of midOld) out.push({ kind: 'del', text: t });
+    for (const t of midNew) out.push({ kind: 'add', text: t });
+  }
+
+  for (let k = 0; k < suffix; k += 1) {
+    out.push({ kind: 'same', text: oldTokens[oldTokens.length - suffix + k] });
+  }
+
+  return mergeAdjacentWordTokens(out);
+}
+
+/**
+ * Builds anchored non-destructive CodeMirror overlay hunks for an inspected proposal:
+ * 1. Prefers exact `live -> merged` diff when `detail.files[activeFile.path]` has `current` & `merged`.
+ * 2. Otherwise anchors each hunk via `Y.RelativePosition` (`base_start_relpos`/`base_end_relpos`)
+ *    or `TextQuoteSelector` against `liveDocText`, falling back to `start_line`.
+ */
+export function buildAnchoredOverlayHunks(params: {
+  proposal: Proposal | null;
+  detail?: ProposalDetail | null;
+  activeFileId: string;
+  activeFilePath: string;
+  ydoc: Y.Doc | null;
+  liveDocText: string;
+}): ProposalOverlayHunk[] {
+  const { proposal, detail, activeFileId, activeFilePath, ydoc, liveDocText } = params;
+  if (!proposal) return [];
+
+  const fileDetail = detail?.files?.[activeFilePath];
+  if (fileDetail && fileDetail.current !== undefined && fileDetail.merged !== undefined) {
+    return extractMinimalOverlayHunks(fileDetail.current, fileDetail.merged, 1);
+  }
+
+  const hunks: ProposalOverlayHunk[] = [];
+  for (const h of proposal.hunks ?? []) {
+    if (h.file_id !== activeFileId && h.file_path !== activeFilePath) continue;
+    let startLine = h.start_line ?? 1;
+    if (h.base_start_relpos && h.base_end_relpos) {
+      const resolved = resolveAnchorOffsets(
+        ydoc,
+        liveDocText,
+        h.base_start_relpos,
+        h.base_end_relpos,
+        { exact: h.base_text, prefix: '', suffix: '' },
+      );
+      if (resolved) {
+        startLine = offsetToLineNumber(liveDocText, resolved.from);
+      }
+    }
+    hunks.push(...extractMinimalOverlayHunks(h.base_text, h.proposed_text, startLine));
+  }
+  return hunks;
 }

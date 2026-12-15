@@ -39,7 +39,8 @@ import {
 import { useWorkspaceStore, type AutocompleteAcceptKey } from '../stores/workspaceStore';
 import { useResolvedTheme } from '../stores/useResolvedTheme';
 import { getCalmnessCapabilities, isTypingShieldActive } from '../stores/calmness';
-import { useCreateComment, useCreateProposal } from '../api/queries';
+import { apiClient } from '../api/client';
+import { useCreateComment, useCreateProposal, useProposalDetail } from '../api/queries';
 import { synctexForward, triggerLocalCompileFromStore } from '../api/daemon';
 import {
   createLatexCompletionSource,
@@ -47,8 +48,8 @@ import {
   latexLanguageSupport,
 } from './latexLanguage';
 import {
+  buildAnchoredOverlayHunks,
   classifyProposalFileChanges,
-  extractMinimalOverlayHunks,
 } from '../features/lineDiff';
 import { BinaryAssetViewer } from '../components/BinaryAssetViewer';
 import { MentionTextarea } from '../components/MentionTextarea';
@@ -181,6 +182,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
 
   const createComment = useCreateComment(projectId);
   const createProposal = useCreateProposal(projectId);
+  const inspectedProposalDetailQuery = useProposalDetail(projectId, inspectedProposalId);
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -546,26 +548,22 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     view.dispatch({ effects: setProposalMarkersEffect.of(markers) });
   }, [proposals, activeFile, calmnessMode]);
 
-  // Sync non-destructive proposal inline diff overlay (only changed spans, never striking unchanged middle lines)
+  // Sync non-destructive proposal inline diff overlay anchored to live document via
+  // live -> merged (when proposal detail is loaded) or Y.RelativePosition on Y.Doc
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !activeFile || !caps.showProposalGutter) return;
-    const hunks: ProposalOverlayHunk[] = [];
-    if (inspectedProposal?.hunks) {
-      for (const h of inspectedProposal.hunks) {
-        if (h.file_id === activeFile.id || h.file_path === activeFile.path) {
-          hunks.push(
-            ...extractMinimalOverlayHunks(
-              h.base_text,
-              h.proposed_text,
-              h.start_line ?? 1,
-            ),
-          );
-        }
-      }
-    }
+    const managed = managedDocRef.current;
+    const hunks: ProposalOverlayHunk[] = buildAnchoredOverlayHunks({
+      proposal: inspectedProposal,
+      detail: inspectedProposalDetailQuery.data,
+      activeFileId: activeFile.id,
+      activeFilePath: activeFile.path,
+      ydoc: managed?.ydoc ?? null,
+      liveDocText: view.state.doc.toString(),
+    });
     view.dispatch({ effects: setProposalOverlayEffect.of(hunks) });
-  }, [inspectedProposal, activeFile, caps.showProposalGutter]);
+  }, [inspectedProposal, inspectedProposalDetailQuery.data, activeFile, caps.showProposalGutter]);
 
   // Sync anchored inline comment highlights
   useEffect(() => {
@@ -704,10 +702,13 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     }
 
     try {
+      const fileSnapshot = await apiClient.readFile(projectId, activeFile.path);
       const created = await createProposal.mutateAsync({
         title: promoteTcTitle.trim(),
         rationale: promoteTcRationale.trim(),
         description_md: '',
+        ...(fileSnapshot.rev_id ? { base_revision_id: fileSnapshot.rev_id } : {}),
+        conflict_policy: 'stage_with_conflicts',
         supersedes_proposal_ids: [],
         edits: [
           {

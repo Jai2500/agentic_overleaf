@@ -466,7 +466,7 @@ export function createBoundMcpServer(
   // 1. read_document
   server.tool(
     'read_document',
-    'Read a canonical, historical, or proposal LaTeX/BibTeX document with line numbers and rev_id anchor.',
+    'Read a canonical, historical, or proposal LaTeX/BibTeX document with line numbers, rev_id anchor, ETag, and pending track changes count. Always pass the returned `rev_id` as `base_rev_id` when calling `create_proposal` or rebasing via `update_proposal`.',
     {
       project_id: z.string().optional(),
       path: z.string().min(1),
@@ -486,7 +486,11 @@ export function createBoundMcpServer(
           endLine: args.end_line,
           includeLineNumbers: args.include_line_numbers,
         });
-        return jsonToolResult(res);
+        const pendingTrackChangesCount = kernel.crdt.listTrackChanges(pid, res.path).length;
+        return jsonToolResult({
+          ...res,
+          pending_track_changes_count: pendingTrackChangesCount,
+        });
       } catch (err) {
         return errorToolResult(err);
       }
@@ -556,13 +560,20 @@ export function createBoundMcpServer(
   // 5. create_proposal
   server.tool(
     'create_proposal',
-    'Create an isolated Git-backed Proposal on refs/proposals/<id> without mutating live canonical main. Requires non-empty rationale.',
+    'Create an isolated Git-backed Proposal on refs/proposals/<id> without mutating live canonical main. Requires non-empty rationale and `base_rev_id` from `read_document` so concurrent human edits are never overwritten. Defaults to `conflict_policy: "reject_on_conflict"` (returns 409 stale_base_conflict with diff3 hunks on overlapping/adjacent drift).',
     {
       project_id: z.string().optional(),
       title: z.string().min(1).max(200),
       rationale: z.string().max(4000),
       description_md: z.string().optional(),
-      base_rev_id: z.string().optional(),
+      base_rev_id: z
+        .string()
+        .min(1)
+        .describe('Required revision ID (`rev_id`) returned by `read_document` when you read the file.'),
+      base_etags: z.record(z.string(), z.string()).optional(),
+      conflict_policy: z
+        .enum(['reject_on_conflict', 'stage_with_conflicts'])
+        .default('reject_on_conflict'),
       visibility: z.enum(['team_visible', 'owner_staged']).optional(),
       linked_discussion_id: z.string().optional(),
       linked_comment_id: z.string().optional(),
@@ -602,6 +613,8 @@ export function createBoundMcpServer(
           rationale: args.rationale,
           description_md: args.description_md ?? '',
           base_revision_id: args.base_rev_id,
+          base_etags: args.base_etags,
+          conflict_policy: args.conflict_policy ?? 'reject_on_conflict',
           visibility: args.visibility,
           linked_discussion_id: args.linked_discussion_id,
           linked_comment_id: args.linked_comment_id,
@@ -610,12 +623,23 @@ export function createBoundMcpServer(
           assets: resolvedAssets,
           idempotency_key: args.idempotency_key,
         });
+        const evalSummary = kernel.mergeEngine.getLastEvaluationSummary(proposal.id);
+        const autoRebased = proposal.mergeability === 'auto_rebased';
+        const mergeWarnings = evalSummary?.warnings ?? [];
+        const driftNotice = autoRebased
+          ? 'Canonical main advanced in a disjoint region since base_rev_id; your proposal was anchored cleanly and will auto-rebase on merge.'
+          : mergeWarnings.length > 0
+            ? `${mergeWarnings.length} merge warning(s) noted against live canonical main.`
+            : null;
         return jsonToolResult({
           proposal_id: proposal.id,
           git_ref: proposal.git_ref,
           revision_number: proposal.revision_number,
           status: proposal.status,
           mergeability: proposal.mergeability,
+          auto_rebased: autoRebased,
+          merge_warnings: mergeWarnings,
+          drift_notice: driftNotice,
           visibility: proposal.visibility,
           verification_badges: proposal.verification_badges,
           proposal,
@@ -629,12 +653,17 @@ export function createBoundMcpServer(
   // 6. update_proposal
   server.tool(
     'update_proposal',
-    'Update or withdraw your own existing proposal (increments revision_number).',
+    'Update or withdraw your own existing proposal (increments revision_number). Pass `base_rev_id` from `read_document` to rebase cleanly onto the latest revision while carrying forward untouched files.',
     {
       project_id: z.string().optional(),
       proposal_id: z.string().min(1),
       title: z.string().optional(),
       rationale_append: z.string().optional(),
+      base_rev_id: z.string().min(1).optional(),
+      apply_to: z.enum(['proposal_head', 'base']).optional(),
+      conflict_policy: z
+        .enum(['reject_on_conflict', 'stage_with_conflicts'])
+        .default('reject_on_conflict'),
       rebase_to_latest: z.boolean().optional(),
       status: z.enum(['draft', 'open', 'withdrawn']).optional(),
       edits: z
@@ -670,17 +699,31 @@ export function createBoundMcpServer(
         const proposal = await kernel.updateProposal(ctx, pid, args.proposal_id, {
           title: args.title,
           rationale_append: args.rationale_append,
+          base_revision_id: args.base_rev_id,
+          apply_to: args.apply_to,
+          conflict_policy: args.conflict_policy ?? 'reject_on_conflict',
           rebase_to_latest: args.rebase_to_latest,
           status: args.status,
           edits: args.edits,
           assets: resolvedAssets,
           idempotency_key: args.idempotency_key,
         });
+        const evalSummary = kernel.mergeEngine.getLastEvaluationSummary(proposal.id);
+        const autoRebased = proposal.mergeability === 'auto_rebased';
+        const mergeWarnings = evalSummary?.warnings ?? [];
+        const driftNotice = autoRebased
+          ? 'Canonical main advanced in a disjoint region since base_rev_id; proposal will auto-rebase cleanly on merge.'
+          : mergeWarnings.length > 0
+            ? `${mergeWarnings.length} merge warning(s) noted against live canonical main.`
+            : null;
         return jsonToolResult({
           proposal_id: proposal.id,
           revision_number: proposal.revision_number,
           status: proposal.status,
           mergeability: proposal.mergeability,
+          auto_rebased: autoRebased,
+          merge_warnings: mergeWarnings,
+          drift_notice: driftNotice,
           verification_badges: proposal.verification_badges,
           proposal,
         });

@@ -136,6 +136,7 @@ describe('Read-Only Git Smart HTTP, Signed Canonical PDF Links & MCP Search/PDF 
         body: {
           title: 'Private staged edit',
           rationale: 'Keep hidden from git clone/ls-remote.',
+          base_revision_id: harness.server.sqlite.getProjectById(pid)!.head_revision_id!,
           visibility: 'owner_staged',
           edits: [
             {
@@ -304,6 +305,7 @@ describe('Read-Only Git Smart HTTP, Signed Canonical PDF Links & MCP Search/PDF 
         body: {
           title: 'Add Theorem 42',
           rationale: 'Add convergence bound theorem.',
+          base_revision_id: harness.server.sqlite.getProjectById(pid)!.head_revision_id!,
           edits: [
             {
               path: 'main.tex',
@@ -600,6 +602,7 @@ describe('Read-Only Git Smart HTTP, Signed Canonical PDF Links & MCP Search/PDF 
       arguments: {
         title: 'Add signed-upload ablation figure',
         rationale: 'Attach figure uploaded via short-lived signed URL.',
+        base_rev_id: harness.server.sqlite.getProjectById(pid)!.head_revision_id!,
         proposed_assets: [
           {
             path: uploadBody.path,

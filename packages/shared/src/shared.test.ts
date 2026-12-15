@@ -6,11 +6,16 @@ import {
   DEFAULT_MAX_TURNS_PER_AGENT_PER_ROUND,
   DEFAULT_PROPOSAL_VISIBILITY,
   DEFAULT_SERVER_PORT,
+  ConflictPolicySchema,
   CreateProposalRequestSchema,
   DiscussionThreadSchema,
+  MergeProposalRequestSchema,
+  MergeWarningKindSchema,
+  MergeWarningSchema,
   PrincipalSchema,
   ProposalAssetSchema,
   ProposalSchema,
+  TrackChangeOverlapSchema,
   UpdateProposalRequestSchema,
   capabilityAtLeast,
   createPrefixedId,
@@ -181,5 +186,75 @@ describe('@colatex/shared schemas & permissions', () => {
       updated_at: new Date().toISOString(),
     });
     expect(prop.proposed_assets).toHaveLength(1);
+  });
+
+  it('validates concurrency, merge warning, track-change overlap, and extended proposal DTO schemas', () => {
+    expect(ConflictPolicySchema.parse('reject_on_conflict')).toBe('reject_on_conflict');
+    expect(ConflictPolicySchema.parse('stage_with_conflicts')).toBe('stage_with_conflicts');
+    expect(ConflictPolicySchema.safeParse('force_overwrite').success).toBe(false);
+
+    for (const kind of [
+      'same_paragraph_coedit',
+      'adjacent_sentence_coedit',
+      'track_change_overlap',
+      'ref_integrity_regression',
+      'post_merge_syntax_error',
+      'block_moved_or_deleted',
+      'large_rewrite_on_drifted_base',
+    ] as const) {
+      expect(MergeWarningKindSchema.parse(kind)).toBe(kind);
+    }
+
+    const warning = MergeWarningSchema.parse({
+      kind: 'adjacent_sentence_coedit',
+      severity: 'warn',
+      file_path: 'sections/intro.tex',
+      start_line: 12,
+      end_line: 14,
+      message: 'Adjacent sentences were co-edited in the same paragraph.',
+      details: { paragraph_index: 2 },
+    });
+    expect(warning.severity).toBe('warn');
+
+    const overlap = TrackChangeOverlapSchema.parse({
+      change_id: 'tc_01',
+      file_path: 'sections/intro.tex',
+      kind: 'replace',
+      author_principal_id: 'usr_alice',
+      from: 100,
+      to: 140,
+      summary: 'Replace wording in intro',
+    });
+    expect(overlap.kind).toBe('replace');
+
+    const createReq = CreateProposalRequestSchema.parse({
+      title: 'Refine introduction',
+      rationale: 'Improves clarity while anchored to rev_1.',
+      base_revision_id: 'rev_1',
+      base_etags: { 'sections/intro.tex': '"abc123"' },
+      conflict_policy: 'reject_on_conflict',
+      edits: [{ path: 'sections/intro.tex', new_content: 'Updated intro.' }],
+    });
+    expect(createReq.conflict_policy).toBe('reject_on_conflict');
+    expect(createReq.base_etags?.['sections/intro.tex']).toBe('"abc123"');
+
+    const updateReq = UpdateProposalRequestSchema.parse({
+      base_revision_id: 'rev_2',
+      apply_to: 'base',
+      conflict_policy: 'stage_with_conflicts',
+      edits: [{ path: 'sections/intro.tex', new_content: 'Reconciled intro.' }],
+    });
+    expect(updateReq.base_revision_id).toBe('rev_2');
+    expect(updateReq.apply_to).toBe('base');
+
+    const mergeReq = MergeProposalRequestSchema.parse({
+      expected_live_head_vector: { fil_1: 'base64vec==' },
+      expected_merged_hashes: { 'sections/intro.tex': 'deadbeef' },
+      acknowledge_warnings: true,
+      track_change_policy: 'mark_stale',
+    });
+    expect(mergeReq.expected_merged_hashes?.['sections/intro.tex']).toBe('deadbeef');
+    expect(mergeReq.acknowledge_warnings).toBe(true);
+    expect(mergeReq.track_change_policy).toBe('mark_stale');
   });
 });

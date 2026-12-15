@@ -727,16 +727,17 @@ describe('CoLaTeX Phase 1 MVP — Real Cross-App E2E Suite', () => {
   it('e) runs real colatex daemon connected to Hub: PNA CORS, PDF serving, SyncTeX forward/inverse, metadata-only CompileReport & Proposal Preview', async () => {
     // Create an open proposal for isolated Proposal Preview verification
     setAuthToken(agent1Token);
-    const currentMain = await apiClient.getFileContent(projectId, 'main.tex');
+    const currentMainFile = await apiClient.readFile(projectId, 'main.tex');
     const previewProposal = await apiClient.createProposal(projectId, {
       title: 'Add expanded conclusion paragraph',
       rationale: 'Tests isolated daemon proposal PDF preview and page_count_delta.',
       description_md: '',
+      base_revision_id: currentMainFile.rev_id,
       supersedes_proposal_ids: [],
       edits: [
         {
           path: 'main.tex',
-          new_content: `${currentMain}\n% PROPOSAL_PREVIEW_MARKER\n`,
+          new_content: `${currentMainFile.content}\n% PROPOSAL_PREVIEW_MARKER\n`,
         },
       ],
     });
@@ -1045,4 +1046,233 @@ describe('CoLaTeX Phase 1 MVP — Real Cross-App E2E Suite', () => {
     expect(sseChunk).toContain('data: ');
     expect(sseChunk).toContain('"proposal.merged"');
   });
+
+  it('g) enforces causal anchoring, zero silent overwrites, auto-rebase, and 409 stale_base_conflict / stage_with_conflicts on concurrent human edits', async () => {
+    setAuthToken(aliceToken);
+
+    // Seed an unambiguous earlier paragraph and final paragraph over live /ws/yjs before t0
+    const aliceText = aliceDoc!.getText(YJS_TEXT_FIELD);
+    const bobText = bobDoc!.getText(YJS_TEXT_FIELD);
+    const earlierSentence =
+      'Our early experimental protocol evaluates convergence across three benchmark datasets.';
+    const finalSentence =
+      'The final conclusion summarizes our empirical findings for collaborative writing.';
+
+    const introIdx = aliceText.toString().indexOf('\\section{Introduction}');
+    expect(introIdx).toBeGreaterThan(-1);
+    const endDocIdx = aliceText.toString().indexOf('\\end{document}');
+    expect(endDocIdx).toBeGreaterThan(introIdx);
+
+    aliceDoc!.transact(() => {
+      aliceText.insert(
+        endDocIdx,
+        `\n\\section{Final Remarks}\n${finalSentence}\n\n`,
+      );
+      const introLineEnd = aliceText.toString().indexOf('\n', introIdx);
+      aliceText.insert(
+        introLineEnd + 1,
+        `\n${earlierSentence}\n\n`,
+      );
+    });
+
+    await waitForCondition(
+      () =>
+        server.crdt.getFileText(projectId, mainFileId).includes(earlierSentence) &&
+        server.crdt.getFileText(projectId, mainFileId).includes(finalSentence) &&
+        bobText.toString().includes(finalSentence),
+      5000,
+    );
+
+    const mcpClient = new StdioMcpClient(baseUrl, projectId, agent1Token);
+    try {
+      await mcpClient.request('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'e2e-concurrency-agent', version: '1.0.0' },
+      });
+
+      // t0: Agent reads main.tex via MCP read_document (captures rev_id = R0)
+      const readDoc = await mcpClient.callTool<{ content: string; rev_id: string }>(
+        'read_document',
+        { path: 'main.tex' },
+      );
+      expect(readDoc.isError).toBe(false);
+      const R0 = readDoc.data.rev_id;
+      const baseContent = readDoc.data.content;
+      expect(R0).toMatch(/^rev_/);
+      expect(baseContent).toContain(earlierSentence);
+      expect(baseContent).toContain(finalSentence);
+
+      // t1: Human concurrently edits the final paragraph over live /ws/yjs
+      const humanBlueAddition =
+        '\\textcolor{blue}{Now I changed this after what the agent proposed...}';
+      const finalSentenceEnd =
+        aliceText.toString().indexOf(finalSentence) + finalSentence.length;
+      aliceDoc!.transact(() => {
+        aliceText.insert(finalSentenceEnd, ` ${humanBlueAddition}`);
+      });
+
+      await waitForCondition(
+        () => server.crdt.getFileText(projectId, mainFileId).includes(humanBlueAddition),
+        5000,
+      );
+
+      // (a) Unanchored REST new_content without base_revision_id -> 422 missing_base_revision
+      const unanchoredRes = await originalFetch(
+        `${baseUrl}/api/v1/projects/${projectId}/proposals`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${agent1Token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            title: 'Unanchored stale overwrite attempt',
+            rationale: 'Attempting new_content without base_revision_id must be rejected.',
+            description_md: '',
+            supersedes_proposal_ids: [],
+            edits: [
+              {
+                path: 'main.tex',
+                new_content: baseContent.replace(
+                  earlierSentence,
+                  'Unanchored edit that would silently erase human changes.',
+                ),
+              },
+            ],
+          }),
+        },
+      );
+      expect(unanchoredRes.status).toBe(422);
+      const unanchoredErr = (await unanchoredRes.json()) as {
+        error: { code: string };
+      };
+      expect(unanchoredErr.error.code).toBe('missing_base_revision');
+      // Verify live document still has the human's blue text untouched
+      expect(server.crdt.getFileText(projectId, mainFileId)).toContain(humanBlueAddition);
+
+      // (b) Anchored MCP create_proposal(base_rev_id: R0) editing an EARLIER paragraph -> auto_rebased
+      const agentEarlierReplacement =
+        'Our revised experimental protocol evaluates convergence across five rigorous benchmark datasets.';
+      const autoRebaseRes = await mcpClient.callTool<{
+        proposal_id: string;
+        mergeability: string;
+        auto_rebased: boolean;
+      }>('create_proposal', {
+        title: 'Expand benchmark suite in earlier paragraph',
+        rationale: 'Disjoint earlier-paragraph edit anchored at R0 should auto-rebase cleanly.',
+        base_rev_id: R0,
+        edits: [
+          {
+            path: 'main.tex',
+            new_content: baseContent.replace(earlierSentence, agentEarlierReplacement),
+          },
+        ],
+      });
+      expect(autoRebaseRes.isError).toBe(false);
+      expect(autoRebaseRes.data.mergeability).toBe('auto_rebased');
+      expect(autoRebaseRes.data.auto_rebased).toBe(true);
+
+      // Merge the auto-rebased proposal and verify BOTH agent edit AND human blue text survive!
+      setAuthToken(aliceToken);
+      const autoDetail = await apiClient.getProposal(projectId, autoRebaseRes.data.proposal_id);
+      const mergeAuto = await apiClient.mergeProposal(projectId, autoRebaseRes.data.proposal_id, {
+        expected_live_head_vector: autoDetail.live_head_vector,
+        hunk_resolutions: {},
+        commit_message: 'Merge auto-rebased earlier-paragraph edit',
+      });
+      expect(mergeAuto.proposal.status).toBe('merged');
+
+      await waitForCondition(
+        () =>
+          aliceText.toString().includes(agentEarlierReplacement) &&
+          aliceText.toString().includes(humanBlueAddition) &&
+          bobText.toString().includes(agentEarlierReplacement) &&
+          bobText.toString().includes(humanBlueAddition),
+        5000,
+      );
+
+      // (c) Anchored MCP create_proposal(base_rev_id: R0) editing the SAME final sentence
+      // Default conflict_policy ('reject_on_conflict') -> 409 stale_base_conflict with current_rev_id & diff3 conflicts
+      const agentCompetingFinal =
+        'The final conclusion thoroughly synthesizes our empirical findings and future research directions.';
+      const rejectedConflictRes = await mcpClient.callTool<{
+        error: {
+          status: number;
+          code: string;
+          details: {
+            base_rev_id: string;
+            current_rev_id: string;
+            conflicts: Array<{
+              base_text: string;
+              ours_text: string;
+              theirs_text: string;
+            }>;
+          };
+        };
+      }>('create_proposal', {
+        title: 'Rewrite final conclusion sentence (conflicting)',
+        rationale: 'Competing edit to the same final sentence after concurrent human edit.',
+        base_rev_id: R0,
+        edits: [
+          {
+            path: 'main.tex',
+            new_content: baseContent.replace(finalSentence, agentCompetingFinal),
+          },
+        ],
+      });
+      expect(rejectedConflictRes.isError).toBe(true);
+      expect(rejectedConflictRes.data.error.status).toBe(409);
+      expect(rejectedConflictRes.data.error.code).toBe('stale_base_conflict');
+      expect(rejectedConflictRes.data.error.details.current_rev_id).toMatch(/^rev_/);
+      expect(rejectedConflictRes.data.error.details.current_rev_id).not.toBe(R0);
+      expect(rejectedConflictRes.data.error.details.conflicts.length).toBeGreaterThanOrEqual(1);
+      expect(
+        rejectedConflictRes.data.error.details.conflicts.some((c) =>
+          c.ours_text.includes(humanBlueAddition),
+        ),
+      ).toBe(true);
+
+      // With conflict_policy: 'stage_with_conflicts' -> stages cleanly as `conflicted` for 3-way resolution
+      const stagedConflictRes = await mcpClient.callTool<{
+        proposal_id: string;
+        mergeability: string;
+      }>('create_proposal', {
+        title: 'Rewrite final conclusion sentence (staged for 3-way resolution)',
+        rationale: 'Stage conflicting edit explicitly so human can resolve via 3-way Clash Resolver.',
+        base_rev_id: R0,
+        conflict_policy: 'stage_with_conflicts',
+        edits: [
+          {
+            path: 'main.tex',
+            new_content: baseContent.replace(finalSentence, agentCompetingFinal),
+          },
+        ],
+      });
+      expect(stagedConflictRes.isError).toBe(false);
+      expect(stagedConflictRes.data.mergeability).toBe('conflicted');
+
+      const stagedDetail = await apiClient.getProposal(
+        projectId,
+        stagedConflictRes.data.proposal_id,
+      );
+      expect(stagedDetail.mergeability).toBe('conflicted');
+      expect(stagedDetail.conflicts.length).toBeGreaterThanOrEqual(1);
+      expect(
+        stagedDetail.conflicts.some(
+          (c) =>
+            c.ours_text.includes(humanBlueAddition) &&
+            c.theirs_text.includes(agentCompetingFinal),
+        ),
+      ).toBe(true);
+
+      // Clean up staged proposal
+      await apiClient.rejectProposal(projectId, stagedConflictRes.data.proposal_id, {
+        request_revision: false,
+        reason: 'Verified 3-way staged conflict resolution payload in E2E',
+      });
+    } finally {
+      await mcpClient.close();
+    }
+  }, 20_000);
 });

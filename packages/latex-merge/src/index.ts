@@ -30,6 +30,10 @@ export {
   threeWayTextMerge,
   threeWayBibMerge,
   tokenizeLatexSemantic,
+  assembleResolvedMerge,
+  type SemanticUnit,
+  type MergeSegment,
+  type LatexMergeWarning,
   type ThreeWayMergeOptions,
   type ThreeWayMergeResult,
 } from './threeWayMerge.js';

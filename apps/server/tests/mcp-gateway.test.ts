@@ -466,6 +466,7 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
       arguments: {
         title: 'Observer attempt',
         rationale: 'Should be blocked by RBAC',
+        base_rev_id: harness.server.sqlite.getProjectById(pid)!.head_revision_id!,
         edits: [{ path: 'main.tex', new_content: 'nope' }],
       },
     });

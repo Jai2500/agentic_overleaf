@@ -242,8 +242,11 @@ export function useMergeProposal(projectId: string) {
   return useMutation({
     mutationFn: ({ proposalId, input }: { proposalId: string; input: MergeProposalRequest }) =>
       apiClient.mergeProposal(projectId, proposalId, input),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+      void qc.invalidateQueries({
+        queryKey: queryKeys.proposal(projectId, variables.proposalId),
+      });
       void qc.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
       void qc.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
       void qc.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });

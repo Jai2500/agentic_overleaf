@@ -256,6 +256,7 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     expect(denyPathAttempt.data.error.code).toBe('path_scope_denied');
 
     // Proposer creates valid proposal on main.tex
+    const headRevId = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
     const validProp = await apiJson<{ proposal: { id: string } }>(
       harness.baseUrl,
       `/api/v1/projects/${pid}/proposals`,
@@ -265,6 +266,7 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
         body: {
           title: 'Clarify method',
           rationale: 'Improves method clarity for readers',
+          base_revision_id: headRevId,
           edits: [{ path: 'main.tex', new_content: '\\section{Method}\nClearer formulation.\n' }],
         },
       },

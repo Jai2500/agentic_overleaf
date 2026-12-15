@@ -1323,4 +1323,188 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
     expect(p2.build_id).toBe(p1.build_id);
     expect(observedRuns).toHaveLength(4);
   });
+
+  it('ProjectMirror.materializeProposal compiles files[path].merged when non-conflicted and falls back to proposed when conflicted or absent', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-merged-preview-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    const proposalsById: Record<string, Record<string, unknown>> = {
+      prp_rebased: {
+        id: 'prp_rebased',
+        project_id: 'prj_preview',
+        author_principal_id: 'agt_1',
+        title: 'Auto-rebased proposal',
+        rationale: 'Clean semantic merge with human drift',
+        description_md: '',
+        status: 'open',
+        visibility: 'shared',
+        mergeability: 'auto_rebased',
+        base_revision_id: 'rev_1',
+        evaluated_against_head_oid: null,
+        supersedes_proposal_ids: [],
+        superseded_by_proposal_id: null,
+        merged_revision_id: null,
+        merged_by_principal_id: null,
+        files_touched: ['main.tex'],
+        files: {
+          'main.tex': {
+            base: '\\documentclass{article}\n\\begin{document}\nBase A. Base B.\n\\end{document}\n',
+            proposed: '\\documentclass{article}\n\\begin{document}\nBase A. Agent B.\n\\end{document}\n',
+            current: '\\documentclass{article}\n\\begin{document}\nHuman A. Base B.\n\\end{document}\n',
+            merged: '\\documentclass{article}\n\\begin{document}\nHuman A. Agent B.\n\\end{document}\n',
+            merged_hash: 'a'.repeat(64),
+            has_drift: true,
+            no_op_merge: false,
+          },
+        },
+        created_at: '2026-12-14T00:00:00.000Z',
+        updated_at: '2026-12-14T00:01:00.000Z',
+      },
+      prp_conflicted: {
+        id: 'prp_conflicted',
+        project_id: 'prj_preview',
+        author_principal_id: 'agt_1',
+        title: 'Conflicted proposal',
+        rationale: 'Overlapping edit',
+        description_md: '',
+        status: 'open',
+        visibility: 'shared',
+        mergeability: 'conflicted',
+        base_revision_id: 'rev_1',
+        evaluated_against_head_oid: null,
+        supersedes_proposal_ids: [],
+        superseded_by_proposal_id: null,
+        merged_revision_id: null,
+        merged_by_principal_id: null,
+        files_touched: ['main.tex'],
+        files: {
+          'main.tex': {
+            base: '\\documentclass{article}\n\\begin{document}\nBase A.\n\\end{document}\n',
+            proposed: '\\documentclass{article}\n\\begin{document}\nAgent A.\n\\end{document}\n',
+            current: '\\documentclass{article}\n\\begin{document}\nHuman A.\n\\end{document}\n',
+            merged: '\\documentclass{article}\n\\begin{document}\nHuman A.\n\\end{document}\n',
+            has_drift: true,
+          },
+        },
+        created_at: '2026-12-14T00:00:00.000Z',
+        updated_at: '2026-12-14T00:01:00.000Z',
+      },
+      prp_legacy: {
+        id: 'prp_legacy',
+        project_id: 'prj_preview',
+        author_principal_id: 'agt_1',
+        title: 'Legacy payload without merged',
+        rationale: 'Backwards compat fallback',
+        description_md: '',
+        status: 'open',
+        visibility: 'shared',
+        mergeability: 'clean',
+        base_revision_id: 'rev_1',
+        evaluated_against_head_oid: null,
+        supersedes_proposal_ids: [],
+        superseded_by_proposal_id: null,
+        merged_revision_id: null,
+        merged_by_principal_id: null,
+        files_touched: ['main.tex'],
+        files: {
+          'main.tex': {
+            base: '\\documentclass{article}\n\\begin{document}\nBase A.\n\\end{document}\n',
+            proposed: '\\documentclass{article}\n\\begin{document}\nLegacy Proposed A.\n\\end{document}\n',
+          },
+        },
+        created_at: '2026-12-14T00:00:00.000Z',
+        updated_at: '2026-12-14T00:01:00.000Z',
+      },
+    };
+
+    const mockHub = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_preview/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_preview',
+              name: 'Merged Preview Paper',
+              root_tex_file_id: 'fil_main',
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_preview.git',
+              head_revision_id: 'rev_2',
+              policy: {},
+              created_at: '2026-12-14T00:00:00.000Z',
+              updated_at: '2026-12-14T00:00:00.000Z',
+            },
+            files: [
+              {
+                id: 'fil_main',
+                project_id: 'prj_preview',
+                path: 'main.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_preview:file:fil_main',
+                blob_sha256: null,
+                size_bytes: 80,
+                deleted_at: null,
+                updated_at: '2026-12-14T00:00:00.000Z',
+              },
+            ],
+            principals: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_preview/files/main.tex') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            path: 'main.tex',
+            content: '\\documentclass{article}\n\\begin{document}\nHuman A. Base B.\n\\end{document}\n',
+          }),
+        );
+        return;
+      }
+
+      const propMatch = url.pathname.match(/^\/api\/v1\/projects\/prj_preview\/proposals\/([^/]+)$/);
+      if (req.method === 'GET' && propMatch && proposalsById[propMatch[1]]) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(proposalsById[propMatch[1]]));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const hubUrl = `http://127.0.0.1:${(mockHub.address() as AddressInfo).port}`;
+
+    const hub = new HubClient({ hubUrl, projectId: 'prj_preview' });
+    const mirror = new ProjectMirror({
+      hub,
+      cacheRoot: tmp,
+      connectYjs: false,
+    });
+    await mirror.start();
+    cleanups.push(async () => {
+      mirror.stop();
+    });
+
+    // 1. Non-conflicted proposal with `merged` -> materializes `merged` (exact post-merge PDF preview!)
+    const rebased = await mirror.materializeProposal('prp_rebased');
+    const rebasedTex = await fs.readFile(path.join(rebased.previewWorkDir, 'main.tex'), 'utf8');
+    expect(rebasedTex).toContain('Human A. Agent B.');
+
+    // 2. Conflicted proposal -> falls back to `proposed`
+    const conflicted = await mirror.materializeProposal('prp_conflicted');
+    const conflictedTex = await fs.readFile(path.join(conflicted.previewWorkDir, 'main.tex'), 'utf8');
+    expect(conflictedTex).toContain('Agent A.');
+    expect(conflictedTex).not.toContain('Human A.');
+
+    // 3. Legacy payload without `merged` -> falls back to `proposed`
+    const legacy = await mirror.materializeProposal('prp_legacy');
+    const legacyTex = await fs.readFile(path.join(legacy.previewWorkDir, 'main.tex'), 'utf8');
+    expect(legacyTex).toContain('Legacy Proposed A.');
+  });
 });

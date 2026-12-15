@@ -38,6 +38,9 @@ export {
   YJS_TEXT_FIELD,
   YJS_MANIFEST_MAP_FIELD,
   YJS_TRACK_CHANGES_FIELD,
+  type BatchFileMergeInput,
+  type BatchMinimalDeltaMergeResult,
+  type StaleAfterMergeInfo,
   type TrackChangeSummary,
 } from './crdt/hocuspocus.js';
 export {
@@ -69,7 +72,11 @@ export {
   type SignedGitReadResult,
   type SignedPdfResult,
 } from './middleware/signedTokens.js';
-export { MergeEngine, computeVerificationBadges } from './vcs/merge.js';
+export {
+  MergeEngine,
+  applyResolutionsToMergedText,
+  computeVerificationBadges,
+} from './vcs/merge.js';
 export { DomainKernel } from './kernel/domainKernel.js';
 export {
   parseGitReceivePackCommands,

@@ -26,6 +26,7 @@ describe('Adapter B: workspace open + sidecars + local edit + propose', () => {
 
     const createdPayloads: Array<Record<string, unknown>> = [];
     const updatedPayloads: Array<{ id: string; body: Record<string, unknown> }> = [];
+    const fileFetchRevs: Array<{ path: string; rev: string | null }> = [];
     let authHeaderSeen = '';
 
     const mockHub = http.createServer(async (req, res) => {
@@ -80,6 +81,7 @@ describe('Adapter B: workspace open + sidecars + local edit + propose', () => {
       }
 
       if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_neurips/files/main.tex') {
+        fileFetchRevs.push({ path: 'main.tex', rev: url.searchParams.get('rev') });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -94,6 +96,7 @@ describe('Adapter B: workspace open + sidecars + local edit + propose', () => {
         req.method === 'GET' &&
         url.pathname === '/api/v1/projects/prj_neurips/files/sections/method.tex'
       ) {
+        fileFetchRevs.push({ path: 'sections/method.tex', rev: url.searchParams.get('rev') });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -354,9 +357,16 @@ describe('Adapter B: workspace open + sidecars + local edit + propose', () => {
 
     const diff = await diffWorkspace(wsDir);
     expect(diff.changedFiles.map((f) => f.path)).toEqual(['sections/method.tex']);
-    expect(diff.edits[0].hunks?.[0].start_line).toBe(2);
-    expect(diff.edits[0].hunks?.[0].expected_text).toContain('\\argmin');
-    expect(diff.edits[0].hunks?.[0].replacement_text).toContain('\\operatorname*{arg\\,min}');
+    // Hub API enforces mutual exclusion between new_content and hunks on each ProposalFileEditInput
+    expect(diff.edits[0].new_content).toContain('\\operatorname*{arg\\,min}');
+    expect(diff.edits[0].hunks).toBeUndefined();
+    expect(diff.changedFiles[0].hunks?.[0].start_line).toBe(2);
+    expect(diff.changedFiles[0].hunks?.[0].expected_text).toContain('\\argmin');
+    expect(diff.changedFiles[0].hunks?.[0].replacement_text).toContain('\\operatorname*{arg\\,min}');
+    expect(fileFetchRevs).toEqual([
+      { path: 'main.tex', rev: 'rev_010' },
+      { path: 'sections/method.tex', rev: 'rev_010' },
+    ]);
 
     // 4. Publish new proposal
     const created = await proposeWorkspace({
@@ -370,6 +380,7 @@ describe('Adapter B: workspace open + sidecars + local edit + propose', () => {
     expect(created.proposal?.id).toBe('prp_019a');
     expect(createdPayloads).toHaveLength(1);
     expect(createdPayloads[0].base_revision_id).toBe('rev_010');
+    expect(createdPayloads[0].conflict_policy).toBe('stage_with_conflicts');
 
     // Workspace metadata records active_proposal_id
     const metaAfterCreate = await readWorkspaceMetadata(wsDir);
@@ -388,6 +399,8 @@ describe('Adapter B: workspace open + sidecars + local edit + propose', () => {
     expect(updated.action).toBe('updated');
     expect(updatedPayloads).toHaveLength(1);
     expect(updatedPayloads[0].id).toBe('prp_019a');
+    expect(updatedPayloads[0].body.base_revision_id).toBe('rev_010');
+    expect(updatedPayloads[0].body.conflict_policy).toBe('stage_with_conflicts');
 
     const conflictsMd = await fs.readFile(path.join(wsDir, '.colatex/CONFLICTS.md'), 'utf8');
     expect(conflictsMd).toContain('Merge Conflicts for Proposal `prp_019a`');

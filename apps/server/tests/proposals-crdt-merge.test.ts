@@ -114,6 +114,7 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
     expect(badRationale.data.error.code).toBe('missing_rationale');
 
     // Create owner_staged proposal with missing \cite{nonexistent2025} -> badges catch missing_cite
+    const initialRevId = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
     const staged = await apiJson<{
       proposal: {
         id: string;
@@ -126,6 +127,7 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
       body: {
         title: 'Staged draft with broken cite',
         rationale: 'Drafting introduction citations',
+        base_revision_id: initialRevId,
         visibility: 'owner_staged',
         edits: [
           {
@@ -172,6 +174,7 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
         body: {
           title: `Draft ${i}`,
           rationale: `Testing open proposal cap #${i}`,
+          base_revision_id: initialRevId,
           edits: [{ path: 'main.tex', new_content: `\\documentclass{article}\n\\begin{document}\nDraft ${i}\n\\end{document}\n` }],
         },
       });
@@ -187,6 +190,7 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
         body: {
           title: 'Sixth proposal',
           rationale: 'Should exceed cap',
+          base_revision_id: initialRevId,
           edits: [{ path: 'main.tex', new_content: 'sixth' }],
         },
       },
@@ -226,6 +230,7 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
         body: {
           title: 'Expand introduction opening sentence',
           rationale: 'Clarifies scientific scope of attention mechanisms',
+          base_revision_id: harness.server.sqlite.getProjectById(pid)!.head_revision_id!,
           edits: [{ path: 'main.tex', new_content: updatedText }],
         },
       },
@@ -742,6 +747,7 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
     expect(afterBoth).toContain('Additional motivation sentence.');
 
     // 4) Test diff oscillation detector: reject a proposal, then agent re-submitting identical content -> 409
+    const oscBaseRevId = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
     const toReject = await apiJson<{ proposal: { id: string } }>(
       harness.baseUrl,
       `/api/v1/projects/${pid}/proposals`,
@@ -751,6 +757,7 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
         body: {
           title: 'Bad rewrite',
           rationale: 'Proposing something to reject',
+          base_revision_id: oscBaseRevId,
           edits: [{ path: 'main.tex', new_content: '\\section{Rejected Content}\n' }],
         },
       },
@@ -770,6 +777,7 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
         body: {
           title: 'Re-submit rejected rewrite',
           rationale: 'Trying again',
+          base_revision_id: oscBaseRevId,
           edits: [{ path: 'main.tex', new_content: '\\section{Rejected Content}\n' }],
         },
       },

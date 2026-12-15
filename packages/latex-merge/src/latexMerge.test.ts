@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyTextOps,
+  assembleResolvedMerge,
   buildOutlineTree,
   checkLatexSyntax,
   checkRefIntegrity,
@@ -372,5 +373,271 @@ describe('@colatex/latex-merge: ReDoS & linear-time hardening', () => {
     expect(merged.clean).toBe(true);
     expect(merged.mergedText).toContain('refined by ours');
     expect(merged.mergedText).toContain('refined by theirs');
+  });
+});
+
+describe('@colatex/latex-merge: Wave 1 semantic merge, segments & structural warnings', () => {
+  it('keeps nested atomic environments and multi-line preamble macros atomic and flags concurrent edits', () => {
+    const base = [
+      '\\newcommand{\\loss}[2][0]{%',
+      '  \\mathcal{L}_{#1}(#2)',
+      '}',
+      '',
+      '\\begin{figure}[t]',
+      '  \\begin{figure}[h]',
+      '    \\includegraphics{a.pdf}',
+      '  \\end{figure}',
+      '  \\caption{Outer caption.}',
+      '\\end{figure}',
+      '',
+      '\\begin{theorem}',
+      'Let $x > 0$.',
+      'Then $x^2 > 0$.',
+      '\\end{theorem}',
+      '',
+    ].join('\n');
+
+    const units = tokenizeLatexSemantic(base);
+    expect(units.map((u) => u.text).join('')).toBe(base);
+
+    const macroUnit = units.find((u) => u.text.startsWith('\\newcommand'));
+    expect(macroUnit?.kind).toBe('latex_block');
+    expect(macroUnit?.text).toContain('\\mathcal{L}_{#1}(#2)');
+
+    const figUnit = units.find((u) => u.text.startsWith('\\begin{figure}'));
+    expect(figUnit?.kind).toBe('latex_block');
+    expect(figUnit?.text).toContain('\\caption{Outer caption.}');
+    expect(figUnit?.text.endsWith('\\end{figure}\n')).toBe(true);
+
+    const thmUnit = units.find((u) => u.text.startsWith('\\begin{theorem}'));
+    expect(thmUnit?.kind).toBe('latex_block');
+
+    // Concurrent edits to DIFFERENT lines inside the same figure block must conflict!
+    const ours = base.replace('a.pdf', 'a_v2.pdf');
+    const theirs = base.replace('Outer caption.', 'Updated outer caption.');
+    const res = threeWayTextMerge(base, ours, theirs, { filePath: 'main.tex' });
+    expect(res.clean).toBe(false);
+    expect(res.conflicts).toHaveLength(1);
+    expect(res.conflicts[0].unit_kind).toBe('latex_block');
+    expect(res.conflicts[0].ours_text).toContain('a_v2.pdf');
+    expect(res.conflicts[0].theirs_text).toContain('Updated outer caption.');
+  });
+
+  it('handles balanced \\textcolor{blue}{...} edits safely without silent overwrites', () => {
+    const base =
+      'Opening paragraph introduces the task.\n\nFinal paragraph starts here. This is the closing sentence.';
+    const humanEdit =
+      'Opening paragraph introduces the task.\n\nFinal paragraph starts here. This is the closing sentence. \\textcolor{blue}{Now I changed this. Even with two sentences.}';
+    const agentSameSentence =
+      'Opening paragraph introduces the task.\n\nFinal paragraph starts here. This is the rewritten closing sentence.';
+    const agentDifferentPara =
+      'Opening paragraph introduces the core task.\n\nFinal paragraph starts here. This is the closing sentence.';
+
+    // Same sentence -> hard conflict preserving human blue text in ours_text
+    const clash = threeWayTextMerge(base, humanEdit, agentSameSentence, {
+      filePath: 'introduction.tex',
+    });
+    expect(clash.clean).toBe(false);
+    expect(clash.conflicts).toHaveLength(1);
+    expect(clash.conflicts[0].ours_text).toContain('\\textcolor{blue}{Now I changed this. Even with two sentences.}');
+    expect(clash.conflicts[0].theirs_text).toContain('rewritten closing sentence.');
+
+    // Different paragraph -> clean merge preserving both edits with zero warnings
+    const disjoint = threeWayTextMerge(base, humanEdit, agentDifferentPara, {
+      filePath: 'introduction.tex',
+    });
+    expect(disjoint.clean).toBe(true);
+    expect(disjoint.warnings).toEqual([]);
+    expect(disjoint.mergedText).toContain('introduces the core task.');
+    expect(disjoint.mergedText).toContain('\\textcolor{blue}{Now I changed this. Even with two sentences.}');
+  });
+
+  it('assembles resolved merges via segments cleanly for duplicate substrings and pure delete-vs-modify', () => {
+    // Duplicate repeated sentences in the same file: resolving conflict on the second must NOT corrupt the first!
+    const dupBase =
+      'Repeated sentence stays here.\n\nMiddle paragraph.\n\nRepeated sentence stays here.\n';
+    const dupOurs =
+      'Repeated sentence stays here.\n\nMiddle paragraph.\n\nRepeated sentence edited by ours.\n';
+    const dupTheirs =
+      'Repeated sentence stays here.\n\nMiddle paragraph.\n\nRepeated sentence edited by theirs.\n';
+
+    const dupRes = threeWayTextMerge(dupBase, dupOurs, dupTheirs, { filePath: 'dup.tex' });
+    expect(dupRes.clean).toBe(false);
+    expect(dupRes.conflicts).toHaveLength(1);
+    expect(
+      assembleResolvedMerge(dupRes.segments, dupRes.conflicts, (c) => c.ours_text),
+    ).toBe(dupRes.mergedText);
+
+    const pickTheirs = assembleResolvedMerge(
+      dupRes.segments,
+      dupRes.conflicts,
+      (c) => c.theirs_text,
+    );
+    expect(pickTheirs).toBe(dupTheirs);
+    expect(pickTheirs.startsWith('Repeated sentence stays here.\n\nMiddle paragraph.\n\n')).toBe(
+      true,
+    );
+
+    // Pure delete-vs-modify (`ours_text === ''`, `theirs_text !== ''`)
+    const delBase = 'Keep intro.\n\nTarget paragraph to delete.\n\nKeep outro.\n';
+    const delOurs = 'Keep intro.\n\nKeep outro.\n';
+    const delTheirs = 'Keep intro.\n\nTarget paragraph refined by agent.\n\nKeep outro.\n';
+
+    const delRes = threeWayTextMerge(delBase, delOurs, delTheirs, { filePath: 'del.tex' });
+    expect(delRes.clean).toBe(false);
+    expect(delRes.conflicts).toHaveLength(1);
+    expect(delRes.conflicts[0].ours_text).toBe('');
+    expect(delRes.conflicts[0].theirs_text).toContain('Target paragraph refined by agent.');
+
+    expect(
+      assembleResolvedMerge(delRes.segments, delRes.conflicts, (c) => c.ours_text),
+    ).toBe(delOurs);
+    expect(
+      assembleResolvedMerge(delRes.segments, delRes.conflicts, (c) => c.theirs_text),
+    ).toBe(delTheirs);
+  });
+
+  it('distinguishes adjacent_sentence_coedit, same_paragraph_coedit, and disjoint paragraphs', () => {
+    // 1. Adjacent sentences in the same paragraph (0 untouched sentences between)
+    const adjBase = 'Sentence one. Sentence two.';
+    const adjOurs = 'Sentence one. Sentence two updated by human.';
+    const adjTheirs = 'Sentence one updated by agent. Sentence two.';
+    const adjRes = threeWayTextMerge(adjBase, adjOurs, adjTheirs, { filePath: 'p.tex' });
+    expect(adjRes.clean).toBe(true);
+    expect(adjRes.warnings).toHaveLength(1);
+    expect(adjRes.warnings[0]).toMatchObject({
+      kind: 'adjacent_sentence_coedit',
+      severity: 'warn',
+      file_path: 'p.tex',
+    });
+
+    // 2. Non-adjacent sentences in the same paragraph (>= 1 untouched sentence between)
+    const sameParaBase = 'First sentence. Middle untouched sentence. Third sentence.';
+    const sameParaOurs = 'First sentence. Middle untouched sentence. Third sentence by human.';
+    const sameParaTheirs = 'First sentence by agent. Middle untouched sentence. Third sentence.';
+    const sameParaRes = threeWayTextMerge(sameParaBase, sameParaOurs, sameParaTheirs, {
+      filePath: 'p.tex',
+    });
+    expect(sameParaRes.clean).toBe(true);
+    expect(sameParaRes.warnings).toHaveLength(1);
+    expect(sameParaRes.warnings[0]).toMatchObject({
+      kind: 'same_paragraph_coedit',
+      severity: 'warn',
+      file_path: 'p.tex',
+    });
+
+    // 3. Different paragraphs -> zero warnings
+    const diffParaBase = 'Para one.\n\nPara two.';
+    const diffParaOurs = 'Para one.\n\nPara two by human.';
+    const diffParaTheirs = 'Para one by agent.\n\nPara two.';
+    const diffParaRes = threeWayTextMerge(diffParaBase, diffParaOurs, diffParaTheirs, {
+      filePath: 'p.tex',
+    });
+    expect(diffParaRes.clean).toBe(true);
+    expect(diffParaRes.warnings).toEqual([]);
+  });
+
+  it('detects move-vs-edit conflicts and emits blocking block_moved_or_deleted warning', () => {
+    const movedBlock = [
+      '\\section{Method}',
+      'We train a coupled neural surrogate over diverse regimes.',
+      'The loss landscape converges smoothly under cosine decay.',
+      'Ablations confirm low variance across random seeds.',
+    ].join('\n');
+
+    const longTail = [
+      '\\section{Experiments}',
+      'Benchmark one evaluates throughput on single-node clusters.',
+      'Benchmark two evaluates scaling efficiency across multi-node runs.',
+      'Benchmark three compares memory overhead against strong baselines.',
+      'Benchmark four inspects sensitivity to batch size schedules.',
+      'Benchmark five validates numerical stability in mixed precision.',
+      'Benchmark six measures end-to-end wall-clock speedups.',
+    ].join('\n');
+
+    const base = `\\section{Intro}\nIntroductory motivation sentence.\n\n${movedBlock}\n\n${longTail}\n`;
+    // Ours moves Method section to the end (after Experiments)
+    const ours = `\\section{Intro}\nIntroductory motivation sentence.\n\n${longTail}\n\n${movedBlock}\n`;
+    // Theirs edits a sentence inside Method at its original location
+    const theirs = base.replace(
+      'The loss landscape converges smoothly under cosine decay.',
+      'The loss landscape converges quadratically under warmup cosine decay.',
+    );
+
+    const res = threeWayTextMerge(base, ours, theirs, { filePath: 'paper.tex' });
+    expect(res.clean).toBe(false);
+    expect(res.conflicts.length).toBeGreaterThanOrEqual(1);
+    const moveWarning = res.warnings.find((w) => w.kind === 'block_moved_or_deleted');
+    expect(moveWarning).toBeDefined();
+    expect(moveWarning?.severity).toBe('blocking');
+  });
+
+  it('emits large_rewrite_on_drifted_base when incoming alters >40% of a drifted file', () => {
+    const baseSentences = Array.from(
+      { length: 12 },
+      (_, i) => `Paragraph ${i} states a clear claim.\n\n`,
+    );
+    const oursSentences = [...baseSentences];
+    oursSentences[0] = 'Paragraph 0 states a human-updated claim.\n\n';
+    const theirsSentences = baseSentences.map((s, i) =>
+      i >= 2 ? `Paragraph ${i} completely rewritten by agent.\n\n` : s,
+    );
+
+    const res = threeWayTextMerge(
+      baseSentences.join(''),
+      oursSentences.join(''),
+      theirsSentences.join(''),
+      { filePath: 'rewrite.tex' },
+    );
+    expect(res.clean).toBe(true);
+    expect(
+      res.warnings.some(
+        (w) => w.kind === 'large_rewrite_on_drifted_base' && w.severity === 'warn',
+      ),
+    ).toBe(true);
+  });
+
+  it('populates segments in threeWayBibMerge and resolves BibTeX conflicts via assembleResolvedMerge', () => {
+    const baseBib = `@article{kaplan2020,
+  title={Scaling Laws},
+  year={2020}
+}
+
+@article{smith2021,
+  title={Baseline},
+  year={2021}
+}
+`;
+    const oursBib = `@article{kaplan2020,
+  title={Scaling Laws for Neural LMs},
+  year={2020}
+}
+
+@article{smith2021,
+  title={Baseline},
+  year={2021}
+}
+`;
+    const theirsBib = `@article{kaplan2020,
+  title={Neural Scaling Laws},
+  year={2020}
+}
+
+@article{smith2021,
+  title={Baseline},
+  year={2021}
+}
+`;
+
+    const res = threeWayBibMerge(baseBib, oursBib, theirsBib, { filePath: 'refs.bib' });
+    expect(res.clean).toBe(false);
+    expect(res.conflicts).toHaveLength(1);
+    expect(res.segments.some((s) => s.kind === 'conflict')).toBe(true);
+    expect(assembleResolvedMerge(res.segments, res.conflicts, (c) => c.ours_text)).toBe(
+      res.mergedText,
+    );
+    expect(assembleResolvedMerge(res.segments, res.conflicts, (c) => c.theirs_text)).toBe(
+      theirsBib,
+    );
   });
 });

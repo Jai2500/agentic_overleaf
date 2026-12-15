@@ -2,6 +2,12 @@ import * as Y from 'yjs';
 
 export const TRACK_CHANGES_MAP_NAME = 'trackChanges';
 
+export interface StaleAfterMergeInfo {
+  proposalId: string;
+  mergedAt: string;
+  priorCanonicalText?: string;
+}
+
 export interface TrackedChangeRecord {
   id: string;
   kind: 'insert' | 'delete' | 'replace';
@@ -16,6 +22,7 @@ export interface TrackedChangeRecord {
   authorColor: string;
   createdAt: string;
   updatedAt: string;
+  staleAfterMerge?: StaleAfterMergeInfo;
 }
 
 export interface TrackedChangeAuthor {
@@ -39,7 +46,12 @@ export interface ResolvedTrackedChange extends TrackedChangeRecord {
   from: number;
   to: number;
   line: number;
+  targetTextMismatched?: boolean;
 }
+
+export type AcceptTrackedChangeResult =
+  | { ok: true }
+  | { ok: false; reason: 'not_found' | 'stale_target_text' | 'unresolvable_anchor' };
 
 function generateChangeId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -120,11 +132,15 @@ export function listResolvedTrackedChanges(
     const from = clampOffset(Math.min(rawFrom, rawTo), docLen);
     const to = clampOffset(Math.max(rawFrom, rawTo), docLen);
     const line = offsetToLineNumber(text, from);
+    const targetTextMismatched =
+      (change.kind === 'delete' || change.kind === 'replace') &&
+      text.slice(from, to) !== change.deletedText;
     resolved.push({
       ...change,
       from,
       to,
       line,
+      ...(targetTextMismatched ? { targetTextMismatched: true } : {}),
     });
   });
 
@@ -530,34 +546,59 @@ export function recordTrackedReplacement(
 /**
  * Atomically applies a single tracked change directly into `Y.Text('content')`
  * and removes it from `Y.Map('trackChanges')`.
+ *
+ * Defensive guard: refuses to silently delete text if `change.staleAfterMerge` is set
+ * OR if the live span `[from, to]` no longer matches `change.deletedText`.
  */
 export function acceptTrackedChange(
   ydoc: Y.Doc,
   ytext: Y.Text,
   changeId: string,
-): boolean {
+): AcceptTrackedChangeResult {
   const map = getTrackChangesMap(ydoc);
-  if (!map.has(changeId)) return false;
+  const existing = map.get(changeId);
+  if (!existing) {
+    return { ok: false, reason: 'not_found' };
+  }
+  if (existing.staleAfterMerge) {
+    return { ok: false, reason: 'stale_target_text' };
+  }
 
-  let applied = false;
+  let result: AcceptTrackedChangeResult = { ok: false, reason: 'not_found' };
   ydoc.transact(() => {
     const change = map.get(changeId);
-    if (!change) return;
+    if (!change) {
+      result = { ok: false, reason: 'not_found' };
+      return;
+    }
+    if (change.staleAfterMerge) {
+      result = { ok: false, reason: 'stale_target_text' };
+      return;
+    }
     const pos = resolveTrackedChangePositions(ydoc, ytext, change);
-    if (pos) {
-      const delLen = Math.max(0, pos.to - pos.from);
-      if (delLen > 0) {
-        ytext.delete(pos.from, delLen);
-      }
-      if (change.insertedText.length > 0) {
-        ytext.insert(pos.from, change.insertedText);
+    if (!pos) {
+      result = { ok: false, reason: 'unresolvable_anchor' };
+      return;
+    }
+    if (change.kind === 'delete' || change.kind === 'replace') {
+      const liveSlice = ytext.toString().slice(pos.from, pos.to);
+      if (liveSlice !== change.deletedText) {
+        result = { ok: false, reason: 'stale_target_text' };
+        return;
       }
     }
+    const delLen = Math.max(0, pos.to - pos.from);
+    if (delLen > 0) {
+      ytext.delete(pos.from, delLen);
+    }
+    if (change.insertedText.length > 0) {
+      ytext.insert(pos.from, change.insertedText);
+    }
     map.delete(changeId);
-    applied = true;
+    result = { ok: true };
   }, 'track-changes-accept');
 
-  return applied;
+  return result;
 }
 
 /**
@@ -588,24 +629,31 @@ export function acceptAllTrackedChanges(ydoc: Y.Doc, ytext: Y.Text): number {
     });
 
     for (const item of resolved) {
+      if (item.staleAfterMerge) continue;
       const currentPos = resolveTrackedChangePositions(ydoc, ytext, item);
-      if (currentPos) {
-        const delLen = Math.max(0, currentPos.to - currentPos.from);
-        if (delLen > 0) {
-          ytext.delete(currentPos.from, delLen);
-        }
-        if (item.insertedText.length > 0) {
-          ytext.insert(currentPos.from, item.insertedText);
-        }
+      if (!currentPos) continue;
+      if (item.kind === 'delete' || item.kind === 'replace') {
+        const liveSlice = ytext.toString().slice(currentPos.from, currentPos.to);
+        if (liveSlice !== item.deletedText) continue;
+      }
+      const delLen = Math.max(0, currentPos.to - currentPos.from);
+      if (delLen > 0) {
+        ytext.delete(currentPos.from, delLen);
+      }
+      if (item.insertedText.length > 0) {
+        ytext.insert(currentPos.from, item.insertedText);
       }
       map.delete(item.id);
       count += 1;
     }
 
-    // Clean any unresolvable orphaned records if present
+    // Clean any unresolvable orphaned records if present (never delete staleAfterMerge records)
     const remainingKeys = Array.from(map.keys());
     for (const key of remainingKeys) {
-      map.delete(key);
+      const rec = map.get(key);
+      if (rec && !rec.staleAfterMerge && resolveTrackedChangePositions(ydoc, ytext, rec) === null) {
+        map.delete(key);
+      }
     }
   }, 'track-changes-accept-all');
 

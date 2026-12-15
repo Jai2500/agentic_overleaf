@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
 import {
+  assembleResolvedMerge,
   checkLatexSyntax,
   checkRefIntegrity,
+  computeMinimalTextOps,
   threeWayBibMerge,
   threeWayTextMerge,
+  type LatexMergeWarning,
 } from '@colatex/latex-merge';
 import {
   CANONICAL_MAIN_REF,
@@ -12,9 +15,11 @@ import {
   type ClashGroup,
   type ConflictHunk,
   type HunkResolutionAction,
+  type MergeWarning,
   type MergeabilityStatus,
   type ProposalHunk,
   type Revision,
+  type TrackChangeOverlap,
   type VerificationBadges,
 } from '@colatex/shared';
 import type { RealtimeEventBus } from '../adapters/eventBus.js';
@@ -25,7 +30,7 @@ import type {
   ProposalInternal,
   SqliteStore,
 } from '../adapters/sqlite.js';
-import type { CrdtManager } from '../crdt/hocuspocus.js';
+import type { BatchFileMergeInput, CrdtManager } from '../crdt/hocuspocus.js';
 import { AppError } from '../errors.js';
 import type { AuthContext } from '../middleware/auth.js';
 import type { MiddlewarePipeline } from '../middleware/guardrails.js';
@@ -37,8 +42,21 @@ export interface EvaluatedProposalResult {
   liveHeadVector: Record<string, string>;
   conflicts: ConflictHunk[];
   resolvedFiles: Record<string, string>;
+  mergedHashes: Record<string, string>;
+  warnings: MergeWarning[];
+  trackChangeOverlaps: TrackChangeOverlap[];
+  noOpMerge: boolean;
   clashGroups: ClashGroup[];
   competingOpenProposals: string[];
+}
+
+export interface CandidateMergeEvaluation {
+  resolvedFiles: Record<string, string>;
+  mergedHashes: Record<string, string>;
+  conflicts: ConflictHunk[];
+  warnings: MergeWarning[];
+  trackChangeOverlaps: TrackChangeOverlap[];
+  noOpMerge: boolean;
 }
 
 export interface FlexibleHunkResolutionAction {
@@ -61,6 +79,9 @@ export interface FlexibleHunkResolutionAction {
 
 export interface MergeProposalInput {
   expected_live_head_vector?: Record<string, string>;
+  expected_merged_hashes?: Record<string, string>;
+  acknowledge_warnings?: boolean;
+  track_change_policy?: 'block_on_overlap' | 'mark_stale';
   hunk_resolutions?: Record<string, HunkResolutionAction | FlexibleHunkResolutionAction>;
   commit_message?: string;
 }
@@ -116,7 +137,7 @@ function formatSynthesisRequestBody(params: {
     }
   }
   parts.push(
-    `Update proposal \`${proposalId}\` via \`update_proposal\` (or submit a new proposal with \`supersedes_proposal_ids: ["${proposalId}"]\`), then reply on this thread.`,
+    `Call \`read_document\` to get the latest \`rev_id\`, then update proposal \`${proposalId}\` via \`update_proposal\` passing \`base_rev_id\` (or submit a new proposal with \`base_rev_id\` and \`supersedes_proposal_ids: ["${proposalId}"]\`), and reply on this thread.`,
   );
   const combined = parts.join('\n\n');
   return combined.length > 15_000 ? `${combined.slice(0, 14_950)}\n\n... [truncated]` : combined;
@@ -384,81 +405,82 @@ export function computeSimpleFileHunks(
   });
 }
 
-function applyResolutionsToMergedText(
+function sha256Text(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function lineNumberAtOffset(text: string, offset: number): number {
+  const clamped = Math.max(0, Math.min(text.length, offset));
+  let line = 1;
+  for (let i = 0; i < clamped; i++) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
+function resolveHunkActionText(
+  hunk: ConflictHunk,
+  action: HunkResolutionAction | FlexibleHunkResolutionAction | undefined,
+  isBib: boolean,
+): string {
+  if (!action) {
+    throw new AppError(
+      409,
+      'unresolved_conflict_hunks',
+      `Conflict hunk ${hunk.id} in ${hunk.file_path} has no resolution specified`,
+      { unresolved_hunk_id: hunk.id, file_path: hunk.file_path },
+    );
+  }
+  if (action.kind === 'accept_canonical' || action.kind === 'keep_canonical') {
+    return hunk.ours_text;
+  }
+  if (action.kind === 'accept_incoming') {
+    return hunk.theirs_text;
+  }
+  if (action.kind === 'accept_both') {
+    const sep = action.separator ?? (isBib ? '\n\n' : '');
+    return action.order === 'incoming_first'
+      ? `${hunk.theirs_text}${sep}${hunk.ours_text}`
+      : `${hunk.ours_text}${sep}${hunk.theirs_text}`;
+  }
+  if (action.kind === 'manual_edit') {
+    const text =
+      action.resolved_text ?? ('resolvedText' in action ? action.resolvedText : undefined);
+    if (typeof text !== 'string') {
+      throw new AppError(400, 'invalid_resolution', 'manual_edit requires resolved_text');
+    }
+    return text;
+  }
+  throw new AppError(400, 'invalid_resolution', `Unsupported resolution kind: ${action.kind}`);
+}
+
+/**
+ * Segment-based resolution assembly using `assembleResolvedMerge` from `@colatex/latex-merge`.
+ * Eliminates `indexOf` string search corruption on duplicate substrings and pure deletions.
+ */
+export function applyResolutionsToMergedText(
   baseText: string,
   oursText: string,
   theirsText: string,
   conflicts: ConflictHunk[],
   resolutions: Record<string, HunkResolutionAction | FlexibleHunkResolutionAction>,
+  filePath?: string,
 ): string {
-  // Replace each conflict's `ours_text` occurrence in order inside the base merged text
-  // (Remember: threeWayTextMerge/threeWayBibMerge places `ours_text` at each conflicted span.)
-  const isBib = conflicts[0]?.unit_kind === 'bib_entry';
+  const isBib =
+    conflicts[0]?.unit_kind === 'bib_entry' || Boolean(filePath?.toLowerCase().endsWith('.bib'));
   const initialMerge = isBib
-    ? threeWayBibMerge(baseText, oursText, theirsText)
-    : threeWayTextMerge(baseText, oursText, theirsText);
+    ? threeWayBibMerge(baseText, oursText, theirsText, { filePath })
+    : threeWayTextMerge(baseText, oursText, theirsText, { filePath });
 
-  let result = initialMerge.mergedText;
-  let searchFrom = 0;
-
-  for (const hunk of conflicts) {
-    const action = resolutions[hunk.id];
-    if (!action) {
-      throw new AppError(
-        409,
-        'unresolved_conflict_hunks',
-        `Conflict hunk ${hunk.id} in ${hunk.file_path} has no resolution specified`,
-        { unresolved_hunk_id: hunk.id, file_path: hunk.file_path },
-      );
-    }
-
-    let replacement: string;
-    if (action.kind === 'accept_canonical' || action.kind === 'keep_canonical') {
-      replacement = hunk.ours_text;
-    } else if (action.kind === 'accept_incoming') {
-      replacement = hunk.theirs_text;
-    } else if (action.kind === 'accept_both') {
-      const sep = action.separator ?? (isBib ? '\n\n' : '');
-      replacement =
-        action.order === 'incoming_first'
-          ? `${hunk.theirs_text}${sep}${hunk.ours_text}`
-          : `${hunk.ours_text}${sep}${hunk.theirs_text}`;
-    } else if (action.kind === 'manual_edit') {
-      const text =
-        action.resolved_text ?? ('resolvedText' in action ? action.resolvedText : undefined);
-      if (typeof text !== 'string') {
-        throw new AppError(400, 'invalid_resolution', 'manual_edit requires resolved_text');
-      }
-      replacement = text;
-    } else {
-      throw new AppError(400, 'invalid_resolution', `Unsupported resolution kind: ${action.kind}`);
-    }
-
-    const needle = hunk.ours_text || hunk.theirs_text;
-    if (needle.length > 0) {
-      const idx = result.indexOf(needle, searchFrom);
-      if (idx !== -1) {
-        result = result.slice(0, idx) + replacement + result.slice(idx + needle.length);
-        searchFrom = idx + replacement.length;
-      } else {
-        // Fallback: search from start
-        const fallbackIdx = result.indexOf(needle);
-        if (fallbackIdx !== -1) {
-          result =
-            result.slice(0, fallbackIdx) +
-            replacement +
-            result.slice(fallbackIdx + needle.length);
-          searchFrom = fallbackIdx + replacement.length;
-        }
-      }
-    } else {
-      // Pure insertion conflict (ours_text was empty)
-      result = result + replacement;
-      searchFrom = result.length;
-    }
+  const hasSegmentConflicts = initialMerge.segments.some((s) => s.kind === 'conflict');
+  if (!hasSegmentConflicts && conflicts.length === 1) {
+    // Synthetic structural escalation conflict (e.g., post-merge syntax or ref regression)
+    return resolveHunkActionText(conflicts[0], resolutions[conflicts[0].id], isBib);
   }
 
-  return result;
+  return assembleResolvedMerge(initialMerge.segments, conflicts, (hunk) =>
+    resolveHunkActionText(hunk, resolutions[hunk.id], isBib),
+  );
 }
 
 export function autoCloseProposalDiscussions(params: {
@@ -518,6 +540,11 @@ export class MergeEngine {
   private readonly middleware: MiddlewarePipeline;
   /** Per-project merge serialization mutex (prevents interleaved CRDT+Git merges). */
   private readonly projectMergeLocks = new Map<string, Promise<unknown>>();
+  /** Last evaluated warnings/overlaps cache keyed by proposalId (avoids duplicate evals in MCP responses). */
+  private readonly lastEvalSummaryByProposal = new Map<
+    string,
+    { warnings: MergeWarning[]; trackChangeOverlaps: TrackChangeOverlap[]; noOpMerge: boolean }
+  >();
 
   constructor(deps: {
     sqlite: SqliteStore;
@@ -531,6 +558,14 @@ export class MergeEngine {
     this.crdt = deps.crdt;
     this.eventBus = deps.eventBus;
     this.middleware = deps.middleware;
+  }
+
+  getLastEvaluationSummary(proposalId: string): {
+    warnings: MergeWarning[];
+    trackChangeOverlaps: TrackChangeOverlap[];
+    noOpMerge: boolean;
+  } | null {
+    return this.lastEvalSummaryByProposal.get(proposalId) ?? null;
   }
 
   private async withProjectLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
@@ -554,7 +589,8 @@ export class MergeEngine {
   }
 
   /**
-   * Pairwise interval index detecting overlapping open proposals (`ClashGroup[]`).
+   * Pairwise interval index detecting overlapping open proposals (`ClashGroup[]`)
+   * using live-mapped coordinates from `Y.RelativePosition` anchors when available.
    */
   computeClashGroups(projectId: string): ClashGroup[] {
     const openProposals = this.sqlite.listProposals(projectId, { status: 'open' });
@@ -562,16 +598,47 @@ export class MergeEngine {
       string,
       Array<{ proposalId: string; fileId: string; filePath: string; start: number; end: number }>
     >();
+    const liveTextByFileId = new Map<string, string>();
+    const activeByPath = new Map(
+      this.sqlite
+        .listDocumentFiles(projectId, false)
+        .filter((f) => f.kind === 'text')
+        .map((f) => [f.path, f]),
+    );
+
+    const getLiveText = (fileId: string): string => {
+      let cached = liveTextByFileId.get(fileId);
+      if (cached === undefined) {
+        cached = this.crdt.getFileText(projectId, fileId);
+        liveTextByFileId.set(fileId, cached);
+      }
+      return cached;
+    };
 
     for (const p of openProposals) {
       const hunks = p.hunks ?? this.sqlite.listProposalHunks(p.id);
       for (const h of hunks) {
-        const start = h.start_line ?? 1;
-        const end = h.end_line ?? start;
+        let start = h.start_line ?? 1;
+        let end = h.end_line ?? start;
+        const activeFile = activeByPath.get(h.file_path);
+        const resolvedFileId = activeFile?.id ?? h.file_id;
+        if (activeFile && h.base_start_relpos && h.base_end_relpos) {
+          const anchor = this.crdt.resolveRelativeAnchor(
+            projectId,
+            activeFile.id,
+            h.base_start_relpos,
+            h.base_end_relpos,
+          );
+          if (anchor) {
+            const liveText = getLiveText(activeFile.id);
+            start = lineNumberAtOffset(liveText, anchor.startIndex);
+            end = Math.max(start, lineNumberAtOffset(liveText, anchor.endIndex));
+          }
+        }
         const list = byFile.get(h.file_path) ?? [];
         list.push({
           proposalId: p.id,
-          fileId: h.file_id,
+          fileId: resolvedFileId,
           filePath: h.file_path,
           start,
           end,
@@ -625,9 +692,237 @@ export class MergeEngine {
   }
 
   /**
+   * Shared Stage-2 `@colatex/latex-merge` + 6 deterministic structural gates + Track-Change overlap evaluator.
+   * Used both before persisting (`conflict_policy: 'reject_on_conflict'`) and during `evaluateProposal`.
+   */
+  evaluateCandidateFiles(params: {
+    projectId: string;
+    proposalId: string;
+    baseFiles: Record<string, string>;
+    liveFiles: Record<string, string>;
+    proposedFiles: Record<string, string>;
+    touchedPaths: string[];
+    fileIdByPath: Map<string, string>;
+    baseDiffersFromLiveHead: boolean;
+  }): CandidateMergeEvaluation {
+    const {
+      projectId,
+      proposalId,
+      baseFiles,
+      liveFiles,
+      proposedFiles,
+      touchedPaths,
+      fileIdByPath,
+      baseDiffersFromLiveHead,
+    } = params;
+
+    const resolvedFiles: Record<string, string> = {};
+    const mergedHashes: Record<string, string> = {};
+    const conflicts: ConflictHunk[] = [];
+    const warnings: MergeWarning[] = [];
+    const trackChangeOverlaps: TrackChangeOverlap[] = [];
+    let anyTouchedFileDrifted = false;
+
+    const toMergeWarning = (filePath: string, w: LatexMergeWarning): MergeWarning => ({
+      kind: w.kind,
+      severity: w.severity,
+      file_path: filePath,
+      start_line: Math.max(1, w.start_line),
+      end_line: Math.max(1, w.end_line),
+      message: w.message,
+      ...(w.details ? { details: w.details } : {}),
+    });
+
+    for (const filePath of touchedPaths) {
+      const baseText = baseFiles[filePath] ?? '';
+      const oursText = liveFiles[filePath] ?? '';
+      const theirsText = proposedFiles[filePath] ?? '';
+      const fileId = fileIdByPath.get(filePath) ?? null;
+      const fileDrifted = baseText !== oursText;
+      if (fileDrifted) anyTouchedFileDrifted = true;
+
+      if (!baseDiffersFromLiveHead && !fileDrifted) {
+        resolvedFiles[filePath] = theirsText;
+        mergedHashes[filePath] = sha256Text(theirsText);
+      } else {
+        // NEVER skip Stage-2 `@colatex/latex-merge` on drifted proposals: runs balanced atomic
+        // environments, sentence/paragraph co-edit detection, move-vs-edit, and large-rewrite checks.
+        const mergeRes = filePath.toLowerCase().endsWith('.bib')
+          ? threeWayBibMerge(baseText, oursText, theirsText, { filePath, fileId })
+          : threeWayTextMerge(baseText, oursText, theirsText, { filePath, fileId });
+
+        resolvedFiles[filePath] = mergeRes.mergedText;
+        mergedHashes[filePath] = sha256Text(mergeRes.mergedText);
+
+        for (const w of mergeRes.warnings ?? []) {
+          warnings.push(toMergeWarning(filePath, w));
+        }
+
+        if (!mergeRes.clean) {
+          mergeRes.conflicts.forEach((c, idx) => {
+            conflicts.push({
+              ...c,
+              id: deterministicConflictHunkId(proposalId, filePath, idx, c.base_text),
+              file_id: fileId,
+              file_path: filePath,
+            });
+          });
+        } else if (fileDrifted && filePath.toLowerCase().endsWith('.tex')) {
+          // Gate 1: Post-merge LaTeX syntax check on cleanly auto-merged drifted .tex files
+          const oursSyntax = checkLatexSyntax(oursText);
+          const mergedSyntax = checkLatexSyntax(mergeRes.mergedText);
+          if (
+            (oursSyntax.valid && !mergedSyntax.valid) ||
+            mergedSyntax.issues.length > oursSyntax.issues.length
+          ) {
+            const firstIssue = mergedSyntax.issues[0];
+            const issueLine = Math.max(1, firstIssue?.line ?? 1);
+            warnings.push({
+              kind: 'post_merge_syntax_error',
+              severity: 'blocking',
+              file_path: filePath,
+              start_line: issueLine,
+              end_line: issueLine,
+              message:
+                firstIssue?.message ??
+                `Auto-merging '${filePath}' introduced a LaTeX syntax error (${mergedSyntax.syntax_risk}).`,
+              details: {
+                syntax_risk: mergedSyntax.syntax_risk,
+                issues_count: mergedSyntax.issues.length,
+              },
+            });
+            conflicts.push({
+              id: deterministicConflictHunkId(proposalId, filePath, conflicts.length, `syntax:${baseText.slice(0, 64)}`),
+              file_id: fileId,
+              file_path: filePath,
+              section_path: null,
+              unit_kind: 'latex_block',
+              start_line: issueLine,
+              end_line: Math.max(issueLine, oursText.split('\n').length),
+              base_text: baseText,
+              ours_text: oursText,
+              theirs_text: theirsText,
+              syntax_risk: mergedSyntax.syntax_risk,
+            });
+          }
+        }
+      }
+
+      // Track-Change overlap detection against live pending human CRDT marks
+      const mergedText = resolvedFiles[filePath] ?? theirsText;
+      if (fileId && oursText !== mergedText) {
+        const pendingChanges = this.crdt.listTrackChanges(projectId, filePath);
+        if (pendingChanges.length > 0) {
+          const ops = computeMinimalTextOps(oursText, mergedText);
+          const editIntervals: Array<{ start: number; end: number }> = [];
+          let cursor = 0;
+          for (const op of ops) {
+            if (op.type === 'retain') {
+              cursor += op.count;
+            } else if (op.type === 'delete') {
+              editIntervals.push({ start: cursor, end: cursor + op.count });
+              cursor += op.count;
+            } else if (op.type === 'insert') {
+              editIntervals.push({ start: cursor, end: cursor });
+            }
+          }
+
+          for (const tc of pendingChanges) {
+            const overlaps = editIntervals.some((iv) => {
+              if (iv.start === iv.end && tc.from === tc.to) {
+                return iv.start === tc.from;
+              }
+              return iv.start <= tc.to && tc.from <= iv.end;
+            });
+            if (overlaps) {
+              const summary =
+                tc.kind === 'insert'
+                  ? `Pending insertion of "${tc.inserted_text.slice(0, 48)}"`
+                  : tc.kind === 'delete'
+                    ? `Pending deletion of "${tc.deleted_text.slice(0, 48)}"`
+                    : `Pending replacement of "${tc.deleted_text.slice(0, 32)}"`;
+              trackChangeOverlaps.push({
+                change_id: tc.id,
+                file_path: filePath,
+                kind: tc.kind,
+                author_principal_id: tc.author_principal_id || 'unknown',
+                from: tc.from,
+                to: tc.to,
+                summary,
+              });
+              warnings.push({
+                kind: 'track_change_overlap',
+                severity: 'warn',
+                file_path: filePath,
+                start_line: Math.max(1, tc.line),
+                end_line: Math.max(1, tc.line),
+                message: `Proposal edits overlap pending Track Change (${tc.kind}) at ${filePath}:${tc.line}.`,
+                details: { change_id: tc.id, author_principal_id: tc.author_principal_id },
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // Gate 2: Post-merge cross-file reference integrity regression check (only on drifted merges)
+    if (anyTouchedFileDrifted) {
+      const liveRef = checkRefIntegrity(liveFiles);
+      const postMergeProjectFiles: Record<string, string> = {
+        ...liveFiles,
+        ...resolvedFiles,
+      };
+      const postRef = checkRefIntegrity(postMergeProjectFiles);
+
+      const liveMissingRefs = new Set(liveRef.missingRefs);
+      const liveMissingCites = new Set(liveRef.missingCites);
+      const liveDupLabels = new Set(liveRef.duplicateLabels);
+
+      const newMissingRefs = postRef.missingRefs.filter((r) => !liveMissingRefs.has(r));
+      const newMissingCites = postRef.missingCites.filter((c) => !liveMissingCites.has(c));
+      const newDupLabels = postRef.duplicateLabels.filter((l) => !liveDupLabels.has(l));
+
+      if (newMissingRefs.length > 0 || newMissingCites.length > 0 || newDupLabels.length > 0) {
+        const primaryPath =
+          touchedPaths.find((p) => p.toLowerCase().endsWith('.tex')) ?? touchedPaths[0] ?? 'main.tex';
+        const parts: string[] = [];
+        if (newMissingRefs.length > 0) parts.push(`missing \\ref: ${newMissingRefs.join(', ')}`);
+        if (newMissingCites.length > 0) parts.push(`missing \\cite: ${newMissingCites.join(', ')}`);
+        if (newDupLabels.length > 0) parts.push(`duplicate \\label: ${newDupLabels.join(', ')}`);
+        warnings.push({
+          kind: 'ref_integrity_regression',
+          severity: 'blocking',
+          file_path: primaryPath,
+          start_line: 1,
+          end_line: 1,
+          message: `Post-merge reference integrity regression detected (${parts.join('; ')}).`,
+          details: {
+            new_missing_refs: newMissingRefs,
+            new_missing_cites: newMissingCites,
+            new_duplicate_labels: newDupLabels,
+          },
+        });
+      }
+    }
+
+    const noOpMerge =
+      touchedPaths.length > 0 &&
+      touchedPaths.every((p) => (resolvedFiles[p] ?? '') === (liveFiles[p] ?? ''));
+
+    return {
+      resolvedFiles,
+      mergedHashes,
+      conflicts,
+      warnings,
+      trackChangeOverlaps,
+      noOpMerge,
+    };
+  }
+
+  /**
    * Two-Stage Hybrid Merge Evaluation:
-   * - Stage 1: `git merge-tree --write-tree --merge-base=<base> <liveHead> <proposalHead>`
-   * - Stage 2: `@colatex/latex-merge` (`threeWayTextMerge` / `threeWayBibMerge`) on conflicted files
+   * - Stage 1: Snapshot CRDT to Git + compute `liveHeadOid` & `liveHeadVector`
+   * - Stage 2: Always run `@colatex/latex-merge` + 6 structural gates + Track-Change overlap check on drifted files
    */
   async evaluateProposal(
     projectId: string,
@@ -657,13 +952,6 @@ export class MergeEngine {
     }
 
     const liveHeadVector = this.crdt.getProjectStateVectors(projectId);
-    const stage1 = await this.git.mergeTree(
-      projectId,
-      proposal.base_commit_oid,
-      liveHeadOid,
-      proposal.head_commit_oid,
-    );
-
     const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
     const fileIdByPath = new Map(activeFiles.map((f) => [f.path, f.id]));
     const binaryAssetPaths = new Set([
@@ -671,61 +959,38 @@ export class MergeEngine {
       ...(proposal.proposed_assets ?? []).map((a) => a.path),
     ]);
 
-    const resolvedFiles: Record<string, string> = {};
-    const conflicts: ConflictHunk[] = [];
+    const touchedTextPaths = proposal.files_touched.filter((p) => !binaryAssetPaths.has(p));
+    const [rawBaseFiles, rawLiveFiles, rawProposedFiles] = await Promise.all([
+      this.git.readAllTextFilesAtCommit(projectId, proposal.base_commit_oid),
+      this.git.readAllTextFilesAtCommit(projectId, liveHeadOid),
+      this.git.readAllTextFilesAtCommit(projectId, proposal.head_commit_oid),
+    ]);
 
-    if (stage1.clean) {
-      // Read merged touched text files directly from Stage-1 tree (skipping binary assets)
-      for (const filePath of proposal.files_touched) {
-        if (binaryAssetPaths.has(filePath)) continue;
-        const mergedContent = await this.git.readFileAtCommit(projectId, stage1.treeOid, filePath);
-        if (mergedContent !== null) {
-          resolvedFiles[filePath] = mergedContent;
-        }
+    const filterText = (map: Record<string, string>): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(map)) {
+        if (!binaryAssetPaths.has(k)) out[k] = v;
       }
-    } else {
-      // Stage 2: LaTeX-aware semantic 3-way merge on every conflicted text file
-      const allPaths = new Set([...proposal.files_touched, ...stage1.conflictedPaths]);
-      for (const filePath of allPaths) {
-        if (binaryAssetPaths.has(filePath)) continue;
-        const baseText =
-          (await this.git.readFileAtCommit(projectId, proposal.base_commit_oid, filePath)) ?? '';
-        const oursText =
-          (await this.git.readFileAtCommit(projectId, liveHeadOid, filePath)) ?? '';
-        const theirsText =
-          (await this.git.readFileAtCommit(projectId, proposal.head_commit_oid, filePath)) ?? '';
+      return out;
+    };
+    const baseFiles = filterText(rawBaseFiles);
+    const liveFiles = filterText(rawLiveFiles);
+    const proposedFiles = filterText(rawProposedFiles);
 
-        if (!stage1.conflictedPaths.includes(filePath)) {
-          const cleanContent = await this.git.readFileAtCommit(projectId, stage1.treeOid, filePath);
-          if (cleanContent !== null) {
-            resolvedFiles[filePath] = cleanContent;
-          } else {
-            resolvedFiles[filePath] = theirsText;
-          }
-          continue;
-        }
+    const cand = this.evaluateCandidateFiles({
+      projectId,
+      proposalId,
+      baseFiles,
+      liveFiles,
+      proposedFiles,
+      touchedPaths: touchedTextPaths,
+      fileIdByPath,
+      baseDiffersFromLiveHead: proposal.base_commit_oid !== liveHeadOid,
+    });
 
-        const fileId = fileIdByPath.get(filePath) ?? null;
-        const mergeRes = filePath.toLowerCase().endsWith('.bib')
-          ? threeWayBibMerge(baseText, oursText, theirsText, { filePath, fileId })
-          : threeWayTextMerge(baseText, oursText, theirsText, { filePath, fileId });
-
-        resolvedFiles[filePath] = mergeRes.mergedText;
-        if (!mergeRes.clean) {
-          mergeRes.conflicts.forEach((c, idx) => {
-            conflicts.push({
-              ...c,
-              id: deterministicConflictHunkId(proposalId, filePath, idx, c.base_text),
-              file_id: fileId,
-              file_path: filePath,
-            });
-          });
-        }
-      }
-    }
-
+    const hasBlockingWarning = cand.warnings.some((w) => w.severity === 'blocking');
     let mergeability: MergeabilityStatus;
-    if (conflicts.length > 0) {
+    if (cand.conflicts.length > 0 || hasBlockingWarning) {
       mergeability = 'conflicted';
     } else if (proposal.base_commit_oid === liveHeadOid) {
       mergeability = 'clean';
@@ -733,13 +998,42 @@ export class MergeEngine {
       mergeability = 'auto_rebased';
     }
 
-    // Update proposal record with evaluated mergeability
+    const noOpMerge =
+      cand.noOpMerge && (proposal.proposed_assets?.length ?? 0) === 0;
+
+    // Persist evaluated mergeability & updated hunk statuses (`clean` | `auto_rebased` | `conflicted`)
     if (proposal.status === 'open' || proposal.status === 'draft') {
       this.sqlite.updateProposal(projectId, proposalId, {
         mergeability,
         evaluated_against_head_oid: liveHeadOid,
       });
+
+      const existingHunks = this.sqlite.listProposalHunks(proposalId);
+      if (existingHunks.length > 0) {
+        const conflictedPaths = new Set(cand.conflicts.map((c) => c.file_path));
+        const updatedHunks = existingHunks.map((h) => {
+          const baseText = baseFiles[h.file_path] ?? '';
+          const liveText = liveFiles[h.file_path] ?? '';
+          const status: ProposalHunk['status'] = conflictedPaths.has(h.file_path)
+            ? 'conflicted'
+            : baseText !== liveText
+              ? 'auto_rebased'
+              : 'clean';
+          return {
+            ...h,
+            status,
+            canonical_text_at_eval: liveText,
+          };
+        });
+        this.sqlite.replaceProposalHunks(proposalId, updatedHunks);
+      }
     }
+
+    this.lastEvalSummaryByProposal.set(proposalId, {
+      warnings: cand.warnings,
+      trackChangeOverlaps: cand.trackChangeOverlaps,
+      noOpMerge,
+    });
 
     const clashGroups = this.computeClashGroups(projectId);
     const competingSet = new Set<string>();
@@ -756,11 +1050,63 @@ export class MergeEngine {
       mergeability,
       liveHeadOid,
       liveHeadVector,
-      conflicts,
-      resolvedFiles,
+      conflicts: cand.conflicts,
+      resolvedFiles: cand.resolvedFiles,
+      mergedHashes: cand.mergedHashes,
+      warnings: cand.warnings,
+      trackChangeOverlaps: cand.trackChangeOverlaps,
+      noOpMerge,
       clashGroups,
       competingOpenProposals: Array.from(competingSet),
     };
+  }
+
+  /**
+   * Re-evaluate open proposals in `projectId` (e.g., after an auto-snapshot or merge) and
+   * emit `proposal.updated` over `eventBus` whenever mergeability or conflict count changes.
+   */
+  async reEvaluateOpenProposalsForProject(
+    projectId: string,
+    actorPrincipalId: string,
+    options?: { skipProposalId?: string; forceBroadcast?: boolean },
+  ): Promise<void> {
+    const actor = this.sqlite.getPrincipalById(actorPrincipalId) ?? undefined;
+    const openProposals = this.sqlite.listProposals(projectId, { status: 'open' });
+    for (const other of openProposals) {
+      if (options?.skipProposalId && other.id === options.skipProposalId) continue;
+      const prevMergeability = other.mergeability;
+      try {
+        const evalRes = await this.evaluateProposal(
+          projectId,
+          other.id,
+          actor ? { id: actor.id, handle: actor.handle, display_name: actor.display_name } : undefined,
+        );
+        if (options?.forceBroadcast || evalRes.mergeability !== prevMergeability) {
+          const stagedVisibleTo =
+            other.visibility === 'owner_staged'
+              ? Array.from(new Set([other.owner_user_id, other.author_principal_id]))
+              : undefined;
+          this.eventBus.publish({
+            projectId,
+            type: 'proposal.updated',
+            actorPrincipalId,
+            payload: {
+              proposal_id: other.id,
+              title: other.title,
+              revision_number: other.revision_number,
+              status: other.status,
+              mergeability: evalRes.mergeability,
+              conflicts_count: evalRes.conflicts.length,
+              warnings_count: evalRes.warnings.length,
+              evaluated_against_head_oid: evalRes.liveHeadOid,
+              ...(stagedVisibleTo ? { visible_to_principal_ids: stagedVisibleTo } : {}),
+            },
+          });
+        }
+      } catch {
+        // Best-effort re-evaluation
+      }
+    }
   }
 
   /**
@@ -994,93 +1340,228 @@ export class MergeEngine {
         };
       }
 
-      // Evaluate current Stage-1 + Stage-2 merge state
-      const evaluation = await this.evaluateProposal(projectId, proposalId, ctx.principal);
+      // 1. Evaluate + Unconditional OCC + Synchronous CRDT CAS (up to 3 automatic retries on in-flight edits)
+      const MAX_CAS_ATTEMPTS = 3;
+      const originMeta = {
+        kind: 'proposal_merge' as const,
+        proposalId: proposal.id,
+        authorPrincipalId: proposal.author_principal_id,
+        approvedByPrincipalId: ctx.principal.id,
+      };
+      let appliedSuccessfully = false;
 
-      // Optimistic concurrency guard: if caller sent `expected_live_head_vector`, verify conflicted files didn't drift
-      if (input.expected_live_head_vector && evaluation.conflicts.length > 0) {
-        for (const conflict of evaluation.conflicts) {
-          if (!conflict.file_id) continue;
-          const expectedVec = input.expected_live_head_vector[conflict.file_id];
-          const currentVec = evaluation.liveHeadVector[conflict.file_id];
-          if (expectedVec && currentVec && expectedVec !== currentVec) {
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+        // Capture synchronous live CRDT vectors BEFORE async Git snapshot/evaluation
+        const preVectors = this.crdt.getProjectStateVectors(projectId);
+        const evaluation = await this.evaluateProposal(projectId, proposalId, ctx.principal);
+
+        // Unconditional Optimistic Concurrency Control across ALL touched existing text files
+        if (input.expected_live_head_vector || input.expected_merged_hashes) {
+          const activeByPath = new Map(
+            this.sqlite
+              .listDocumentFiles(projectId, false)
+              .filter((f) => f.kind === 'text')
+              .map((f) => [f.path, f]),
+          );
+          const touchedPaths = Object.keys(evaluation.resolvedFiles);
+          const blockingOrCoeditWarnings = evaluation.warnings.filter(
+            (w) =>
+              w.severity === 'blocking' ||
+              w.kind === 'same_paragraph_coedit' ||
+              w.kind === 'adjacent_sentence_coedit',
+          );
+
+          for (const filePath of touchedPaths) {
+            const docFile = activeByPath.get(filePath);
+            const expectedVec =
+              docFile && input.expected_live_head_vector
+                ? input.expected_live_head_vector[docFile.id]
+                : undefined;
+            const currentVec = docFile ? evaluation.liveHeadVector[docFile.id] : undefined;
+            const vectorDrifted = Boolean(expectedVec && currentVec && expectedVec !== currentVec);
+
+            const expectedHash = input.expected_merged_hashes?.[filePath];
+            const currentHash = evaluation.mergedHashes[filePath];
+            const hashMismatched = Boolean(
+              expectedHash && currentHash && expectedHash !== currentHash,
+            );
+
+            if (vectorDrifted) {
+              // On drift: reject if conflicts exist, warnings/overlaps appeared, OR reviewer's inspected merged hash changed
+              if (
+                evaluation.conflicts.length > 0 ||
+                blockingOrCoeditWarnings.length > 0 ||
+                evaluation.trackChangeOverlaps.length > 0 ||
+                hashMismatched
+              ) {
+                throw new AppError(
+                  409,
+                  'live_head_changed',
+                  `Live content of ${filePath} changed since review started`,
+                  {
+                    file_id: docFile?.id ?? null,
+                    file_path: filePath,
+                    conflicts: evaluation.conflicts,
+                    merge_warnings: evaluation.warnings,
+                    track_change_overlaps: evaluation.trackChangeOverlaps,
+                    live_head_vector: evaluation.liveHeadVector,
+                    merged_hashes: evaluation.mergedHashes,
+                  },
+                );
+              }
+            } else if (hashMismatched) {
+              throw new AppError(
+                409,
+                'live_head_changed',
+                `Merged preview hash for ${filePath} no longer matches current live document`,
+                {
+                  file_id: docFile?.id ?? null,
+                  file_path: filePath,
+                  conflicts: evaluation.conflicts,
+                  merge_warnings: evaluation.warnings,
+                  track_change_overlaps: evaluation.trackChangeOverlaps,
+                  live_head_vector: evaluation.liveHeadVector,
+                  merged_hashes: evaluation.mergedHashes,
+                },
+              );
+            }
+          }
+        }
+
+        // Blocking structural warnings gate (e.g., ref_integrity_regression)
+        if (evaluation.conflicts.length === 0) {
+          const blockingWarnings = evaluation.warnings.filter((w) => w.severity === 'blocking');
+          if (blockingWarnings.length > 0 && !input.acknowledge_warnings) {
             throw new AppError(
               409,
-              'live_head_changed',
-              `Live content of ${conflict.file_path} changed since conflict review started`,
+              'merge_warnings_require_acknowledgement',
+              blockingWarnings[0].message,
               {
-                file_id: conflict.file_id,
-                file_path: conflict.file_path,
-                conflicts: evaluation.conflicts,
+                merge_warnings: evaluation.warnings,
                 live_head_vector: evaluation.liveHeadVector,
+                merged_hashes: evaluation.mergedHashes,
               },
             );
           }
         }
-      }
 
-      // Build final resolved text per touched file
-      const finalFiles: Record<string, string> = { ...evaluation.resolvedFiles };
-      if (evaluation.conflicts.length > 0) {
-        // Group conflicts by file_path
-        const conflictsByPath = new Map<string, ConflictHunk[]>();
-        for (const c of evaluation.conflicts) {
-          const list = conflictsByPath.get(c.file_path) ?? [];
-          list.push(c);
-          conflictsByPath.set(c.file_path, list);
-        }
-
-        for (const [filePath, fileConflicts] of conflictsByPath.entries()) {
-          const baseText =
-            (await this.git.readFileAtCommit(projectId, proposal.base_commit_oid, filePath)) ?? '';
-          const oursText =
-            (await this.git.readFileAtCommit(projectId, evaluation.liveHeadOid, filePath)) ?? '';
-          const theirsText =
-            (await this.git.readFileAtCommit(projectId, proposal.head_commit_oid, filePath)) ?? '';
-
-          finalFiles[filePath] = applyResolutionsToMergedText(
-            baseText,
-            oursText,
-            theirsText,
-            fileConflicts,
-            resolutions,
+        // Pending Human Track-Change overlap gate
+        if (
+          evaluation.trackChangeOverlaps.length > 0 &&
+          input.track_change_policy !== 'mark_stale' &&
+          !input.acknowledge_warnings
+        ) {
+          throw new AppError(
+            409,
+            'track_change_overlap',
+            `Proposal edits overlap ${evaluation.trackChangeOverlaps.length} pending Track Change(s). Resolve them or pass track_change_policy: 'mark_stale'.`,
+            {
+              track_change_overlaps: evaluation.trackChangeOverlaps,
+              merge_warnings: evaluation.warnings,
+              live_head_vector: evaluation.liveHeadVector,
+              merged_hashes: evaluation.mergedHashes,
+            },
           );
         }
-      }
 
-      // 1. Minimal-delta CRDT injection (preserving cursors & Y.RelativePosition anchors!)
-      for (const [filePath, mergedText] of Object.entries(finalFiles)) {
-        let docFile = this.sqlite.getActiveDocumentFileByPath(projectId, filePath);
-        let createdNewFile = false;
-        if (!docFile) {
-          // Proposal created a new text file
-          const now = new Date().toISOString();
+        // Build final resolved text per touched file using segment-based assembly (zero indexOf!)
+        const finalFiles: Record<string, string> = { ...evaluation.resolvedFiles };
+        if (evaluation.conflicts.length > 0) {
+          const conflictsByPath = new Map<string, ConflictHunk[]>();
+          for (const c of evaluation.conflicts) {
+            const list = conflictsByPath.get(c.file_path) ?? [];
+            list.push(c);
+            conflictsByPath.set(c.file_path, list);
+          }
+
+          for (const [filePath, fileConflicts] of conflictsByPath.entries()) {
+            const baseText =
+              (await this.git.readFileAtCommit(projectId, proposal.base_commit_oid, filePath)) ??
+              '';
+            const oursText =
+              (await this.git.readFileAtCommit(projectId, evaluation.liveHeadOid, filePath)) ?? '';
+            const theirsText =
+              (await this.git.readFileAtCommit(projectId, proposal.head_commit_oid, filePath)) ??
+              '';
+
+            finalFiles[filePath] = applyResolutionsToMergedText(
+              baseText,
+              oursText,
+              theirsText,
+              fileConflicts,
+              resolutions,
+              filePath,
+            );
+          }
+        }
+
+        // Prepare synchronous batch CAS over existing files + track newly created files
+        const overlapsByPath = new Map<string, string[]>();
+        if (input.track_change_policy === 'mark_stale' || input.acknowledge_warnings) {
+          for (const ov of evaluation.trackChangeOverlaps) {
+            const ids = overlapsByPath.get(ov.file_path) ?? [];
+            ids.push(ov.change_id);
+            overlapsByPath.set(ov.file_path, ids);
+          }
+        }
+
+        const existingBatch: BatchFileMergeInput[] = [];
+        const newFileEntries: Array<{ filePath: string; mergedText: string }> = [];
+
+        for (const [filePath, mergedText] of Object.entries(finalFiles)) {
+          const docFile = this.sqlite.getActiveDocumentFileByPath(projectId, filePath);
+          if (docFile) {
+            const staleIds = overlapsByPath.get(filePath);
+            existingBatch.push({
+              fileId: docFile.id,
+              mergedText,
+              ...(staleIds && staleIds.length > 0 ? { staleTrackChangeIds: staleIds } : {}),
+            });
+          } else {
+            newFileEntries.push({ filePath, mergedText });
+          }
+        }
+
+        const casRes = this.crdt.applyMinimalDeltaMergeBatchIfUnchanged(
+          projectId,
+          existingBatch,
+          preVectors,
+          originMeta,
+        );
+        if (!casRes.applied) {
+          if (attempt + 1 < MAX_CAS_ATTEMPTS) {
+            continue;
+          }
+          throw new AppError(
+            409,
+            'live_head_changed',
+            'Concurrent live CRDT edits occurred while applying merge; please retry.',
+            {
+              drifted_file_ids: casRes.driftedFileIds,
+              live_head_vector: this.crdt.getProjectStateVectors(projectId),
+            },
+          );
+        }
+
+        // Create any brand-new text files introduced by the proposal
+        for (const { filePath, mergedText } of newFileEntries) {
+          const nowNew = new Date().toISOString();
           const newId = createPrefixedId('fil');
-          docFile = {
+          const docFile = {
             id: newId,
             project_id: projectId,
             path: filePath,
-            kind: 'text',
+            kind: 'text' as const,
             mime_type: filePath.endsWith('.bib') ? 'text/x-bibtex' : 'text/x-tex',
             yjs_doc_key: `${projectId}:file:${newId}`,
             blob_sha256: null,
             size_bytes: Buffer.byteLength(mergedText, 'utf8'),
             deleted_at: null,
-            updated_at: now,
+            updated_at: nowNew,
           };
           this.sqlite.insertDocumentFile(docFile);
           this.crdt.syncManifestDoc(projectId);
-          createdNewFile = true;
-        }
-
-        this.crdt.applyMinimalDeltaMerge(projectId, docFile.id, mergedText, {
-          kind: 'proposal_merge',
-          proposalId: proposal.id,
-          authorPrincipalId: proposal.author_principal_id,
-          approvedByPrincipalId: ctx.principal.id,
-        });
-
-        if (createdNewFile) {
+          this.crdt.applyMinimalDeltaMerge(projectId, docFile.id, mergedText, originMeta);
           this.eventBus.publish({
             projectId,
             type: 'file.created',
@@ -1093,6 +1574,17 @@ export class MergeEngine {
             },
           });
         }
+
+        appliedSuccessfully = true;
+        break;
+      }
+
+      if (!appliedSuccessfully) {
+        throw new AppError(
+          409,
+          'live_head_changed',
+          'Concurrent live CRDT edits prevented applying merge.',
+        );
       }
 
       // 1b. Promote isolated proposed binary assets into canonical `document_files` on merge ONLY
@@ -1260,16 +1752,11 @@ export class MergeEngine {
         now,
       });
 
-      // Re-evaluate remaining open proposals lazily/best-effort
-      const remaining = this.sqlite.listProposals(projectId, { status: 'open' });
-      for (const other of remaining) {
-        if (other.id === proposalId) continue;
-        try {
-          await this.evaluateProposal(projectId, other.id, ctx.principal);
-        } catch {
-          // Best-effort re-evaluation
-        }
-      }
+      // Re-evaluate remaining open proposals and broadcast `proposal.updated` over eventBus
+      await this.reEvaluateOpenProposalsForProject(projectId, ctx.principal.id, {
+        skipProposalId: proposalId,
+        forceBroadcast: true,
+      });
 
       return {
         proposal: updatedProposal,

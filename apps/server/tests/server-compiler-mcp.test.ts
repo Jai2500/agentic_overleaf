@@ -462,6 +462,7 @@ describe('Hub Server Fallback Compiler & MCP Full Parity', () => {
       arguments: {
         title: 'Add ablation plot figure',
         rationale: 'Include ablation plot PNG in results section.',
+        base_rev_id: harness.server.sqlite.getProjectById(pid)!.head_revision_id!,
         edits: [
           {
             path: 'main.tex',

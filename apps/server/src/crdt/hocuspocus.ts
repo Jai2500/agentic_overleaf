@@ -27,6 +27,12 @@ export const MAX_YJS_DOC_STATE_BYTES = 10 * 1024 * 1024; // 10 MB per Y.Doc stat
 export const MAX_YJS_GLOBAL_CONNECTIONS = 256;
 export const MAX_YJS_PER_PRINCIPAL_CONNECTIONS = 32;
 
+export interface StaleAfterMergeInfo {
+  proposalId: string;
+  mergedAt: string;
+  priorCanonicalText: string;
+}
+
 export interface TrackChangeSummary {
   id: string;
   kind: 'insert' | 'delete' | 'replace';
@@ -43,6 +49,20 @@ export interface TrackChangeSummary {
   created_at: string;
   updated_at: string;
   context_excerpt: string;
+  stale_after_merge?: StaleAfterMergeInfo;
+}
+
+export interface BatchFileMergeInput {
+  fileId: string;
+  mergedText: string;
+  staleTrackChangeIds?: string[];
+  priorCanonicalText?: string;
+}
+
+export interface BatchMinimalDeltaMergeResult {
+  applied: boolean;
+  driftedFileIds: string[];
+  results: Array<{ fileId: string; changed: boolean; opsCount: number; finalText: string }>;
 }
 
 interface RawTrackedChangeRecord {
@@ -59,6 +79,7 @@ interface RawTrackedChangeRecord {
   authorColor?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
+  staleAfterMerge?: unknown;
 }
 
 export interface MinimalDeltaOriginMeta {
@@ -649,6 +670,111 @@ export class CrdtManager {
   }
 
   /**
+   * Synchronous multi-file CRDT Compare-And-Swap (`Y.encodeStateVector` check + atomic minimal-delta injection).
+   * Verifies every touched file's live Yjs state vector matches `expectedVectors[fileId]` synchronously
+   * BEFORE mutating ANY file, eliminating TOCTOU live-keystroke erasure during async Git I/O.
+   * When `staleTrackChangeIds` are supplied, marks overlapping `Y.Map('trackChanges')` entries with
+   * `staleAfterMerge` inside the exact same `ydoc.transact` transaction.
+   */
+  applyMinimalDeltaMergeBatchIfUnchanged(
+    projectId: string,
+    fileUpdates: BatchFileMergeInput[],
+    expectedVectors: Record<string, string>,
+    originMeta: MinimalDeltaOriginMeta,
+  ): BatchMinimalDeltaMergeResult {
+    // Phase 1: Synchronously verify ALL expected state vectors before mutating ANY file
+    const driftedFileIds: string[] = [];
+    for (const update of fileUpdates) {
+      const expected = expectedVectors[update.fileId];
+      if (expected === undefined) continue;
+      const key = fileDocKey(projectId, update.fileId);
+      const currentVec = this.withDoc(
+        key,
+        (doc) => Buffer.from(Y.encodeStateVector(doc)).toString('base64'),
+        false,
+      );
+      if (currentVec !== expected) {
+        driftedFileIds.push(update.fileId);
+      }
+    }
+
+    if (driftedFileIds.length > 0) {
+      return { applied: false, driftedFileIds, results: [] };
+    }
+
+    // Phase 2: All vectors matched synchronously -> apply minimal Myers ops & mark stale track changes atomically
+    const mergedAt = new Date().toISOString();
+    const results: BatchMinimalDeltaMergeResult['results'] = [];
+
+    for (const update of fileUpdates) {
+      const key = fileDocKey(projectId, update.fileId);
+      const res = this.withDoc(
+        key,
+        (doc) => {
+          const ytext = doc.getText(YJS_TEXT_FIELD);
+          const currentText = ytext.toString();
+          const ops = computeMinimalTextOps(currentText, update.mergedText);
+          const staleIds = update.staleTrackChangeIds ?? [];
+
+          if (ops.length === 0 && staleIds.length === 0) {
+            return { fileId: update.fileId, changed: false, opsCount: 0, finalText: currentText };
+          }
+
+          doc.transact(() => {
+            if (ops.length > 0) {
+              let cursor = 0;
+              for (const op of ops) {
+                if (op.type === 'retain') {
+                  cursor += op.count;
+                } else if (op.type === 'delete') {
+                  ytext.delete(cursor, op.count);
+                } else if (op.type === 'insert') {
+                  ytext.insert(cursor, op.text);
+                  cursor += op.text.length;
+                }
+              }
+            }
+            if (staleIds.length > 0) {
+              const tcMap = doc.getMap<RawTrackedChangeRecord>(YJS_TRACK_CHANGES_FIELD);
+              for (const tcId of staleIds) {
+                const existing = tcMap.get(tcId);
+                if (existing && typeof existing === 'object') {
+                  tcMap.set(tcId, {
+                    ...existing,
+                    staleAfterMerge: {
+                      proposalId: originMeta.proposalId ?? '',
+                      mergedAt,
+                      priorCanonicalText: update.priorCanonicalText ?? currentText,
+                    },
+                  });
+                }
+              }
+            }
+          }, originMeta);
+
+          const finalText = ytext.toString();
+          if (ops.length > 0) {
+            this.sqlite.updateDocumentFile(projectId, update.fileId, {
+              size_bytes: Buffer.byteLength(finalText, 'utf8'),
+            });
+          }
+
+          return {
+            fileId: update.fileId,
+            changed: ops.length > 0,
+            opsCount: ops.length,
+            finalText,
+          };
+        },
+        true,
+      );
+      results.push(res);
+    }
+
+    return { applied: true, driftedFileIds: [], results };
+  }
+
+  /**
    * Read pending human CRDT Track Changes (`Y.Map('trackChanges')`) across active text files
    * for `projectId` (optionally filtered by normalized `filterFilePath`).
    */
@@ -714,6 +840,24 @@ export class CrdtManager {
             const excerptEnd = Math.min(docLen, to + 40);
             const contextExcerpt = text.slice(excerptStart, excerptEnd);
 
+            const rawStale = raw.staleAfterMerge;
+            let staleAfterMerge: StaleAfterMergeInfo | undefined;
+            if (
+              rawStale &&
+              typeof rawStale === 'object' &&
+              typeof (rawStale as { proposalId?: unknown }).proposalId === 'string' &&
+              typeof (rawStale as { mergedAt?: unknown }).mergedAt === 'string'
+            ) {
+              staleAfterMerge = {
+                proposalId: (rawStale as { proposalId: string }).proposalId,
+                mergedAt: (rawStale as { mergedAt: string }).mergedAt,
+                priorCanonicalText:
+                  typeof (rawStale as { priorCanonicalText?: unknown }).priorCanonicalText === 'string'
+                    ? (rawStale as { priorCanonicalText: string }).priorCanonicalText
+                    : '',
+              };
+            }
+
             entries.push({
               id: raw.id,
               kind,
@@ -731,6 +875,7 @@ export class CrdtManager {
               created_at: typeof raw.createdAt === 'string' ? raw.createdAt : '',
               updated_at: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
               context_excerpt: contextExcerpt,
+              ...(staleAfterMerge ? { stale_after_merge: staleAfterMerge } : {}),
             });
           });
 

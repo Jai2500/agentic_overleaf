@@ -82,6 +82,9 @@ const FlexibleResolutionSchema = z.object({
 
 const FlexibleMergeProposalSchema = z.object({
   expected_live_head_vector: z.record(z.string(), z.string()).optional(),
+  expected_merged_hashes: z.record(z.string(), z.string()).optional(),
+  acknowledge_warnings: z.boolean().optional(),
+  track_change_policy: z.enum(['block_on_overlap', 'mark_stale']).optional(),
   hunk_resolutions: z.record(z.string(), FlexibleResolutionSchema).default({}),
   commit_message: z.string().max(1000).optional(),
   idempotency_key: z.string().min(1).max(128).optional(),
@@ -794,6 +797,9 @@ export function registerApiRoutes(
       const body = parseBody(FlexibleMergeProposalSchema, req.body ?? {});
       return kernel.mergeProposal(ctx, req.params.projectId, req.params.proposalId, {
         expected_live_head_vector: body.expected_live_head_vector,
+        expected_merged_hashes: body.expected_merged_hashes,
+        acknowledge_warnings: body.acknowledge_warnings,
+        track_change_policy: body.track_change_policy,
         hunk_resolutions: body.hunk_resolutions as Record<string, FlexibleHunkResolutionAction>,
         commit_message: body.commit_message,
       });
