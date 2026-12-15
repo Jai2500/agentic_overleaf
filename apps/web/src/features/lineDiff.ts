@@ -665,7 +665,16 @@ export function buildAnchoredOverlayHunks(params: {
   if (!proposal) return [];
 
   const fileDetail = detail?.files?.[activeFilePath];
-  if (fileDetail && fileDetail.current !== undefined && fileDetail.merged !== undefined) {
+  const isConflicted =
+    proposal.mergeability === 'conflicted' ||
+    detail?.mergeability === 'conflicted' ||
+    (detail?.conflicts?.length ?? 0) > 0;
+  if (
+    !isConflicted &&
+    fileDetail &&
+    fileDetail.current !== undefined &&
+    fileDetail.merged !== undefined
+  ) {
     return extractMinimalOverlayHunks(fileDetail.current, fileDetail.merged, 1);
   }
 

@@ -23,6 +23,7 @@ import {
   RangeSetBuilder,
   StateEffect,
   StateField,
+  Transaction,
 } from '@codemirror/state';
 import {
   Decoration,
@@ -36,6 +37,7 @@ import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import type {
   ConflictHunk,
   HunkResolutionAction,
+  MergeWarning,
   Principal,
   Proposal,
   TrackChangeOverlap,
@@ -61,8 +63,10 @@ import {
   classifyCombinedResultLines,
   evaluateHunkPreview,
   evaluateResolutionReadiness,
+  extractBlockingWarningsFromMergeError,
   formatRawConflictPreview,
   getDefaultKeepBothSeparator,
+  mergeUniqueBlockingWarnings,
   preserveChoicesOnRefresh,
   type HunkChoiceMap,
 } from '../stores/clashPayload';
@@ -229,6 +233,7 @@ const CombinedResultCodeMirror: React.FC<CombinedResultCodeMirrorProps> = ({
   const viewRef = useRef<EditorView | null>(null);
   const themeCompartmentRef = useRef<Compartment>(new Compartment());
   const syncingExternalRef = useRef(false);
+  const lastOriginCtxRef = useRef({ baseText, oursText, theirsText });
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
@@ -279,7 +284,13 @@ const CombinedResultCodeMirror: React.FC<CombinedResultCodeMirrorProps> = ({
         oursText: init.oursText,
         theirsText: init.theirsText,
       }),
+      annotations: Transaction.addToHistory.of(false),
     });
+    lastOriginCtxRef.current = {
+      baseText: init.baseText,
+      oursText: init.oursText,
+      theirsText: init.theirsText,
+    };
     viewRef.current = view;
 
     return () => {
@@ -303,13 +314,26 @@ const CombinedResultCodeMirror: React.FC<CombinedResultCodeMirrorProps> = ({
     if (!view) return;
     const currentDoc = view.state.doc.toString();
     const needsDocSync = currentDoc !== value;
+    const prevCtx = lastOriginCtxRef.current;
+    const ctxChanged =
+      prevCtx.baseText !== baseText ||
+      prevCtx.oursText !== oursText ||
+      prevCtx.theirsText !== theirsText;
+    if (!needsDocSync && !ctxChanged) return;
+
+    lastOriginCtxRef.current = { baseText, oursText, theirsText };
     syncingExternalRef.current = true;
     try {
       view.dispatch({
         ...(needsDocSync
-          ? { changes: { from: 0, to: view.state.doc.length, insert: value } }
+          ? {
+              changes: { from: 0, to: view.state.doc.length, insert: value },
+              annotations: Transaction.addToHistory.of(false),
+            }
           : {}),
-        effects: setOriginHighlightEffect.of({ baseText, oursText, theirsText }),
+        ...(ctxChanged
+          ? { effects: setOriginHighlightEffect.of({ baseText, oursText, theirsText }) }
+          : {}),
       });
     } finally {
       syncingExternalRef.current = false;
@@ -352,6 +376,8 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [refreshNotice, setRefreshNotice] = useState<string | null>(null);
   const [pendingOverlaps, setPendingOverlaps] = useState<TrackChangeOverlap[] | null>(null);
+  const [postResolutionWarnings, setPostResolutionWarnings] = useState<MergeWarning[]>([]);
+  const [blockingAcknowledged, setBlockingAcknowledged] = useState(false);
   const [askingFix, setAskingFix] = useState(false);
   const [recheckNonce, setRecheckNonce] = useState(0);
 
@@ -382,6 +408,8 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
       setError(null);
       setRefreshNotice(null);
       setPendingOverlaps(null);
+      setPostResolutionWarnings([]);
+      setBlockingAcknowledged(false);
       setLoading(false);
       return;
     }
@@ -389,6 +417,8 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
     setLoading(true);
     setError(null);
     setPendingOverlaps(null);
+    setPostResolutionWarnings([]);
+    setBlockingAcknowledged(false);
 
     apiClient
       .checkProposalConflicts(projectId, proposalId)
@@ -434,8 +464,9 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
   if (!proposal) return null;
 
   const hunks: ConflictHunk[] = report?.conflicts ?? [];
-  const blockingWarnings = (report?.merge_warnings ?? []).filter(
-    (w) => w.severity === 'blocking',
+  const blockingWarnings = mergeUniqueBlockingWarnings(
+    report?.merge_warnings,
+    postResolutionWarnings,
   );
   const readiness = evaluateResolutionReadiness(hunks, choices);
   const overlapsToDisplay =
@@ -451,19 +482,26 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
 
   const setHunkChoice = (hunkId: string, action: HunkResolutionAction) => {
     setChoices((prev) => ({ ...prev, [hunkId]: action }));
+    setPostResolutionWarnings((prev) => (prev.length > 0 ? [] : prev));
+    setBlockingAcknowledged(false);
   };
 
-  const handleApply = async (trackChangePolicy?: 'block_on_overlap' | 'mark_stale') => {
+  const handleApply = async (options?: {
+    trackChangePolicy?: 'block_on_overlap' | 'mark_stale';
+    acknowledgeWarnings?: boolean;
+  }) => {
     setError(null);
     setRefreshNotice(null);
+    const shouldAcknowledgeWarnings =
+      options?.acknowledgeWarnings === true && blockingWarnings.length > 0;
     try {
       const payload = buildMergeResolutionPayload({
         hunks,
         choices,
         expectedLiveHeadVector: report?.live_head_vector,
         expectedMergedHashes: report?.merged_hashes,
-        acknowledgeWarnings: true,
-        trackChangePolicy,
+        ...(shouldAcknowledgeWarnings ? { acknowledgeWarnings: true } : {}),
+        trackChangePolicy: options?.trackChangePolicy,
         commitMessage: `Resolve clash and merge proposal: ${proposal.title}`,
       });
       const res = await mergeProposal.mutateAsync({ proposalId: proposal.id, input: payload });
@@ -473,10 +511,26 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
       }
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 409) {
+        if (err.code === 'merge_warnings_require_acknowledgement') {
+          const extracted = extractBlockingWarningsFromMergeError(err.details, {
+            filePath: activeHunk?.file_path ?? proposal.files_touched[0] ?? '',
+            startLine: activeHunk?.start_line ?? 1,
+            endLine: activeHunk?.end_line ?? activeHunk?.start_line ?? 1,
+            message: err.message,
+          });
+          setPostResolutionWarnings(extracted);
+          setBlockingAcknowledged(false);
+          setRefreshNotice(
+            'Your chosen resolution triggered blocking structural or verification warnings. Fix the edit below or confirm the checkbox to merge anyway.',
+          );
+          return;
+        }
         if (err.code === 'live_head_changed') {
           try {
             const refreshed = await apiClient.checkProposalConflicts(projectId, proposal.id);
             setReport(refreshed);
+            setPostResolutionWarnings([]);
+            setBlockingAcknowledged(false);
             setChoices((prev) => preserveChoicesOnRefresh(prev, refreshed.conflicts ?? []));
             setActiveHunkIdx((idx) =>
               refreshed.conflicts.length > 0 ? Math.min(idx, refreshed.conflicts.length - 1) : 0,
@@ -667,13 +721,56 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
           </div>
         )}
 
-        {/* Alerts Strip (Refresh notice / Track-Change Overlaps / Error) */}
-        {(refreshNotice || (overlapsToDisplay && overlapsToDisplay.length > 0) || error) && (
+        {/* Alerts Strip (Refresh notice / Blocking Warnings alongside hunks / Track-Change Overlaps / Error) */}
+        {(refreshNotice ||
+          (!isStructuralGateOnly && blockingWarnings.length > 0) ||
+          (overlapsToDisplay && overlapsToDisplay.length > 0) ||
+          error) && (
           <div className="px-4 py-2 border-b border-gray-200 bg-[#F8F9FA] space-y-2 shrink-0">
             {refreshNotice && (
               <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-1.5 text-xs text-amber-800 flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{refreshNotice}</span>
+              </div>
+            )}
+
+            {!isStructuralGateOnly && blockingWarnings.length > 0 && (
+              <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-900 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-red-800">
+                    <ShieldAlert className="w-4 h-4 shrink-0" />
+                    {blockingWarnings.length} Blocking Structural / Verification Warning
+                    {blockingWarnings.length === 1 ? '' : 's'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={askingFix || createDiscussion.isPending}
+                    onClick={() => void handleAskAgentToFixBlocking()}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-violet-300 bg-violet-50 text-violet-800 text-[11px] font-medium hover:bg-violet-100 disabled:opacity-40"
+                  >
+                    <MessagesSquare className="w-3 h-3" />
+                    {askingFix ? 'Opening...' : 'Ask Agent to Fix'}
+                  </button>
+                </div>
+                <ul className="space-y-1 text-[11px] text-red-800">
+                  {blockingWarnings.map((w, idx) => (
+                    <li key={idx} className="leading-snug">
+                      <span className="font-mono font-semibold">
+                        {w.file_path}:{w.start_line}
+                      </span>{' '}
+                      ({w.kind}): {w.message}
+                    </li>
+                  ))}
+                </ul>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-red-900 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={blockingAcknowledged}
+                    onChange={(e) => setBlockingAcknowledged(e.target.checked)}
+                    className="rounded border-red-300 text-red-600"
+                  />
+                  I have reviewed these blocking warnings and confirm merging anyway
+                </label>
               </div>
             )}
 
@@ -705,9 +802,16 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                     disabled={
                       !readiness.allResolved ||
                       readiness.hasConflictMarkers ||
+                      (!isStructuralGateOnly && blockingWarnings.length > 0 && !blockingAcknowledged) ||
                       mergeProposal.isPending
                     }
-                    onClick={() => void handleApply('mark_stale')}
+                    onClick={() =>
+                      void handleApply({
+                        trackChangePolicy: 'mark_stale',
+                        acknowledgeWarnings:
+                          isStructuralGateOnly || (blockingWarnings.length > 0 && blockingAcknowledged),
+                      })
+                    }
                     className="px-2.5 py-1 rounded-md bg-amber-600 text-white text-[11px] font-medium hover:bg-amber-700 disabled:opacity-40"
                   >
                     Merge &amp; Flag Suggestions Stale
@@ -783,7 +887,7 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                   <button
                     type="button"
                     disabled={mergeProposal.isPending}
-                    onClick={() => void handleApply()}
+                    onClick={() => void handleApply({ acknowledgeWarnings: true })}
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-40"
                   >
                     <Check className="w-3.5 h-3.5" />
@@ -1133,6 +1237,7 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                   )}
                 </div>
                 <CombinedResultCodeMirror
+                  key={activeHunk.id}
                   value={activePreview.combinedText}
                   baseText={activeHunk.base_text}
                   oursText={activeHunk.ours_text}
@@ -1183,9 +1288,14 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
                 disabled={
                   !readiness.allResolved ||
                   readiness.hasConflictMarkers ||
+                  (blockingWarnings.length > 0 && !blockingAcknowledged) ||
                   mergeProposal.isPending
                 }
-                onClick={() => void handleApply()}
+                onClick={() =>
+                  void handleApply({
+                    acknowledgeWarnings: blockingWarnings.length > 0 && blockingAcknowledged,
+                  })
+                }
                 className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-40"
               >
                 <Check className="w-3.5 h-3.5" />

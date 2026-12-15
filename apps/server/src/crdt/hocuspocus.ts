@@ -18,6 +18,7 @@ import type { BlobStore } from '../adapters/blobs.js';
 import type { BareGitStore } from '../adapters/git.js';
 import type { SqliteStore } from '../adapters/sqlite.js';
 import type { AuthService } from '../middleware/auth.js';
+import { AppError } from '../errors.js';
 import type { MiddlewarePipeline } from '../middleware/guardrails.js';
 
 export const YJS_TEXT_FIELD = 'content';
@@ -140,6 +141,8 @@ export class CrdtManager {
     string,
     { principalId: string; docs: Set<string> }
   >();
+  private readonly socketByRequest = new WeakMap<IncomingMessage, WebSocket>();
+  private readonly activeWebSocketsByPrincipal = new Map<string, Set<WebSocket>>();
   private destroyed = false;
 
   constructor(deps: {
@@ -173,7 +176,7 @@ export class CrdtManager {
       maxDebounce: 2000,
       quiet: true,
       stopOnSignals: false,
-      onAuthenticate: async ({ token, documentName, requestHeaders, connection, socketId }) => {
+      onAuthenticate: async ({ token, documentName, request, requestHeaders, connection, socketId }) => {
         const rawToken =
           (token && token.trim().length > 0 ? token.trim() : null) ??
           this.auth.extractTokenFromRequest({
@@ -218,6 +221,10 @@ export class CrdtManager {
         // Enforce per-principal concurrent WebSocket cap AFTER validation passes
         // (multiplexed docs on same socketId share 1 slot and are ref-counted across onDisconnect).
         this.acquirePrincipalSocketSlot(ctx.principal.id, socketId, documentName);
+        const rawSocket = this.socketByRequest.get(request);
+        if (rawSocket) {
+          this.trackPrincipalWebSocket(ctx.principal.id, rawSocket);
+        }
 
         // Agents are read-only on canonical live Y.Doc in Phase 1 (P1 Non-Destructive Isolation)
         if (ctx.principal.kind === 'agent' || access.effectiveCapability !== 'co-editor') {
@@ -324,11 +331,46 @@ export class CrdtManager {
     return this.activeGlobalConnections;
   }
 
+  private trackPrincipalWebSocket(principalId: string, socket: WebSocket): void {
+    let set = this.activeWebSocketsByPrincipal.get(principalId);
+    if (!set) {
+      set = new Set<WebSocket>();
+      this.activeWebSocketsByPrincipal.set(principalId, set);
+    }
+    if (set.has(socket)) return;
+    set.add(socket);
+    const untrack = () => {
+      const s = this.activeWebSocketsByPrincipal.get(principalId);
+      if (s) {
+        s.delete(socket);
+        if (s.size === 0) {
+          this.activeWebSocketsByPrincipal.delete(principalId);
+        }
+      }
+    };
+    socket.once('close', untrack);
+    socket.once('error', untrack);
+  }
+
+  disconnectPrincipal(principalId: string): void {
+    const sockets = this.activeWebSocketsByPrincipal.get(principalId);
+    if (!sockets) return;
+    this.activeWebSocketsByPrincipal.delete(principalId);
+    for (const sock of Array.from(sockets)) {
+      try {
+        sock.close(4001, 'Principal revoked');
+      } catch {
+        // Ignore close errors on already-closed sockets
+      }
+    }
+  }
+
   handleWebSocketConnection(socket: WebSocket, request: IncomingMessage): void {
     if (this.activeGlobalConnections >= this.maxGlobalConnections) {
       socket.close(4029, 'Too many concurrent Yjs connections');
       return;
     }
+    this.socketByRequest.set(request, socket);
     this.activeGlobalConnections += 1;
     let released = false;
     const release = () => {
@@ -669,12 +711,42 @@ export class CrdtManager {
     );
   }
 
+  private extractBoundedPriorExcerpt(
+    doc: Y.Doc,
+    currentText: string,
+    existing: RawTrackedChangeRecord,
+  ): string {
+    const decode = (relJson: unknown): number | null => {
+      if (typeof relJson !== 'string' || !relJson) return null;
+      try {
+        const rel = Y.createRelativePositionFromJSON(JSON.parse(relJson));
+        const abs = Y.createAbsolutePositionFromRelativePosition(rel, doc);
+        return abs ? abs.index : null;
+      } catch {
+        return null;
+      }
+    };
+    const docLen = currentText.length;
+    const rawFrom = decode(existing.fromRelPosJson);
+    const rawTo = decode(existing.toRelPosJson);
+    if (rawFrom !== null && rawTo !== null) {
+      const from = Math.max(0, Math.min(docLen, Math.min(rawFrom, rawTo)));
+      const to = Math.max(0, Math.min(docLen, Math.max(rawFrom, rawTo)));
+      const start = Math.max(0, from - 200);
+      const end = Math.min(docLen, to + 200);
+      const slice = currentText.slice(start, end);
+      return slice.length > 600 ? `${slice.slice(0, 600)}…` : slice;
+    }
+    return currentText.length > 400 ? `${currentText.slice(0, 400)}…` : currentText;
+  }
+
   /**
    * Synchronous multi-file CRDT Compare-And-Swap (`Y.encodeStateVector` check + atomic minimal-delta injection).
    * Verifies every touched file's live Yjs state vector matches `expectedVectors[fileId]` synchronously
-   * BEFORE mutating ANY file, eliminating TOCTOU live-keystroke erasure during async Git I/O.
+   * AND pre-checks post-apply Yjs doc byte size against `maxDocStateBytes` BEFORE mutating ANY file,
+   * eliminating TOCTOU live-keystroke erasure and partial multi-file failures.
    * When `staleTrackChangeIds` are supplied, marks overlapping `Y.Map('trackChanges')` entries with
-   * `staleAfterMerge` inside the exact same `ydoc.transact` transaction.
+   * a bounded `±200`-char `staleAfterMerge` excerpt inside the exact same `ydoc.transact` transaction.
    */
   applyMinimalDeltaMergeBatchIfUnchanged(
     projectId: string,
@@ -682,19 +754,111 @@ export class CrdtManager {
     expectedVectors: Record<string, string>,
     originMeta: MinimalDeltaOriginMeta,
   ): BatchMinimalDeltaMergeResult {
-    // Phase 1: Synchronously verify ALL expected state vectors before mutating ANY file
+    const mergedAt = new Date().toISOString();
+
+    // Phase 1: Synchronously verify ALL expected state vectors AND pre-check post-apply doc size
+    // before mutating ANY live Y.Doc or SQLite row.
     const driftedFileIds: string[] = [];
+    const preparedOps = new Map<
+      string,
+      { ops: ReturnType<typeof computeMinimalTextOps>; staleIds: string[] }
+    >();
+
     for (const update of fileUpdates) {
       const expected = expectedVectors[update.fileId];
-      if (expected === undefined) continue;
+      if (expected === undefined) {
+        driftedFileIds.push(update.fileId);
+        continue;
+      }
       const key = fileDocKey(projectId, update.fileId);
-      const currentVec = this.withDoc(
+      const check = this.withDoc(
         key,
-        (doc) => Buffer.from(Y.encodeStateVector(doc)).toString('base64'),
+        (doc) => {
+          const currentVec = Buffer.from(Y.encodeStateVector(doc)).toString('base64');
+          if (currentVec !== expected) {
+            return { drifted: true as const };
+          }
+          const ytext = doc.getText(YJS_TEXT_FIELD);
+          const currentText = ytext.toString();
+          const ops = computeMinimalTextOps(currentText, update.mergedText);
+          const staleIds = update.staleTrackChangeIds ?? [];
+
+          if (ops.length > 0 || staleIds.length > 0) {
+            // Precompute bounded pre-merge excerpts BEFORE applying ops so Y.RelativePosition
+            // resolves against pre-merge offsets in `currentText` accurately!
+            const priorExcerptByTcId = new Map<string, string>();
+            if (staleIds.length > 0) {
+              const liveTcMap = doc.getMap<RawTrackedChangeRecord>(YJS_TRACK_CHANGES_FIELD);
+              for (const tcId of staleIds) {
+                const existing = liveTcMap.get(tcId);
+                if (existing && typeof existing === 'object') {
+                  const boundedPrior =
+                    update.priorCanonicalText !== undefined
+                      ? update.priorCanonicalText.slice(0, 600)
+                      : this.extractBoundedPriorExcerpt(doc, currentText, existing);
+                  priorExcerptByTcId.set(tcId, boundedPrior);
+                }
+              }
+            }
+
+            // Dry-run onto an ephemeral clone to guarantee post-apply state fits within maxDocStateBytes
+            const dryDoc = new Y.Doc();
+            try {
+              Y.applyUpdate(dryDoc, Y.encodeStateAsUpdate(doc));
+              const dryText = dryDoc.getText(YJS_TEXT_FIELD);
+              dryDoc.transact(() => {
+                if (ops.length > 0) {
+                  let cursor = 0;
+                  for (const op of ops) {
+                    if (op.type === 'retain') {
+                      cursor += op.count;
+                    } else if (op.type === 'delete') {
+                      dryText.delete(cursor, op.count);
+                    } else if (op.type === 'insert') {
+                      dryText.insert(cursor, op.text);
+                      cursor += op.text.length;
+                    }
+                  }
+                }
+                if (staleIds.length > 0) {
+                  const dryTcMap = dryDoc.getMap<RawTrackedChangeRecord>(YJS_TRACK_CHANGES_FIELD);
+                  for (const tcId of staleIds) {
+                    const existing = dryTcMap.get(tcId);
+                    if (existing && typeof existing === 'object') {
+                      dryTcMap.set(tcId, {
+                        ...existing,
+                        staleAfterMerge: {
+                          proposalId: originMeta.proposalId ?? '',
+                          mergedAt,
+                          priorCanonicalText: priorExcerptByTcId.get(tcId) ?? '',
+                        },
+                      });
+                    }
+                  }
+                }
+              });
+              const projectedBytes = Y.encodeStateAsUpdate(dryDoc).byteLength;
+              if (projectedBytes > this.maxDocStateBytes) {
+                throw new AppError(
+                  413,
+                  'document_too_large',
+                  `Yjs document '${key}' exceeds maximum persisted state size (${this.maxDocStateBytes} bytes)`,
+                );
+              }
+            } finally {
+              dryDoc.destroy();
+            }
+          }
+
+          return { drifted: false as const, ops, staleIds };
+        },
         false,
       );
-      if (currentVec !== expected) {
+
+      if (check.drifted) {
         driftedFileIds.push(update.fileId);
+      } else {
+        preparedOps.set(update.fileId, { ops: check.ops, staleIds: check.staleIds });
       }
     }
 
@@ -702,22 +866,39 @@ export class CrdtManager {
       return { applied: false, driftedFileIds, results: [] };
     }
 
-    // Phase 2: All vectors matched synchronously -> apply minimal Myers ops & mark stale track changes atomically
-    const mergedAt = new Date().toISOString();
+    // Phase 2: All vectors matched and all post-apply sizes validated -> apply atomically
     const results: BatchMinimalDeltaMergeResult['results'] = [];
 
     for (const update of fileUpdates) {
       const key = fileDocKey(projectId, update.fileId);
+      const prepared = preparedOps.get(update.fileId);
       const res = this.withDoc(
         key,
         (doc) => {
           const ytext = doc.getText(YJS_TEXT_FIELD);
           const currentText = ytext.toString();
-          const ops = computeMinimalTextOps(currentText, update.mergedText);
-          const staleIds = update.staleTrackChangeIds ?? [];
+          const ops = prepared?.ops ?? computeMinimalTextOps(currentText, update.mergedText);
+          const staleIds = prepared?.staleIds ?? update.staleTrackChangeIds ?? [];
 
           if (ops.length === 0 && staleIds.length === 0) {
             return { fileId: update.fileId, changed: false, opsCount: 0, finalText: currentText };
+          }
+
+          // Precompute bounded pre-merge excerpts BEFORE mutating `ytext` so relative anchors
+          // resolve accurately against pre-merge `currentText`!
+          const priorExcerptByTcId = new Map<string, string>();
+          if (staleIds.length > 0) {
+            const tcMap = doc.getMap<RawTrackedChangeRecord>(YJS_TRACK_CHANGES_FIELD);
+            for (const tcId of staleIds) {
+              const existing = tcMap.get(tcId);
+              if (existing && typeof existing === 'object') {
+                const boundedPrior =
+                  update.priorCanonicalText !== undefined
+                    ? update.priorCanonicalText.slice(0, 600)
+                    : this.extractBoundedPriorExcerpt(doc, currentText, existing);
+                priorExcerptByTcId.set(tcId, boundedPrior);
+              }
+            }
           }
 
           doc.transact(() => {
@@ -744,7 +925,7 @@ export class CrdtManager {
                     staleAfterMerge: {
                       proposalId: originMeta.proposalId ?? '',
                       mergedAt,
-                      priorCanonicalText: update.priorCanonicalText ?? currentText,
+                      priorCanonicalText: priorExcerptByTcId.get(tcId) ?? '',
                     },
                   });
                 }

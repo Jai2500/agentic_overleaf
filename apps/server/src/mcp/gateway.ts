@@ -560,7 +560,7 @@ export function createBoundMcpServer(
   // 5. create_proposal
   server.tool(
     'create_proposal',
-    'Create an isolated Git-backed Proposal on refs/proposals/<id> without mutating live canonical main. Requires non-empty rationale and `base_rev_id` from `read_document` so concurrent human edits are never overwritten. Defaults to `conflict_policy: "reject_on_conflict"` (returns 409 stale_base_conflict with diff3 hunks on overlapping/adjacent drift).',
+    'Create an isolated Git-backed Proposal on refs/proposals/<id> without mutating live canonical main. Requires non-empty rationale and `base_rev_id` from `read_document` whenever modifying any existing file (may be omitted only for brand-new-file or asset-only proposals). Defaults to `conflict_policy: "reject_on_conflict"` (returns 409 stale_base_conflict with diff3 hunks on overlapping/adjacent drift).',
     {
       project_id: z.string().optional(),
       title: z.string().min(1).max(200),
@@ -569,7 +569,10 @@ export function createBoundMcpServer(
       base_rev_id: z
         .string()
         .min(1)
-        .describe('Required revision ID (`rev_id`) returned by `read_document` when you read the file.'),
+        .optional()
+        .describe(
+          'Revision ID (`rev_id`) returned by `read_document` when you read the file. Required whenever any edit targets an existing file; may be omitted only when creating brand-new files or asset-only proposals.',
+        ),
       base_etags: z.record(z.string(), z.string()).optional(),
       conflict_policy: z
         .enum(['reject_on_conflict', 'stage_with_conflicts'])
@@ -612,7 +615,7 @@ export function createBoundMcpServer(
           title: args.title,
           rationale: args.rationale,
           description_md: args.description_md ?? '',
-          base_revision_id: args.base_rev_id,
+          ...(args.base_rev_id ? { base_revision_id: args.base_rev_id } : {}),
           base_etags: args.base_etags,
           conflict_policy: args.conflict_policy ?? 'reject_on_conflict',
           visibility: args.visibility,

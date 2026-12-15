@@ -5,9 +5,11 @@ import {
   classifyCombinedResultLines,
   evaluateHunkPreview,
   evaluateResolutionReadiness,
+  extractBlockingWarningsFromMergeError,
   formatRawConflictPreview,
   getDefaultKeepBothSeparator,
   hasUnresolvedConflictMarkers,
+  mergeUniqueBlockingWarnings,
   preserveChoicesOnRefresh,
   resolveHunkPreviewText,
   type HunkChoiceMap,
@@ -237,5 +239,85 @@ describe('3-Way Clash Resolver Payload Builders & Syntax Guard', () => {
       hunk_1: { kind: 'manual_edit', resolved_text: combinedKeepBoth },
     });
     expect(cleanReadiness.hasConflictMarkers).toBe(false);
+
+    // Indented and no-space Git conflict markers must also be detected
+    expect(hasUnresolvedConflictMarkers('  <<<<<<< HEAD\nfoo\n  =======\nbar\n  >>>>>>> branch')).toBe(true);
+    expect(hasUnresolvedConflictMarkers('<<<<<<<HEAD\nfoo\n=======\nbar\n>>>>>>>BRANCH')).toBe(true);
+    expect(hasUnresolvedConflictMarkers('  |||||||BASE\nfoo')).toBe(true);
+    expect(hasUnresolvedConflictMarkers('% normal latex comment === not a marker')).toBe(false);
+  });
+
+  it('extracts and deduplicates post-resolution blocking warnings from 409 merge_warnings_require_acknowledgement', () => {
+    const postBlocking = extractBlockingWarningsFromMergeError(
+      {
+        merge_warnings: [
+          {
+            kind: 'same_paragraph_coedit',
+            severity: 'warn',
+            file_path: 'sections/method.tex',
+            start_line: 10,
+            end_line: 12,
+            message: 'Advisory note',
+          },
+          {
+            kind: 'ref_integrity_regression',
+            severity: 'blocking',
+            file_path: 'sections/method.tex',
+            start_line: 42,
+            end_line: 44,
+            message: 'Dangling reference \\ref{eq:deleted}',
+          },
+        ],
+      },
+      { filePath: 'sections/method.tex', startLine: 42, endLine: 44, message: 'Fallback' },
+    );
+    expect(postBlocking).toHaveLength(1);
+    expect(postBlocking[0].kind).toBe('ref_integrity_regression');
+
+    // Fallback when details.merge_warnings is absent
+    const fallbackWarnings = extractBlockingWarningsFromMergeError(undefined, {
+      filePath: 'sections/method.tex',
+      startLine: 42,
+      endLine: 44,
+      message: 'Unbalanced LaTeX environment after resolution',
+    });
+    expect(fallbackWarnings).toEqual([
+      {
+        kind: 'post_merge_syntax_error',
+        severity: 'blocking',
+        file_path: 'sections/method.tex',
+        start_line: 42,
+        end_line: 44,
+        message: 'Unbalanced LaTeX environment after resolution',
+      },
+    ]);
+
+    // Deduplicated union of report + post-resolution blocking warnings
+    const merged = mergeUniqueBlockingWarnings(
+      [
+        {
+          kind: 'ref_integrity_regression',
+          severity: 'blocking',
+          file_path: 'sections/method.tex',
+          start_line: 42,
+          end_line: 44,
+          message: 'Dangling reference \\ref{eq:deleted}',
+        },
+        {
+          kind: 'same_paragraph_coedit',
+          severity: 'warn',
+          file_path: 'sections/method.tex',
+          start_line: 10,
+          end_line: 12,
+          message: 'Advisory note',
+        },
+      ],
+      [...postBlocking, ...fallbackWarnings],
+    );
+    expect(merged).toHaveLength(2);
+    expect(merged.map((w) => w.kind)).toEqual([
+      'ref_integrity_regression',
+      'post_merge_syntax_error',
+    ]);
   });
 });

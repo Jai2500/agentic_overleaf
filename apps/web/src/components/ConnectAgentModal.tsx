@@ -76,6 +76,7 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   const [harnessHint, setHarnessHint] = useState('claude-code');
   const [avatarColor, setAvatarColor] = useState<string>(AGENT_COLOR_SWATCHES[0].hex);
   const [avatarUrl, setAvatarUrl] = useState<string>(DEFAULT_HARNESS_AVATAR_URLS['claude-code']);
+  const [customImageDraft, setCustomImageDraft] = useState<string>('');
   const [allowPaths, setAllowPaths] = useState('**');
   const [denyPaths, setDenyPaths] = useState('figures/**');
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -88,15 +89,13 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   if (!open) return null;
 
   const defaultBrandUrl = getDefaultHarnessAvatarUrl(harnessHint);
-  const isCustomImageUrl =
-    /^(?:https:\/\/|data:image\/(?:png|jpeg|jpg|webp|gif);base64,)/i.test(avatarUrl.trim()) &&
-    !isDefaultHarnessAvatarUrl(avatarUrl);
 
   const handleHarnessChange = (nextHarness: string) => {
     setHarnessHint(nextHarness);
     const trimmed = avatarUrl.trim();
     if (!trimmed || trimmed === 'emoji:🤖' || isDefaultHarnessAvatarUrl(trimmed)) {
       setAvatarUrl(getDefaultHarnessAvatarUrl(nextHarness) ?? 'emoji:🤖');
+      setCustomImageDraft('');
     }
   };
   const previewOwner: Principal = {
@@ -457,7 +456,10 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                         {defaultBrandUrl && (
                           <button
                             type="button"
-                            onClick={() => setAvatarUrl(defaultBrandUrl)}
+                            onClick={() => {
+                              setAvatarUrl(defaultBrandUrl);
+                              setCustomImageDraft('');
+                            }}
                             title="Use official harness brand icon"
                             aria-label="Use harness brand icon"
                             aria-pressed={avatarUrl.trim() === defaultBrandUrl}
@@ -489,7 +491,10 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                             <button
                               key={emoji}
                               type="button"
-                              onClick={() => setAvatarUrl(token)}
+                              onClick={() => {
+                                setAvatarUrl(token);
+                                setCustomImageDraft('');
+                              }}
                               aria-label={`Use ${emoji} avatar`}
                               aria-pressed={active}
                               style={
@@ -511,7 +516,10 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                         })}
                         <button
                           type="button"
-                          onClick={() => setAvatarUrl('')}
+                          onClick={() => {
+                            setAvatarUrl('');
+                            setCustomImageDraft('');
+                          }}
                           title="Use default harness glyph"
                           style={
                             !avatarUrl.trim()
@@ -537,8 +545,12 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                         Custom Image URL <span className="opacity-70">(optional)</span>
                       </label>
                       <input
-                        value={isCustomImageUrl ? avatarUrl : ''}
-                        onChange={(e) => setAvatarUrl(e.target.value)}
+                        value={customImageDraft}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setCustomImageDraft(nextVal);
+                          setAvatarUrl(nextVal.trim() || defaultBrandUrl || '');
+                        }}
                         placeholder="https://... or data:image/..."
                         className="w-full rounded-md border border-gray-300 bg-[var(--cx-surface)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2 py-1 text-[11px] font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />

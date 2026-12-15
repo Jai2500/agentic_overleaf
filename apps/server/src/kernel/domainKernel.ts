@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  checkLatexSyntax,
   parseLatexOutline,
   threeWayBibMerge,
   threeWayTextMerge,
@@ -374,6 +375,7 @@ export class DomainKernel {
   readonly mergeEngine: MergeEngine;
   readonly diagnosticStormDelayMs: number;
   private onProposalClosed?: (projectId: string, proposalId: string) => Promise<void> | void;
+  private onPrincipalRevoked?: (principalId: string) => void;
 
   constructor(deps: {
     sqlite: SqliteStore;
@@ -401,9 +403,15 @@ export class DomainKernel {
     handler: (projectId: string, proposalId: string) => Promise<void> | void,
   ): void {
     this.onProposalClosed = handler;
+    this.mergeEngine.setProposalCleanupHandler(handler);
+  }
+
+  setPrincipalRevokedHandler(handler: (principalId: string) => void): void {
+    this.onPrincipalRevoked = handler;
   }
 
   private triggerProposalCleanup(projectId: string, proposalId: string): void {
+    this.mergeEngine.evictEvaluationSummary(proposalId);
     if (!this.onProposalClosed) return;
     void Promise.resolve(this.onProposalClosed(projectId, proposalId)).catch(() => {});
   }
@@ -1193,7 +1201,7 @@ export class DomainKernel {
       .filter((f) => (!filePath ? true : f.path === normalizeRelativePath(filePath)));
 
     const openProposals = this.listProposals(ctx, projectId, { status: 'open' });
-    const openComments = this.sqlite.listCommentThreads(projectId, { status: 'open' });
+    const openComments = this.listCommentThreads(ctx, projectId, { status: 'open' });
 
     const sections: Array<LatexSection & { open_proposals: number; open_comments: number }> = [];
     for (const f of files) {
@@ -1595,16 +1603,13 @@ export class DomainKernel {
       );
     }
 
-    // Prevent reactivating a revoked agent if another active/paused agent now owns the handle
+    // Revocation is permanent (sessions are revoked and the handle may be reused): forbid reactivation
     if (agent.status === 'revoked' && req.status && req.status !== 'revoked') {
-      const handleHolder = this.sqlite.getAgentByProjectAndHandle(projectId, agent.handle);
-      if (handleHolder && handleHolder.id !== agent.id) {
-        throw new AppError(
-          409,
-          'handle_already_exists',
-          `Agent handle @${agent.handle} is already in use by another active or paused agent in project ${projectId}`,
-        );
-      }
+      throw new AppError(
+        409,
+        'agent_revoked_immutable',
+        `Agent @${agent.handle} has been permanently revoked and cannot be reactivated; register a new agent instead.`,
+      );
     }
 
     const nextScope = req.scope
@@ -1650,6 +1655,8 @@ export class DomainKernel {
 
     if (req.status === 'revoked') {
       this.sqlite.revokeSessionsForPrincipal(agentId, new Date().toISOString());
+      this.crdt.disconnectPrincipal(agentId);
+      this.onPrincipalRevoked?.(agentId);
     }
 
     this.middleware.logAudit(ctx, projectId, 'agent.update', 'agent', agentId, {
@@ -1781,15 +1788,201 @@ export class DomainKernel {
   // Proposals & Two-Stage Merge
   // =========================================================================
 
+  private isProposalVisibleToPrincipal(principalId: string, proposal: ProposalInternal): boolean {
+    if (proposal.visibility === 'team_visible') return true;
+    return principalId === proposal.owner_user_id || principalId === proposal.author_principal_id;
+  }
+
   private assertProposalVisibleTo(ctx: AuthContext, proposal: ProposalInternal): void {
-    if (proposal.visibility === 'team_visible') return;
-    if (
-      ctx.principal.id === proposal.owner_user_id ||
-      ctx.principal.id === proposal.author_principal_id
-    ) {
+    if (this.isProposalVisibleToPrincipal(ctx.principal.id, proposal)) {
       return;
     }
     throw new AppError(404, 'proposal_not_found', `Proposal ${proposal.id} not found`);
+  }
+
+  private getProposalVisibilityScope(proposal: ProposalInternal): string[] | undefined {
+    if (proposal.visibility !== 'owner_staged') return undefined;
+    return Array.from(new Set([proposal.owner_user_id, proposal.author_principal_id]));
+  }
+
+  private getDiscussionVisibilityScope(
+    projectId: string,
+    thread: DiscussionThreadInternal,
+  ): string[] | undefined {
+    // Derive discussion visibility strictly from its primary scoped proposal (`scope_type === 'proposal'`),
+    // never from arbitrary `linked_proposal_ids`, so linking a private proposal never locks teams out of
+    // public discussions or locks an agent out of its own synthesis thread.
+    if (thread.scope_type !== 'proposal' || !thread.scope_ref) return undefined;
+    const primary = this.sqlite.getProposalById(projectId, thread.scope_ref);
+    if (!primary || primary.visibility !== 'owner_staged') return undefined;
+    return this.getProposalVisibilityScope(primary);
+  }
+
+  private filterVisibleProposalIds(
+    ctx: AuthContext,
+    projectId: string,
+    proposalIds: string[],
+  ): string[] {
+    if (!proposalIds || proposalIds.length === 0) return [];
+    return proposalIds.filter((pid) => {
+      const prop = this.sqlite.getProposalById(projectId, pid);
+      if (!prop) return true;
+      return this.isProposalVisibleToPrincipal(ctx.principal.id, prop);
+    });
+  }
+
+  private sanitizeDiscussionForCaller(
+    ctx: AuthContext,
+    projectId: string,
+    thread: DiscussionThreadInternal,
+  ): DiscussionThreadInternal {
+    return {
+      ...thread,
+      linked_proposal_ids: this.filterVisibleProposalIds(
+        ctx,
+        projectId,
+        thread.linked_proposal_ids ?? [],
+      ),
+    };
+  }
+
+  private sanitizeDiscussionMessageForCaller(
+    ctx: AuthContext,
+    projectId: string,
+    message: DiscussionMessageInternal,
+  ): DiscussionMessageInternal {
+    return {
+      ...message,
+      linked_proposal_ids: this.filterVisibleProposalIds(
+        ctx,
+        projectId,
+        message.linked_proposal_ids ?? [],
+      ),
+    };
+  }
+
+  private isDiscussionVisibleTo(
+    ctx: AuthContext,
+    projectId: string,
+    thread: DiscussionThreadInternal,
+  ): boolean {
+    const allowed = this.getDiscussionVisibilityScope(projectId, thread);
+    return !allowed || allowed.includes(ctx.principal.id);
+  }
+
+  private assertDiscussionVisibleTo(
+    ctx: AuthContext,
+    projectId: string,
+    thread: DiscussionThreadInternal,
+  ): void {
+    if (!this.isDiscussionVisibleTo(ctx, projectId, thread)) {
+      throw new AppError(404, 'discussion_not_found', `Discussion thread ${thread.id} not found`);
+    }
+  }
+
+  private isCommentThreadVisibleTo(
+    ctx: AuthContext,
+    projectId: string,
+    thread: Pick<CommentThread, 'proposal_id' | 'linked_proposal_id'>,
+  ): boolean {
+    const propId = thread.proposal_id ?? thread.linked_proposal_id;
+    if (!propId) return true;
+    const prop = this.sqlite.getProposalById(projectId, propId);
+    if (!prop) return true;
+    return this.isProposalVisibleToPrincipal(ctx.principal.id, prop);
+  }
+
+  private getCommentThreadVisibilityScope(
+    projectId: string,
+    thread: Pick<CommentThread, 'proposal_id' | 'linked_proposal_id'>,
+  ): string[] | undefined {
+    const propId = thread.proposal_id ?? thread.linked_proposal_id;
+    if (!propId) return undefined;
+    const prop = this.sqlite.getProposalById(projectId, propId);
+    if (!prop) return undefined;
+    return this.getProposalVisibilityScope(prop);
+  }
+
+  listAuditEvents(ctx: AuthContext, projectId: string, limit = 200) {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'audit.list',
+    });
+
+    const proposals = this.sqlite.listProposals(projectId);
+    const invisibleProposalIds = new Set<string>();
+    for (const p of proposals) {
+      if (!this.isProposalVisibleToPrincipal(ctx.principal.id, p)) {
+        invisibleProposalIds.add(p.id);
+      }
+    }
+
+    const events = this.sqlite.listAuditEvents(projectId, limit);
+    if (invisibleProposalIds.size === 0) return events;
+
+    const invisibleDiscussionIds = new Set<string>();
+    for (const d of this.sqlite.listDiscussionThreads(projectId)) {
+      if (!this.isDiscussionVisibleTo(ctx, projectId, d)) {
+        invisibleDiscussionIds.add(d.id);
+      }
+    }
+    const invisibleCommentIds = new Set<string>();
+    for (const c of this.sqlite.listCommentThreads(projectId)) {
+      if (!this.isCommentThreadVisibleTo(ctx, projectId, c)) {
+        invisibleCommentIds.add(c.thread_id);
+      }
+    }
+    const invisibleBuildIds = new Set<string>();
+    for (const rep of this.sqlite.listCompileReports(projectId, 200)) {
+      if (
+        rep.target.kind === 'proposal' &&
+        rep.target.proposal_id &&
+        invisibleProposalIds.has(rep.target.proposal_id)
+      ) {
+        invisibleBuildIds.add(rep.build_id);
+      }
+    }
+
+    return events.filter((ev) => {
+      if (ev.target_type === 'proposal' && ev.target_id && invisibleProposalIds.has(ev.target_id)) {
+        return false;
+      }
+      if (
+        ev.target_type === 'discussion' &&
+        ev.target_id &&
+        invisibleDiscussionIds.has(ev.target_id)
+      ) {
+        return false;
+      }
+      if (
+        ev.target_type === 'discussion_message' &&
+        typeof ev.metadata?.thread_id === 'string' &&
+        invisibleDiscussionIds.has(ev.metadata.thread_id)
+      ) {
+        return false;
+      }
+      if (
+        ev.target_type === 'comment_thread' &&
+        ev.target_id &&
+        invisibleCommentIds.has(ev.target_id)
+      ) {
+        return false;
+      }
+      if (
+        ev.target_type === 'compile_report' &&
+        ev.target_id &&
+        invisibleBuildIds.has(ev.target_id)
+      ) {
+        return false;
+      }
+      if (
+        typeof ev.metadata?.proposal_id === 'string' &&
+        invisibleProposalIds.has(ev.metadata.proposal_id)
+      ) {
+        return false;
+      }
+      return true;
+    });
   }
 
   getVisibleProposal(
@@ -2037,7 +2230,10 @@ export class DomainKernel {
 
     // Enforce causal anchoring: never silently anchor full-file `new_content` (or empty-expected_text hunks)
     // on existing files to `liveHeadRev`, which would erase concurrent human edits!
+    // On MCP, require `base_revision_id` for ANY edit to an existing file (post-authorization!).
     if (!req.base_revision_id) {
+      const requireBaseForAnyExistingEdit =
+        ctx.adapter === 'mcp_http' || ctx.adapter === 'mcp_stdio';
       for (const edit of edits) {
         const cleanPath = normalizeRelativePath(edit.path);
         const existsOnMain = Object.prototype.hasOwnProperty.call(liveFiles, cleanPath);
@@ -2046,7 +2242,7 @@ export class DomainKernel {
         const usesUnanchoredHunk = Boolean(
           edit.hunks && edit.hunks.some((h) => h.expected_text.length === 0),
         );
-        if (usesFullContent || usesUnanchoredHunk) {
+        if (requireBaseForAnyExistingEdit || usesFullContent || usesUnanchoredHunk) {
           throw new AppError(
             422,
             'missing_base_revision',
@@ -2054,6 +2250,13 @@ export class DomainKernel {
             { path: cleanPath, current_rev_id: liveHeadRev.id },
           );
         }
+      }
+    }
+
+    if (req.linked_discussion_id) {
+      const linkedThread = this.sqlite.getDiscussionThreadById(projectId, req.linked_discussion_id);
+      if (linkedThread) {
+        this.assertDiscussionVisibleTo(ctx, projectId, linkedThread);
       }
     }
 
@@ -2085,9 +2288,17 @@ export class DomainKernel {
       for (const [rawPath, expectedRaw] of Object.entries(req.base_etags)) {
         const cleanPath = normalizeRelativePath(rawPath);
         const expectedHex = expectedRaw.trim().replace(/^W\//i, '').replace(/^"|"$/g, '').toLowerCase();
+        if (!expectedHex || !/^[0-9a-f]{16}([0-9a-f]{48})?$/.test(expectedHex)) {
+          throw new AppError(
+            400,
+            'invalid_base_etag',
+            `Invalid or empty base ETag '${expectedRaw}' for '${cleanPath}'. Pass the exact ETag returned by read_document (16- or 64-character hex digest).`,
+            { path: cleanPath, expected_etag: expectedRaw },
+          );
+        }
         const actualFullHex = sha256Hex(baseFiles[cleanPath] ?? '').toLowerCase();
         const actualShortHex = actualFullHex.slice(0, 16);
-        if (expectedHex && expectedHex !== actualFullHex && expectedHex !== actualShortHex) {
+        if (expectedHex !== actualFullHex && expectedHex !== actualShortHex) {
           throw new AppError(
             409,
             'base_etag_mismatch',
@@ -2101,6 +2312,20 @@ export class DomainKernel {
           );
         }
       }
+    }
+
+    const seenEditPaths = new Set<string>();
+    for (const edit of edits) {
+      const cleanPath = normalizeRelativePath(edit.path);
+      if (seenEditPaths.has(cleanPath)) {
+        throw new AppError(
+          400,
+          'duplicate_edit_path',
+          `Duplicate file path '${cleanPath}' in proposal edits. Combine changes to the same file into a single edit entry.`,
+          { path: cleanPath },
+        );
+      }
+      seenEditPaths.add(cleanPath);
     }
 
     const proposedFiles: Record<string, string> = { ...baseFiles };
@@ -2396,6 +2621,18 @@ export class DomainKernel {
     }
 
     const editPaths = req.edits?.map((e) => normalizeRelativePath(e.path)) ?? [];
+    const seenUpdateEditPaths = new Set<string>();
+    for (const cleanPath of editPaths) {
+      if (seenUpdateEditPaths.has(cleanPath)) {
+        throw new AppError(
+          400,
+          'duplicate_edit_path',
+          `Duplicate file path '${cleanPath}' in proposal update edits. Combine changes to the same file into a single edit entry.`,
+          { path: cleanPath },
+        );
+      }
+      seenUpdateEditPaths.add(cleanPath);
+    }
     const assetPaths = req.assets?.map((a) => normalizeRelativePath(a.path)) ?? [];
     const touchedPaths = Array.from(new Set([...editPaths, ...assetPaths]));
 
@@ -2428,6 +2665,13 @@ export class DomainKernel {
         409,
         'proposal_immutable',
         `Proposal ${proposalId} is '${existing.status}' and cannot be updated`,
+      );
+    }
+    if (existing.status === 'rejected' || existing.status === 'withdrawn') {
+      throw new AppError(
+        409,
+        'proposal_not_editable',
+        `Proposal ${proposalId} is '${existing.status}' and cannot be reopened or edited; create a new proposal instead`,
       );
     }
 
@@ -2482,12 +2726,43 @@ export class DomainKernel {
     const isBaseAdvancing = Boolean(
       explicitNewBaseRev && explicitNewBaseRev.git_commit_oid !== existing.base_commit_oid,
     );
+    if (isBaseAdvancing && explicitNewBaseRev) {
+      const isForward = await this.git.isAncestor(
+        projectId,
+        existing.base_commit_oid,
+        explicitNewBaseRev.git_commit_oid,
+      );
+      if (!isForward) {
+        throw new AppError(
+          409,
+          'invalid_base_rewind',
+          `Cannot rewind proposal ${proposalId} base from ${existing.base_revision_id} to older or unrelated revision ${explicitNewBaseRev.id}.`,
+          {
+            proposal_id: proposalId,
+            current_base_rev_id: existing.base_revision_id,
+            requested_base_rev_id: explicitNewBaseRev.id,
+          },
+        );
+      }
+    }
     if (explicitNewBaseRev) {
       nextBaseRevId = explicitNewBaseRev.id;
       nextBaseOid = explicitNewBaseRev.git_commit_oid;
     }
 
     if (hasEdits || hasAssets || isBaseAdvancing) {
+      // Re-authorize across existing.files_touched ∪ touchedPaths so tightened deny_paths
+      // cannot be bypassed via `rebase_to_latest` or `base_revision_id` carry-forward.
+      const combinedMutationPaths = Array.from(new Set([...existing.files_touched, ...touchedPaths]));
+      this.middleware.authorize(ctx, projectId, {
+        requiredCapability: 'proposer',
+        isWrite: true,
+        paths: combinedMutationPaths,
+        action: 'proposal.update',
+        targetType: 'proposal',
+        targetId: proposalId,
+      });
+
       const mergedAssetList = [...nextProposedAssets, ...(req.assets ?? [])];
       const { assets: validatedAssets, buffers: assetBuffers } =
         await this.normalizeAndValidateProposedAssets(projectId, mergedAssetList);
@@ -2524,11 +2799,11 @@ export class DomainKernel {
           ? newBaseFiles
           : filterText(await this.git.readAllTextFilesAtCommit(projectId, liveHead.git_commit_oid));
 
+      // Always preserve untouched prior proposal edits when `!isBaseAdvancing`, even if
+      // `apply_to === 'base'` (which applies only to files explicitly listed in `req.edits`).
       const updatedFiles: Record<string, string> = isBaseAdvancing
         ? { ...newBaseFiles }
-        : req.apply_to === 'base'
-          ? { ...oldBaseFiles }
-          : { ...oldHeadFiles };
+        : { ...oldHeadFiles };
 
       const editPathSet = new Set(editPaths);
 
@@ -2553,7 +2828,8 @@ export class DomainKernel {
                 filePath: prevPath,
                 fileId: fileIdByPath.get(prevPath) ?? null,
               });
-          if (!carry.clean) {
+          const blockingCarryWarnings = carry.warnings.filter((w) => w.severity === 'blocking');
+          if (!carry.clean || blockingCarryWarnings.length > 0) {
             throw new AppError(
               409,
               'rebase_conflict_on_untouched_file',
@@ -2563,8 +2839,29 @@ export class DomainKernel {
                 file_path: prevPath,
                 base_rev_id: nextBaseRevId,
                 conflicts: carry.conflicts,
+                warnings: blockingCarryWarnings,
               },
             );
+          }
+          if (prevPath.toLowerCase().endsWith('.tex')) {
+            const newBaseSyntax = checkLatexSyntax(newBaseText);
+            const carriedSyntax = checkLatexSyntax(carry.mergedText);
+            if (
+              (newBaseSyntax.valid && !carriedSyntax.valid) ||
+              carriedSyntax.issues.length > newBaseSyntax.issues.length
+            ) {
+              throw new AppError(
+                409,
+                'rebase_conflict_on_untouched_file',
+                `Rebasing proposal ${proposalId} to ${nextBaseRevId} introduced a LaTeX syntax regression on untouched file '${prevPath}'. Include an explicit edit for '${prevPath}' reconciled against ${nextBaseRevId}.`,
+                {
+                  proposal_id: proposalId,
+                  file_path: prevPath,
+                  base_rev_id: nextBaseRevId,
+                  syntax_issues: carriedSyntax.issues,
+                },
+              );
+            }
           }
           updatedFiles[prevPath] = carry.mergedText;
         }
@@ -2947,7 +3244,7 @@ export class DomainKernel {
       requiredCapability: 'observer',
       action: 'proposal.clash_groups',
     });
-    return this.mergeEngine.computeClashGroups(projectId);
+    return this.mergeEngine.computeClashGroups(projectId, ctx.principal.id);
   }
 
   compareProposals(
@@ -3024,7 +3321,7 @@ export class DomainKernel {
         file_path,
         proposals: list,
       })),
-      clash_groups: this.mergeEngine.computeClashGroups(projectId),
+      clash_groups: this.mergeEngine.computeClashGroups(projectId, ctx.principal.id),
     };
   }
 
@@ -3054,7 +3351,9 @@ export class DomainKernel {
       requiredCapability: 'observer',
       action: 'comment.list',
     });
-    return this.sqlite.listCommentThreads(projectId, filters);
+    return this.sqlite
+      .listCommentThreads(projectId, filters)
+      .filter((t) => this.isCommentThreadVisibleTo(ctx, projectId, t));
   }
 
   createComment(
@@ -3100,9 +3399,19 @@ export class DomainKernel {
     let endRelPos = req.anchor_end_relpos ?? '';
     let quoteSelector = req.quote_selector;
 
+    if (req.proposal_id) {
+      const targetProposal = this.sqlite.getProposalById(projectId, req.proposal_id);
+      if (targetProposal) {
+        this.assertProposalVisibleTo(ctx, targetProposal);
+      }
+    }
+
     if (threadId) {
       const existingThread = this.sqlite.getCommentThreadById(projectId, threadId);
       if (!existingThread) {
+        throw new AppError(404, 'comment_thread_not_found', `Comment thread ${threadId} not found`);
+      }
+      if (!this.isCommentThreadVisibleTo(ctx, projectId, existingThread)) {
         throw new AppError(404, 'comment_thread_not_found', `Comment thread ${threadId} not found`);
       }
 
@@ -3192,9 +3501,11 @@ export class DomainKernel {
     this.sqlite.insertAnchoredComment(comment);
 
     const thread = this.sqlite.getCommentThreadById(projectId, threadId)!;
+    const commentVisibleTo = this.getCommentThreadVisibilityScope(projectId, thread);
     this.middleware.logAudit(ctx, projectId, 'comment.create', 'comment_thread', threadId, {
       comment_id: comment.id,
       file_id: file.id,
+      ...(thread.proposal_id ? { proposal_id: thread.proposal_id } : {}),
     });
     this.eventBus.publish({
       projectId,
@@ -3205,6 +3516,7 @@ export class DomainKernel {
         comment_id: comment.id,
         file_id: file.id,
         file_path: file.path,
+        ...(commentVisibleTo ? { visible_to_principal_ids: commentVisibleTo } : {}),
       },
       mentions,
     });
@@ -3235,6 +3547,11 @@ export class DomainKernel {
       targetId: threadId,
     });
 
+    const existingThread = this.sqlite.getCommentThreadById(projectId, threadId);
+    if (!existingThread || !this.isCommentThreadVisibleTo(ctx, projectId, existingThread)) {
+      throw new AppError(404, 'comment_thread_not_found', `Comment thread ${threadId} not found`);
+    }
+
     const updated = this.sqlite.updateCommentThread(projectId, threadId, {
       status: req.status,
     });
@@ -3242,6 +3559,7 @@ export class DomainKernel {
       throw new AppError(404, 'comment_thread_not_found', `Comment thread ${threadId} not found`);
     }
 
+    const commentVisibleTo = this.getCommentThreadVisibilityScope(projectId, updated);
     this.middleware.logAudit(ctx, projectId, 'comment.status_changed', 'comment_thread', threadId, {
       status: req.status,
     });
@@ -3249,7 +3567,11 @@ export class DomainKernel {
       projectId,
       type: 'comment.resolved',
       actorPrincipalId: ctx.principal.id,
-      payload: { thread_id: threadId, status: req.status },
+      payload: {
+        thread_id: threadId,
+        status: req.status,
+        ...(commentVisibleTo ? { visible_to_principal_ids: commentVisibleTo } : {}),
+      },
     });
     return updated;
   }
@@ -3269,7 +3591,7 @@ export class DomainKernel {
     });
 
     const cThread = this.sqlite.getCommentThreadById(projectId, commentThreadId);
-    if (!cThread) {
+    if (!cThread || !this.isCommentThreadVisibleTo(ctx, projectId, cThread)) {
       throw new AppError(
         404,
         'comment_thread_not_found',
@@ -3284,10 +3606,11 @@ export class DomainKernel {
       .map((c) => `- **${c.author_principal_id}**: ${c.body_md}`)
       .join('\n');
 
+    const attachedProposalId = cThread.proposal_id ?? cThread.linked_proposal_id ?? null;
     const discussion = this.createDiscussion(ctx, projectId, {
       title: req.title,
-      scope_type: 'file',
-      scope_ref: cThread.file_path ?? cThread.file_id,
+      scope_type: attachedProposalId ? 'proposal' : 'file',
+      scope_ref: attachedProposalId ?? cThread.file_path ?? cThread.file_id,
       topics: req.topics ?? [],
       stage: req.initial_stage ?? 'open_qa',
       invited_handles: req.invited_handles ?? [],
@@ -3303,6 +3626,7 @@ export class DomainKernel {
       promoted_to_discussion_id: discussion.id,
     });
 
+    const commentVisibleTo = this.getCommentThreadVisibilityScope(projectId, cThread);
     this.eventBus.publish({
       projectId,
       type: 'comment.promoted',
@@ -3311,6 +3635,7 @@ export class DomainKernel {
         comment_thread_id: commentThreadId,
         discussion_thread_id: discussion.id,
         title: discussion.title,
+        ...(commentVisibleTo ? { visible_to_principal_ids: commentVisibleTo } : {}),
       },
     });
 
@@ -3326,9 +3651,17 @@ export class DomainKernel {
       requiredCapability: 'observer',
       action: 'discussion.list',
     });
-    const threads = this.sqlite.listDiscussionThreads(projectId);
-    // Lazily reveal any expired blind_propose rounds
-    return threads.map((t) => this.checkAndRevealBlindRoundIfReady(projectId, t));
+    const threads = this.sqlite
+      .listDiscussionThreads(projectId)
+      .filter((t) => this.isDiscussionVisibleTo(ctx, projectId, t));
+    // Lazily reveal any expired blind_propose rounds and filter linked_proposal_ids by caller visibility
+    return threads.map((t) =>
+      this.sanitizeDiscussionForCaller(
+        ctx,
+        projectId,
+        this.checkAndRevealBlindRoundIfReady(projectId, t),
+      ),
+    );
   }
 
   createDiscussion(
@@ -3396,7 +3729,9 @@ export class DomainKernel {
 
     this.sqlite.insertDiscussionThread(thread);
 
+    const threadVisibleTo = this.getDiscussionVisibilityScope(projectId, thread);
     if (linkedProposal && !linkedProposal.linked_discussion_id) {
+      const proposalVisibleTo = this.getProposalVisibilityScope(linkedProposal);
       this.sqlite.setProposalLinkedDiscussionId(projectId, linkedProposal.id, threadId);
       this.eventBus.publish({
         projectId,
@@ -3405,6 +3740,7 @@ export class DomainKernel {
         payload: {
           proposal_id: linkedProposal.id,
           linked_discussion_id: threadId,
+          ...(proposalVisibleTo ? { visible_to_principal_ids: proposalVisibleTo } : {}),
         },
       });
     }
@@ -3433,6 +3769,7 @@ export class DomainKernel {
         thread_id: threadId,
         title: thread.title,
         stage: thread.stage,
+        ...(threadVisibleTo ? { visible_to_principal_ids: threadVisibleTo } : {}),
       },
     });
 
@@ -3464,7 +3801,9 @@ export class DomainKernel {
 
     let allInvitedPosted = false;
     if (thread.invited_handles.length > 0) {
-      const principals = this.sqlite.listProjectPrincipals(projectId);
+      const principals = this.sqlite
+        .listProjectPrincipals(projectId)
+        .filter((p) => p.status !== 'revoked');
       const handleById = new Map(principals.map((p) => [p.id, p.handle.toLowerCase()]));
       const messages = this.sqlite.listDiscussionMessages(thread.id);
       const postedHandles = new Set(
@@ -3481,6 +3820,7 @@ export class DomainKernel {
       const updated = this.sqlite.updateDiscussionThread(projectId, thread.id, {
         stage: 'critique',
       })!;
+      const threadVisibleTo = this.getDiscussionVisibilityScope(projectId, updated);
       this.eventBus.publish({
         projectId,
         type: 'discussion.stage_changed',
@@ -3490,6 +3830,7 @@ export class DomainKernel {
           stage: 'critique',
           blind_round_revealed: true,
           reason: allInvitedPosted ? 'all_invited_submitted' : 'deadline_expired',
+          ...(threadVisibleTo ? { visible_to_principal_ids: threadVisibleTo } : {}),
         },
       });
       return updated;
@@ -3514,19 +3855,21 @@ export class DomainKernel {
     if (!existing) {
       throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
     }
+    this.assertDiscussionVisibleTo(ctx, projectId, existing);
 
     const thread = this.checkAndRevealBlindRoundIfReady(projectId, existing);
     const messages = this.sqlite.listDiscussionMessages(threadId);
 
     // Blind Round-1 peer-hiding: during `blind_propose`, peer agents CANNOT see other agents' blind submissions!
     // Humans and the submitting agent itself CAN see their own submission (and humans see framing + own; agents see framing + human + own).
-    if (thread.stage === 'blind_propose' && ctx.principal.kind === 'agent') {
-      return messages.filter(
-        (m) => !m.blind_round_hidden || m.author_principal_id === ctx.principal.id,
-      );
-    }
+    const visibleMessages =
+      thread.stage === 'blind_propose' && ctx.principal.kind === 'agent'
+        ? messages.filter(
+            (m) => !m.blind_round_hidden || m.author_principal_id === ctx.principal.id,
+          )
+        : messages;
 
-    return messages;
+    return visibleMessages.map((m) => this.sanitizeDiscussionMessageForCaller(ctx, projectId, m));
   }
 
   postDiscussionMessage(
@@ -3564,6 +3907,7 @@ export class DomainKernel {
     if (!thread) {
       throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
     }
+    this.assertDiscussionVisibleTo(ctx, projectId, thread);
     thread = this.checkAndRevealBlindRoundIfReady(projectId, thread);
 
     // Enforce @all ban for agents (`403`)
@@ -3576,6 +3920,12 @@ export class DomainKernel {
     );
 
     const linkedProposalIds = req.linked_proposal_ids ?? [];
+    for (const pid of linkedProposalIds) {
+      const linkedProp = this.sqlite.getProposalById(projectId, pid);
+      if (linkedProp) {
+        this.assertProposalVisibleTo(ctx, linkedProp);
+      }
+    }
     const referencedHunkIds = req.referenced_hunk_ids ?? [];
 
     // Suppress empty "+1" agreement posts from agents (`422`)
@@ -3626,11 +3976,17 @@ export class DomainKernel {
           agent_turns_since_human: thread.agent_turns_since_human,
           max: thread.max_agent_turns_without_human,
         });
+        const turnBudgetVisibleTo = this.getDiscussionVisibilityScope(projectId, thread);
         this.eventBus.publish({
           projectId,
           type: 'discussion.synthesis_pinned',
           actorPrincipalId: ctx.principal.id,
-          payload: { thread_id: threadId, reason: 'turn_budget_exhausted', synthesis_card: card },
+          payload: {
+            thread_id: threadId,
+            reason: 'turn_budget_exhausted',
+            synthesis_card: card,
+            ...(turnBudgetVisibleTo ? { visible_to_principal_ids: turnBudgetVisibleTo } : {}),
+          },
         });
         throw new AppError(
           429,
@@ -3750,6 +4106,7 @@ export class DomainKernel {
           'Impasse detected: agents alternated without new proposal diff — human guidance needed.',
         );
         synthesisCardPinned = true;
+        const impasseVisibleTo = this.getDiscussionVisibilityScope(projectId, thread);
         this.eventBus.publish({
           projectId,
           type: 'discussion.impasse_detected',
@@ -3758,6 +4115,7 @@ export class DomainKernel {
             thread_id: threadId,
             impasse_detected: true,
             synthesis_card: nextSynthesisCard,
+            ...(impasseVisibleTo ? { visible_to_principal_ids: impasseVisibleTo } : {}),
           },
         });
       } else if (nextTurns >= thread.max_agent_turns_without_human) {
@@ -3785,6 +4143,7 @@ export class DomainKernel {
 
     // Check if blind_propose just satisfied all invited agents -> auto-reveal!
     updatedThread = this.checkAndRevealBlindRoundIfReady(projectId, updatedThread);
+    const postVisibleTo = this.getDiscussionVisibilityScope(projectId, updatedThread);
 
     if (synthesisCardPinned && updatedThread.synthesis_card) {
       this.eventBus.publish({
@@ -3794,6 +4153,7 @@ export class DomainKernel {
         payload: {
           thread_id: threadId,
           synthesis_card: updatedThread.synthesis_card,
+          ...(postVisibleTo ? { visible_to_principal_ids: postVisibleTo } : {}),
         },
       });
     }
@@ -3819,6 +4179,7 @@ export class DomainKernel {
         blind_round_hidden: message.blind_round_hidden,
         human_interception: ctx.principal.kind === 'human',
         cancelled_pending_wakeups: cancelledPendingWakeups,
+        ...(postVisibleTo ? { visible_to_principal_ids: postVisibleTo } : {}),
       },
       mentions,
     });
@@ -3861,6 +4222,7 @@ export class DomainKernel {
     if (!thread) {
       throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
     }
+    this.assertDiscussionVisibleTo(ctx, projectId, thread);
 
     const msg = this.sqlite.getDiscussionMessageById(threadId, messageId);
     if (!msg) {
@@ -3896,6 +4258,7 @@ export class DomainKernel {
     this.sqlite.updateMessageEndorsements(threadId, messageId, nextEndorsements);
 
     // Non-turn endorsement: does NOT increment agent_turns_since_human or wake agents!
+    const endorseVisibleTo = this.getDiscussionVisibilityScope(projectId, thread);
     this.middleware.logAudit(ctx, projectId, 'discussion.endorse', 'discussion_message', messageId, {
       thread_id: threadId,
       kind,
@@ -3909,6 +4272,7 @@ export class DomainKernel {
         message_id: messageId,
         kind,
         endorsement_count: nextEndorsements.length,
+        ...(endorseVisibleTo ? { visible_to_principal_ids: endorseVisibleTo } : {}),
       },
     });
 
@@ -3934,6 +4298,7 @@ export class DomainKernel {
     if (!thread) {
       throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
     }
+    this.assertDiscussionVisibleTo(ctx, projectId, thread);
 
     // Leaving blind_propose reveals all blind messages
     if (thread.stage === 'blind_propose' && req.stage !== 'blind_propose') {
@@ -3970,6 +4335,7 @@ export class DomainKernel {
       this.eventBus.cancelThreadWakeups(threadId);
     }
 
+    const stageVisibleTo = this.getDiscussionVisibilityScope(projectId, updated);
     this.eventBus.publish({
       projectId,
       type: 'discussion.stage_changed',
@@ -3979,6 +4345,7 @@ export class DomainKernel {
         stage: updated.stage,
         status: updated.status,
         synthesis_card: updated.synthesis_card,
+        ...(stageVisibleTo ? { visible_to_principal_ids: stageVisibleTo } : {}),
       },
     });
     return updated;
@@ -4027,48 +4394,54 @@ export class DomainKernel {
             .slice(0, 16)
         : null;
 
+    const targetProposal =
+      report.target.kind === 'proposal'
+        ? this.sqlite.getProposalById(projectId, report.target.proposal_id)
+        : null;
+    if (targetProposal) {
+      this.assertProposalVisibleTo(ctx, targetProposal);
+    }
+
     this.sqlite.insertCompileReport(report, signature);
 
     // Update proposal verification badges if this report targeted a proposal
     let reportVisibleTo: string[] | undefined;
-    if (report.target.kind === 'proposal') {
-      const prop = this.sqlite.getProposalById(projectId, report.target.proposal_id);
-      if (prop) {
-        if (prop.visibility === 'owner_staged') {
-          reportVisibleTo = Array.from(new Set([prop.owner_user_id, prop.author_principal_id]));
-        }
-        const nextStatus: Proposal['verification_badges']['compile_status'] =
-          report.status === 'success'
-            ? 'pass'
-            : report.status === 'warnings'
-              ? 'warn'
-              : 'fail';
-        const nextBadges = {
-          ...prop.verification_badges,
-          compile_status: nextStatus,
-          ...(report.page_count_delta !== undefined
-            ? { page_delta: report.page_count_delta }
-            : {}),
-        };
-        const updatedProp = this.sqlite.updateProposal(projectId, prop.id, {
-          verification_badges: nextBadges,
-        });
-        this.eventBus.publish({
-          projectId,
-          type: 'proposal.updated',
-          actorPrincipalId: ctx.principal.id,
-          payload: {
-            proposal_id: prop.id,
-            title: updatedProp?.title ?? prop.title,
-            revision_number: updatedProp?.revision_number ?? prop.revision_number,
-            status: updatedProp?.status ?? prop.status,
-            mergeability: updatedProp?.mergeability ?? prop.mergeability,
-            verification_badges: nextBadges,
-            build_id: report.build_id,
-            ...(reportVisibleTo ? { visible_to_principal_ids: reportVisibleTo } : {}),
-          },
-        });
+    if (targetProposal) {
+      const prop = targetProposal;
+      if (prop.visibility === 'owner_staged') {
+        reportVisibleTo = Array.from(new Set([prop.owner_user_id, prop.author_principal_id]));
       }
+      const nextStatus: Proposal['verification_badges']['compile_status'] =
+        report.status === 'success'
+          ? 'pass'
+          : report.status === 'warnings'
+            ? 'warn'
+            : 'fail';
+      const nextBadges = {
+        ...prop.verification_badges,
+        compile_status: nextStatus,
+        ...(report.page_count_delta !== undefined
+          ? { page_delta: report.page_count_delta }
+          : {}),
+      };
+      const updatedProp = this.sqlite.updateProposal(projectId, prop.id, {
+        verification_badges: nextBadges,
+      });
+      this.eventBus.publish({
+        projectId,
+        type: 'proposal.updated',
+        actorPrincipalId: ctx.principal.id,
+        payload: {
+          proposal_id: prop.id,
+          title: updatedProp?.title ?? prop.title,
+          revision_number: updatedProp?.revision_number ?? prop.revision_number,
+          status: updatedProp?.status ?? prop.status,
+          mergeability: updatedProp?.mergeability ?? prop.mergeability,
+          verification_badges: nextBadges,
+          build_id: report.build_id,
+          ...(reportVisibleTo ? { visible_to_principal_ids: reportVisibleTo } : {}),
+        },
+      });
     }
 
     this.eventBus.publish({
@@ -4086,30 +4459,32 @@ export class DomainKernel {
       },
     });
 
-    // 15-second Compile-Error Storm Gate:
+    // 15-second Compile-Error Storm Gate (canonical builds only — never leak private proposal diagnostics):
     // Clear timer if build succeeded; otherwise schedule actionable event after delay only if error persists & no human edits occurred
-    if (errorDiags.length === 0) {
-      this.eventBus.cancelDiagnosticStormTimer(projectId);
-    } else if (opts?.autoNotifyAgents) {
-      const publishedAt = Date.now();
-      this.eventBus.scheduleDiagnosticStormTimer(projectId, this.diagnosticStormDelayMs, () => {
-        // Only emit if no human edited during the stabilization window and latest report still has same error
-        if (this.crdt.getLastHumanEditMs(projectId) > publishedAt) return;
-        const latest = this.sqlite.getLatestCompileReport(projectId);
-        if (!latest || latest.build_id !== report.build_id || latest.status !== 'failed') return;
+    if (report.target.kind === 'canonical') {
+      if (errorDiags.length === 0) {
+        this.eventBus.cancelDiagnosticStormTimer(projectId);
+      } else if (opts?.autoNotifyAgents) {
+        const publishedAt = Date.now();
+        this.eventBus.scheduleDiagnosticStormTimer(projectId, this.diagnosticStormDelayMs, () => {
+          // Only emit if no human edited during the stabilization window and latest canonical report still has same error
+          if (this.crdt.getLastHumanEditMs(projectId) > publishedAt) return;
+          const latest = this.sqlite.getLatestCompileReport(projectId, { canonicalOnly: true });
+          if (!latest || latest.build_id !== report.build_id || latest.status !== 'failed') return;
 
-        this.eventBus.publish({
-          projectId,
-          type: 'compile.diagnostics_actionable',
-          actorPrincipalId: ctx.principal.id,
-          payload: {
-            build_id: report.build_id,
-            status: report.status,
-            error_count: errorDiags.length,
-            diagnostics: errorDiags.slice(0, 10),
-          },
+          this.eventBus.publish({
+            projectId,
+            type: 'compile.diagnostics_actionable',
+            actorPrincipalId: ctx.principal.id,
+            payload: {
+              build_id: report.build_id,
+              status: report.status,
+              error_count: errorDiags.length,
+              diagnostics: errorDiags.slice(0, 10),
+            },
+          });
         });
-      });
+      }
     }
 
     return report;

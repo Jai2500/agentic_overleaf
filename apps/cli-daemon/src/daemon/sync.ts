@@ -581,6 +581,64 @@ export function resolveProjectCachePaths(
   };
 }
 
+export interface SerializedDiskWriterHandle {
+  schedule: () => Promise<void>;
+  stop: () => void;
+}
+
+/**
+ * Serializes rapid Yjs-to-disk writes per file using a coalescing `inFlight`/`dirty` loop so
+ * concurrent `ytext.observe` notifications can never race out-of-order and revert newer edits on disk.
+ */
+export function createSerializedYjsDiskWriter(options: {
+  readText: () => string;
+  writeText: (text: string) => Promise<void>;
+  onWritten?: () => void;
+  onError?: (err: Error) => void;
+}): SerializedDiskWriterHandle {
+  let inFlight: Promise<void> | null = null;
+  let dirty = false;
+  let stopped = false;
+
+  const drain = async (): Promise<void> => {
+    try {
+      while (dirty && !stopped) {
+        dirty = false;
+        const text = options.readText();
+        if (text.length === 0) continue;
+        try {
+          await options.writeText(text);
+          if (!stopped) {
+            options.onWritten?.();
+          }
+        } catch (err) {
+          options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    } finally {
+      inFlight = null;
+      if (dirty && !stopped) {
+        inFlight = drain();
+      }
+    }
+  };
+
+  return {
+    schedule: () => {
+      if (stopped) return Promise.resolve();
+      dirty = true;
+      if (!inFlight) {
+        inFlight = drain();
+      }
+      return inFlight;
+    },
+    stop: () => {
+      stopped = true;
+      dirty = false;
+    },
+  };
+}
+
 /**
  * Mirrors a CoLaTeX project's canonical text files (REST + live Yjs CRDT via Hocuspocus)
  * and content-addressed SHA-256 binary blobs (hardlinked) into `~/.cache/colatex/projects/<id>/work/`.
@@ -602,6 +660,7 @@ export class ProjectMirror {
   private manifestProvider: HocuspocusProvider | null = null;
   private readonly fileProviders = new Map<string, HocuspocusProvider>();
   private readonly fileDocs = new Map<string, Y.Doc>();
+  private readonly fileDiskWriters = new Map<string, SerializedDiskWriterHandle>();
   private readonly materializeQueues = new Map<string, Promise<unknown>>();
 
   constructor(options: ProjectMirrorOptions) {
@@ -954,21 +1013,25 @@ export class ProjectMirror {
     const docName = file.yjs_doc_key || fileDocKey(this.hub.projectId, file.id);
 
     const ytext = doc.getText('content');
-    const writeLatest = async () => {
-      try {
-        const text = ytext.toString();
-        if (text.length === 0) return;
+    const diskWriter = createSerializedYjsDiskWriter({
+      readText: () => ytext.toString(),
+      writeText: async (text) => {
         const currentFile = this.filesById.get(file.id) ?? file;
         const dest = resolveSafeProjectPath(this.paths.workDir, currentFile.path);
         await atomicWriteFile(dest, text, { baseDir: this.paths.workDir });
+      },
+      onWritten: () => {
+        const currentFile = this.filesById.get(file.id) ?? file;
         this.onFileChanged?.(currentFile.path);
-      } catch (err) {
-        this.onSyncError?.(err instanceof Error ? err : new Error(String(err)));
-      }
-    };
+      },
+      onError: (err) => {
+        this.onSyncError?.(err);
+      },
+    });
+    this.fileDiskWriters.set(file.id, diskWriter);
 
     ytext.observe(() => {
-      void writeLatest();
+      void diskWriter.schedule();
     });
 
     const provider = new HocuspocusProvider({
@@ -983,6 +1046,10 @@ export class ProjectMirror {
   }
 
   stop(): void {
+    for (const writer of this.fileDiskWriters.values()) {
+      writer.stop();
+    }
+    this.fileDiskWriters.clear();
     for (const provider of this.fileProviders.values()) {
       try {
         provider.destroy();

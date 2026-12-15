@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import { EditorState } from '@codemirror/state';
 import type { CompileDiagnostic } from '@colatex/shared';
 import {
   computeCompileErrorLineMarkers,
   formatProposalGutterMarker,
+  proposalOverlayField,
+  setProposalOverlayEffect,
 } from '../src/editor/extensions';
 
 function makeDiag(overrides: Partial<CompileDiagnostic> & Pick<CompileDiagnostic, 'id' | 'severity' | 'message'>): CompileDiagnostic {
@@ -127,5 +130,32 @@ describe('CodeMirror 6 Left Gutter Markers (Proposals & Compiler Errors)', () =>
         messages: ['EOF error'],
       },
     ]);
+  });
+
+  it('handles overlapping proposal overlay hunks without throwing RangeSetBuilder errors', () => {
+    const state = EditorState.create({
+      doc: 'Line 1\nLine 2\nLine 3\nLine 4',
+      extensions: [proposalOverlayField],
+    });
+
+    const nextState = state.update({
+      effects: setProposalOverlayEffect.of([
+        {
+          startLine: 1,
+          endLine: 3,
+          baseText: 'Line 1\nLine 2\nLine 3',
+          proposedText: 'Updated block A',
+        },
+        {
+          startLine: 2,
+          endLine: 4,
+          baseText: 'Line 2\nLine 3\nLine 4',
+          proposedText: 'Updated block B',
+        },
+      ]),
+    }).state;
+
+    const decos = nextState.field(proposalOverlayField);
+    expect(decos.size).toBeGreaterThan(0);
   });
 });

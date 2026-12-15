@@ -196,7 +196,14 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
     }
     try {
       const detail = detailQuery.data ?? (await apiClient.getProposal(projectId, tab.proposalId));
-      if (detail.mergeability === 'conflicted') {
+      const hasBlockingWarnings = (detail.merge_warnings ?? []).some(
+        (w) => w.severity === 'blocking',
+      );
+      if (
+        detail.mergeability === 'conflicted' ||
+        (detail.conflicts?.length ?? 0) > 0 ||
+        hasBlockingWarnings
+      ) {
         setClashResolverProposalId(tab.proposalId);
         return;
       }
@@ -207,7 +214,6 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
           hunk_resolutions: {},
           ...(detail.live_head_vector ? { expected_live_head_vector: detail.live_head_vector } : {}),
           ...(expectedMergedHashes ? { expected_merged_hashes: expectedMergedHashes } : {}),
-          ...(advisoryWarnings.length > 0 ? { acknowledge_warnings: true } : {}),
           ...(trackChangePolicy ? { track_change_policy: trackChangePolicy } : {}),
         },
       });
@@ -215,6 +221,10 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
       closeProposalTabsForProposal(tab.proposalId);
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 409) {
+        if (err.code === 'merge_warnings_require_acknowledgement') {
+          setClashResolverProposalId(tab.proposalId);
+          return;
+        }
         if (err.code === 'live_head_changed') {
           await qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
           await qc.invalidateQueries({
@@ -223,7 +233,8 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
           const refreshed = await detailQuery.refetch();
           if (
             refreshed.data?.mergeability === 'conflicted' ||
-            (refreshed.data?.conflicts?.length ?? 0) > 0
+            (refreshed.data?.conflicts?.length ?? 0) > 0 ||
+            (refreshed.data?.merge_warnings ?? []).some((w) => w.severity === 'blocking')
           ) {
             setClashResolverProposalId(tab.proposalId);
           } else {

@@ -3,6 +3,7 @@ import type {
   ConflictHunk,
   HunkResolutionAction,
   MergeProposalRequest,
+  MergeWarning,
 } from '@colatex/shared';
 
 export type HunkChoiceMap = Record<string, HunkResolutionAction>;
@@ -18,7 +19,7 @@ export interface HunkPreviewState {
   delegatesSynthesis: boolean;
 }
 
-const CONFLICT_MARKER_LINE_RE = /^(?:<{7}|\|{7}|={7}|>{7})(?:\s|$)/;
+const CONFLICT_MARKER_LINE_RE = /^\s*(?:<{7}|>{7}|\|{7}|={7}(?:\s|$))/;
 
 /**
  * Returns true if a single line is a standard Git/diff3 conflict marker fence.
@@ -68,20 +69,20 @@ export function classifyCombinedResultLines(
   let markerZone: 'none' | 'ours' | 'base' | 'theirs' = 'none';
 
   return combinedLines.map((line) => {
+    const trimmed = line.trim();
     if (isConflictMarkerLine(line)) {
-      if (line.startsWith('<<<<<<<')) {
+      if (trimmed.startsWith('<<<<<<<')) {
         markerZone = 'ours';
-      } else if (line.startsWith('|||||||')) {
+      } else if (trimmed.startsWith('|||||||')) {
         markerZone = 'base';
-      } else if (line.startsWith('=======')) {
+      } else if (trimmed.startsWith('=======')) {
         markerZone = 'theirs';
-      } else if (line.startsWith('>>>>>>>')) {
+      } else if (trimmed.startsWith('>>>>>>>')) {
         markerZone = 'none';
       }
       return 'marker';
     }
 
-    const trimmed = line.trim();
     if (!trimmed) {
       return 'both';
     }
@@ -295,4 +296,58 @@ export function formatRawConflictPreview(
     hunk.theirs_text,
     `>>>>>>> ${incomingLabel}`,
   ].join('\n');
+}
+
+/**
+ * Extracts blocking `MergeWarning` entries from a `409 merge_warnings_require_acknowledgement`
+ * error response, falling back to a single blocking warning constructed from `err.message`.
+ */
+export function extractBlockingWarningsFromMergeError(
+  details: Record<string, unknown> | undefined,
+  fallback: { filePath?: string; startLine?: number; endLine?: number; message: string },
+): MergeWarning[] {
+  const raw = details?.merge_warnings;
+  if (Array.isArray(raw)) {
+    const blocking = raw.filter(
+      (w): w is MergeWarning =>
+        Boolean(w) &&
+        typeof w === 'object' &&
+        (w as MergeWarning).severity === 'blocking' &&
+        typeof (w as MergeWarning).message === 'string',
+    );
+    if (blocking.length > 0) return blocking;
+  }
+  const start = fallback.startLine ?? 1;
+  return [
+    {
+      kind: 'post_merge_syntax_error',
+      severity: 'blocking',
+      file_path: fallback.filePath ?? '',
+      start_line: start,
+      end_line: fallback.endLine ?? start,
+      message: fallback.message,
+    },
+  ];
+}
+
+/**
+ * Computes the deduplicated union of blocking warnings from the conflict report
+ * and any post-resolution blocking warnings returned by `POST /merge`.
+ */
+export function mergeUniqueBlockingWarnings(
+  reportWarnings: readonly MergeWarning[] | undefined,
+  postResolutionWarnings: readonly MergeWarning[],
+): MergeWarning[] {
+  const seen = new Set<string>();
+  const out: MergeWarning[] = [];
+  for (const list of [reportWarnings ?? [], postResolutionWarnings]) {
+    for (const w of list) {
+      if (w.severity !== 'blocking') continue;
+      const key = `${w.kind}|${w.file_path}|${w.start_line}|${w.end_line}|${w.message}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(w);
+    }
+  }
+  return out;
 }

@@ -681,6 +681,27 @@ export function registerGitHttpRoutes(
             baseOid = mainHead.trim();
           }
 
+          // Resolve baseOid to a recorded SQLite revision (walking first-parent history if needed)
+          let resolvedBaseRev = kernel.sqlite.getRevisionByOid(projectId, baseOid);
+          if (!resolvedBaseRev) {
+            const firstParents = await kernel.git.listFirstParentAncestors(projectId, baseOid, 64);
+            for (const ancOid of firstParents) {
+              const found = kernel.sqlite.getRevisionByOid(projectId, ancOid);
+              if (found) {
+                resolvedBaseRev = found;
+                baseOid = found.git_commit_oid;
+                break;
+              }
+            }
+          }
+          if (!resolvedBaseRev) {
+            throw new AppError(
+              409,
+              'base_revision_not_found',
+              'Pushed branch merge-base is not a recorded canonical revision. Run `git fetch origin main` and rebase onto `origin/main` before pushing.',
+            );
+          }
+
           const { stdout: diffBuf } = await execFileAsync(
             'git',
             [
@@ -764,6 +785,25 @@ export function registerGitHttpRoutes(
                 `Proposal ${targetProposalId} is '${existingProp.status}' and cannot be updated`,
               );
             }
+            if (existingProp.status === 'rejected' || existingProp.status === 'withdrawn') {
+              throw new AppError(
+                409,
+                'proposal_not_editable',
+                `Proposal ${targetProposalId} is '${existingProp.status}' and cannot be reopened or edited`,
+              );
+            }
+            const isForward = await kernel.git.isAncestor(
+              projectId,
+              existingProp.base_commit_oid,
+              resolvedBaseRev.git_commit_oid,
+            );
+            if (!isForward) {
+              throw new AppError(
+                409,
+                'invalid_base_rewind',
+                `Cannot push stale base (${resolvedBaseRev.id}) older than proposal ${targetProposalId}'s current base (${existingProp.base_revision_id}). Run 'git fetch origin main' and rebase before pushing.`,
+              );
+            }
           } else {
             kernel.middleware.assertOpenProposalCap(auth.ctx, project);
           }
@@ -831,7 +871,7 @@ export function registerGitHttpRoutes(
             ? await kernel.updateProposal(auth.ctx, projectId, targetProposalId, {
                 title,
                 rationale_append: rationale,
-                base_revision_id: baseOid,
+                base_revision_id: resolvedBaseRev.id,
                 conflict_policy: 'stage_with_conflicts',
                 edits: edits.length > 0 ? edits : undefined,
                 assets: proposedAssets.length > 0 ? proposedAssets : undefined,
@@ -840,7 +880,7 @@ export function registerGitHttpRoutes(
                 title,
                 rationale,
                 description_md: '',
-                base_revision_id: baseOid,
+                base_revision_id: resolvedBaseRev.id,
                 conflict_policy: 'stage_with_conflicts',
                 supersedes_proposal_ids: [],
                 edits,

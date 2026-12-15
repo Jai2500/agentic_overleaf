@@ -148,6 +148,7 @@ export interface ApiRoutesSecurityOptions {
   rateLimiter?: RateLimiter;
   isOriginAllowed?: OriginValidator;
   publicOrigin?: string;
+  principalStreamCleanups?: Map<string, Set<() => void>>;
 }
 
 export function registerApiRoutes(
@@ -161,6 +162,26 @@ export function registerApiRoutes(
   const rateLimiter = securityOpts?.rateLimiter;
   const isOriginAllowed = securityOpts?.isOriginAllowed;
   const publicOrigin = securityOpts?.publicOrigin;
+  const principalStreamCleanups = securityOpts?.principalStreamCleanups;
+
+  const trackPrincipalStream = (principalId: string, closeFn: () => void): (() => void) => {
+    if (!principalStreamCleanups) return () => {};
+    let set = principalStreamCleanups.get(principalId);
+    if (!set) {
+      set = new Set<() => void>();
+      principalStreamCleanups.set(principalId, set);
+    }
+    set.add(closeFn);
+    return () => {
+      const s = principalStreamCleanups.get(principalId);
+      if (s) {
+        s.delete(closeFn);
+        if (s.size === 0) {
+          principalStreamCleanups.delete(principalId);
+        }
+      }
+    };
+  };
 
   let activeStreamsGlobal = 0;
   const activeStreamsByPrincipal = new Map<string, number>();
@@ -1177,11 +1198,7 @@ export function registerApiRoutes(
     `${API_BASE_PATH}/projects/:projectId/audit`,
     async (req) => {
       const ctx = authenticate(req);
-      kernel.middleware.authorize(ctx, req.params.projectId, {
-        requiredCapability: 'observer',
-        action: 'audit.list',
-      });
-      const events = kernel.sqlite.listAuditEvents(req.params.projectId);
+      const events = kernel.listAuditEvents(ctx, req.params.projectId);
       return { events };
     },
   );
@@ -1239,10 +1256,13 @@ export function registerApiRoutes(
     let closed = false;
     let unsubscribe: (() => void) | null = null;
     let heartbeat: NodeJS.Timeout | null = null;
+    let untrackPrincipalStream: (() => void) | null = null;
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      untrackPrincipalStream?.();
+      untrackPrincipalStream = null;
       releaseStreamSlot();
       if (heartbeat) {
         clearInterval(heartbeat);
@@ -1282,6 +1302,7 @@ export function registerApiRoutes(
     };
 
     activeSseCleanups?.add(cleanup);
+    untrackPrincipalStream = trackPrincipalStream(ctx.principal.id, cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
     req.socket?.on('close', cleanup);
@@ -1426,6 +1447,13 @@ export function registerApiRoutes(
             socket.ping();
           }
         }, WS_KEEPALIVE_INTERVAL_MS);
+        const untrackWs = trackPrincipalStream(ctx.principal.id, () => {
+          try {
+            socket.close(4001, 'Principal revoked');
+          } catch {
+            // Ignore close errors
+          }
+        });
 
         socket.on('message', (raw: Buffer) => {
           try {
@@ -1451,6 +1479,7 @@ export function registerApiRoutes(
         });
 
         socket.on('close', () => {
+          untrackWs();
           clearInterval(pingInterval);
           unsubscribe();
           releaseStreamSlot?.();

@@ -121,26 +121,25 @@ function hasNotableVerificationBadges(badges: VerificationBadges): boolean {
   const showCompile = badges.compile_status === 'fail' || badges.compile_status === 'warn';
   const showRefs =
     badges.ref_integrity !== 'ok' && badges.ref_integrity !== 'unchecked';
-  const claimCount = badges.novel_claim_flags?.length ?? 0;
   const showPageDelta =
     typeof badges.page_delta === 'number' && Math.abs(badges.page_delta) >= 0.05;
-  return showCompile || showRefs || claimCount > 0 || showPageDelta;
+  return showCompile || showRefs || showPageDelta;
 }
 
 /**
  * Renders ONLY notable verification signals inline on a proposal card.
  * Routine states (`Compile: unchecked`, `Compile: pass`, `Refs: ok`, `Refs: unchecked`, `0p`)
- * stay quiet so cards remain calm and scannable; full status is surfaced via tooltips.
+ * and novel-claim notices stay quiet so cards remain calm and scannable; full status is
+ * surfaced via hover tooltips.
  */
 const NotableVerificationPills: React.FC<{ badges: VerificationBadges }> = ({ badges }) => {
   const showCompile = badges.compile_status === 'fail' || badges.compile_status === 'warn';
   const showRefs =
     badges.ref_integrity !== 'ok' && badges.ref_integrity !== 'unchecked';
-  const claimCount = badges.novel_claim_flags?.length ?? 0;
   const showPageDelta =
     typeof badges.page_delta === 'number' && Math.abs(badges.page_delta) >= 0.05;
 
-  if (!showCompile && !showRefs && claimCount === 0 && !showPageDelta) {
+  if (!showCompile && !showRefs && !showPageDelta) {
     return null;
   }
 
@@ -173,16 +172,6 @@ const NotableVerificationPills: React.FC<{ badges: VerificationBadges }> = ({ ba
         >
           <XCircle className="w-2.5 h-2.5 shrink-0" />
           Refs: {badges.ref_integrity.replace(/_/g, ' ')}
-        </span>
-      )}
-
-      {claimCount > 0 && (
-        <span
-          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium bg-amber-50 text-amber-800 border-amber-200"
-          title={`${fullSummary}\n${badges.novel_claim_flags.join('\n')}`}
-        >
-          <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
-          {claimCount} Novel Claim{claimCount === 1 ? '' : 's'}
         </span>
       )}
 
@@ -877,21 +866,24 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
         queryKeys.proposal(projectId, proposal.id),
       );
       const detail = cachedDetail ?? (await apiClient.getProposal(projectId, proposal.id));
-      if (detail.mergeability === 'conflicted' || (detail.conflicts?.length ?? 0) > 0) {
+      const hasBlockingWarnings = (detail.merge_warnings ?? []).some(
+        (w) => w.severity === 'blocking',
+      );
+      if (
+        detail.mergeability === 'conflicted' ||
+        (detail.conflicts?.length ?? 0) > 0 ||
+        hasBlockingWarnings
+      ) {
         setClashResolverProposalId(proposal.id);
         return;
       }
       const expectedMergedHashes = extractExpectedMergedHashes(detail);
-      const hasNonBlockingWarnings = (detail.merge_warnings ?? []).some(
-        (w) => w.severity !== 'blocking',
-      );
       await mergeProposal.mutateAsync({
         proposalId: proposal.id,
         input: {
           hunk_resolutions: {},
           ...(detail.live_head_vector ? { expected_live_head_vector: detail.live_head_vector } : {}),
           ...(expectedMergedHashes ? { expected_merged_hashes: expectedMergedHashes } : {}),
-          ...(hasNonBlockingWarnings ? { acknowledge_warnings: true } : {}),
           ...(trackChangePolicy ? { track_change_policy: trackChangePolicy } : {}),
         },
       });
@@ -901,6 +893,10 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
       closeProposalTabsForProposal(proposal.id);
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 409) {
+        if (err.code === 'merge_warnings_require_acknowledgement') {
+          setClashResolverProposalId(proposal.id);
+          return;
+        }
         if (err.code === 'live_head_changed') {
           await qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
           await qc.invalidateQueries({
@@ -909,7 +905,11 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
           try {
             const refreshed = await apiClient.getProposal(projectId, proposal.id);
             qc.setQueryData(queryKeys.proposal(projectId, proposal.id), refreshed);
-            if (refreshed.mergeability === 'conflicted' || (refreshed.conflicts?.length ?? 0) > 0) {
+            if (
+              refreshed.mergeability === 'conflicted' ||
+              (refreshed.conflicts?.length ?? 0) > 0 ||
+              (refreshed.merge_warnings ?? []).some((w) => w.severity === 'blocking')
+            ) {
               setClashResolverProposalId(proposal.id);
               return;
             }

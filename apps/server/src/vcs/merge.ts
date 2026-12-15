@@ -264,7 +264,7 @@ function computeMinimalLineSpans(
     ];
   }
 
-  // Myers O(ND) over middle slice [prefix .. len - suffix)
+  // Myers O(ND) over middle slice [prefix .. len - suffix) storing only compact [-d..d] slices
   const limit = Math.min(aLen + bLen, maxD);
   const offset = limit;
   const v = new Int32Array(2 * limit + 1);
@@ -272,7 +272,7 @@ function computeMinimalLineSpans(
   let foundD = -1;
 
   for (let d = 0; d <= limit; d++) {
-    trace.push(v.slice());
+    trace.push(v.slice(offset - d, offset + d + 1));
     for (let k = -d; k <= d; k += 2) {
       const kIdx = k + offset;
       let x =
@@ -302,16 +302,16 @@ function computeMinimalLineSpans(
     ];
   }
 
-  // Backtrack matched (aIdx, bIdx) pairs
+  // Backtrack matched (aIdx, bIdx) pairs using compact [-d..d] trace slices
   const matches: Array<[number, number]> = [];
   let x = aLen;
   let y = bLen;
   for (let d = foundD; d > 0; d--) {
     const vd = trace[d];
     const k = x - y;
-    const kIdx = k + offset;
+    const kIdx = k + d;
     const prevK = k === -d || (k !== d && vd[kIdx - 1] < vd[kIdx + 1]) ? k + 1 : k - 1;
-    const prevX = vd[prevK + offset];
+    const prevX = vd[prevK + d];
     const prevY = prevX - prevK;
 
     while (x > prevX && y > prevY) {
@@ -487,7 +487,13 @@ export function autoCloseProposalDiscussions(params: {
   sqlite: SqliteStore;
   eventBus: RealtimeEventBus;
   projectId: string;
-  proposal: { id: string; linked_discussion_id?: string | null };
+  proposal: {
+    id: string;
+    linked_discussion_id?: string | null;
+    visibility?: ProposalInternal['visibility'];
+    owner_user_id?: string;
+    author_principal_id?: string;
+  };
   actorPrincipalId: string;
   reason: 'proposal_merged' | 'proposal_rejected';
   now?: string;
@@ -514,6 +520,12 @@ export function autoCloseProposalDiscussions(params: {
       updated_at: now,
     });
     eventBus.cancelThreadWakeups(thread.id);
+    const visibleTo: string[] | undefined =
+      proposal.visibility === 'owner_staged' &&
+      proposal.owner_user_id &&
+      proposal.author_principal_id
+        ? Array.from(new Set([proposal.owner_user_id, proposal.author_principal_id]))
+        : undefined;
     eventBus.publish({
       projectId,
       type: 'discussion.stage_changed',
@@ -524,6 +536,7 @@ export function autoCloseProposalDiscussions(params: {
         status: 'resolved',
         reason,
         proposal_id: proposal.id,
+        ...(visibleTo ? { visible_to_principal_ids: visibleTo } : {}),
       },
     });
     closedIds.push(thread.id);
@@ -532,18 +545,41 @@ export function autoCloseProposalDiscussions(params: {
   return closedIds;
 }
 
+function extractBoundedLineWindow(
+  text: string,
+  startLine: number | null | undefined,
+  endLine: number | null | undefined,
+  maxChars = 600,
+): string {
+  if (text.length <= maxChars) return text;
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const s = Math.max(0, (startLine ?? 1) - 4);
+  const e = Math.min(lines.length, (endLine ?? startLine ?? 1) + 3);
+  const snippet = lines.slice(s, e).join('\n');
+  if (snippet.length <= maxChars) return snippet;
+  return `${snippet.slice(0, maxChars)}…`;
+}
+
+const MAX_EVAL_SUMMARY_CACHE_ENTRIES = 500;
+
 export class MergeEngine {
   private readonly sqlite: SqliteStore;
   private readonly git: BareGitStore;
   private readonly crdt: CrdtManager;
   private readonly eventBus: RealtimeEventBus;
   private readonly middleware: MiddlewarePipeline;
+  private onProposalClosed?: (projectId: string, proposalId: string) => Promise<void> | void;
   /** Per-project merge serialization mutex (prevents interleaved CRDT+Git merges). */
   private readonly projectMergeLocks = new Map<string, Promise<unknown>>();
-  /** Last evaluated warnings/overlaps cache keyed by proposalId (avoids duplicate evals in MCP responses). */
+  /** LRU-bounded last evaluated warnings/overlaps cache keyed by proposalId. */
   private readonly lastEvalSummaryByProposal = new Map<
     string,
-    { warnings: MergeWarning[]; trackChangeOverlaps: TrackChangeOverlap[]; noOpMerge: boolean }
+    {
+      warnings: MergeWarning[];
+      trackChangeOverlaps: TrackChangeOverlap[];
+      noOpMerge: boolean;
+      conflictsCount: number;
+    }
   >();
 
   constructor(deps: {
@@ -560,12 +596,49 @@ export class MergeEngine {
     this.middleware = deps.middleware;
   }
 
+  setProposalCleanupHandler(
+    handler: (projectId: string, proposalId: string) => Promise<void> | void,
+  ): void {
+    this.onProposalClosed = handler;
+  }
+
+  private setLastEvaluationSummary(
+    proposalId: string,
+    summary: {
+      warnings: MergeWarning[];
+      trackChangeOverlaps: TrackChangeOverlap[];
+      noOpMerge: boolean;
+      conflictsCount: number;
+    },
+  ): void {
+    this.lastEvalSummaryByProposal.delete(proposalId);
+    this.lastEvalSummaryByProposal.set(proposalId, summary);
+    while (this.lastEvalSummaryByProposal.size > MAX_EVAL_SUMMARY_CACHE_ENTRIES) {
+      const oldestKey = this.lastEvalSummaryByProposal.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.lastEvalSummaryByProposal.delete(oldestKey);
+    }
+  }
+
+  evictEvaluationSummary(proposalId: string): void {
+    this.lastEvalSummaryByProposal.delete(proposalId);
+  }
+
   getLastEvaluationSummary(proposalId: string): {
     warnings: MergeWarning[];
     trackChangeOverlaps: TrackChangeOverlap[];
     noOpMerge: boolean;
   } | null {
-    return this.lastEvalSummaryByProposal.get(proposalId) ?? null;
+    const entry = this.lastEvalSummaryByProposal.get(proposalId);
+    if (!entry) return null;
+    // Refresh LRU order on read
+    this.lastEvalSummaryByProposal.delete(proposalId);
+    this.lastEvalSummaryByProposal.set(proposalId, entry);
+    return {
+      warnings: entry.warnings,
+      trackChangeOverlaps: entry.trackChangeOverlaps,
+      noOpMerge: entry.noOpMerge,
+    };
   }
 
   private async withProjectLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
@@ -591,9 +664,16 @@ export class MergeEngine {
   /**
    * Pairwise interval index detecting overlapping open proposals (`ClashGroup[]`)
    * using live-mapped coordinates from `Y.RelativePosition` anchors when available.
+   * Respects `owner_staged` proposal visibility for `viewerPrincipalId`.
    */
-  computeClashGroups(projectId: string): ClashGroup[] {
-    const openProposals = this.sqlite.listProposals(projectId, { status: 'open' });
+  computeClashGroups(projectId: string, viewerPrincipalId?: string | null): ClashGroup[] {
+    const openProposals = this.sqlite
+      .listProposals(projectId, { status: 'open' })
+      .filter((p) => {
+        if (p.visibility === 'team_visible') return true;
+        if (!viewerPrincipalId) return false;
+        return p.owner_user_id === viewerPrincipalId || p.author_principal_id === viewerPrincipalId;
+      });
     const byFile = new Map<
       string,
       Array<{ proposalId: string; fileId: string; filePath: string; start: number; end: number }>
@@ -1028,20 +1108,21 @@ export class MergeEngine {
           return {
             ...h,
             status,
-            canonical_text_at_eval: liveText,
+            canonical_text_at_eval: extractBoundedLineWindow(liveText, h.start_line, h.end_line),
           };
         });
         this.sqlite.replaceProposalHunks(proposalId, updatedHunks);
       }
     }
 
-    this.lastEvalSummaryByProposal.set(proposalId, {
+    this.setLastEvaluationSummary(proposalId, {
       warnings: cand.warnings,
       trackChangeOverlaps: cand.trackChangeOverlaps,
       noOpMerge,
+      conflictsCount: cand.conflicts.length,
     });
 
-    const clashGroups = this.computeClashGroups(projectId);
+    const clashGroups = this.computeClashGroups(projectId, snapshotActor?.id ?? null);
     const competingSet = new Set<string>();
     for (const g of clashGroups) {
       if (g.proposal_ids.includes(proposalId)) {
@@ -1069,9 +1150,20 @@ export class MergeEngine {
 
   /**
    * Re-evaluate open proposals in `projectId` (e.g., after an auto-snapshot or merge) and
-   * emit `proposal.updated` over `eventBus` whenever mergeability or conflict count changes.
+   * emit `proposal.updated` over `eventBus` whenever mergeability, conflicts, warnings, or
+   * evaluated head OID changes. Serialized inside `withProjectLock` to prevent snapshot/merge races.
    */
   async reEvaluateOpenProposalsForProject(
+    projectId: string,
+    actorPrincipalId: string,
+    options?: { skipProposalId?: string; forceBroadcast?: boolean },
+  ): Promise<void> {
+    await this.withProjectLock(projectId, () =>
+      this.reEvaluateOpenProposalsUnlocked(projectId, actorPrincipalId, options),
+    );
+  }
+
+  private async reEvaluateOpenProposalsUnlocked(
     projectId: string,
     actorPrincipalId: string,
     options?: { skipProposalId?: string; forceBroadcast?: boolean },
@@ -1081,13 +1173,24 @@ export class MergeEngine {
     for (const other of openProposals) {
       if (options?.skipProposalId && other.id === options.skipProposalId) continue;
       const prevMergeability = other.mergeability;
+      const prevHeadOid = other.evaluated_against_head_oid;
+      const prevSummary = this.lastEvalSummaryByProposal.get(other.id);
+      const prevConflictsCount =
+        prevSummary?.conflictsCount ??
+        (other.hunks ?? []).filter((h) => h.status === 'conflicted').length;
+      const prevWarningsCount = prevSummary?.warnings.length ?? 0;
       try {
         const evalRes = await this.evaluateProposal(
           projectId,
           other.id,
           actor ? { id: actor.id, handle: actor.handle, display_name: actor.display_name } : undefined,
         );
-        if (options?.forceBroadcast || evalRes.mergeability !== prevMergeability) {
+        const changed =
+          evalRes.mergeability !== prevMergeability ||
+          evalRes.conflicts.length !== prevConflictsCount ||
+          evalRes.warnings.length !== prevWarningsCount ||
+          evalRes.liveHeadOid !== prevHeadOid;
+        if (options?.forceBroadcast || changed) {
           const stagedVisibleTo =
             other.visibility === 'owner_staged'
               ? Array.from(new Set([other.owner_user_id, other.author_principal_id]))
@@ -1169,14 +1272,35 @@ export class MergeEngine {
           proposal.author_principal_id;
         const instruction = 'instruction' in act ? act.instruction : undefined;
 
+        const targetAgent = this.sqlite.getPrincipalById(targetAgentId);
+        if (
+          !targetAgent ||
+          targetAgent.kind !== 'agent' ||
+          targetAgent.status === 'revoked' ||
+          targetAgent.scope?.project_id !== projectId
+        ) {
+          throw new AppError(
+            404,
+            'target_agent_not_found',
+            `Target synthesis agent '${targetAgentId}' was not found or is not active in project ${projectId}.`,
+          );
+        }
         const evaluation = await this.evaluateProposal(projectId, proposalId, ctx.principal);
         const now = new Date().toISOString();
-        const targetAgent = this.sqlite.getPrincipalById(targetAgentId);
-        const mentionHandle = targetAgent?.handle ?? targetAgentId;
+        const mentionHandle = targetAgent.handle;
         const mentionNormalized = mentionHandle.toLowerCase();
-        const competingProposalIds = Array.from(
-          new Set([proposalId, ...evaluation.competingOpenProposals]),
-        );
+        const filteredCompetingIds = evaluation.competingOpenProposals.filter((cid) => {
+          const cp = this.sqlite.getProposalById(projectId, cid);
+          if (!cp) return false;
+          if (cp.visibility === 'team_visible') return true;
+          if (proposal.visibility === 'team_visible') return false;
+          const visibleToHuman =
+            cp.owner_user_id === ctx.principal.id || cp.author_principal_id === ctx.principal.id;
+          const visibleToAgent =
+            cp.owner_user_id === targetAgent.id || cp.author_principal_id === targetAgent.id;
+          return visibleToHuman && visibleToAgent;
+        });
+        const competingProposalIds = Array.from(new Set([proposalId, ...filteredCompetingIds]));
         const stagedVisibleTo =
           proposal.visibility === 'owner_staged'
             ? Array.from(new Set([proposal.owner_user_id, proposal.author_principal_id]))
@@ -1434,28 +1558,10 @@ export class MergeEngine {
           }
         }
 
-        // Blocking structural warnings gate (e.g., ref_integrity_regression)
-        if (evaluation.conflicts.length === 0) {
-          const blockingWarnings = evaluation.warnings.filter((w) => w.severity === 'blocking');
-          if (blockingWarnings.length > 0 && !input.acknowledge_warnings) {
-            throw new AppError(
-              409,
-              'merge_warnings_require_acknowledgement',
-              blockingWarnings[0].message,
-              {
-                merge_warnings: evaluation.warnings,
-                live_head_vector: evaluation.liveHeadVector,
-                merged_hashes: evaluation.mergedHashes,
-              },
-            );
-          }
-        }
-
-        // Pending Human Track-Change overlap gate
+        // Pending Human Track-Change overlap gate (explicitly decoupled from acknowledge_warnings)
         if (
           evaluation.trackChangeOverlaps.length > 0 &&
-          input.track_change_policy !== 'mark_stale' &&
-          !input.acknowledge_warnings
+          input.track_change_policy !== 'mark_stale'
         ) {
           throw new AppError(
             409,
@@ -1501,9 +1607,104 @@ export class MergeEngine {
           }
         }
 
+        // Blocking structural warnings & post-resolution syntax/reference integrity gate
+        // Enforced for BOTH clean merges and conflict-resolved (`manual_edit` / `accept_both`) merges!
+        const postResolutionWarnings: MergeWarning[] =
+          evaluation.conflicts.length === 0
+            ? evaluation.warnings.filter((w) => w.severity === 'blocking')
+            : evaluation.warnings.filter(
+                (w) =>
+                  w.severity === 'blocking' &&
+                  w.kind !== 'post_merge_syntax_error' &&
+                  w.kind !== 'ref_integrity_regression',
+              );
+
+        if (evaluation.conflicts.length > 0) {
+          const liveTextFiles = this.crdt.readAllCanonicalTextFiles(projectId);
+          for (const [filePath, resolvedText] of Object.entries(finalFiles)) {
+            if (!filePath.toLowerCase().endsWith('.tex')) continue;
+            const oursText = liveTextFiles[filePath] ?? '';
+            const oursSyntax = checkLatexSyntax(oursText);
+            const finalSyntax = checkLatexSyntax(resolvedText);
+            if (
+              (oursSyntax.valid && !finalSyntax.valid) ||
+              finalSyntax.issues.length > oursSyntax.issues.length
+            ) {
+              const firstIssue = finalSyntax.issues[0];
+              const issueLine = Math.max(1, firstIssue?.line ?? 1);
+              postResolutionWarnings.push({
+                kind: 'post_merge_syntax_error',
+                severity: 'blocking',
+                file_path: filePath,
+                start_line: issueLine,
+                end_line: issueLine,
+                message:
+                  firstIssue?.message ??
+                  `Resolved merge for '${filePath}' introduced a LaTeX syntax error (${finalSyntax.syntax_risk}).`,
+                details: {
+                  syntax_risk: finalSyntax.syntax_risk,
+                  issues_count: finalSyntax.issues.length,
+                },
+              });
+            }
+          }
+
+          const liveRefCheck = checkRefIntegrity(liveTextFiles);
+          const mergedAllFiles: Record<string, string> = { ...liveTextFiles, ...finalFiles };
+          const postRefCheck = checkRefIntegrity(mergedAllFiles);
+          const liveMissingRefs = new Set(liveRefCheck.missingRefs);
+          const liveMissingCites = new Set(liveRefCheck.missingCites);
+          const newBrokenRefs = postRefCheck.missingRefs.filter((r) => !liveMissingRefs.has(r));
+          const newBrokenCites = postRefCheck.missingCites.filter((c) => !liveMissingCites.has(c));
+          if (newBrokenRefs.length > 0 || newBrokenCites.length > 0) {
+            const firstPath = Object.keys(finalFiles)[0] ?? 'main.tex';
+            const parts: string[] = [];
+            if (newBrokenRefs.length > 0) parts.push(`unresolved \\ref: ${newBrokenRefs.join(', ')}`);
+            if (newBrokenCites.length > 0) parts.push(`unresolved \\cite: ${newBrokenCites.join(', ')}`);
+            postResolutionWarnings.push({
+              kind: 'ref_integrity_regression',
+              severity: 'blocking',
+              file_path: firstPath,
+              start_line: 1,
+              end_line: 1,
+              message: `Resolved merge introduces ${parts.join(' and ')}.`,
+              details: {
+                missing_refs: newBrokenRefs,
+                missing_cites: newBrokenCites,
+              },
+            });
+          }
+        }
+
+        if (postResolutionWarnings.length > 0 && !input.acknowledge_warnings) {
+          let combinedWarnings: MergeWarning[];
+          if (evaluation.conflicts.length === 0) {
+            combinedWarnings = evaluation.warnings;
+          } else {
+            const seenWarnKeys = new Set<string>();
+            combinedWarnings = [];
+            for (const w of [...evaluation.warnings, ...postResolutionWarnings]) {
+              const key = `${w.kind}|${w.severity}|${w.file_path}|${w.start_line ?? ''}|${w.end_line ?? ''}|${w.message}`;
+              if (seenWarnKeys.has(key)) continue;
+              seenWarnKeys.add(key);
+              combinedWarnings.push(w);
+            }
+          }
+          throw new AppError(
+            409,
+            'merge_warnings_require_acknowledgement',
+            postResolutionWarnings[0].message,
+            {
+              merge_warnings: combinedWarnings,
+              live_head_vector: evaluation.liveHeadVector,
+              merged_hashes: evaluation.mergedHashes,
+            },
+          );
+        }
+
         // Prepare synchronous batch CAS over existing files + track newly created files
         const overlapsByPath = new Map<string, string[]>();
-        if (input.track_change_policy === 'mark_stale' || input.acknowledge_warnings) {
+        if (input.track_change_policy === 'mark_stale') {
           for (const ov of evaluation.trackChangeOverlaps) {
             const ids = overlapsByPath.get(ov.file_path) ?? [];
             ids.push(ov.change_id);
@@ -1715,14 +1916,41 @@ export class MergeEngine {
         updated_at: now,
       })!;
 
-      // Mark superseded proposals
+      this.evictEvaluationSummary(proposalId);
+
+      // Mark superseded proposals (only those visible to / owned by merging human)
       for (const supId of proposal.supersedes_proposal_ids) {
         const sup = this.sqlite.getProposalById(projectId, supId);
-        if (sup && (sup.status === 'open' || sup.status === 'draft')) {
-          this.sqlite.updateProposal(projectId, supId, {
+        if (
+          sup &&
+          (sup.status === 'open' || sup.status === 'draft') &&
+          (sup.visibility === 'team_visible' || sup.owner_user_id === ctx.principal.id)
+        ) {
+          const updatedSup = this.sqlite.updateProposal(projectId, supId, {
             status: 'superseded',
             superseded_by_proposal_id: proposal.id,
             updated_at: now,
+          });
+          this.evictEvaluationSummary(supId);
+          if (this.onProposalClosed) {
+            void Promise.resolve(this.onProposalClosed(projectId, supId)).catch(() => {});
+          }
+          const supVisibleTo =
+            sup.visibility === 'owner_staged'
+              ? Array.from(new Set([sup.owner_user_id, sup.author_principal_id]))
+              : undefined;
+          this.eventBus.publish({
+            projectId,
+            type: 'proposal.updated',
+            actorPrincipalId: ctx.principal.id,
+            payload: {
+              proposal_id: supId,
+              title: updatedSup?.title ?? sup.title,
+              revision_number: updatedSup?.revision_number ?? sup.revision_number,
+              status: 'superseded',
+              superseded_by_proposal_id: proposal.id,
+              ...(supVisibleTo ? { visible_to_principal_ids: supVisibleTo } : {}),
+            },
           });
         }
       }
@@ -1759,7 +1987,7 @@ export class MergeEngine {
       });
 
       // Re-evaluate remaining open proposals and broadcast `proposal.updated` over eventBus
-      await this.reEvaluateOpenProposalsForProject(projectId, ctx.principal.id, {
+      await this.reEvaluateOpenProposalsUnlocked(projectId, ctx.principal.id, {
         skipProposalId: proposalId,
         forceBroadcast: true,
       });

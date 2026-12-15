@@ -1140,7 +1140,7 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
       'wss://hub.example.org',
     );
 
-    // 8. Linux bwrap Tectonic argv binds cache inside writable /tmp/xdg-cache/Tectonic (symlink-safe)
+    // 8. Linux bwrap Tectonic argv uses minimal allowlist + namespace unsharing + symlink-safe cache
     const bwrapArgs = buildBwrapTectonicArgs({
       realWorkDir: '/mnt/home_lustre/user/data/compile-cache/prj_1/canonical',
       realOutDir: '/mnt/home_lustre/user/data/compile-cache/prj_1/canonical-out',
@@ -1149,13 +1149,749 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
       command: '/opt/tex/bin/tectonic',
       commandArgs: ['-X', 'compile', './main.tex', '--untrusted', '--outdir', '/mnt/home_lustre/user/data/compile-cache/prj_1/canonical-out'],
     });
+    const bwrapJoined = bwrapArgs.join(' ');
+    expect(bwrapJoined).not.toContain('--ro-bind / /');
+    expect(bwrapArgs).toContain('--unshare-pid');
+    expect(bwrapArgs).toContain('--unshare-ipc');
+    expect(bwrapArgs).toContain('--unshare-uts');
+    expect(bwrapArgs).toContain('--new-session');
+    expect(bwrapJoined).toContain('--ro-bind /usr /usr');
+    expect(bwrapJoined).toContain('--ro-bind /opt/tex/bin /opt/tex/bin');
+    expect(bwrapJoined).toContain('--ro-bind-try /opt/tex/lib /opt/tex/lib');
     const cacheBindIdx = bwrapArgs.indexOf('/mnt/home_lustre/user/.cache/Tectonic');
     expect(cacheBindIdx).toBeGreaterThan(0);
     expect(bwrapArgs[cacheBindIdx - 1]).toBe('--bind');
     expect(bwrapArgs[cacheBindIdx + 1]).toBe(BWRAP_TECTONIC_CACHE_DIR);
-    expect(bwrapArgs.join(' ')).toContain(`--setenv XDG_CACHE_HOME ${BWRAP_XDG_CACHE_HOME}`);
-    expect(bwrapArgs.join(' ')).toContain('--setenv HOME /mnt/home_lustre/user/data/compile-cache/prj_1/canonical');
-    expect(bwrapArgs.join(' ')).toContain('--tmpfs /mnt/home_lustre/user/data');
+    expect(bwrapJoined).toContain(`--setenv XDG_CACHE_HOME ${BWRAP_XDG_CACHE_HOME}`);
+    expect(bwrapJoined).toContain('--setenv HOME /mnt/home_lustre/user/data/compile-cache/prj_1/canonical');
+    expect(bwrapJoined).toContain('--tmpfs /mnt/home_lustre/user/data');
     expect(bwrapArgs).not.toContain('/home/');
+  });
+
+  it('Pass 5: hardens Tectonic pre-scan, seals owner_staged leaks, closes updateProposal & merge-gate bypasses, and disconnects revoked SSE streams', async () => {
+    const harness = await startTestServer();
+    activeHarnesses.push(harness);
+
+    // 1. Hardened Tectonic static pre-scan blocks multi-line, comma-split, unspaced, package/class traversal & primitives
+    const unsafeSamples = [
+      '\\input\n{/etc/passwd}\n',
+      '\\input % sneaky comment\n {/etc/passwd}\n',
+      '\\bibliography{refs, /etc/passwd}\n',
+      '\\input"/etc/passwd"\n',
+      "\\input'/etc/passwd'\n",
+      '\\@@input{/etc/passwd}\n',
+      '\\read1 to \\line\n',
+      '\\file_get:nnN {/etc/passwd} {} \\l_tmpa_tl\n',
+      '\\pdffiledump{/etc/passwd}\n',
+      '\\csname openin\\endcsname 1=/etc/passwd\n',
+      '\\usepackage{/etc/passwd}\n',
+      '\\documentclass[11pt]{../../evil}\n',
+      '\\RequirePackage{../evil}\n',
+      '\\LoadClass{/tmp/evil}\n',
+    ];
+    for (const tex of unsafeSamples) {
+      expect(() => scanTexForUnsafeTectonicDirectives({ 'main.tex': tex })).toThrow(
+        /Disallowed/i,
+      );
+    }
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives({
+        'main.tex':
+          '\\documentclass[11pt]{article}\n\\usepackage[utf8]{inputenc}\n\\input{sections/intro}\n\\bibliography{refs,extra}\n\\reader{ok}\n% \\input{/etc/passwd}\n',
+      }),
+    ).not.toThrow();
+
+    // Setup two projects + two humans (Alice, Bob) + agents
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'p5_alice', display_name: 'Alice P5' } },
+    );
+    const bob = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'p5_bob', display_name: 'Bob P5' } },
+    );
+    const projA = await apiJson<{ project: { id: string; invite_code: string; head_revision_id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'Pass 5 Project A' } },
+    );
+    const pid = projA.data.project.id;
+    const rev0 = projA.data.project.head_revision_id;
+    await apiJson(harness.baseUrl, '/api/v1/projects/join', {
+      method: 'POST',
+      token: bob.data.token,
+      body: { invite_code: projA.data.project.invite_code },
+    });
+
+    const projB = await apiJson<{ project: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: bob.data.token, body: { name: 'Pass 5 Project B' } },
+    );
+    const foreignAgent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${projB.data.project.id}/agents`,
+      {
+        method: 'POST',
+        token: bob.data.token,
+        body: { handle: 'foreign-bot', display_name: 'Foreign Bot', capability: 'proposer' },
+      },
+    );
+
+    const aliceAgent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'alice-bot', display_name: 'Alice Bot', capability: 'proposer' },
+      },
+    );
+    const bobAgent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: bob.data.token,
+        body: { handle: 'bob-bot', display_name: 'Bob Bot', capability: 'proposer' },
+      },
+    );
+
+    // Create a second text file so we can test multi-file updateProposal(apply_to: 'base')
+    const extraFile = await apiJson<{ file: { id: string; path: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { path: 'methods.tex', initial_content: 'Original methods sentence.\n' },
+      },
+    );
+    expect(extraFile.status).toBe(201);
+    const snap1 = await apiJson<{ revision: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/revisions`,
+      { method: 'POST', token: alice.data.token, body: { label: 'Snap 1' } },
+    );
+    const rev1 = snap1.data.revision.id;
+    const mainDoc = await apiJson<{ content: string; etag: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files/main.tex`,
+      { token: alice.data.token },
+    );
+    const baseMain = mainDoc.data.content;
+
+    // 2. Empty/malformed base_etags -> 400 invalid_base_etag; duplicate edit path -> 400 duplicate_edit_path
+    const badEtag = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: aliceAgent.data.agent_token,
+        body: {
+          title: 'Bad ETag',
+          rationale: 'Testing empty ETag',
+          base_revision_id: rev1,
+          base_etags: { 'main.tex': '""' },
+          edits: [{ path: 'main.tex', new_content: `${baseMain}\n% edit\n` }],
+        },
+      },
+    );
+    expect(badEtag.status).toBe(400);
+    expect(badEtag.data.error.code).toBe('invalid_base_etag');
+
+    const dupEdit = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: aliceAgent.data.agent_token,
+        body: {
+          title: 'Dup Edit',
+          rationale: 'Testing duplicate edit path',
+          base_revision_id: rev1,
+          edits: [
+            { path: 'main.tex', new_content: `${baseMain}\n% 1\n` },
+            { path: 'main.tex', new_content: `${baseMain}\n% 2\n` },
+          ],
+        },
+      },
+    );
+    expect(dupEdit.status).toBe(400);
+    expect(dupEdit.data.error.code).toBe('duplicate_edit_path');
+
+    // 3. owner_staged visibility isolation: discussions, comments, clash groups, audit log
+    const privateProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: aliceAgent.data.agent_token,
+        body: {
+          title: 'Secret Private Theory',
+          rationale: 'Owner-staged private exploration',
+          visibility: 'owner_staged',
+          base_revision_id: rev1,
+          edits: [
+            { path: 'main.tex', new_content: `${baseMain}\n% secret theory\n` },
+            { path: 'methods.tex', new_content: 'Updated private methods sentence.\n' },
+          ],
+        },
+      },
+    );
+    expect(privateProp.status).toBe(201);
+    const privPropId = privateProp.data.proposal.id;
+
+    // Create team-visible overlapping proposal by Bob's agent
+    const teamProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: bobAgent.data.agent_token,
+        body: {
+          title: 'Public Team Edit',
+          rationale: 'Public overlap check',
+          visibility: 'team_visible',
+          base_revision_id: rev1,
+          edits: [{ path: 'main.tex', new_content: `${baseMain}\n% public team edit\n` }],
+        },
+      },
+    );
+    expect(teamProp.status).toBe(201);
+
+    // Alice creates a discussion + inline comment attached to her owner_staged proposal
+    const privDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          title: 'Secret Proposal Discussion',
+          scope_type: 'proposal',
+          scope_ref: privPropId,
+          initial_message: { body_md: 'Private discussion body' },
+        },
+      },
+    );
+    expect(privDisc.status).toBe(201);
+    const privDiscId = privDisc.data.discussion.id;
+
+    const privComment = await apiJson<{ thread: { thread_id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          file_id: 'main.tex',
+          proposal_id: privPropId,
+          quote_selector: { exact: 'documentclass' },
+          fallback_start_line: 1,
+          fallback_end_line: 1,
+          body_md: 'Private inline note',
+        },
+      },
+    );
+    expect(privComment.status).toBe(201);
+
+    // Bob MUST NOT see private discussion, private comment, private clash group, or private audit rows
+    const bobDiscs = await apiJson<{ discussions: Array<{ id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      { token: bob.data.token },
+    );
+    expect(bobDiscs.data.discussions.some((t) => t.id === privDiscId)).toBe(false);
+
+    const bobReadPrivMsgs = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${privDiscId}/messages`,
+      { token: bob.data.token },
+    );
+    expect(bobReadPrivMsgs.status).toBe(404);
+
+    const bobComments = await apiJson<{ threads: Array<{ thread_id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments`,
+      { token: bob.data.token },
+    );
+    expect(bobComments.data.threads.some((c) => c.thread_id === privComment.data.thread.thread_id)).toBe(
+      false,
+    );
+
+    const bobClashes = await apiJson<{ clash_groups: Array<{ proposal_ids: string[] }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/conflicts`,
+      { token: bob.data.token },
+    );
+    expect(bobClashes.data.clash_groups.some((g) => g.proposal_ids.includes(privPropId))).toBe(false);
+
+    const bobAudit = await apiJson<{ events: Array<{ target_id: string | null }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/audit`,
+      { token: bob.data.token },
+    );
+    expect(bobAudit.data.events.some((e) => e.target_id === privPropId || e.target_id === privDiscId)).toBe(
+      false,
+    );
+
+    // 4. Cross-tenant delegate_agent_synthesis rejected (404 target_agent_not_found)
+    const crossTenantSynth = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${teamProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: bob.data.token,
+        body: {
+          hunk_resolutions: {
+            h1: { kind: 'delegate_agent_synthesis', target_agent_id: foreignAgent.data.principal.id },
+          },
+        },
+      },
+    );
+    expect(crossTenantSynth.status).toBe(404);
+    expect(crossTenantSynth.data.error.code).toBe('target_agent_not_found');
+
+    // 5. Cross-user supersede on merge does NOT supersede another human's private owner_staged proposal
+    const bobSuperseder = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: bobAgent.data.agent_token,
+        body: {
+          title: 'Sneaky Supersede Attempt',
+          rationale: 'Trying to supersede Alice private proposal',
+          base_revision_id: rev1,
+          supersedes_proposal_ids: [privPropId],
+          edits: [{ path: 'methods.tex', new_content: 'Bob methods update.\n' }],
+        },
+      },
+    );
+    expect(bobSuperseder.status).toBe(201);
+    const mergeBobSup = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${bobSuperseder.data.proposal.id}/merge`,
+      { method: 'POST', token: bob.data.token, body: {} },
+    );
+    expect(mergeBobSup.status).toBe(200);
+    expect(harness.server.sqlite.getProposalById(pid, privPropId)?.status).toBe('open');
+
+    // 6. updateProposal bypasses:
+    // (a) apply_to: 'base' preserves untouched files (methods.tex stays modified!)
+    const applyToBase = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${privPropId}`,
+      {
+        method: 'PATCH',
+        token: aliceAgent.data.agent_token,
+        body: {
+          apply_to: 'base',
+          edits: [{ path: 'main.tex', new_content: `${baseMain}\n% secret theory v2\n` }],
+        },
+      },
+    );
+    expect(applyToBase.status).toBe(200);
+    const afterApplyBaseMethods = await apiJson<{ content: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files/methods.tex?proposal_id=${privPropId}`,
+      { token: alice.data.token },
+    );
+    expect(afterApplyBaseMethods.data.content).toBe('Updated private methods sentence.\n');
+
+    // (b) Backward base rewind -> 409 invalid_base_rewind
+    const rewindAttempt = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${privPropId}`,
+      {
+        method: 'PATCH',
+        token: aliceAgent.data.agent_token,
+        body: { base_revision_id: rev0 },
+      },
+    );
+    expect(rewindAttempt.status).toBe(409);
+    expect(rewindAttempt.data.error.code).toBe('invalid_base_rewind');
+
+    // (c) Tightened deny_paths blocks rebase_to_latest carry-forward -> 403
+    await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents/${aliceAgent.data.principal.id}`,
+      {
+        method: 'PATCH',
+        token: alice.data.token,
+        body: { scope: { allow_paths: ['**'], deny_paths: ['methods.tex'] } },
+      },
+    );
+    const deniedRebase = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${privPropId}`,
+      {
+        method: 'PATCH',
+        token: aliceAgent.data.agent_token,
+        body: { rebase_to_latest: true },
+      },
+    );
+    expect(deniedRebase.status).toBe(403);
+
+    // (d) Rejecting a proposal prevents reopening via PATCH -> 409 proposal_not_editable
+    await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${privPropId}/reject`,
+      { method: 'POST', token: alice.data.token, body: { reason: 'No longer needed' } },
+    );
+    const reopenAttempt = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${privPropId}`,
+      {
+        method: 'PATCH',
+        token: aliceAgent.data.agent_token,
+        body: { status: 'open' },
+      },
+    );
+    expect(reopenAttempt.status).toBe(409);
+    expect(reopenAttempt.data.error.code).toBe('proposal_not_editable');
+
+    // 7. Merge gate decoupling: track_change_overlap is NOT bypassed by acknowledge_warnings: true
+    //    AND post-resolution manual_edit introducing LaTeX syntax error blocks unless acknowledged!
+    const liveBeforeTc = await apiJson<{ content: string; rev_id: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files/methods.tex`,
+      { token: alice.data.token },
+    );
+    const methodsFileRow = harness.server.sqlite.getActiveDocumentFileByPath(pid, 'methods.tex')!;
+    // Add a pending human Track Change on methods.tex directly in Y.Doc
+    harness.server.crdt.withDoc(
+      `${pid}:file:${methodsFileRow.id}`,
+      (doc) => {
+        const ytext = doc.getText('content');
+        const fromRel = Y.createRelativePositionFromTypeIndex(ytext, 0);
+        const toRel = Y.createRelativePositionFromTypeIndex(ytext, Math.min(10, ytext.length));
+        doc.getMap('trackChanges').set('tc_overlap_1', {
+          id: 'tc_overlap_1',
+          kind: 'replace',
+          authorId: alice.data.principal.id,
+          authorName: 'Alice P5',
+          authorColor: '#2563EB',
+          createdAt: new Date().toISOString(),
+          fromRelPosJson: JSON.stringify(Y.relativePositionToJSON(fromRel)),
+          toRelPosJson: JSON.stringify(Y.relativePositionToJSON(toRel)),
+          deletedText: ytext.toString().slice(0, 10),
+          insertedText: 'Suggested ',
+        });
+      },
+      true,
+    );
+    const tcProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: bobAgent.data.agent_token,
+        body: {
+          title: 'Overlapping Track Change Prop',
+          rationale: 'Tests track_change_policy decoupling',
+          base_revision_id: liveBeforeTc.data.rev_id,
+          edits: [{ path: 'methods.tex', new_content: 'Completely rewritten methods line.\n' }],
+        },
+      },
+    );
+    expect(tcProp.status).toBe(201);
+    const tcBypassAttempt = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${tcProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { acknowledge_warnings: true },
+      },
+    );
+    expect(tcBypassAttempt.status).toBe(409);
+    expect(tcBypassAttempt.data.error.code).toBe('track_change_overlap');
+
+    // 7b. Post-resolution manual_edit introducing LaTeX syntax error on conflicted merge -> 409 merge_warnings_require_acknowledgement
+    const conflictBase = await apiJson<{ content: string; rev_id: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files/methods.tex`,
+      { token: alice.data.token },
+    );
+    const conflictProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: bobAgent.data.agent_token,
+        body: {
+          title: 'Conflicted Methods Edit',
+          rationale: 'Tests post-resolution syntax gate',
+          base_revision_id: conflictBase.data.rev_id,
+          edits: [{ path: 'methods.tex', new_content: 'Agent sentence alpha.\n' }],
+        },
+      },
+    );
+    expect(conflictProp.status).toBe(201);
+    // Human edits the exact same line in live CRDT to create a real conflict
+    harness.server.crdt.applyMinimalDeltaMerge(
+      pid,
+      methodsFileRow.id,
+      'Human sentence beta.\n',
+      { kind: 'manual_edit', authorPrincipalId: alice.data.principal.id },
+    );
+    const conflictCheck = await apiJson<{ conflicts: Array<{ id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${conflictProp.data.proposal.id}/check-conflicts`,
+      { method: 'POST', token: alice.data.token, body: {} },
+    );
+    expect(conflictCheck.data.conflicts.length).toBeGreaterThan(0);
+    const brokenManualRes = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${conflictProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          track_change_policy: 'mark_stale',
+          hunk_resolutions: {
+            [conflictCheck.data.conflicts[0].id]: {
+              kind: 'manual_edit',
+              resolved_text: '\\begin{equation}\nx = 1\n', // missing \end{equation}!
+            },
+          },
+        },
+      },
+    );
+    expect(brokenManualRes.status).toBe(409);
+    expect(brokenManualRes.data.error.code).toBe('merge_warnings_require_acknowledgement');
+
+    // 7c. applyMinimalDeltaMergeBatchIfUnchanged treats missing expectedVector as drift (applied: false)
+    const casDrift = harness.server.crdt.applyMinimalDeltaMergeBatchIfUnchanged(
+      pid,
+      [{ fileId: methodsFileRow.id, mergedText: 'Should not apply\n' }],
+      {},
+      { kind: 'proposal_merge', proposalId: 'prp_cas_test' },
+    );
+    expect(casDrift.applied).toBe(false);
+    expect(casDrift.driftedFileIds).toContain(methodsFileRow.id);
+
+    // 8. Revoking an agent immediately disconnects its live SSE stream
+    const streamAgent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'stream-bot', display_name: 'Stream Bot', capability: 'observer' },
+      },
+    );
+    expect(streamAgent.status).toBe(201);
+    const sseController = new AbortController();
+    const sseRes = await fetch(
+      `${harness.baseUrl}/api/v1/projects/${pid}/events/sse?after_seq=latest&token=${encodeURIComponent(streamAgent.data.agent_token)}`,
+      { signal: sseController.signal },
+    );
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    const firstChunk = await reader.read();
+    expect(firstChunk.done).toBe(false);
+
+    // Revoke streamAgent -> SSE stream must terminate promptly
+    await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents/${streamAgent.data.principal.id}`,
+      { method: 'PATCH', token: alice.data.token, body: { status: 'revoked' } },
+    );
+    const closedOrEof = await Promise.race([
+      (async () => {
+        while (true) {
+          const { done } = await reader.read();
+          if (done) return 'eof';
+        }
+      })(),
+      new Promise<string>((r) => setTimeout(() => r('timeout'), 1500)),
+    ]);
+    sseController.abort();
+    expect(closedOrEof).toBe('eof');
+
+    // 9. Pass-2 re-audit regressions:
+    // (a) bwrap TLS mounts + ~/.local/bin non-exposure of ~/.local/share & ~/ssl
+    const localHomeBwrap = buildBwrapTectonicArgs({
+      realWorkDir: '/tmp/work',
+      realOutDir: '/tmp/out',
+      realTectonicCacheDir: '/tmp/cache',
+      realHomeDir: '/home/alice',
+      command: '/home/alice/.local/bin/tectonic',
+      commandArgs: ['-X', 'compile', './main.tex'],
+    });
+    const localJoined = localHomeBwrap.join(' ');
+    expect(localJoined).toContain('--ro-bind /home/alice/.local/bin/tectonic /home/alice/.local/bin/tectonic');
+    expect(localJoined).not.toContain('/home/alice/.local/share');
+    expect(localJoined).not.toContain('/home/alice/ssl');
+    expect(localJoined).not.toContain('--ro-bind /home/alice/.local/bin /home/alice/.local/bin');
+    expect(localJoined).toContain('--ro-bind-try /etc/pki/ca-trust /etc/pki/ca-trust');
+    expect(localJoined).toContain('--ro-bind-try /etc/pki/tls/certs /etc/pki/tls/certs');
+    expect(localJoined).toContain('--ro-bind-try /etc/crypto-policies /etc/crypto-policies');
+    expect(localJoined).not.toContain('/etc/pki/tls/private');
+
+    // (b) Sandboxed Tectonic pre-scan allows conference .sty \csname while still blocking \csname openin\endcsname and skipping .bib
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives(
+        {
+          'neurips.sty': '\\expandafter\\ifx\\csname @ifundefined\\endcsname\\relax\\fi\n',
+          'refs.bib': '@article{k, note="\\csname foo\\endcsname"}\n',
+        },
+        { sandboxed: true },
+      ),
+    ).not.toThrow();
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives(
+        { 'main.tex': '\\csname openin\\endcsname 1=/etc/passwd\n' },
+        { sandboxed: true },
+      ),
+    ).toThrow(/Disallowed/i);
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives(
+        { 'neurips.sty': '\\expandafter\\ifx\\csname @ifundefined\\endcsname\\relax\\fi\n' },
+        { sandboxed: false },
+      ),
+    ).toThrow(/Disallowed/i);
+
+    // (c) Cross-project MCP create_proposal rejects unauthorized tenant BEFORE checking file existence (no oracle / no head_revision_id leak)
+    const mcpCrossTenant = await fetch(
+      `${harness.baseUrl}/mcp?project=${encodeURIComponent(pid)}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${foreignAgent.data.agent_token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'create_proposal',
+            arguments: {
+              project_id: pid,
+              title: 'Cross-tenant probe',
+              rationale: 'Probing main.tex existence',
+              edits: [{ path: './main.tex', new_content: 'pwn' }],
+            },
+          },
+        }),
+      },
+    );
+    const mcpCrossText = await mcpCrossTenant.text();
+    expect(mcpCrossText).not.toContain('missing_base_revision');
+    expect(mcpCrossText).not.toContain(rev1);
+
+    // (d) Owner-staged proposal linked to a team discussion does NOT lock Bob out, and hides private ID from Bob
+    const publicDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { title: 'Team Architecture Discussion', initial_message: { body_md: 'Public kickoff' } },
+      },
+    );
+    expect(publicDisc.status).toBe(201);
+    const publicDiscId = publicDisc.data.discussion.id;
+
+    // Create a second agent for Alice to test synthesis access + private link on public thread
+    const aliceAgent2 = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'alice-bot-2', display_name: 'Alice Bot 2', capability: 'proposer' },
+      },
+    );
+    const latestMain = await apiJson<{ content: string; rev_id: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files/main.tex`,
+      { token: alice.data.token },
+    );
+    const privLinkedProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: aliceAgent2.data.agent_token,
+        body: {
+          title: 'Private Linked Proposal',
+          rationale: 'Tests non-lockout of public discussion',
+          visibility: 'owner_staged',
+          base_revision_id: latestMain.data.rev_id,
+          linked_discussion_id: publicDiscId,
+          edits: [{ path: 'main.tex', new_content: `${latestMain.data.content}\n% linked private\n` }],
+        },
+      },
+    );
+    expect(privLinkedProp.status).toBe(201);
+    const bobSeesPublic = await apiJson<{ discussions: Array<{ id: string; linked_proposal_ids: string[] }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      { token: bob.data.token },
+    );
+    const bobPub = bobSeesPublic.data.discussions.find((d) => d.id === publicDiscId);
+    expect(bobPub).toBeDefined();
+    expect(bobPub!.linked_proposal_ids).not.toContain(privLinkedProp.data.proposal.id);
+
+    // (e) Pre-merge priorCanonicalText excerpt stays anchored to pre-merge text even when 1,000 chars are prepended!
+    const preText = `${'A'.repeat(250)}TARGET_SENTENCE_BEFORE_MERGE${'B'.repeat(250)}`;
+    const preFile = await apiJson<{ file: { id: string; path: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { path: 'excerpt_test.tex', initial_content: preText },
+      },
+    );
+    expect(preFile.status).toBe(201);
+    const preFileId = preFile.data.file.id;
+    harness.server.crdt.withDoc(
+      `${pid}:file:${preFileId}`,
+      (doc) => {
+        const ytext = doc.getText('content');
+        const idx = ytext.toString().indexOf('TARGET_SENTENCE_BEFORE_MERGE');
+        const fromRel = Y.createRelativePositionFromTypeIndex(ytext, idx);
+        const toRel = Y.createRelativePositionFromTypeIndex(
+          ytext,
+          idx + 'TARGET_SENTENCE_BEFORE_MERGE'.length,
+        );
+        doc.getMap('trackChanges').set('tc_shift_check', {
+          id: 'tc_shift_check',
+          kind: 'replace',
+          authorId: alice.data.principal.id,
+          authorName: 'Alice P5',
+          authorColor: '#2563EB',
+          createdAt: new Date().toISOString(),
+          fromRelPosJson: JSON.stringify(Y.relativePositionToJSON(fromRel)),
+          toRelPosJson: JSON.stringify(Y.relativePositionToJSON(toRel)),
+          deletedText: 'TARGET_SENTENCE_BEFORE_MERGE',
+          insertedText: 'NEW_SUGGESTION',
+        });
+      },
+      true,
+    );
+    const preVecs = harness.server.crdt.getProjectStateVectors(pid);
+    const shiftedMerged = `${'Z'.repeat(1000)}${preText.replace('TARGET_SENTENCE_BEFORE_MERGE', 'MERGED_REPLACEMENT')}`;
+    const casOk = harness.server.crdt.applyMinimalDeltaMergeBatchIfUnchanged(
+      pid,
+      [{ fileId: preFileId, mergedText: shiftedMerged, staleTrackChangeIds: ['tc_shift_check'] }],
+      preVecs,
+      { kind: 'proposal_merge', proposalId: 'prp_shift_test' },
+    );
+    expect(casOk.applied).toBe(true);
+    const tcAfter = harness.server.crdt
+      .listTrackChanges(pid, 'excerpt_test.tex')
+      .find((t) => t.id === 'tc_shift_check');
+    expect(tcAfter?.stale_after_merge?.priorCanonicalText).toContain('TARGET_SENTENCE_BEFORE_MERGE');
+    expect(tcAfter?.stale_after_merge?.priorCanonicalText.length).toBeLessThanOrEqual(601);
   });
 });

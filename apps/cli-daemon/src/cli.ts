@@ -528,6 +528,9 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
       if (result.updatedFiles.length > 0) {
         out.write(`  Updated files:  ${result.updatedFiles.join(', ')}\n`);
       }
+      if (result.failedFiles.length > 0) {
+        out.write(`  Failed files:   ${result.failedFiles.join(', ')} (base revision preserved)\n`);
+      }
       out.write(`  Sidecars:       ${result.updatedSidecars.join(', ')}\n`);
       out.write(
         `  Conflicts:      ${result.conflictedFiles.length > 0 ? `${result.conflictedFiles.join(', ')} (see .colatex/CONFLICTS.md)` : result.hasConflicts ? 'yes (see .colatex/CONFLICTS.md)' : 'none'}\n`,

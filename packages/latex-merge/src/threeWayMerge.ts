@@ -193,6 +193,7 @@ export function threeWayBibMerge(
 
   const conflicts: ConflictHunk[] = [];
   const segments: MergeSegment[] = [];
+  const warnings: LatexMergeWarning[] = [];
   const cleanBuf: string[] = [];
   let hasEmittedUnit = false;
 
@@ -211,15 +212,61 @@ export function threeWayBibMerge(
     hasEmittedUnit = true;
   };
 
-  // Preserve preamble (prefer changed side if only one changed)
-  const mergedPreamble =
-    oursBib.preamble === theirsBib.preamble
-      ? oursBib.preamble
-      : oursBib.preamble === baseBib.preamble
-        ? theirsBib.preamble
-        : oursBib.preamble;
-  if (mergedPreamble) {
-    pushCleanEntry(mergedPreamble);
+  // Preserve or 3-way merge preamble (@preamble / @string / @comment blocks)
+  let currentLine = 1;
+  if (oursBib.preamble === theirsBib.preamble) {
+    if (oursBib.preamble) {
+      pushCleanEntry(oursBib.preamble);
+      currentLine += countLines(oursBib.preamble) + 2;
+    }
+  } else if (oursBib.preamble === baseBib.preamble) {
+    if (theirsBib.preamble) {
+      pushCleanEntry(theirsBib.preamble);
+      currentLine += countLines(theirsBib.preamble) + 2;
+    }
+  } else if (theirsBib.preamble === baseBib.preamble) {
+    if (oursBib.preamble) {
+      pushCleanEntry(oursBib.preamble);
+      currentLine += countLines(oursBib.preamble) + 2;
+    }
+  } else {
+    // Both sides modified preamble independently: 3-way merge instead of silently dropping theirs
+    const preambleMerge = threeWayTextMerge(
+      baseBib.preamble,
+      oursBib.preamble,
+      theirsBib.preamble,
+      { filePath, fileId, mode: 'tex' },
+    );
+    warnings.push(...preambleMerge.warnings);
+    if (preambleMerge.clean) {
+      if (preambleMerge.mergedText) {
+        pushCleanEntry(preambleMerge.mergedText);
+        currentLine += countLines(preambleMerge.mergedText) + 2;
+      }
+    } else {
+      const conflictOffset = conflicts.length;
+      for (const c of preambleMerge.conflicts) {
+        conflicts.push({
+          ...c,
+          section_path: '@preamble',
+          unit_kind: 'bib_entry',
+          syntax_risk: c.syntax_risk === 'none' ? 'citation_changed' : c.syntax_risk,
+        });
+      }
+      for (const seg of preambleMerge.segments) {
+        if (seg.kind === 'clean') {
+          cleanBuf.push(seg.text);
+        } else {
+          flushClean();
+          segments.push({
+            ...seg,
+            conflictIndex: conflictOffset + seg.conflictIndex,
+          });
+        }
+      }
+      hasEmittedUnit = true;
+      currentLine += countLines(preambleMerge.mergedText) + 2;
+    }
   }
 
   // Deterministic key order: base order -> newly added in ours -> newly added in theirs
@@ -243,8 +290,6 @@ export function threeWayBibMerge(
       orderedKeys.push(e.key);
     }
   }
-
-  let currentLine = mergedPreamble ? mergedPreamble.split('\n').length + 2 : 1;
 
   for (const key of orderedKeys) {
     const b = baseBib.byKey.get(key)?.raw ?? null;
@@ -328,7 +373,7 @@ export function threeWayBibMerge(
     mergedText,
     conflicts,
     segments,
-    warnings: [],
+    warnings,
     syntaxCheck: checkLatexSyntax(mergedText),
   };
 }
@@ -428,6 +473,7 @@ const ATOMIC_ENV_NAMES = new Set([
 ]);
 
 const BEGIN_ENV_START_RE = /\\begin\{([A-Za-z]+\*?)\}/y;
+const END_ENV_START_RE = /\\end\{([A-Za-z]+\*?)\}/y;
 
 const PREAMBLE_MACRO_DEF_RE =
   /\\(?:newcommand|renewcommand|providecommand|DeclareMathOperator)\*?(?=\s*[\{\\])/y;
@@ -438,8 +484,10 @@ const STANDALONE_STRUCTURAL_RE =
 const PROSE_BREAK_CMD_RE =
   /\\(?:part|chapter|section|subsection|subsubsection|paragraph|begin|end|label|bibliography|input|include|item|newcommand|renewcommand|providecommand|DeclareMathOperator)\b/y;
 
-const MAX_ENV_NESTING_DEPTH = 64;
 const MAX_MACRO_DEF_SCAN_LEN = 16_384;
+const MAX_MYERS_D = 1024;
+const MAX_MOVE_CANDIDATE_SPANS = 256;
+const MAX_MOVE_PAIR_COMPARISONS = 4096;
 
 export interface SemanticUnit {
   text: string;
@@ -471,87 +519,168 @@ function endsWithAcademicAbbreviationAt(tex: string, start: number, end: number)
   return endsWithAcademicAbbreviation(segment);
 }
 
-function isInsideTexComment(tex: string, pos: number): boolean {
-  const lineStart = tex.lastIndexOf('\n', pos - 1) + 1;
-  let pct = tex.indexOf('%', lineStart);
-  while (pct !== -1 && pct < pos) {
-    let bs = 0;
-    for (let k = pct - 1; k >= lineStart && tex.charCodeAt(k) === 92; k--) {
-      bs += 1;
-    }
-    if (bs % 2 === 0) return true;
-    pct = tex.indexOf('%', pct + 1);
+/**
+ * If `tex` at `pos` starts an inline `\verb*?<delim>...<delim>`, return the index
+ * immediately past the closing delimiter (or end of line if unclosed). Returns `-1` otherwise.
+ */
+function scanInlineVerbEnd(tex: string, pos: number): number {
+  const len = tex.length;
+  if (!tex.startsWith('\\verb', pos)) return -1;
+  let dPos = pos + 5;
+  if (dPos < len && /[A-Za-z]/.test(tex[dPos])) return -1;
+  if (dPos < len && tex[dPos] === '*') dPos += 1;
+  if (dPos >= len || tex[dPos] === '\n' || tex[dPos] === '\r') return -1;
+  const delim = tex[dPos];
+  let p = dPos + 1;
+  while (p < len && tex[p] !== delim && tex[p] !== '\n') {
+    p += 1;
   }
-  return false;
+  if (p < len && tex[p] === delim) {
+    p += 1;
+  }
+  return p;
 }
 
-function findNextUncommentedMarker(
-  tex: string,
-  marker: string,
-  from: number,
-  limit = tex.length,
-): number {
-  let cursor = from;
-  while (cursor < limit) {
-    const idx = tex.indexOf(marker, cursor);
-    if (idx === -1 || idx >= limit) return -1;
-    if (!isInsideTexComment(tex, idx)) return idx;
-    cursor = idx + marker.length;
-  }
-  return -1;
+interface LatexStructureIndex {
+  /** Maps uncommented `\begin{env}` start offset -> exact offset after matching `\end{env}`. */
+  matchedEnvEnd: Map<number, number>;
+  /** Maps uncommented `\[` or `$$` start offset -> exact offset after matching `\]` or `$$`. */
+  matchedDisplayMathEnd: Map<number, number>;
 }
 
 /**
- * Locate the matching `\end{envName}` for a `\begin{envName}` using a balanced
- * nesting counter (ignoring commented markers and handling verbatim environments).
+ * Single-pass O(N) structural pre-indexer for atomic LaTeX environments and display math.
+ * Skips `%...\n` comments, escaped characters, `\verb|...|`, and verbatim blocks in one forward
+ * sweep so `tokenizeLatexSemantic` resolves balanced environments in O(1) without quadratic rescans.
  */
-function findBalancedEnvironmentEnd(
-  tex: string,
-  envName: string,
-  bodyStart: number,
-  missingEndMarkers: Set<string>,
-): number {
-  const endMarker = `\\end{${envName}}`;
-  if (missingEndMarkers.has(endMarker)) return -1;
+function buildLatexStructureIndex(tex: string): LatexStructureIndex {
+  const matchedEnvEnd = new Map<number, number>();
+  const matchedDisplayMathEnd = new Map<number, number>();
 
-  if (VERBATIM_ATOMIC_ENV_NAMES.has(envName)) {
-    const endPos = tex.indexOf(endMarker, bodyStart);
-    if (endPos === -1) {
-      missingEndMarkers.add(endMarker);
-      return -1;
-    }
-    return endPos + endMarker.length;
+  if (!tex.includes('\\begin{') && !tex.includes('\\[') && !tex.includes('$$')) {
+    return { matchedEnvEnd, matchedDisplayMathEnd };
   }
 
-  const beginMarker = `\\begin{${envName}}`;
-  let depth = 1;
-  let cursor = bodyStart;
+  const len = tex.length;
+  const envStacks = new Map<string, number[]>();
+  const missingVerbatimEnd = new Set<string>();
+  let openBracketPos = -1;
+  let openDollarPos = -1;
 
-  while (cursor < tex.length) {
-    const nextEnd = findNextUncommentedMarker(tex, endMarker, cursor);
-    if (nextEnd === -1) {
-      if (depth === 1) {
-        missingEndMarkers.add(endMarker);
-      }
-      return -1;
-    }
+  let p = 0;
+  while (p < len) {
+    const ch = tex[p];
 
-    const nextBegin = findNextUncommentedMarker(tex, beginMarker, cursor, nextEnd);
-    if (nextBegin !== -1) {
-      depth += 1;
-      if (depth > MAX_ENV_NESTING_DEPTH) return -1;
-      cursor = nextBegin + beginMarker.length;
+    // Skip comments to end of line in O(1)
+    if (ch === '%') {
+      const nl = tex.indexOf('\n', p + 1);
+      p = nl === -1 ? len : nl + 1;
       continue;
     }
 
-    depth -= 1;
-    cursor = nextEnd + endMarker.length;
-    if (depth === 0) {
-      return cursor;
+    // Track display math `$$ ... $$`
+    if (ch === '$' && p + 1 < len && tex[p + 1] === '$') {
+      if (openDollarPos === -1) {
+        openDollarPos = p;
+      } else {
+        matchedDisplayMathEnd.set(openDollarPos, p + 2);
+        openDollarPos = -1;
+      }
+      p += 2;
+      continue;
     }
+
+    if (ch === '\\') {
+      if (p + 1 >= len) break;
+      const next = tex[p + 1];
+
+      // Display math `\[` / `\]`
+      if (next === '[') {
+        if (openBracketPos === -1) openBracketPos = p;
+        p += 2;
+        continue;
+      }
+      if (next === ']') {
+        if (openBracketPos !== -1) {
+          matchedDisplayMathEnd.set(openBracketPos, p + 2);
+          openBracketPos = -1;
+        }
+        p += 2;
+        continue;
+      }
+
+      // Skip escaped punctuation (\\, \%, \$, \{, \}, etc.)
+      if (!/[A-Za-z]/.test(next)) {
+        p += 2;
+        continue;
+      }
+
+      // Skip inline `\verb*?<d>...<d>`
+      if (next === 'v') {
+        const verbEnd = scanInlineVerbEnd(tex, p);
+        if (verbEnd !== -1) {
+          p = verbEnd;
+          continue;
+        }
+      }
+
+      // Match `\begin{<envName>}`
+      if (next === 'b') {
+        BEGIN_ENV_START_RE.lastIndex = p;
+        const m = BEGIN_ENV_START_RE.exec(tex);
+        if (m) {
+          const envName = m[1];
+          const afterBegin = p + m[0].length;
+          if (VERBATIM_ATOMIC_ENV_NAMES.has(envName)) {
+            if (!missingVerbatimEnd.has(envName)) {
+              const endMarker = `\\end{${envName}}`;
+              const endPos = tex.indexOf(endMarker, afterBegin);
+              if (endPos === -1) {
+                missingVerbatimEnd.add(envName);
+              } else {
+                const afterEnd = endPos + endMarker.length;
+                matchedEnvEnd.set(p, afterEnd);
+                p = afterEnd;
+                continue;
+              }
+            }
+          } else if (ATOMIC_ENV_NAMES.has(envName)) {
+            const stack = envStacks.get(envName);
+            if (stack) stack.push(p);
+            else envStacks.set(envName, [p]);
+          }
+          p = afterBegin;
+          continue;
+        }
+      }
+
+      // Match `\end{<envName>}`
+      if (next === 'e') {
+        END_ENV_START_RE.lastIndex = p;
+        const m = END_ENV_START_RE.exec(tex);
+        if (m) {
+          const envName = m[1];
+          const afterEnd = p + m[0].length;
+          const stack = envStacks.get(envName);
+          if (stack && stack.length > 0) {
+            const openPos = stack.pop()!;
+            matchedEnvEnd.set(openPos, afterEnd);
+          }
+          p = afterEnd;
+          continue;
+        }
+      }
+
+      // Advance past control word
+      p += 2;
+      while (p < len && /[A-Za-z]/.test(tex[p])) p += 1;
+      continue;
+    }
+
+    p += 1;
   }
 
-  return -1;
+  return { matchedEnvEnd, matchedDisplayMathEnd };
 }
 
 /**
@@ -655,7 +784,7 @@ function findPreambleMacroDefEnd(tex: string, cmdEnd: number): number {
 export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
   const units: SemanticUnit[] = [];
   const len = tex.length;
-  const missingEndMarkers = new Set<string>();
+  const { matchedEnvEnd, matchedDisplayMathEnd } = buildLatexStructureIndex(tex);
   let i = 0;
   let paragraphIndex = 0;
 
@@ -684,41 +813,34 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
         continue;
       }
 
-      // 3. Atomic environments with balanced nesting stack
+      // 3. Atomic environments resolved in O(1) via precomputed balanced index
       if (ws < len && tex.charCodeAt(ws) === 92) {
-        BEGIN_ENV_START_RE.lastIndex = ws;
-        const envStartMatch = BEGIN_ENV_START_RE.exec(tex);
-        if (envStartMatch && ATOMIC_ENV_NAMES.has(envStartMatch[1])) {
-          const envName = envStartMatch[1];
-          const bodyEnd = findBalancedEnvironmentEnd(
-            tex,
-            envName,
-            ws + envStartMatch[0].length,
-            missingEndMarkers,
-          );
-          if (bodyEnd !== -1) {
-            let afterEnd = bodyEnd;
-            if (afterEnd < len && tex[afterEnd] === '\r') afterEnd += 1;
-            if (afterEnd < len && tex[afterEnd] === '\n') afterEnd += 1;
-            const isMath = MATH_ATOMIC_ENV_NAMES.has(envName);
-            paragraphIndex += 1;
-            units.push({
-              text: tex.slice(i, afterEnd),
-              kind: isMath ? 'math_env' : 'latex_block',
-              paragraphIndex,
-            });
-            paragraphIndex += 1;
-            i = afterEnd;
-            continue;
-          }
+        const bodyEnd = matchedEnvEnd.get(ws);
+        if (bodyEnd !== undefined) {
+          BEGIN_ENV_START_RE.lastIndex = ws;
+          const envStartMatch = BEGIN_ENV_START_RE.exec(tex);
+          const envName = envStartMatch?.[1] ?? '';
+          let afterEnd = bodyEnd;
+          if (afterEnd < len && tex[afterEnd] === '\r') afterEnd += 1;
+          if (afterEnd < len && tex[afterEnd] === '\n') afterEnd += 1;
+          const isMath = MATH_ATOMIC_ENV_NAMES.has(envName);
+          paragraphIndex += 1;
+          units.push({
+            text: tex.slice(i, afterEnd),
+            kind: isMath ? 'math_env' : 'latex_block',
+            paragraphIndex,
+          });
+          paragraphIndex += 1;
+          i = afterEnd;
+          continue;
         }
       }
 
-      // 4. Display math blocks `\[ ... \]` or `$$ ... $$`
-      if (tex.startsWith('\\[', ws) && !missingEndMarkers.has('\\]')) {
-        const endPos = findNextUncommentedMarker(tex, '\\]', ws + 2);
-        if (endPos !== -1) {
-          let afterEnd = endPos + 2;
+      // 4. Display math blocks `\[ ... \]` or `$$ ... $$` resolved in O(1)
+      if (tex.startsWith('\\[', ws) || tex.startsWith('$$', ws)) {
+        const mathEnd = matchedDisplayMathEnd.get(ws);
+        if (mathEnd !== undefined) {
+          let afterEnd = mathEnd;
           if (afterEnd < len && tex[afterEnd] === '\r') afterEnd += 1;
           if (afterEnd < len && tex[afterEnd] === '\n') afterEnd += 1;
           paragraphIndex += 1;
@@ -727,21 +849,6 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
           i = afterEnd;
           continue;
         }
-        missingEndMarkers.add('\\]');
-      }
-      if (tex.startsWith('$$', ws) && !missingEndMarkers.has('$$')) {
-        const endPos = findNextUncommentedMarker(tex, '$$', ws + 2);
-        if (endPos !== -1) {
-          let afterEnd = endPos + 2;
-          if (afterEnd < len && tex[afterEnd] === '\r') afterEnd += 1;
-          if (afterEnd < len && tex[afterEnd] === '\n') afterEnd += 1;
-          paragraphIndex += 1;
-          units.push({ text: tex.slice(i, afterEnd), kind: 'math_env', paragraphIndex });
-          paragraphIndex += 1;
-          i = afterEnd;
-          continue;
-        }
-        missingEndMarkers.add('$$');
       }
 
       // 5a. Preamble macro definitions (\newcommand, \renewcommand, \providecommand, \DeclareMathOperator)
@@ -807,7 +914,19 @@ export function tokenizeLatexSemantic(tex: string): SemanticUnit[] {
         }
       }
 
+      // Skip inline `%` comments (preserving newline handling on the next iteration)
+      if (ch === '%') {
+        const nl = tex.indexOf('\n', i + 1);
+        i = nl === -1 ? len : nl;
+        continue;
+      }
+
       if (ch === '\\') {
+        const verbEnd = scanInlineVerbEnd(tex, i);
+        if (verbEnd !== -1) {
+          i = verbEnd;
+          continue;
+        }
         if (i + 1 < len) {
           i += 2;
           continue;
@@ -909,11 +1028,11 @@ function computeEditSpans(base: readonly string[], target: readonly string[]): E
     ];
   }
 
-  // Myers shortest edit script over trimmed token range
-  const maxD = Math.min(n + m, 3000);
+  // Myers shortest edit script over trimmed token range (bounded trace <= ~4 MB per side)
+  const maxD = Math.min(n + m, MAX_MYERS_D);
   const offset = maxD;
   const v = new Int32Array(2 * maxD + 1);
-  // Store only the active `2 * d + 1` slice (centered at `d`) per iteration to avoid O(maxD^2) allocations
+  // Store only the active `2 * d + 1` slice (centered at `d`) per iteration to bound memory
   const trace: Int32Array[] = [];
   let foundD = -1;
 
@@ -1201,6 +1320,57 @@ function detectSameParagraphCoeditWarnings(
   return warnings;
 }
 
+interface PrecomputedInsertedSpan {
+  baseStart: number;
+  baseEnd: number;
+  words: Set<string>;
+}
+
+function precomputeInsertedSpans(
+  spans: readonly EditSpan[],
+  baseTokens: readonly string[],
+): PrecomputedInsertedSpan[] {
+  const result: PrecomputedInsertedSpan[] = [];
+  for (const span of spans) {
+    if (result.length >= MAX_MOVE_CANDIDATE_SPANS) break;
+    if (span.replacement.length === 0) continue;
+
+    // Trim boundary tokens that only differed in trailing whitespace from the replaced base tokens
+    let repStart = 0;
+    let repEnd = span.replacement.length;
+    let baseStart = span.baseStart;
+    let baseEnd = span.baseEnd;
+    while (
+      repStart < repEnd &&
+      baseStart < baseEnd &&
+      span.replacement[repStart].trim() === baseTokens[baseStart].trim()
+    ) {
+      repStart += 1;
+      baseStart += 1;
+    }
+    while (
+      repEnd > repStart &&
+      baseEnd > baseStart &&
+      span.replacement[repEnd - 1].trim() === baseTokens[baseEnd - 1].trim()
+    ) {
+      repEnd -= 1;
+      baseEnd -= 1;
+    }
+
+    if (repStart >= repEnd) continue;
+    const insertedText = span.replacement.slice(repStart, repEnd).join('');
+    const words = tokenizeWordsForJaccard(insertedText);
+    if (words.size < 3) continue;
+
+    result.push({
+      baseStart: span.baseStart,
+      baseEnd: span.baseEnd,
+      words,
+    });
+  }
+  return result;
+}
+
 function detectMoveVsEditWarnings(
   conflictRecords: readonly ConflictClusterRecord[],
   ourSpans: readonly EditSpan[],
@@ -1209,17 +1379,30 @@ function detectMoveVsEditWarnings(
   conflicts: readonly ConflictHunk[],
   filePath: string,
 ): LatexMergeWarning[] {
+  if (conflictRecords.length === 0) return [];
+
   const warnings: LatexMergeWarning[] = [];
   const reportedConflicts = new Set<number>();
+
+  // Precompute inserted-span word sets ONCE per side instead of re-tokenizing inside the nested loop
+  const ourInserted = precomputeInsertedSpans(ourSpans, baseTokens);
+  const theirInserted = precomputeInsertedSpans(theirSpans, baseTokens);
+  let pairComparisons = 0;
 
   const checkDirection = (
     rec: ConflictClusterRecord,
     movedBy: 'ours' | 'theirs',
-    deletingSideSpans: readonly EditSpan[],
+    insertedCandidates: readonly PrecomputedInsertedSpan[],
     deletedClusterSpans: readonly EditSpan[],
     deletingSideText: string,
   ) => {
-    if (reportedConflicts.has(rec.conflictIndex)) return;
+    if (
+      reportedConflicts.has(rec.conflictIndex) ||
+      insertedCandidates.length === 0 ||
+      pairComparisons >= MAX_MOVE_PAIR_COMPARISONS
+    ) {
+      return;
+    }
 
     // Candidate deleted text: either the full conflict baseText (when deleting side wiped it)
     // or a pure-deletion span inside the conflict cluster.
@@ -1237,49 +1420,26 @@ function detectMoveVsEditWarnings(
     }
 
     for (const deletedText of candidateDeletedTexts) {
+      if (pairComparisons >= MAX_MOVE_PAIR_COMPARISONS) return;
       const deletedWords = tokenizeWordsForJaccard(deletedText);
       if (!isSubstantialMultiLineBlock(deletedText, deletedWords)) continue;
 
       let bestSim = 0;
-      for (const otherSpan of deletingSideSpans) {
+      for (const candidate of insertedCandidates) {
+        if (pairComparisons >= MAX_MOVE_PAIR_COMPARISONS) break;
         // Ignore spans inside the same conflict cluster
         if (
-          otherSpan.baseStart >= rec.clusterStart &&
-          otherSpan.baseEnd <= rec.clusterEnd
+          candidate.baseStart >= rec.clusterStart &&
+          candidate.baseEnd <= rec.clusterEnd
         ) {
           continue;
         }
-        if (otherSpan.replacement.length === 0) continue;
-
-        // Trim boundary tokens that only differed in trailing whitespace from the replaced base tokens
-        let repStart = 0;
-        let repEnd = otherSpan.replacement.length;
-        let baseStart = otherSpan.baseStart;
-        let baseEnd = otherSpan.baseEnd;
-        while (
-          repStart < repEnd &&
-          baseStart < baseEnd &&
-          otherSpan.replacement[repStart].trim() === baseTokens[baseStart].trim()
-        ) {
-          repStart += 1;
-          baseStart += 1;
+        pairComparisons += 1;
+        const sim = jaccardSimilarity(deletedWords, candidate.words);
+        if (sim > bestSim) {
+          bestSim = sim;
+          if (bestSim >= 0.8) break;
         }
-        while (
-          repEnd > repStart &&
-          baseEnd > baseStart &&
-          otherSpan.replacement[repEnd - 1].trim() === baseTokens[baseEnd - 1].trim()
-        ) {
-          repEnd -= 1;
-          baseEnd -= 1;
-        }
-
-        if (repStart >= repEnd) continue;
-        const insertedText = otherSpan.replacement.slice(repStart, repEnd).join('');
-        const insertedWords = tokenizeWordsForJaccard(insertedText);
-        if (insertedWords.size < 3) continue;
-
-        const sim = jaccardSimilarity(deletedWords, insertedWords);
-        if (sim > bestSim) bestSim = sim;
       }
 
       if (bestSim >= 0.8) {
@@ -1304,8 +1464,9 @@ function detectMoveVsEditWarnings(
   };
 
   for (const rec of conflictRecords) {
-    checkDirection(rec, 'ours', ourSpans, rec.oCluster, rec.oursText);
-    checkDirection(rec, 'theirs', theirSpans, rec.tCluster, rec.theirsText);
+    if (pairComparisons >= MAX_MOVE_PAIR_COMPARISONS) break;
+    checkDirection(rec, 'ours', ourInserted, rec.oCluster, rec.oursText);
+    checkDirection(rec, 'theirs', theirInserted, rec.tCluster, rec.theirsText);
   }
 
   return warnings;

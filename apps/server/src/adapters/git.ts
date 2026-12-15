@@ -368,6 +368,44 @@ export class BareGitStore {
     return out;
   }
 
+  async isAncestor(
+    projectId: string,
+    ancestorOid: string,
+    descendantOid: string,
+  ): Promise<boolean> {
+    const repoPath = this.getRepoPath(projectId);
+    const safeAnc = assertValidGitOid(ancestorOid, 'ancestor OID');
+    const safeDesc = assertValidGitOid(descendantOid, 'descendant OID');
+    if (safeAnc === safeDesc) return true;
+    const res = await this.runGit(
+      repoPath,
+      ['merge-base', '--is-ancestor', safeAnc, safeDesc],
+      { allowFailure: true },
+    );
+    return res.exitCode === 0;
+  }
+
+  async listFirstParentAncestors(
+    projectId: string,
+    startOid: string,
+    maxCount = 64,
+  ): Promise<string[]> {
+    const repoPath = this.getRepoPath(projectId);
+    const safeStart = assertValidGitOid(startOid, 'start commit OID');
+    const clamped = Math.max(1, Math.min(256, Math.floor(maxCount)));
+    const res = await this.runGit(
+      repoPath,
+      ['rev-list', '--first-parent', `--max-count=${clamped}`, safeStart],
+      { allowFailure: true },
+    );
+    if (res.exitCode !== 0) return [];
+    return res.stdout
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => /^[0-9a-f]{40,64}$/i.test(l));
+  }
+
   /**
    * Stage-1 zero-checkout 3-way merge using `git merge-tree --write-tree --merge-base=<base> <ours> <theirs>`.
    */

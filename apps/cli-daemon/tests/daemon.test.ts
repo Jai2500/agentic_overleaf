@@ -7,6 +7,7 @@ import path from 'node:path';
 import pako from 'pako';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
+import * as Y from 'yjs';
 import {
   CompilerRunner,
   type CompilerDriver,
@@ -14,7 +15,12 @@ import {
   type CompilerRunOutput,
 } from '../src/compiler/runner.js';
 import { DaemonServer, isAllowedOrigin } from '../src/daemon/server.js';
-import { HubClient, ProjectMirror } from '../src/daemon/sync.js';
+import {
+  HubClient,
+  ProjectMirror,
+  atomicWriteFile,
+  createSerializedYjsDiskWriter,
+} from '../src/daemon/sync.js';
 
 function createPdf(pageCount: number): Buffer {
   const kids = Array.from({ length: pageCount }, (_, i) => `${i + 3} 0 R`).join(' ');
@@ -1506,5 +1512,100 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
     const legacy = await mirror.materializeProposal('prp_legacy');
     const legacyTex = await fs.readFile(path.join(legacy.previewWorkDir, 'main.tex'), 'utf8');
     expect(legacyTex).toContain('Legacy Proposed A.');
+  });
+
+  it('createSerializedYjsDiskWriter serializes rapid Yjs edits per file without out-of-order disk reverts and recovers from write errors', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-yjs-disk-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+    const dest = path.join(tmp, 'main.tex');
+
+    const doc = new Y.Doc();
+    cleanups.push(async () => doc.destroy());
+    const ytext = doc.getText('content');
+
+    let inFlightCount = 0;
+    let maxInFlight = 0;
+    const writtenSnapshots: string[] = [];
+    const errors: Error[] = [];
+    let releaseFirstWrite: (() => void) | null = null;
+    const firstWriteStarted = new Promise<void>((resolve) => {
+      releaseFirstWrite = resolve;
+    });
+    let allowFirstWriteToFinish!: () => void;
+    const firstWriteGate = new Promise<void>((resolve) => {
+      allowFirstWriteToFinish = resolve;
+    });
+    let failNextWrite = false;
+
+    const writer = createSerializedYjsDiskWriter({
+      readText: () => ytext.toString(),
+      writeText: async (text) => {
+        inFlightCount += 1;
+        if (inFlightCount > maxInFlight) maxInFlight = inFlightCount;
+        try {
+          if (writtenSnapshots.length === 0) {
+            releaseFirstWrite?.();
+            await firstWriteGate;
+          }
+          if (failNextWrite) {
+            failNextWrite = false;
+            throw new Error('simulated transient disk error');
+          }
+          await atomicWriteFile(dest, text, { baseDir: tmp });
+          writtenSnapshots.push(text);
+        } finally {
+          inFlightCount -= 1;
+        }
+      },
+      onError: (err) => errors.push(err),
+    });
+
+    let lastSchedule: Promise<void> = Promise.resolve();
+    ytext.observe(() => {
+      lastSchedule = writer.schedule();
+    });
+
+    // 1. Trigger v1 (slow disk write held open by firstWriteGate)
+    doc.transact(() => {
+      ytext.insert(0, 'version-1');
+    });
+    await firstWriteStarted;
+
+    // 2. While v1 is still in flight, apply rapid v2 and v3 edits
+    doc.transact(() => {
+      ytext.delete(0, ytext.length);
+      ytext.insert(0, 'version-2');
+    });
+    doc.transact(() => {
+      ytext.delete(0, ytext.length);
+      ytext.insert(0, 'version-3');
+    });
+
+    // Release v1 and wait for the coalesced drain loop to complete
+    allowFirstWriteToFinish();
+    await lastSchedule;
+
+    // Strictly serialized (never >1 concurrent write), v2 coalesced, and v3 is guaranteed final on disk!
+    expect(maxInFlight).toBe(1);
+    expect(writtenSnapshots).toEqual(['version-1', 'version-3']);
+    expect(await fs.readFile(dest, 'utf8')).toBe('version-3');
+    expect(errors).toHaveLength(0);
+
+    // 3. A transient write error reports via onError without wedging subsequent edits
+    failNextWrite = true;
+    doc.transact(() => {
+      ytext.delete(0, ytext.length);
+      ytext.insert(0, 'version-4-fails');
+    });
+    await lastSchedule;
+    expect(errors).toHaveLength(1);
+    expect(errors[0].message).toContain('simulated transient disk error');
+
+    doc.transact(() => {
+      ytext.delete(0, ytext.length);
+      ytext.insert(0, 'version-5-recovers');
+    });
+    await lastSchedule;
+    expect(await fs.readFile(dest, 'utf8')).toBe('version-5-recovers');
   });
 });

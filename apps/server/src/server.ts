@@ -241,13 +241,16 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   const rateLimiter = new RateLimiter({ enabled: config.rateLimitEnabled !== false });
   const signedTokens = new SignedTokenService(config.signingSecret ?? config.pdfSigningSecret);
   let mergeEngineRef: MergeEngine | null = null;
+  let isClosing = false;
   const autoSnapshotReevalTimers = new Map<string, NodeJS.Timeout>();
+  const principalStreamCleanups = new Map<string, Set<() => void>>();
   const scheduleOpenProposalReevaluation = (projectId: string, actorPrincipalId: string) => {
+    if (isClosing) return;
     const existing = autoSnapshotReevalTimers.get(projectId);
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
       autoSnapshotReevalTimers.delete(projectId);
-      if (!mergeEngineRef) return;
+      if (isClosing || !mergeEngineRef) return;
       void mergeEngineRef
         .reEvaluateOpenProposalsForProject(projectId, actorPrincipalId)
         .catch(() => undefined);
@@ -309,6 +312,20 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   kernel.setProposalCleanupHandler((projectId, proposalId) =>
     serverCompiler.cleanupProposalWorkdir(projectId, proposalId),
   );
+  kernel.setPrincipalRevokedHandler((principalId) => {
+    crdt.disconnectPrincipal(principalId);
+    const cleanups = principalStreamCleanups.get(principalId);
+    if (cleanups) {
+      principalStreamCleanups.delete(principalId);
+      for (const closeFn of Array.from(cleanups)) {
+        try {
+          closeFn();
+        } catch {
+          // ignore close errors
+        }
+      }
+    }
+  });
 
   const app = Fastify({
     logger: config.logger ?? false,
@@ -438,11 +455,17 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
 
   // Flush any pending dirty CRDT snapshots before Fastify closes
   app.addHook('onClose', async () => {
+    isClosing = true;
     for (const timer of autoSnapshotReevalTimers.values()) {
       clearTimeout(timer);
     }
     autoSnapshotReevalTimers.clear();
     await crdt.flushAllDirtySnapshots();
+    // Clear again after flushAllDirtySnapshots in case an in-flight snapshot raced with shutdown
+    for (const timer of autoSnapshotReevalTimers.values()) {
+      clearTimeout(timer);
+    }
+    autoSnapshotReevalTimers.clear();
   });
 
   // Attach Hocuspocus CRDT WebSocket Gateway at `/ws/yjs` with strict Origin validation & connection cap
@@ -479,6 +502,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     rateLimiter,
     isOriginAllowed,
     publicOrigin: config.publicOrigin,
+    principalStreamCleanups,
   });
 
   // Register Read-Only & Proposal-Push Git Smart HTTP routes under `/git/:projectId(.git)/*`

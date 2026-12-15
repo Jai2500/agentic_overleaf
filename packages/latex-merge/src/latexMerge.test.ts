@@ -640,4 +640,83 @@ describe('@colatex/latex-merge: Wave 1 semantic merge, segments & structural war
       theirsBib,
     );
   });
+
+  it('handles a burst of 5,000 unclosed \\begin{equation} tags with trailing \\end{equation} in <100ms', () => {
+    const hostile =
+      '\\begin{equation}\n'.repeat(5_000) +
+      '% ' + 'x'.repeat(20_000) + ' \\end{equation}\n' +
+      '\\end{equation}\n' +
+      'Final sentence.\n';
+
+    const t0 = performance.now();
+    const units = tokenizeLatexSemantic(hostile);
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(100);
+    expect(units.map((u) => u.text).join('')).toBe(hostile);
+  });
+
+  it('3-way merges BibTeX preambles cleanly when disjoint and flags conflict when overlapping', () => {
+    const baseBib = `@string{icml = "ICML 2024"}
+
+@article{kaplan2020,
+  title={Scaling Laws},
+  year={2020}
+}
+`;
+    const oursConflict = `@string{icml = "ICML 2025"}
+
+@article{kaplan2020,
+  title={Scaling Laws},
+  year={2020}
+}
+`;
+    const theirsConflict = `@string{icml = "ICML Twenty-Five"}
+
+@article{kaplan2020,
+  title={Scaling Laws},
+  year={2020}
+}
+`;
+
+    const clash = threeWayBibMerge(baseBib, oursConflict, theirsConflict, {
+      filePath: 'refs.bib',
+    });
+    expect(clash.clean).toBe(false);
+    expect(clash.conflicts).toHaveLength(1);
+    expect(clash.conflicts[0].section_path).toBe('@preamble');
+    expect(assembleResolvedMerge(clash.segments, clash.conflicts, (c) => c.ours_text)).toBe(
+      clash.mergedText,
+    );
+    expect(assembleResolvedMerge(clash.segments, clash.conflicts, (c) => c.theirs_text)).toBe(
+      theirsConflict,
+    );
+
+    // Disjoint preamble additions merge cleanly preserving both @string lines
+    const baseDisjoint = `@string{a = "A"}\n\n@string{b = "B"}\n\n@article{k1, title={T}, year={2020}}\n`;
+    const oursDisjoint = `@string{a = "A2"}\n\n@string{b = "B"}\n\n@article{k1, title={T}, year={2020}}\n`;
+    const theirsDisjoint = `@string{a = "A"}\n\n@string{b = "B2"}\n\n@article{k1, title={T}, year={2020}}\n`;
+    const mergedDisjoint = threeWayBibMerge(baseDisjoint, oursDisjoint, theirsDisjoint, {
+      filePath: 'refs.bib',
+    });
+    expect(mergedDisjoint.clean).toBe(true);
+    expect(mergedDisjoint.mergedText).toContain('@string{a = "A2"}');
+    expect(mergedDisjoint.mergedText).toContain('@string{b = "B2"}');
+  });
+
+  it('ignores $, {, and . inside inline % comments and \\verb|...| so subsequent sentences split and merge cleanly', () => {
+    const base =
+      'Use \\verb|$unclosed{brace.here| in prose % stray $ and { in comment\nFirst real sentence. Second real sentence.';
+    const units = tokenizeLatexSemantic(base);
+    expect(units.map((u) => u.text).join('')).toBe(base);
+    expect(units.length).toBeGreaterThanOrEqual(2);
+    expect(units[units.length - 1].text).toBe('Second real sentence.');
+
+    const ours = base.replace('Second real sentence.', 'Second real sentence by human.');
+    const theirs = base.replace('First real sentence.', 'First real sentence by agent.');
+    const merged = threeWayTextMerge(base, ours, theirs, { filePath: 'comments.tex' });
+    expect(merged.clean).toBe(true);
+    expect(merged.mergedText).toContain('First real sentence by agent.');
+    expect(merged.mergedText).toContain('Second real sentence by human.');
+  });
 });

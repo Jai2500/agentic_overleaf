@@ -215,7 +215,9 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const completionSourceRef = useRef<CompletionSource | null>(null);
   const filesRef = useRef<DocumentFile[]>(files);
   filesRef.current = files;
-  const projectFileTextCacheRef = useRef<Map<string, string>>(new Map());
+  const projectFileTextCacheRef = useRef<Map<string, { updatedAt: string; content: string }>>(
+    new Map(),
+  );
   const cacheProjectIdRef = useRef<string>(projectId);
 
   const [selectionDraft, setSelectionDraft] = useState<SelectionDraft | null>(null);
@@ -274,6 +276,9 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     [indexableTextFiles],
   );
 
+  const indexableTextFilesRef = useRef<DocumentFile[]>(indexableTextFiles);
+  indexableTextFilesRef.current = indexableTextFiles;
+
   // Background-cache unopened .bib & .tex files so \cite{}, \ref{}, and custom macros work immediately
   useEffect(() => {
     if (cacheProjectIdRef.current !== projectId) {
@@ -282,8 +287,16 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     }
     let cancelled = false;
 
-    const bibFiles = indexableTextFiles.filter((f) => f.path.toLowerCase().endsWith('.bib'));
-    const texFiles = indexableTextFiles
+    const currentIndexable = indexableTextFilesRef.current;
+    const activeIds = new Set(currentIndexable.map((f) => f.id));
+    for (const cachedId of Array.from(projectFileTextCacheRef.current.keys())) {
+      if (!activeIds.has(cachedId)) {
+        projectFileTextCacheRef.current.delete(cachedId);
+      }
+    }
+
+    const bibFiles = currentIndexable.filter((f) => f.path.toLowerCase().endsWith('.bib'));
+    const texFiles = currentIndexable
       .filter((f) => f.path.toLowerCase().endsWith('.tex'))
       .slice(0, 30);
     const ordered = [...bibFiles, ...texFiles];
@@ -292,10 +305,15 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       for (const file of ordered) {
         if (cancelled) return;
         if (yjsManager?.getFileText(file.id)) continue;
+        const cached = projectFileTextCacheRef.current.get(file.id);
+        if (cached && cached.updatedAt === file.updated_at) continue;
         try {
           const res = await apiClient.readFile(projectId, file.path);
           if (!cancelled && typeof res.content === 'string') {
-            projectFileTextCacheRef.current.set(file.id, res.content);
+            projectFileTextCacheRef.current.set(file.id, {
+              updatedAt: file.updated_at,
+              content: res.content,
+            });
           }
         } catch {
           // Ignore individual read failures; completion degrades gracefully
@@ -307,7 +325,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [projectId, textFileSignature, indexableTextFiles, yjsManager]);
+  }, [projectId, textFileSignature, yjsManager]);
 
   // Keep latest diagnostics in ref for CM6 linter & sync compiler error gutter markers
   const activeFileDiagnosticsRef = useRef<CompileDiagnostic[]>([]);
@@ -388,12 +406,22 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       getBibTexts: () =>
         filesRef.current
           .filter((f) => !f.deleted_at && f.path.toLowerCase().endsWith('.bib'))
-          .map((f) => yjsManager.getFileText(f.id) || projectFileTextCacheRef.current.get(f.id) || '')
+          .map(
+            (f) =>
+              yjsManager.getFileText(f.id) ||
+              projectFileTextCacheRef.current.get(f.id)?.content ||
+              '',
+          )
           .filter(Boolean),
       getTexTexts: () =>
         filesRef.current
           .filter((f) => !f.deleted_at && f.path.toLowerCase().endsWith('.tex'))
-          .map((f) => yjsManager.getFileText(f.id) || projectFileTextCacheRef.current.get(f.id) || '')
+          .map(
+            (f) =>
+              yjsManager.getFileText(f.id) ||
+              projectFileTextCacheRef.current.get(f.id)?.content ||
+              '',
+          )
           .filter(Boolean),
       getProjectFiles: () => filesRef.current,
     });
@@ -686,20 +714,33 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
 
     const targetFile = files.find(
       (f) =>
-        f.path === pendingEditorJump.filePath ||
-        f.path.endsWith(`/${pendingEditorJump.filePath}`) ||
-        pendingEditorJump.filePath.endsWith(`/${f.path}`),
+        !f.deleted_at &&
+        (f.path === pendingEditorJump.filePath ||
+          f.path.endsWith(`/${pendingEditorJump.filePath}`) ||
+          pendingEditorJump.filePath.endsWith(`/${f.path}`)),
     );
-    if (targetFile && targetFile.id !== activeFileId) {
+    if (!targetFile || targetFile.kind !== 'text') {
+      clearEditorJump();
+      return;
+    }
+    if (targetFile.id !== activeFileId) {
       openFile(targetFile.id);
       return;
     }
 
     const view = viewRef.current;
     if (!view) return;
-    const lineNum = Math.max(1, Math.min(pendingEditorJump.line, view.state.doc.lines));
+    const rawLine =
+      typeof pendingEditorJump.line === 'number' && Number.isFinite(pendingEditorJump.line)
+        ? Math.floor(pendingEditorJump.line)
+        : 1;
+    const rawColumn =
+      typeof pendingEditorJump.column === 'number' && Number.isFinite(pendingEditorJump.column)
+        ? Math.floor(pendingEditorJump.column)
+        : 1;
+    const lineNum = Math.max(1, Math.min(rawLine, view.state.doc.lines));
     const line = view.state.doc.line(lineNum);
-    const pos = Math.min(line.to, line.from + Math.max(0, pendingEditorJump.column - 1));
+    const pos = Math.min(line.to, line.from + Math.max(0, rawColumn - 1));
 
     view.dispatch({
       selection: { anchor: pos },
@@ -1443,6 +1484,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       {/* Virtual Proposal File Preview (full-height read-only text or proposed figure) */}
       {activeProposalTab && (
         <ProposalFilePreview
+          key={activeProposalTab.id}
           projectId={projectId}
           tab={activeProposalTab}
           proposal={proposals.find((p) => p.id === activeProposalTab.proposalId) ?? null}

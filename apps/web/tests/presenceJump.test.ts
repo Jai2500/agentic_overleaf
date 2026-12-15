@@ -61,6 +61,19 @@ describe('Collaborator presence jump helpers', () => {
         files,
       ),
     ).toBeNull();
+
+    // Binary assets must not queue text editor line jumps
+    expect(
+      resolvePresenceJumpTarget(
+        {
+          activeFileId: 'fil_fig',
+          activeFilePath: 'figures/plot.png',
+          cursorLine: 1,
+          cursorCol: 1,
+        },
+        [...files, { id: 'fil_fig', path: 'figures/plot.png', kind: 'binary', deleted_at: null }],
+      ),
+    ).toBeNull();
   });
 
   it('formats helpful tooltips with file path, optional line, and online fallback', () => {

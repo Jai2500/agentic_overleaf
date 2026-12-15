@@ -939,7 +939,7 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     expect(oldRow?.status).toBe('revoked');
     expect(oldRow?.display_name).toBe('Claude Co-Author v1');
 
-    // Attempting to reactivate the old revoked principal while the new one is active -> 409
+    // Attempting to reactivate the old revoked principal -> 409 agent_revoked_immutable
     const reactivateConflict = await apiJson<{ error: { code: string } }>(
       harness.baseUrl,
       `/api/v1/projects/${pid}/agents/${first.data.principal.id}`,
@@ -950,7 +950,7 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
       },
     );
     expect(reactivateConflict.status).toBe(409);
-    expect(reactivateConflict.data.error.code).toBe('handle_already_exists');
+    expect(reactivateConflict.data.error.code).toBe('agent_revoked_immutable');
   });
 
   it('serves static SPA index.html with no-cache headers and hashed /assets/* with immutable caching', async () => {

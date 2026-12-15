@@ -175,6 +175,7 @@ export function recordTrackedInsertion(
   ydoc.transact(() => {
     const existing = listResolvedTrackedChanges(ydoc, ytext).find(
       (item) =>
+        !item.staleAfterMerge &&
         item.authorPrincipalId === author.principalId &&
         (item.kind === 'insert' || item.kind === 'replace') &&
         item.to === targetPos,
@@ -300,6 +301,7 @@ export function trimTrackedInsertionBackward(
   ydoc.transact(() => {
     const ownInsert = listResolvedTrackedChanges(ydoc, ytext).find(
       (item) =>
+        !item.staleAfterMerge &&
         item.authorPrincipalId === author.principalId &&
         (item.kind === 'insert' || item.kind === 'replace') &&
         item.insertedText.length > 0 &&
@@ -370,6 +372,7 @@ export function recordTrackedDeletion(
     if (end - start <= 1) {
       const ownInsert = resolved.find(
         (item) =>
+          !item.staleAfterMerge &&
           item.authorPrincipalId === author.principalId &&
           (item.kind === 'insert' || item.kind === 'replace') &&
           item.insertedText.length > 0 &&
@@ -413,6 +416,7 @@ export function recordTrackedDeletion(
     // 2. Coalesce adjacent or overlapping delete by same author
     const adjacentDelete = resolved.find(
       (item) =>
+        !item.staleAfterMerge &&
         item.authorPrincipalId === author.principalId &&
         item.kind === 'delete' &&
         start <= item.to &&
@@ -495,6 +499,7 @@ export function recordTrackedReplacement(
   ydoc.transact(() => {
     const existing = listResolvedTrackedChanges(ydoc, ytext).find(
       (item) =>
+        !item.staleAfterMerge &&
         item.authorPrincipalId === author.principalId &&
         item.from === start &&
         item.to === end,
@@ -587,7 +592,7 @@ export function acceptTrackedChange(
         return;
       }
     }
-    const delLen = Math.max(0, pos.to - pos.from);
+    const delLen = change.kind === 'insert' ? 0 : Math.max(0, pos.to - pos.from);
     if (delLen > 0) {
       ytext.delete(pos.from, delLen);
     }
@@ -636,7 +641,7 @@ export function acceptAllTrackedChanges(ydoc: Y.Doc, ytext: Y.Text): number {
         const liveSlice = ytext.toString().slice(currentPos.from, currentPos.to);
         if (liveSlice !== item.deletedText) continue;
       }
-      const delLen = Math.max(0, currentPos.to - currentPos.from);
+      const delLen = item.kind === 'insert' ? 0 : Math.max(0, currentPos.to - currentPos.from);
       if (delLen > 0) {
         ytext.delete(currentPos.from, delLen);
       }
@@ -695,8 +700,11 @@ export function buildProposedTextFromTrackedChanges(
   changeIds?: string[],
 ): BuiltProposedTextResult {
   const filterSet = changeIds ? new Set(changeIds) : null;
-  const resolved = listResolvedTrackedChanges(ydoc, ytext).filter((item) =>
-    filterSet ? filterSet.has(item.id) : true,
+  const resolved = listResolvedTrackedChanges(ydoc, ytext).filter(
+    (item) =>
+      !item.staleAfterMerge &&
+      !item.targetTextMismatched &&
+      (filterSet ? filterSet.has(item.id) : true),
   );
 
   const sortedDesc = [...resolved].sort((a, b) => {
@@ -707,13 +715,28 @@ export function buildProposedTextFromTrackedChanges(
 
   let proposedText = canonicalText;
   const appliedIds: string[] = [];
+  let lastAppliedStart = Number.POSITIVE_INFINITY;
 
   for (const item of sortedDesc) {
     const start = clampOffset(item.from, proposedText.length);
-    const end = clampOffset(Math.max(item.from, item.to), proposedText.length);
+    const end =
+      item.kind === 'insert'
+        ? start
+        : clampOffset(Math.max(item.from, item.to), proposedText.length);
+    // Guard against overlapping multi-author ranges corrupting already-applied edits
+    if (end > lastAppliedStart) {
+      continue;
+    }
+    if (
+      (item.kind === 'delete' || item.kind === 'replace') &&
+      proposedText.slice(start, end) !== item.deletedText
+    ) {
+      continue;
+    }
     proposedText =
       proposedText.slice(0, start) + item.insertedText + proposedText.slice(end);
     appliedIds.push(item.id);
+    lastAppliedStart = start;
   }
 
   return {

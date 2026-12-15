@@ -44,7 +44,12 @@ export interface PresenceJumpTarget {
 
 export function resolvePresenceJumpTarget(
   user: Pick<AwarenessPresenceUser, 'activeFileId' | 'activeFilePath' | 'cursorLine' | 'cursorCol'>,
-  files: ReadonlyArray<{ id: string; path: string; deleted_at?: string | null }>,
+  files: ReadonlyArray<{
+    id: string;
+    path: string;
+    kind?: 'text' | 'binary';
+    deleted_at?: string | null;
+  }>,
 ): PresenceJumpTarget | null {
   const activeFiles = files.filter((f) => !f.deleted_at);
   const byId = user.activeFileId
@@ -55,7 +60,7 @@ export function resolvePresenceJumpTarget(
       ? activeFiles.find((f) => f.path === user.activeFilePath) ?? null
       : null;
   const target = byId ?? byPath;
-  if (!target) return null;
+  if (!target || target.kind === 'binary') return null;
 
   const line =
     typeof user.cursorLine === 'number' && Number.isFinite(user.cursorLine) && user.cursorLine >= 1

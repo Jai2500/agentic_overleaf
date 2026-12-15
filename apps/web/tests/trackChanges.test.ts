@@ -349,4 +349,74 @@ describe('CRDT Human Track Changes (Suggesting Mode)', () => {
     expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(0);
     expect(ytext.toString()).toBe('Alpha newly merged agent theorem Beta.');
   });
+
+  it('never deletes live text on expanded insert accept, skips stale/mismatched/overlapping spans on promotion, and ignores stale records when coalescing', () => {
+    // 1. Insert with expanded [from, to] span due to concurrent edits must never delete live text
+    const { ydoc, ytext } = createDoc('Hello world.');
+    const ins = recordTrackedInsertion(ydoc, ytext, 5, ' brave', ALICE, FILE_META)!;
+    // Simulate a wider from..to span on an insert record (e.g. concurrent remote edit shifted toRelPos)
+    const map = getTrackChangesMap(ydoc);
+    map.set(ins.id, {
+      ...ins,
+      fromRelPosJson: JSON.stringify(Y.createRelativePositionFromTypeIndex(ytext, 5)),
+      toRelPosJson: JSON.stringify(Y.createRelativePositionFromTypeIndex(ytext, 11)),
+    });
+    expect(acceptTrackedChange(ydoc, ytext, ins.id)).toEqual({ ok: true });
+    expect(ytext.toString()).toBe('Hello brave world.');
+
+    // Same guard in acceptAllTrackedChanges
+    const ins2 = recordTrackedInsertion(ydoc, ytext, 0, 'Say: ', ALICE, FILE_META)!;
+    map.set(ins2.id, {
+      ...ins2,
+      fromRelPosJson: JSON.stringify(Y.createRelativePositionFromTypeIndex(ytext, 0)),
+      toRelPosJson: JSON.stringify(Y.createRelativePositionFromTypeIndex(ytext, 5)),
+    });
+    expect(acceptAllTrackedChanges(ydoc, ytext)).toBe(1);
+    expect(ytext.toString()).toBe('Say: Hello brave world.');
+
+    // 2. Coalescing ignores staleAfterMerge records
+    const { ydoc: ydoc2, ytext: ytext2 } = createDoc('Alpha Beta Gamma.');
+    const staleIns = recordTrackedInsertion(ydoc2, ytext2, 5, ' stale', ALICE, FILE_META)!;
+    const map2 = getTrackChangesMap(ydoc2);
+    map2.set(staleIns.id, {
+      ...staleIns,
+      staleAfterMerge: {
+        proposalId: 'prp_9',
+        mergedAt: new Date().toISOString(),
+        priorCanonicalText: 'Alpha',
+      },
+    });
+    const freshIns = recordTrackedInsertion(ydoc2, ytext2, 5, ' fresh', ALICE, FILE_META)!;
+    expect(freshIns.id).not.toBe(staleIns.id);
+    expect(map2.get(staleIns.id)?.staleAfterMerge).toBeDefined();
+
+    // 3. buildProposedTextFromTrackedChanges skips staleAfterMerge, targetTextMismatched, and overlapping ranges
+    const startBeta = ytext2.toString().indexOf('Beta');
+    const repA = recordTrackedReplacement(
+      ydoc2,
+      ytext2,
+      startBeta,
+      startBeta + 'Beta Gamma'.length,
+      'BETA_A',
+      ALICE,
+      FILE_META,
+    )!;
+    const repB = recordTrackedReplacement(
+      ydoc2,
+      ytext2,
+      startBeta + 2,
+      startBeta + 'Beta Gamma'.length,
+      'BETA_B',
+      BOB,
+      FILE_META,
+    )!;
+
+    const built = buildProposedTextFromTrackedChanges(ytext2.toString(), ydoc2, ytext2);
+    // staleIns is skipped; only one of the overlapping replacements applies cleanly alongside freshIns
+    expect(built.appliedIds).not.toContain(staleIns.id);
+    expect(built.appliedIds).toContain(freshIns.id);
+    expect(built.appliedIds).toContain(repB.id);
+    expect(built.appliedIds).not.toContain(repA.id);
+    expect(built.proposedText).toBe('Alpha fresh BeBETA_B.');
+  });
 });

@@ -4,6 +4,7 @@ import {
   StateEffect,
   StateField,
   type Extension,
+  type Range,
 } from '@codemirror/state';
 import {
   Decoration,
@@ -112,7 +113,9 @@ class ProposalPillMarker extends GutterMarker {
       other.data.line === this.data.line &&
       other.data.count === this.data.count &&
       other.data.hasClash === this.data.hasClash &&
-      other.quiet === this.quiet
+      other.quiet === this.quiet &&
+      other.data.proposalIds.length === this.data.proposalIds.length &&
+      other.data.proposalIds.every((id, idx) => id === this.data.proposalIds[idx])
     );
   }
 }
@@ -291,31 +294,28 @@ export const proposalOverlayField = StateField.define<DecorationSet>({
     let next = decorations.map(tr.changes);
     for (const effect of tr.effects) {
       if (effect.is(setProposalOverlayEffect)) {
-        const builder = new RangeSetBuilder<Decoration>();
+        const ranges: Range<Decoration>[] = [];
         const doc = tr.state.doc;
-        const sorted = [...effect.value].sort((a, b) => a.startLine - b.startLine);
 
-        for (const hunk of sorted) {
+        for (const hunk of effect.value) {
           const safeStart = Math.max(1, Math.min(hunk.startLine, doc.lines));
           const safeEnd = Math.max(safeStart, Math.min(hunk.endLine, doc.lines));
           const from = doc.line(safeStart).from;
           const to = doc.line(safeEnd).to;
 
           if (to > from && hunk.baseText.trim().length > 0) {
-            builder.add(from, to, Decoration.mark({ class: 'cm-proposal-del' }));
+            ranges.push(Decoration.mark({ class: 'cm-proposal-del' }).range(from, to));
           }
           if (hunk.proposedText.trim().length > 0) {
-            builder.add(
-              to,
-              to,
+            ranges.push(
               Decoration.widget({
                 widget: new ProposalInsertWidget(hunk.proposedText.replace(/\n/g, ' ↵ ')),
                 side: 1,
-              }),
+              }).range(to),
             );
           }
         }
-        next = builder.finish();
+        next = Decoration.set(ranges, true);
       }
     }
     return next;
@@ -502,7 +502,7 @@ export function computeProposalLineMarkers(
   return Array.from(byLine.entries()).map(([line, info]) => ({
     line,
     count: info.proposalIds.size,
-    hasClash: info.hasClash || info.proposalIds.size >= 2 && info.hasClash,
+    hasClash: info.hasClash,
     proposalIds: Array.from(info.proposalIds),
   }));
 }

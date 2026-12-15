@@ -361,19 +361,25 @@ export function computeMathDollarBackspace(
 export function createLatexMathPairExtension(isDisabled?: () => boolean): Extension {
   const inputHandler = EditorView.inputHandler.of((view, from, to, text) => {
     if (text !== '$' || isDisabled?.()) return false;
-    const doc = view.state.doc.toString();
-    const edit = computeMathDollarEdit(doc, from, to);
+    const docLen = view.state.doc.length;
+    const windowStart = Math.max(0, from - 32);
+    const windowEnd = Math.min(docLen, to + 8);
+    const slice = view.state.sliceDoc(windowStart, windowEnd);
+    const edit = computeMathDollarEdit(slice, from - windowStart, to - windowStart);
     if (!edit) return false;
-    if (edit.insert === '' && edit.from === edit.to) {
+    const absFrom = edit.from + windowStart;
+    const absTo = edit.to + windowStart;
+    const absCursor = edit.cursor + windowStart;
+    if (edit.insert === '' && absFrom === absTo) {
       view.dispatch({
-        selection: { anchor: edit.cursor },
+        selection: { anchor: absCursor },
         userEvent: 'input.type',
       });
       return true;
     }
     view.dispatch({
-      changes: { from: edit.from, to: edit.to, insert: edit.insert },
-      selection: { anchor: edit.cursor },
+      changes: { from: absFrom, to: absTo, insert: edit.insert },
+      selection: { anchor: absCursor },
       userEvent: 'input.type',
     });
     return true;
@@ -386,15 +392,24 @@ export function createLatexMathPairExtension(isDisabled?: () => boolean): Extens
         run: (view) => {
           if (isDisabled?.()) return false;
           const main = view.state.selection.main;
+          if (main.from !== main.to) return false;
+          const docLen = view.state.doc.length;
+          const windowStart = Math.max(0, main.from - 32);
+          const windowEnd = Math.min(docLen, main.to + 8);
+          const slice = view.state.sliceDoc(windowStart, windowEnd);
           const edit = computeMathDollarBackspace(
-            view.state.doc.toString(),
-            main.from,
-            main.to,
+            slice,
+            main.from - windowStart,
+            main.to - windowStart,
           );
           if (!edit) return false;
           view.dispatch({
-            changes: { from: edit.from, to: edit.to, insert: '' },
-            selection: { anchor: edit.cursor },
+            changes: {
+              from: edit.from + windowStart,
+              to: edit.to + windowStart,
+              insert: '',
+            },
+            selection: { anchor: edit.cursor + windowStart },
             userEvent: 'delete.backward',
           });
           return true;

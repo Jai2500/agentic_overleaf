@@ -92,6 +92,9 @@ CREATE TABLE IF NOT EXISTS principals (
 );
 CREATE INDEX IF NOT EXISTS idx_principals_handle ON principals(handle);
 CREATE INDEX IF NOT EXISTS idx_principals_project ON principals(project_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_principals_active_agent_handle
+  ON principals(project_id, lower(handle))
+  WHERE kind = 'agent' AND status != 'revoked';
 
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
@@ -141,6 +144,9 @@ CREATE TABLE IF NOT EXISTS document_files (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_document_files_project ON document_files(project_id, deleted_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_document_files_active_path
+  ON document_files(project_id, path)
+  WHERE deleted_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS yjs_documents (
   doc_key TEXT PRIMARY KEY,

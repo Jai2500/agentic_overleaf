@@ -149,6 +149,7 @@ export interface SyncWorkspaceResult {
   clearedTerminalProposalId: string | null;
   updatedFiles: string[];
   conflictedFiles: string[];
+  failedFiles: string[];
   updatedSidecars: string[];
   hasConflicts: boolean;
 }
@@ -1586,8 +1587,7 @@ export async function syncWorkspace(
       ? proposals.find((p) => p.id === metadata.active_proposal_id) ?? null
       : null);
 
-  let nextActiveProposalId: string | null = metadata.active_proposal_id;
-  let clearedTerminalProposalId: string | null = null;
+  let terminalProposalId: string | null = null;
   let mergedProposalDetail =
     activeProposal && activeProposal.status === 'merged' ? activeProposalFetched : null;
 
@@ -1596,8 +1596,7 @@ export async function syncWorkspace(
       ? TERMINAL_PROPOSAL_STATUSES.has(activeProposal.status)
       : manifest !== null; // proposal missing on reachable Hub
     if (isTerminal) {
-      clearedTerminalProposalId = metadata.active_proposal_id;
-      nextActiveProposalId = null;
+      terminalProposalId = metadata.active_proposal_id;
       if (activeProposal?.status === 'merged' && !mergedProposalDetail) {
         mergedProposalDetail = activeProposal;
       }
@@ -1606,6 +1605,7 @@ export async function syncWorkspace(
 
   const updatedFiles: string[] = [];
   const conflictedFiles: string[] = [];
+  const failedFiles: string[] = [];
   const rebaseConflicts: RebaseConflictChunk[] = [];
   let rootTex = metadata.root_tex;
   const syncedTextPaths = new Set<string>(metadata.file_paths);
@@ -1634,6 +1634,7 @@ export async function syncWorkspace(
         );
         newMainText = normalizeLineEndings(fetched.content);
       } catch {
+        failedFiles.push(file.path);
         continue;
       }
 
@@ -1815,16 +1816,22 @@ export async function syncWorkspace(
     }
   }
 
-  if (clearedTerminalProposalId && conflictedFiles.length === 0) {
+  const syncClean = conflictedFiles.length === 0 && failedFiles.length === 0;
+  const clearedTerminalProposalId = syncClean ? terminalProposalId : null;
+  const nextActiveProposalId: string | null = clearedTerminalProposalId
+    ? null
+    : metadata.active_proposal_id;
+
+  if (clearedTerminalProposalId) {
     await fs.rm(lastProposedDir, { recursive: true, force: true }).catch(() => undefined);
     await fs.rm(path.join(sidecarDir, LAST_PROPOSED_BLOBS_FILE), { force: true }).catch(() => undefined);
   }
 
   const now = new Date().toISOString();
   const nextBaseRevisionId =
-    conflictedFiles.length === 0 && latestRevId ? latestRevId : metadata.base_revision_id;
+    syncClean && latestRevId ? latestRevId : metadata.base_revision_id;
   const rebased =
-    conflictedFiles.length === 0 &&
+    syncClean &&
     (clearedTerminalProposalId !== null ||
       nextBaseRevisionId !== metadata.base_revision_id ||
       updatedFiles.length > 0);
@@ -1898,7 +1905,7 @@ export async function syncWorkspace(
     hasConflicts = true;
     await writeReadOnlySidecar(conflictsPath, formatConflictsMarkdown(activeProposal));
     updatedSidecars.push(`${SIDECAR_DIR_NAME}/CONFLICTS.md`);
-  } else if (manifest || activeProposal || clearedTerminalProposalId) {
+  } else if (syncClean && (manifest || activeProposal || clearedTerminalProposalId)) {
     try {
       await fs.chmod(conflictsPath, 0o644);
     } catch {
@@ -1962,6 +1969,7 @@ export async function syncWorkspace(
     clearedTerminalProposalId,
     updatedFiles,
     conflictedFiles,
+    failedFiles,
     updatedSidecars,
     hasConflicts,
   };
@@ -2168,6 +2176,11 @@ export async function proposeWorkspace(
     if (syncRes.conflictedFiles.length > 0) {
       throw new Error(
         `Cannot auto-rebase onto latest main after proposal ${terminalId}: conflicts in ${syncRes.conflictedFiles.join(', ')}. See .colatex/CONFLICTS.md to reconcile your local copy.`,
+      );
+    }
+    if (syncRes.failedFiles.length > 0) {
+      throw new Error(
+        `Cannot auto-rebase onto latest main after proposal ${terminalId}: failed to fetch ${syncRes.failedFiles.join(', ')}. Re-run \`colatex workspace sync\` once the Hub is reachable.`,
       );
     }
     metadata = await readWorkspaceMetadata(resolvedDir);

@@ -133,10 +133,15 @@ export function isBlockedTexConfigFilename(relPath: string): boolean {
   return BLOCKED_TEX_CONFIG_BASENAMES.has(base);
 }
 
-const TECTONIC_FORBIDDEN_PRIMITIVE_RE = /\\(?:openin|openout)(?![A-Za-z])|\\write\s*18(?![0-9])/;
+const TECTONIC_FORBIDDEN_PRIMITIVE_STRICT_RE =
+  /\\(?:openin|openout|read|pdffiledump|csname|@@input)(?![A-Za-z@])|\\write\s*18(?![0-9])|\\(?:file_get(?:_full)?|ior_open|iow_open|sys_shell_now)[A-Za-z0-9_]*:[A-Za-z]+/;
+const TECTONIC_FORBIDDEN_PRIMITIVE_SANDBOXED_RE =
+  /\\(?:openin|openout|read|pdffiledump|@@input)(?![A-Za-z@])|\\write\s*18(?![0-9])|\\csname\s*(?:openin|openout|read|write|input|@@input|pdffiledump)(?![A-Za-z@])|\\(?:file_get(?:_full)?|ior_open|iow_open|sys_shell_now)[A-Za-z0-9_]*:[A-Za-z]+/;
 const TECTONIC_BRACED_INCLUDE_RE =
-  /\\(?:input|include|includegraphics|verbatiminput|lstinputlisting|InputIfFileExists|bibliography|addbibresource)\s*(?:\[[^\]]*\]\s*)*\{([^}]+)\}/g;
-const TECTONIC_UNBRACED_INPUT_RE = /\\input\s+([^\s%{}]+)/g;
+  /\\(?:input|include|includegraphics|verbatiminput|lstinputlisting|InputIfFileExists|bibliography|addbibresource|usepackage|documentclass|RequirePackage|LoadClass)(?![A-Za-z@])\s*(?:\[[^\]]*\]\s*)*\{([^}]+)\}/g;
+const TECTONIC_UNBRACED_INPUT_RE =
+  /\\input(?![A-Za-z@])(?:\s*["']([^"'\r\n]+)["']|\s+([^\s%{}]+))/g;
+const TECTONIC_SKIP_SCAN_EXTS = new Set(['.bib', '.md', '.txt']);
 
 function stripTexLineComment(line: string): string {
   for (let i = 0; i < line.length; i++) {
@@ -153,61 +158,93 @@ function stripTexLineComment(line: string): string {
 }
 
 function isUnsafeTectonicTargetPath(rawTarget: string): boolean {
-  const trimmed = rawTarget.trim().replace(/^["']|["']$/g, '');
+  const trimmed = rawTarget.trim().replace(/^["']|["']$/g, '').trim();
   if (!trimmed) return false;
-  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:/.test(trimmed)) {
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    trimmed.startsWith('~') ||
+    /^[A-Za-z]:/.test(trimmed)
+  ) {
     return true;
   }
   const normalized = trimmed.replace(/\\/g, '/');
   return normalized.split('/').some((seg) => seg === '..');
 }
 
+function lineNumberAtOffset(text: string, offset: number): number {
+  let line = 1;
+  for (let i = 0; i < offset && i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+
 /**
  * Defense-in-depth static pre-scan executed before invoking `tectonic` (which uses Rust
- * `FilesystemIo` rather than kpathsea `openin_any=p`). Rejects obvious absolute/traversal
- * includes (`\input{/etc/passwd}`, `\input{../secret}`) and low-level I/O primitives
- * (`\openin`, `\openout`, `\write18`) while allowing all normal relative includes like
- * `\input{sections/intro}`.
+ * `FilesystemIo` rather than kpathsea `openin_any=p`). Strips `%` comments and scans across
+ * newlines so multi-line includes, comma-separated targets, quoted unspaced `\input"/path"`,
+ * `\usepackage`/`\documentclass` path traversal, and low-level I/O primitives (`\openin`,
+ * `\openout`, `\read`, `\write18`, `\@@input`, `\pdffiledump`, `\csname`, expl3 file/shell
+ * primitives) are all rejected while normal relative includes remain allowed.
  */
-export function scanTexForUnsafeTectonicDirectives(textFiles: Record<string, string>): void {
+export function scanTexForUnsafeTectonicDirectives(
+  textFiles: Record<string, string>,
+  options?: { sandboxed?: boolean },
+): void {
+  const primitiveRe = options?.sandboxed
+    ? TECTONIC_FORBIDDEN_PRIMITIVE_SANDBOXED_RE
+    : TECTONIC_FORBIDDEN_PRIMITIVE_STRICT_RE;
+
   for (const [filePath, content] of Object.entries(textFiles)) {
     if (typeof content !== 'string' || !content) continue;
-    const lines = content.replace(/\r\n/g, '\n').split('\n');
-    for (let idx = 0; idx < lines.length; idx++) {
-      const code = stripTexLineComment(lines[idx]);
-      if (!code.includes('\\')) continue;
+    const ext = path.posix.extname(filePath).toLowerCase();
+    if (TECTONIC_SKIP_SCAN_EXTS.has(ext)) continue;
 
-      const primMatch = TECTONIC_FORBIDDEN_PRIMITIVE_RE.exec(code);
-      if (primMatch) {
+    const stripped = content
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map(stripTexLineComment)
+      .join('\n');
+    if (!stripped.includes('\\')) continue;
+
+    const primMatch = primitiveRe.exec(stripped);
+    if (primMatch) {
+      const lineNo = lineNumberAtOffset(stripped, primMatch.index);
+      throw new AppError(
+        400,
+        'unsafe_tex_directive',
+        `Disallowed TeX I/O primitive '${primMatch[0]}' in ${filePath}:${lineNo} (blocked under Tectonic server compilation).`,
+      );
+    }
+
+    TECTONIC_BRACED_INCLUDE_RE.lastIndex = 0;
+    let braced: RegExpExecArray | null;
+    while ((braced = TECTONIC_BRACED_INCLUDE_RE.exec(stripped)) !== null) {
+      const rawTargets = braced[1].split(',');
+      for (const rawTarget of rawTargets) {
+        if (isUnsafeTectonicTargetPath(rawTarget)) {
+          const lineNo = lineNumberAtOffset(stripped, braced.index);
+          throw new AppError(
+            400,
+            'unsafe_tex_directive',
+            `Disallowed external/traversal include path '${rawTarget.trim()}' in ${filePath}:${lineNo}.`,
+          );
+        }
+      }
+    }
+
+    TECTONIC_UNBRACED_INPUT_RE.lastIndex = 0;
+    let unbraced: RegExpExecArray | null;
+    while ((unbraced = TECTONIC_UNBRACED_INPUT_RE.exec(stripped)) !== null) {
+      const target = unbraced[1] ?? unbraced[2] ?? '';
+      if (isUnsafeTectonicTargetPath(target)) {
+        const lineNo = lineNumberAtOffset(stripped, unbraced.index);
         throw new AppError(
           400,
           'unsafe_tex_directive',
-          `Disallowed TeX I/O primitive '${primMatch[0]}' in ${filePath}:${idx + 1} (blocked under Tectonic server compilation).`,
+          `Disallowed external/traversal \\input path '${target.trim()}' in ${filePath}:${lineNo}.`,
         );
-      }
-
-      TECTONIC_BRACED_INCLUDE_RE.lastIndex = 0;
-      let braced: RegExpExecArray | null;
-      while ((braced = TECTONIC_BRACED_INCLUDE_RE.exec(code)) !== null) {
-        if (isUnsafeTectonicTargetPath(braced[1])) {
-          throw new AppError(
-            400,
-            'unsafe_tex_directive',
-            `Disallowed external/traversal include path '${braced[1].trim()}' in ${filePath}:${idx + 1}.`,
-          );
-        }
-      }
-
-      TECTONIC_UNBRACED_INPUT_RE.lastIndex = 0;
-      let unbraced: RegExpExecArray | null;
-      while ((unbraced = TECTONIC_UNBRACED_INPUT_RE.exec(code)) !== null) {
-        if (isUnsafeTectonicTargetPath(unbraced[1])) {
-          throw new AppError(
-            400,
-            'unsafe_tex_directive',
-            `Disallowed external/traversal \\input path '${unbraced[1].trim()}' in ${filePath}:${idx + 1}.`,
-          );
-        }
       }
     }
   }
@@ -216,25 +253,112 @@ export function scanTexForUnsafeTectonicDirectives(textFiles: Record<string, str
 export const BWRAP_XDG_CACHE_HOME = '/tmp/xdg-cache';
 export const BWRAP_TECTONIC_CACHE_DIR = `${BWRAP_XDG_CACHE_HOME}/Tectonic`;
 
+const BWRAP_SYSTEM_RO_PREFIXES = ['/usr', '/lib', '/lib64', '/bin'];
+
+function isUserHomePrefixDir(prefixDir: string, extraHomeDir?: string | null): boolean {
+  const normalized = prefixDir.replace(/\/+$/, '');
+  const homeCandidates = new Set<string>();
+  const rawHome = os.homedir().replace(/\/+$/, '');
+  if (rawHome) homeCandidates.add(rawHome);
+  if (extraHomeDir) homeCandidates.add(extraHomeDir.replace(/\/+$/, ''));
+  for (const h of homeCandidates) {
+    if (normalized === h || normalized === `${h}/.local`) {
+      return true;
+    }
+  }
+  // Also catch synthetic or symlink-resolved user home prefixes like `/home/<user>`,
+  // `/home/<user>/.local`, `/Users/<user>`, `/root`, `/mnt/<vol>/<user>/.local`.
+  return (
+    /^\/(?:home|Users)\/[^/]+(?:\/\.local)?$/.test(normalized) ||
+    /^\/root(?:\/\.local)?$/.test(normalized) ||
+    /^\/mnt\/[^/]+\/[^/]+(?:\/\.local)?$/.test(normalized) ||
+    normalized.endsWith('/.local')
+  );
+}
+
 /**
- * Build Linux bubblewrap (`bwrap`) argv for confining Tectonic to `realWorkDir`, `realOutDir`,
- * and `realTectonicCacheDir` (mounted inside writable `/tmp/xdg-cache/Tectonic` so symlinked
- * `/home` directories under read-only `--ro-bind / /` never fail `mkdir`).
+ * Build Linux bubblewrap (`bwrap`) argv for confining Tectonic to a minimal read-only system
+ * allowlist plus `realWorkDir`, `realOutDir`, and `realTectonicCacheDir` (mounted inside writable
+ * `/tmp/xdg-cache/Tectonic`). Never mounts `/` or `$HOME`, isolating `~/.ssh`, `~/.aws`,
+ * `~/.local/share`, `~/ssl`, `.env`, and `<realDataDir>/state.sqlite` from untrusted `.tex` compilation.
  */
 export function buildBwrapTectonicArgs(params: {
   realWorkDir: string;
   realOutDir: string;
   realTectonicCacheDir: string;
   realDataDir?: string | null;
+  realHomeDir?: string | null;
   command: string;
   commandArgs: string[];
 }): string[] {
-  const { realWorkDir, realOutDir, realTectonicCacheDir, realDataDir, command, commandArgs } =
-    params;
+  const {
+    realWorkDir,
+    realOutDir,
+    realTectonicCacheDir,
+    realDataDir,
+    realHomeDir,
+    command,
+    commandArgs,
+  } = params;
   const bwrapArgs: string[] = [
+    '--unshare-pid',
+    '--unshare-ipc',
+    '--unshare-uts',
+    '--new-session',
     '--ro-bind',
-    '/',
-    '/',
+    '/usr',
+    '/usr',
+    '--ro-bind-try',
+    '/lib',
+    '/lib',
+    '--ro-bind-try',
+    '/lib64',
+    '/lib64',
+    '--ro-bind-try',
+    '/bin',
+    '/bin',
+    '--ro-bind-try',
+    '/etc/ssl',
+    '/etc/ssl',
+    '--ro-bind-try',
+    '/etc/ca-certificates',
+    '/etc/ca-certificates',
+    '--ro-bind-try',
+    '/etc/pki/ca-trust',
+    '/etc/pki/ca-trust',
+    '--ro-bind-try',
+    '/etc/pki/tls/certs',
+    '/etc/pki/tls/certs',
+    '--ro-bind-try',
+    '/etc/pki/tls/cert.pem',
+    '/etc/pki/tls/cert.pem',
+    '--ro-bind-try',
+    '/etc/pki/tls/openssl.cnf',
+    '/etc/pki/tls/openssl.cnf',
+    '--ro-bind-try',
+    '/etc/pki/tls/openssl.d',
+    '/etc/pki/tls/openssl.d',
+    '--ro-bind-try',
+    '/etc/crypto-policies',
+    '/etc/crypto-policies',
+    '--ro-bind-try',
+    '/etc/nsswitch.conf',
+    '/etc/nsswitch.conf',
+    '--ro-bind-try',
+    '/etc/hosts',
+    '/etc/hosts',
+    '--ro-bind-try',
+    '/etc/resolv.conf',
+    '/etc/resolv.conf',
+    '--ro-bind-try',
+    '/etc/ld.so.cache',
+    '/etc/ld.so.cache',
+    '--ro-bind-try',
+    '/etc/alternatives',
+    '/etc/alternatives',
+    '--ro-bind-try',
+    '/etc/fonts',
+    '/etc/fonts',
     '--dev',
     '/dev',
     '--proc',
@@ -242,6 +366,39 @@ export function buildBwrapTectonicArgs(params: {
     '--tmpfs',
     '/tmp',
   ];
+
+  // If tectonic lives outside /usr|/bin|/lib:
+  // - Under user home (`~/bin`, `~/.local/bin`): mount ONLY the exact binary (never `~/bin`, `~/.local/share`, or `~/ssl`).
+  // - Under an isolated toolchain prefix (conda/micromamba/`/opt/...`): mount `cmdDir` + specific safe runtime subdirs only.
+  if (path.posix.isAbsolute(command)) {
+    const cmdDir = path.posix.dirname(command);
+    const coveredBySystem = BWRAP_SYSTEM_RO_PREFIXES.some(
+      (prefix) => cmdDir === prefix || cmdDir.startsWith(`${prefix}/`),
+    );
+    if (!coveredBySystem && cmdDir !== '/') {
+      const isBinDir = path.posix.basename(cmdDir) === 'bin';
+      const prefixDir = isBinDir ? path.posix.dirname(cmdDir) : cmdDir;
+      if (isUserHomePrefixDir(prefixDir, realHomeDir) || isUserHomePrefixDir(cmdDir, realHomeDir)) {
+        bwrapArgs.push('--ro-bind', command, command);
+      } else {
+        bwrapArgs.push('--ro-bind', cmdDir, cmdDir);
+        if (isBinDir && prefixDir !== '/' && prefixDir !== '/home' && prefixDir !== '/mnt') {
+          for (const subdir of [
+            'lib',
+            'lib64',
+            'ssl/certs',
+            'etc/ssl',
+            'etc/fonts',
+            'share/fontconfig',
+          ]) {
+            const target = path.posix.join(prefixDir, subdir);
+            bwrapArgs.push('--ro-bind-try', target, target);
+          }
+        }
+      }
+    }
+  }
+
   if (realDataDir) {
     bwrapArgs.push('--tmpfs', realDataDir);
   }
@@ -282,7 +439,32 @@ async function probeLinuxBwrap(): Promise<string | null> {
   try {
     await execFileAsync(
       'bwrap',
-      ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--', '/bin/true'],
+      [
+        '--unshare-pid',
+        '--unshare-ipc',
+        '--unshare-uts',
+        '--new-session',
+        '--ro-bind',
+        '/usr',
+        '/usr',
+        '--ro-bind-try',
+        '/lib',
+        '/lib',
+        '--ro-bind-try',
+        '/lib64',
+        '/lib64',
+        '--ro-bind-try',
+        '/bin',
+        '/bin',
+        '--dev',
+        '/dev',
+        '--proc',
+        '/proc',
+        '--tmpfs',
+        '/tmp',
+        '--',
+        '/bin/true',
+      ],
       { timeout: 3000 },
     );
     return 'bwrap';
@@ -1201,19 +1383,23 @@ export const defaultServerCompileRunner: ServerCompileRunner = async (input) => 
       path.join(childEnv.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'Tectonic'),
     );
     await fs.mkdir(tectonicCacheDir, { recursive: true }).catch(() => {});
-    const [realWorkDir, realOutDir, realTectonicCacheDir, realDataDir] = await Promise.all([
-      safeRealpath(workDir),
-      safeRealpath(outDir),
-      safeRealpath(tectonicCacheDir),
-      input.dataDir ? safeRealpath(input.dataDir) : Promise.resolve(null),
-    ]);
+    const [realWorkDir, realOutDir, realTectonicCacheDir, realDataDir, realHomeDir, realCommand] =
+      await Promise.all([
+        safeRealpath(workDir),
+        safeRealpath(outDir),
+        safeRealpath(tectonicCacheDir),
+        input.dataDir ? safeRealpath(input.dataDir) : Promise.resolve(null),
+        safeRealpath(os.homedir()),
+        path.isAbsolute(runCommand) ? safeRealpath(runCommand) : Promise.resolve(runCommand),
+      ]);
     const realRunArgs = buildSecureTexArgs(engine, realOutDir, entryTex, { fastDraft });
     runArgs = buildBwrapTectonicArgs({
       realWorkDir,
       realOutDir,
       realTectonicCacheDir,
       realDataDir,
-      command: runCommand,
+      realHomeDir,
+      command: realCommand,
       commandArgs: realRunArgs,
     });
     runCommand = input.bwrapPath;
@@ -1735,7 +1921,9 @@ export class ServerCompiler {
     resolveContainedPath(workDir, rootTex);
 
     if (engine.binary === 'tectonic') {
-      scanTexForUnsafeTectonicDirectives(textFiles);
+      scanTexForUnsafeTectonicDirectives(textFiles, {
+        sandboxed: Boolean(this.bwrapPath && process.platform === 'linux'),
+      });
     }
 
     const engineKey = `${engine.binary}:${engine.resolvedEngine}:${engine.flavor}`;
@@ -1747,13 +1935,41 @@ export class ServerCompiler {
       binaryHashes,
     });
 
+    // Scope build cache by target kind/proposal and exclude `owner_staged` proposals from shared
+    // cache so private builds can never poison canonical builds or leak proposal IDs/PDFs.
+    const targetProposal =
+      target.kind === 'proposal' && target.proposal_id
+        ? this.kernel.sqlite.getProposalById(projectId, target.proposal_id)
+        : null;
+    const isPrivateProposal =
+      target.kind === 'proposal' && targetProposal?.visibility === 'owner_staged';
+    const cacheKey =
+      target.kind === 'canonical'
+        ? `canonical:${inputHash}`
+        : `proposal:${target.proposal_id ?? 'unknown'}:${inputHash}`;
+
     // O(1) Content-addressable build cache lookup (zero disk materialization, zero TeX spawn!)
     const projectCache = await this.getProjectBuildCache(projectId);
-    if (!force) {
-      const cachedEntry = projectCache.get(inputHash);
+    if (!force && !isPrivateProposal) {
+      const cachedEntry = projectCache.get(cacheKey);
       if (cachedEntry && existsSync(this.getBuildPdfFilePath(projectId, cachedEntry.build_id))) {
         if (target.kind === 'canonical') {
           this.activeCanonicalBuildByProject.set(projectId, cachedEntry.build_id);
+        } else if (targetProposal) {
+          const desiredStatus: 'pass' | 'warn' | 'fail' =
+            cachedEntry.report.status === 'failed'
+              ? 'fail'
+              : cachedEntry.report.status === 'warnings'
+                ? 'warn'
+                : 'pass';
+          if (targetProposal.verification_badges.compile_status !== desiredStatus) {
+            this.kernel.sqlite.updateProposal(projectId, targetProposal.id, {
+              verification_badges: {
+                ...targetProposal.verification_badges,
+                compile_status: desiredStatus,
+              },
+            });
+          }
         }
         return {
           build_id: cachedEntry.build_id,
@@ -1917,8 +2133,8 @@ export class ServerCompiler {
       this.activeCanonicalBuildByProject.set(projectId, buildId);
     }
 
-    if (pdfSaved && status !== 'failed') {
-      projectCache.set(inputHash, {
+    if (pdfSaved && status !== 'failed' && !isPrivateProposal) {
+      projectCache.set(cacheKey, {
         build_id: buildId,
         report,
         pdf_url: pdfUrl,
@@ -2037,7 +2253,11 @@ export class ServerCompiler {
           if (evaluation.mergeability !== 'conflicted') {
             mergedOverlay = evaluation.resolvedFiles;
           }
-        } catch {
+        } catch (err) {
+          console.warn(
+            `[ServerCompiler] evaluateProposal failed for ${projectId}/${proposal.id}; falling back to proposal head:`,
+            err instanceof Error ? err.message : String(err),
+          );
           mergedOverlay = null;
         }
       }

@@ -17,6 +17,7 @@ import {
   isIgnoredWorkspacePath,
   openWorkspace,
   proposeWorkspace,
+  readWorkspaceMetadata,
   syncWorkspace,
 } from '../src/worktree/bridge.js';
 
@@ -1990,5 +1991,400 @@ describe('Self-driving agent workspace (AGENTS.md, CLAUDE.md, .mcp.json, .colate
       expect(typeof edit.new_content).toBe('string');
       expect(edit.hunks).toBeUndefined();
     }
+  });
+
+  it('does not advance base_revision_id or clear active_proposal_id on failed file fetches in syncWorkspace', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-failfetch-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    let headRev = 'rev_1';
+    let failIntroFetch = false;
+    let proposalStatus: 'open' | 'merged' = 'open';
+    const files: Record<string, string> = {
+      'main.tex': '\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\end{document}\n',
+      'sections/intro.tex': '\\section{Intro}\nInitial intro.\n',
+    };
+
+    const mockHub = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_fail/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_fail',
+              name: 'Partial Fetch Failure Paper',
+              root_tex_file_id: 'fil_main',
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_fail.git',
+              head_revision_id: headRev,
+              policy: {},
+              created_at: '2026-12-15T00:00:00.000Z',
+              updated_at: '2026-12-15T00:00:00.000Z',
+            },
+            latest_revision_id: headRev,
+            files: [
+              {
+                id: 'fil_main',
+                project_id: 'prj_fail',
+                path: 'main.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_fail:file:fil_main',
+                blob_sha256: null,
+                size_bytes: 80,
+                deleted_at: null,
+                updated_at: '2026-12-15T00:00:00.000Z',
+              },
+              {
+                id: 'fil_intro',
+                project_id: 'prj_fail',
+                path: 'sections/intro.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_fail:file:fil_intro',
+                blob_sha256: null,
+                size_bytes: 40,
+                deleted_at: null,
+                updated_at: '2026-12-15T00:00:00.000Z',
+              },
+            ],
+            principals: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname.startsWith('/api/v1/projects/prj_fail/files/')) {
+        const relPath = decodeURIComponent(
+          url.pathname.slice('/api/v1/projects/prj_fail/files/'.length),
+        );
+        if (relPath === 'sections/intro.tex' && failIntroFetch) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'transient_storage_error' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ path: relPath, content: files[relPath] ?? '' }));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_fail/proposals') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_fail_1',
+            project_id: 'prj_fail',
+            author_principal_id: 'agt_1',
+            title: 'Round 1',
+            rationale: 'Update main.',
+            description_md: '',
+            status: proposalStatus,
+            visibility: 'team_visible',
+            mergeability: 'clean',
+            base_revision_id: 'rev_1',
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: ['main.tex'],
+            created_at: '2026-12-15T00:00:00.000Z',
+            updated_at: '2026-12-15T00:00:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_fail/proposals/prp_fail_1') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_fail_1',
+            project_id: 'prj_fail',
+            author_principal_id: 'agt_1',
+            title: 'Round 1',
+            rationale: 'Update main.',
+            description_md: '',
+            status: proposalStatus,
+            visibility: 'team_visible',
+            mergeability: 'clean',
+            base_revision_id: 'rev_1',
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: proposalStatus === 'merged' ? 'rev_2' : null,
+            merged_by_principal_id: proposalStatus === 'merged' ? 'usr_alice' : null,
+            files_touched: ['main.tex'],
+            created_at: '2026-12-15T00:00:00.000Z',
+            updated_at: '2026-12-15T00:00:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname.endsWith('/diagnostics/latest')) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[]');
+    });
+
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const hubUrl = `http://127.0.0.1:${(mockHub.address() as AddressInfo).port}`;
+
+    const wsDir = path.join(tmp, 'ws');
+    await openWorkspace({
+      hubUrl,
+      projectId: 'prj_fail',
+      token: 'colatex_agt_fail123',
+      dir: wsDir,
+    });
+
+    await fs.writeFile(
+      path.join(wsDir, 'main.tex'),
+      '\\documentclass{article}\n\\begin{document}\n% Round 1\n\\input{sections/intro}\n\\end{document}\n',
+    );
+    await proposeWorkspace({
+      dir: wsDir,
+      title: 'Round 1',
+      rationale: 'Annotate main.',
+    });
+
+    // Advance main to rev_2 and mark prp_fail_1 merged, but inject a transient 500 on sections/intro.tex
+    headRev = 'rev_2';
+    proposalStatus = 'merged';
+    files['main.tex'] =
+      '\\documentclass{article}\n\\begin{document}\n% Round 1\n\\input{sections/intro}\n\\end{document}\n';
+    files['sections/intro.tex'] = '\\section{Intro}\nHuman revised intro.\n';
+    failIntroFetch = true;
+
+    const failedSync = await syncWorkspace({ dir: wsDir });
+    expect(failedSync.failedFiles).toEqual(['sections/intro.tex']);
+    expect(failedSync.rebased).toBe(false);
+    expect(failedSync.clearedTerminalProposalId).toBeNull();
+
+    // base_revision_id and active_proposal_id MUST stay pinned until all files fetch cleanly!
+    const metaAfterFailure = await readWorkspaceMetadata(wsDir);
+    expect(metaAfterFailure.base_revision_id).toBe('rev_1');
+    expect(metaAfterFailure.active_proposal_id).toBe('prp_fail_1');
+    await expect(
+      fs.access(path.join(wsDir, '.colatex', '.last-proposed', 'main.tex')),
+    ).resolves.toBeUndefined();
+
+    // Once transient error clears, retry sync completes cleanly and advances base_revision_id
+    failIntroFetch = false;
+    const recoveredSync = await syncWorkspace({ dir: wsDir });
+    expect(recoveredSync.failedFiles).toEqual([]);
+    expect(recoveredSync.conflictedFiles).toEqual([]);
+    expect(recoveredSync.rebased).toBe(true);
+    expect(recoveredSync.clearedTerminalProposalId).toBe('prp_fail_1');
+
+    const metaAfterRecovery = await readWorkspaceMetadata(wsDir);
+    expect(metaAfterRecovery.base_revision_id).toBe('rev_2');
+    expect(metaAfterRecovery.active_proposal_id).toBeNull();
+    expect(await fs.readFile(path.join(wsDir, 'sections/intro.tex'), 'utf8')).toContain(
+      'Human revised intro.',
+    );
+  });
+
+  it('preserves active_proposal_id and .last-proposed/ across conflicted sync on a merged proposal so retry succeeds cleanly', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-retry-merged-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    let headRev = 'rev_1';
+    let proposalStatus: 'open' | 'merged' = 'open';
+    let mainOnHub = [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      '\\section{Method}',
+      'Original method sentence.',
+      '\\section{Conclusion}',
+      'Original conclusion sentence.',
+      '\\end{document}',
+      '',
+    ].join('\n');
+
+    const mockHub = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_retry/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_retry',
+              name: 'Retry Merged Paper',
+              root_tex_file_id: 'fil_main',
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_retry.git',
+              head_revision_id: headRev,
+              policy: {},
+              created_at: '2026-12-15T00:00:00.000Z',
+              updated_at: '2026-12-15T00:00:00.000Z',
+            },
+            latest_revision_id: headRev,
+            files: [
+              {
+                id: 'fil_main',
+                project_id: 'prj_retry',
+                path: 'main.tex',
+                kind: 'text',
+                mime_type: 'text/x-tex',
+                yjs_doc_key: 'prj_retry:file:fil_main',
+                blob_sha256: null,
+                size_bytes: mainOnHub.length,
+                deleted_at: null,
+                updated_at: '2026-12-15T00:00:00.000Z',
+              },
+            ],
+            principals: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_retry/files/main.tex') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ path: 'main.tex', content: mainOnHub }));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/projects/prj_retry/proposals') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_retry_1',
+            project_id: 'prj_retry',
+            author_principal_id: 'agt_1',
+            title: 'Round 1 method',
+            rationale: 'Updates method.',
+            description_md: '',
+            status: proposalStatus,
+            visibility: 'team_visible',
+            mergeability: 'clean',
+            base_revision_id: 'rev_1',
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: null,
+            merged_by_principal_id: null,
+            files_touched: ['main.tex'],
+            created_at: '2026-12-15T00:00:00.000Z',
+            updated_at: '2026-12-15T00:00:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_retry/proposals/prp_retry_1') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'prp_retry_1',
+            project_id: 'prj_retry',
+            author_principal_id: 'agt_1',
+            title: 'Round 1 method',
+            rationale: 'Updates method.',
+            description_md: '',
+            status: proposalStatus,
+            visibility: 'team_visible',
+            mergeability: 'clean',
+            base_revision_id: 'rev_1',
+            evaluated_against_head_oid: null,
+            supersedes_proposal_ids: [],
+            superseded_by_proposal_id: null,
+            merged_revision_id: proposalStatus === 'merged' ? 'rev_2' : null,
+            merged_by_principal_id: proposalStatus === 'merged' ? 'usr_alice' : null,
+            files_touched: ['main.tex'],
+            created_at: '2026-12-15T00:00:00.000Z',
+            updated_at: '2026-12-15T00:00:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname.endsWith('/diagnostics/latest')) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[]');
+    });
+
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const hubUrl = `http://127.0.0.1:${(mockHub.address() as AddressInfo).port}`;
+
+    const wsDir = path.join(tmp, 'ws');
+    await openWorkspace({
+      hubUrl,
+      projectId: 'prj_retry',
+      token: 'colatex_agt_retry123',
+      dir: wsDir,
+    });
+
+    // Round 1: Agent edits Method and publishes prp_retry_1 (saved to .colatex/.last-proposed/main.tex)
+    const round1Text = mainOnHub.replace('Original method sentence.', 'Agent round-1 method sentence.');
+    await fs.writeFile(path.join(wsDir, 'main.tex'), round1Text);
+    await proposeWorkspace({
+      dir: wsDir,
+      title: 'Round 1 method',
+      rationale: 'Improves method.',
+    });
+
+    // Human merges prp_retry_1 into rev_2 AND concurrently edits Conclusion on main
+    headRev = 'rev_2';
+    proposalStatus = 'merged';
+    mainOnHub = round1Text.replace('Original conclusion sentence.', 'Human conclusion sentence.');
+
+    // Agent also edits the SAME Conclusion sentence locally (on top of round 1) -> conflict!
+    const conflictingLocal = round1Text.replace(
+      'Original conclusion sentence.',
+      'Agent conflicting conclusion sentence.',
+    );
+    await fs.writeFile(path.join(wsDir, 'main.tex'), conflictingLocal);
+
+    const firstSync = await syncWorkspace({ dir: wsDir });
+    expect(firstSync.conflictedFiles).toEqual(['main.tex']);
+    expect(firstSync.failedFiles).toEqual([]);
+    expect(firstSync.hasConflicts).toBe(true);
+    expect(firstSync.clearedTerminalProposalId).toBeNull();
+
+    // CRITICAL: active_proposal_id and .last-proposed/ MUST BOTH remain intact for retry!
+    const metaDuringConflict = await readWorkspaceMetadata(wsDir);
+    expect(metaDuringConflict.active_proposal_id).toBe('prp_retry_1');
+    expect(metaDuringConflict.base_revision_id).toBe('rev_1');
+    await expect(
+      fs.access(path.join(wsDir, '.colatex', '.last-proposed', 'main.tex')),
+    ).resolves.toBeUndefined();
+
+    // Agent reconciles Conclusion locally (keeping Human's Conclusion + adding a non-conflicting Method sentence)
+    const reconciledLocal = mainOnHub.replace(
+      'Agent round-1 method sentence.',
+      'Agent round-1 method sentence. Agent round-2 follow-up.',
+    );
+    await fs.writeFile(path.join(wsDir, 'main.tex'), reconciledLocal);
+
+    // Retry sync now uses .last-proposed/main.tex (because active_proposal_id was preserved!),
+    // succeeds with ZERO false conflicts against old rev_1 .base/, clears active_proposal_id, and cleans .last-proposed/!
+    const retrySync = await syncWorkspace({ dir: wsDir });
+    expect(retrySync.conflictedFiles).toEqual([]);
+    expect(retrySync.failedFiles).toEqual([]);
+    expect(retrySync.hasConflicts).toBe(false);
+    expect(retrySync.rebased).toBe(true);
+    expect(retrySync.clearedTerminalProposalId).toBe('prp_retry_1');
+
+    const metaAfterRetry = await readWorkspaceMetadata(wsDir);
+    expect(metaAfterRetry.active_proposal_id).toBeNull();
+    expect(metaAfterRetry.base_revision_id).toBe('rev_2');
+    await expect(fs.access(path.join(wsDir, '.colatex', '.last-proposed'))).rejects.toThrow();
+
+    const finalMain = await fs.readFile(path.join(wsDir, 'main.tex'), 'utf8');
+    expect(finalMain).toContain('Agent round-1 method sentence. Agent round-2 follow-up.');
+    expect(finalMain).toContain('Human conclusion sentence.');
   });
 });
