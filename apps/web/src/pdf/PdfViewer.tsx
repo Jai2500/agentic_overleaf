@@ -990,16 +990,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   return (
     <div className="flex flex-col h-full bg-[#F1F3F5] min-w-0">
       {/* PDF Toolbar */}
-      <div className="flex items-center justify-between px-2.5 h-9 bg-white border-b border-gray-200 text-xs shrink-0 gap-2">
-        <div className="flex items-center gap-1.5">
+      <div className="flex items-center justify-between px-2 h-9 bg-white border-b border-gray-200 text-xs shrink-0 gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={(e) => void handleRecompile(e)}
             disabled={daemonOffline || daemon.status === 'compiling'}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 font-medium transition-colors"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 font-medium whitespace-nowrap shrink-0 transition-colors"
             title="Recompile PDF (Cmd/Ctrl+S · Shift+Click to force fresh rebuild)"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${daemon.status === 'compiling' ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${daemon.status === 'compiling' ? 'animate-spin' : ''}`} />
             Recompile
           </button>
 
@@ -1008,36 +1008,20 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             onClick={handleToggleFastDraft}
             disabled={daemonOffline}
             aria-pressed={daemon.fastDraft}
-            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] transition-colors disabled:opacity-40 ${
+            className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 transition-colors disabled:opacity-40 ${
               daemon.fastDraft
                 ? 'bg-amber-50 border-amber-300 text-amber-800 font-medium'
                 : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50 hover:text-gray-900'
             }`}
             title="Fast Draft mode: single-pass compile with placeholder figure boxes (~2–3× faster while writing). Turn off for final full-quality PDF."
           >
-            <Zap className="w-3 h-3" />
+            <Zap className="w-3 h-3 shrink-0" />
             Fast
           </button>
 
-          {!daemonOffline && daemon.status !== 'compiling' && daemon.lastCompileCached && (
-            <span
-              className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-mono font-medium text-emerald-800"
-              title="Reused identical content-addressed PDF build from cache (Shift+Click Recompile to force fresh rebuild)"
-            >
-              Cached · {daemon.lastCompileMs ?? 0}ms
-            </span>
-          )}
-
-          {daemon.compileBackend === 'hub_server' ? (
-            <span
-              className="hidden xl:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-medium text-indigo-800"
-              title="Compiling on Hub server (zero local install). Start colatex daemon anytime for local compiling."
-            >
-              Hub · {daemon.engineName}
-            </span>
-          ) : (
+          {daemon.compileBackend === 'local_daemon' && (
             <label
-              className="hidden xl:inline-flex items-center gap-1 text-[11px] text-gray-600 cursor-pointer px-1"
+              className="hidden xl:inline-flex items-center gap-1 text-[11px] text-gray-600 cursor-pointer px-1 whitespace-nowrap shrink-0"
               title="Auto-compile after typing pauses (off by default — press Ctrl+S / Cmd+S to recompile on save)"
             >
               <input
@@ -1053,14 +1037,14 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           {/* 3-Way PDF Preview Switcher: Live | Proposal | Visual Diff */}
           {daemon.previewingProposalId && (
             <div
-              className="inline-flex items-center rounded-md border border-gray-200 bg-gray-50 p-0.5 text-[11px]"
+              className="inline-flex items-center rounded-md border border-gray-200 bg-gray-50 p-0.5 text-[11px] shrink-0"
               role="group"
               aria-label="PDF comparison mode"
             >
               <button
                 type="button"
                 onClick={() => setPdfViewMode('live')}
-                className={`px-2 py-0.5 rounded ${
+                className={`px-1.5 py-0.5 rounded whitespace-nowrap shrink-0 ${
                   daemon.pdfViewMode === 'live'
                     ? 'bg-white shadow-xs text-gray-900 font-medium'
                     : 'text-gray-500 hover:text-gray-800'
@@ -1071,13 +1055,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               <button
                 type="button"
                 onClick={() => setPdfViewMode('proposal_preview')}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded ${
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded whitespace-nowrap shrink-0 ${
                   daemon.pdfViewMode === 'proposal_preview'
                     ? 'bg-indigo-600 text-white font-medium'
                     : 'text-gray-600 hover:text-gray-900'
                 }`}
               >
-                <Layers className="w-3 h-3" />
+                <Layers className="w-3 h-3 shrink-0" />
                 Proposal
                 {daemon.proposalPreviewPageDelta !== null && (
                   <span>
@@ -1089,53 +1073,53 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               <button
                 type="button"
                 onClick={() => setPdfViewMode('visual_diff')}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded ${
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded whitespace-nowrap shrink-0 ${
                   daemon.pdfViewMode === 'visual_diff'
                     ? 'bg-emerald-600 text-white font-medium'
                     : 'text-gray-600 hover:text-gray-900'
                 }`}
               >
-                <ScanEye className="w-3 h-3" />
+                <ScanEye className="w-3 h-3 shrink-0" />
                 Visual Diff
               </button>
             </div>
           )}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5 shrink-0">
           {/* Zoom Controls */}
           <button
             type="button"
             onClick={() => setScale((s) => Math.max(0.5, Math.round((s - 0.15) * 100) / 100))}
-            className="p-1 rounded hover:bg-gray-100 text-gray-600"
+            className="p-1 rounded hover:bg-gray-100 text-gray-600 shrink-0"
             aria-label="Zoom out"
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
-          <span className="text-[11px] font-mono text-gray-600 w-10 text-center">
+          <span className="text-[11px] font-mono text-gray-600 w-9 text-center whitespace-nowrap shrink-0">
             {Math.round(scale * 100)}%
           </span>
           <button
             type="button"
             onClick={() => setScale((s) => Math.min(2.5, Math.round((s + 0.15) * 100) / 100))}
-            className="p-1 rounded hover:bg-gray-100 text-gray-600"
+            className="p-1 rounded hover:bg-gray-100 text-gray-600 shrink-0"
             aria-label="Zoom in"
           >
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
 
           {/* Page Navigation (smoothly scrolls multi-page stack) */}
-          <div className="flex items-center gap-0.5 ml-1 pl-1.5 border-l border-gray-200">
+          <div className="flex items-center gap-0.5 ml-0.5 pl-1 border-l border-gray-200 shrink-0">
             <button
               type="button"
               disabled={currentPage <= 1}
               onClick={() => scrollToPage(currentPage - 1)}
-              className="p-1 rounded hover:bg-gray-100 disabled:opacity-30 text-gray-600"
+              className="p-1 rounded hover:bg-gray-100 disabled:opacity-30 text-gray-600 shrink-0"
               aria-label="Previous page"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
             </button>
-            <span className="text-[11px] font-mono text-gray-700 px-1">
+            <span className="text-[11px] font-mono text-gray-700 px-0.5 whitespace-nowrap shrink-0">
               {numPages > 0 ? `${currentPage}/${numPages}` : '—'}
               {daemon.pageBudgetLimit ? ` (lim ${daemon.pageBudgetLimit})` : ''}
             </span>
@@ -1143,7 +1127,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               type="button"
               disabled={currentPage >= numPages}
               onClick={() => scrollToPage(currentPage + 1)}
-              className="p-1 rounded hover:bg-gray-100 disabled:opacity-30 text-gray-600"
+              className="p-1 rounded hover:bg-gray-100 disabled:opacity-30 text-gray-600 shrink-0"
               aria-label="Next page"
             >
               <ChevronRight className="w-3.5 h-3.5" />
@@ -1154,7 +1138,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           <button
             type="button"
             onClick={() => setDiagnosticsDrawerOpen(!diagnosticsDrawerOpen)}
-            className={`inline-flex items-center gap-1 ml-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 ml-1 px-1.5 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
               errorCount > 0
                 ? 'bg-red-50 border-red-200 text-red-700'
                 : warningCount > 0
@@ -1163,9 +1147,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             }`}
           >
             {errorCount > 0 ? (
-              <AlertCircle className="w-3 h-3" />
+              <AlertCircle className="w-3 h-3 shrink-0" />
             ) : (
-              <AlertTriangle className="w-3 h-3" />
+              <AlertTriangle className="w-3 h-3 shrink-0" />
             )}
             <span>Log</span>
             {(errorCount > 0 || warningCount > 0) && (

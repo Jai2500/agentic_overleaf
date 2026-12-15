@@ -832,50 +832,50 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         <div className="flex items-center gap-1.5 pl-2 shrink-0">
           {/* Editing | Suggesting (Track Changes) Mode Switcher */}
           {activeFile?.kind === 'text' && !activeProposalTab && (
-            <div className="inline-flex items-center gap-1.5">
+            <div className="inline-flex items-center gap-1.5 shrink-0">
               <div
                 style={{
                   backgroundColor: 'var(--cx-surface-subtle)',
                   borderColor: 'var(--cx-border-strong)',
                 }}
-                className="inline-flex items-center rounded-md border p-0.5 text-[11px]"
+                className="inline-flex items-center rounded-md border p-0.5 text-[11px] shrink-0"
                 role="group"
                 aria-label="Editor mode"
               >
                 <button
                   type="button"
                   onClick={() => setEditingMode('editing')}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-medium transition-colors ${
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-medium whitespace-nowrap shrink-0 transition-colors ${
                     editingMode === 'editing'
                       ? 'bg-white text-gray-900 shadow-2xs'
                       : 'text-gray-500 hover:text-gray-800'
                   }`}
                   title="Direct collaborative editing"
                 >
-                  <Pencil className="w-3 h-3" />
+                  <Pencil className="w-3 h-3 shrink-0" />
                   <span className="hidden md:inline">Editing</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setEditingMode('suggesting')}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-medium transition-colors ${
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-medium whitespace-nowrap shrink-0 transition-colors ${
                     editingMode === 'suggesting'
                       ? 'bg-emerald-600 text-white shadow-2xs'
                       : 'text-gray-500 hover:text-emerald-700'
                   }`}
                   title="Track Changes (Suggesting Mode): records live CRDT suggestions without modifying canonical LaTeX"
                 >
-                  <FileDiff className="w-3 h-3" />
+                  <FileDiff className="w-3 h-3 shrink-0" />
                   <span className="hidden md:inline">Suggesting</span>
                 </button>
               </div>
 
               {activeFileTrackedChanges.length > 0 && (
-                <div className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10.5px]">
+                <div className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10.5px] whitespace-nowrap shrink-0">
                   <button
                     type="button"
                     onClick={() => openDrawerTab('comments')}
-                    className="font-semibold text-emerald-800 hover:underline px-0.5"
+                    className="font-semibold text-emerald-800 hover:underline px-0.5 whitespace-nowrap shrink-0"
                     title="Review tracked changes in margin"
                   >
                     {activeFileTrackedChanges.length}
@@ -887,10 +887,10 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                   <button
                     type="button"
                     onClick={openPromoteTrackedChanges}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 font-medium"
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 font-medium whitespace-nowrap shrink-0"
                     title="Promote tracked changes to a reviewable Proposal (for PDF Preview & Visual Diff)"
                   >
-                    <GitPullRequest className="w-2.5 h-2.5" />
+                    <GitPullRequest className="w-2.5 h-2.5 shrink-0" />
                     <span>→ Proposal</span>
                   </button>
                   <button
@@ -902,10 +902,10 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                         setActiveTrackedChangeId(null);
                       }
                     }}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 font-medium"
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 font-medium whitespace-nowrap shrink-0"
                     title="Accept all tracked changes in this file"
                   >
-                    <Check className="w-2.5 h-2.5" />
+                    <Check className="w-2.5 h-2.5 shrink-0" />
                     <span className="hidden lg:inline">Accept All</span>
                   </button>
                   <button
@@ -917,10 +917,10 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                         setActiveTrackedChangeId(null);
                       }
                     }}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-red-200 bg-white text-red-700 hover:bg-red-50 font-medium"
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-red-200 bg-white text-red-700 hover:bg-red-50 font-medium whitespace-nowrap shrink-0"
                     title="Reject all tracked changes in this file"
                   >
-                    <X className="w-2.5 h-2.5" />
+                    <X className="w-2.5 h-2.5 shrink-0" />
                     <span className="hidden lg:inline">Reject All</span>
                   </button>
                 </div>
@@ -930,10 +930,10 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
 
           {shieldActive && (
             <span
-              className="hidden sm:inline-flex items-center gap-1 text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full"
+              className="hidden sm:inline-flex items-center gap-1 text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full whitespace-nowrap shrink-0"
               title="15-second Active Typing Shield suppresses toasts and layout shifts while you type"
             >
-              <ShieldCheck className="w-3 h-3" />
+              <ShieldCheck className="w-3 h-3 shrink-0" />
               Typing Shield
             </span>
           )}
@@ -941,11 +941,11 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
             <button
               type="button"
               onClick={() => void handleForwardSync()}
-              className="inline-flex items-center gap-1 text-[11px] text-gray-600 hover:text-indigo-700 hover:bg-indigo-50 px-2 py-1 rounded transition-colors"
-              title="Jump to PDF location (Cmd/Ctrl+Shift+J)"
+              className="inline-flex items-center justify-center p-1.5 rounded text-gray-600 hover:text-indigo-700 hover:bg-indigo-50 transition-colors shrink-0"
+              title="SyncTeX: Jump to PDF (Cmd/Ctrl+J)"
+              aria-label="SyncTeX: Jump to PDF"
             >
               <Crosshair className="w-3.5 h-3.5" />
-              SyncTeX
             </button>
           )}
         </div>

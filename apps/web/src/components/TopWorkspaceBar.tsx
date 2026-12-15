@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   PanelLeft,
@@ -13,6 +13,7 @@ import {
   Link2,
   Loader2,
   LogOut,
+  MoreHorizontal,
   X,
   Code2,
   Columns2,
@@ -68,11 +69,33 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   const setTerminalDrawerOpen = useWorkspaceStore((s) => s.setTerminalDrawerOpen);
   const daemon = useWorkspaceStore((s) => s.daemon);
 
+  const [projectActionsOpen, setProjectActionsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const projectActionsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!projectActionsOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (projectActionsRef.current && !projectActionsRef.current.contains(e.target as Node)) {
+        setProjectActionsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setProjectActionsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [projectActionsOpen]);
 
   const caps = getCalmnessCapabilities(calmnessMode);
   const digestSummary = summarizeDigestItems(digestItems);
@@ -116,10 +139,11 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
     setExportError(null);
     try {
       await apiClient.downloadProjectZip(project.id, project.name);
+      setProjectActionsOpen(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to export .zip';
       setExportError(msg);
-      setTimeout(() => setExportError(null), 4000);
+      setTimeout(() => setExportError(null), 5000);
     } finally {
       setDownloadingZip(false);
     }
@@ -127,14 +151,42 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
 
   const errorCount = daemon.diagnostics.filter((d) => d.severity === 'error').length;
 
+  const compilerTooltip = (() => {
+    if (daemon.status === 'disconnected') {
+      return 'Compiler offline — start local colatex daemon or enable Hub compiler';
+    }
+    if (daemon.status === 'pna_blocked') {
+      return 'Local daemon blocked by browser Private Network Access (PNA)';
+    }
+    const backendLabel =
+      daemon.compileBackend === 'hub_server'
+        ? 'Hub server compiler (zero local install)'
+        : 'Local daemon compiler (127.0.0.1:47821)';
+    const parts: string[] = [backendLabel, daemon.engineName];
+    if (daemon.status === 'compiling') {
+      parts.push(daemon.stageLabel ?? 'Compiling…');
+    } else if (daemon.lastCompileCached) {
+      parts.push(`Cached (${daemon.lastCompileMs ?? 0}ms)`);
+    } else if (daemon.lastCompileMs !== null) {
+      parts.push(`${(daemon.lastCompileMs / 1000).toFixed(1)}s`);
+    }
+    if (daemon.pageCount) {
+      parts.push(`${daemon.pageCount}p`);
+    }
+    if (errorCount > 0) {
+      parts.push(`${errorCount} error${errorCount === 1 ? '' : 's'}`);
+    }
+    return parts.join(' · ');
+  })();
+
   return (
     <header className="h-12 bg-white border-b border-gray-200 px-3 flex items-center justify-between gap-2 shrink-0 select-none relative z-20">
-      {/* Left: Pane toggles + Project Breadcrumb + Checkpoint */}
-      <div className="flex items-center gap-2 min-w-0">
+      {/* Left: Pane toggles + Project Breadcrumb + Project Actions + Share */}
+      <div className="flex items-center gap-1.5 min-w-0">
         <button
           type="button"
           onClick={() => setLeftPaneOpen(!leftPaneOpen)}
-          className={`p-1.5 rounded-md transition-colors ${
+          className={`p-1.5 rounded-md transition-colors shrink-0 ${
             leftPaneOpen ? 'bg-gray-100 text-gray-800' : 'text-gray-500 hover:bg-gray-100'
           }`}
           title="Toggle Files & Outline"
@@ -145,57 +197,121 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
         <button
           type="button"
           onClick={onBackToProjects}
-          className="inline-flex items-center gap-1.5 text-gray-600 hover:text-indigo-700 text-xs font-medium"
+          className="inline-flex items-center gap-1.5 text-gray-600 hover:text-indigo-700 text-xs font-medium whitespace-nowrap shrink-0"
           title="Back to project list"
         >
-          <BookOpen className="w-4 h-4 text-indigo-600" />
+          <BookOpen className="w-4 h-4 text-indigo-600 shrink-0" />
           <span className="hidden sm:inline" style={{ fontFamily: 'var(--font-serif)' }}>
             CoLaTeX
           </span>
         </button>
 
-        <span className="text-gray-300">/</span>
-        <h1 className="text-sm font-semibold text-gray-900 truncate max-w-[180px] md:max-w-[240px]">
+        <span className="text-gray-300 shrink-0">/</span>
+        <h1 className="text-sm font-semibold text-gray-900 truncate max-w-[140px] md:max-w-[200px]">
           {project.name}
         </h1>
 
-        <button
-          type="button"
-          onClick={onQuickCheckpoint}
-          className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 text-[11px] text-gray-600 hover:bg-gray-50 hover:text-gray-900"
-          title="Save a named revision checkpoint"
-        >
-          <BookmarkCheck className="w-3.5 h-3.5 text-indigo-600" />
-          Checkpoint
-        </button>
-
-        <button
-          type="button"
-          onClick={() => void handleExportZip()}
-          disabled={downloadingZip}
-          className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 text-[11px] text-gray-600 hover:bg-gray-50 hover:text-gray-900 disabled:opacity-60 transition-colors"
-          title={exportError ? `Export failed: ${exportError}` : 'Export full project as .zip archive'}
-        >
-          {downloadingZip ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
-          ) : (
-            <Download className="w-3.5 h-3.5 text-gray-500" />
-          )}
-          {downloadingZip ? 'Exporting...' : exportError ? 'Export Failed' : 'Export .zip'}
-        </button>
-
-        <div className="relative">
+        {/* Compact Project Actions Dropdown (Checkpoint & Export .zip) */}
+        <div ref={projectActionsRef} className="relative shrink-0">
           <button
             type="button"
-            onClick={() => setShareOpen((v) => !v)}
-            className={`hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition-colors ${
+            onClick={() => {
+              setShareOpen(false);
+              setProjectActionsOpen((v) => !v);
+            }}
+            aria-haspopup="menu"
+            aria-expanded={projectActionsOpen}
+            aria-label="Project actions"
+            className={`inline-flex items-center justify-center p-1.5 rounded-md border text-[11px] whitespace-nowrap shrink-0 transition-colors ${
+              projectActionsOpen
+                ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                : 'border-gray-200 text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+            }`}
+            title="Project actions: Checkpoint & Export .zip"
+          >
+            {downloadingZip ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+            ) : (
+              <MoreHorizontal className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {projectActionsOpen && (
+            <div
+              role="menu"
+              style={{
+                backgroundColor: 'var(--cx-surface)',
+                borderColor: 'var(--cx-border-strong)',
+                color: 'var(--cx-text)',
+              }}
+              className="absolute left-0 top-full mt-1.5 w-64 rounded-xl border shadow-lg p-1.5 z-50 space-y-0.5"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setProjectActionsOpen(false);
+                  onQuickCheckpoint();
+                }}
+                className="w-full text-left flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-gray-100 transition-colors"
+              >
+                <BookmarkCheck className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="text-xs font-medium leading-tight" style={{ color: 'var(--cx-text)' }}>
+                    Save Checkpoint
+                  </div>
+                  <div className="text-[10.5px] leading-snug mt-0.5" style={{ color: 'var(--cx-text-muted)' }}>
+                    Auto-checkpoints also run on idle
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={downloadingZip}
+                onClick={() => void handleExportZip()}
+                className="w-full text-left flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-gray-100 disabled:opacity-60 transition-colors"
+              >
+                {downloadingZip ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-indigo-600 shrink-0 mt-0.5" />
+                ) : (
+                  <Download className="w-4 h-4 text-gray-500 shrink-0 mt-0.5" />
+                )}
+                <div className="min-w-0">
+                  <div className="text-xs font-medium leading-tight" style={{ color: 'var(--cx-text)' }}>
+                    {downloadingZip ? 'Exporting .zip…' : 'Export .zip'}
+                  </div>
+                  <div className="text-[10.5px] leading-snug mt-0.5" style={{ color: 'var(--cx-text-muted)' }}>
+                    Download full manuscript &amp; figures
+                  </div>
+                </div>
+              </button>
+
+              {exportError && (
+                <div className="mx-1.5 mt-1 rounded-md bg-red-50 border border-red-200 px-2 py-1.5 text-[11px] text-red-700">
+                  {exportError}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="relative shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setProjectActionsOpen(false);
+              setShareOpen((v) => !v);
+            }}
+            className={`hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] whitespace-nowrap shrink-0 transition-colors ${
               shareOpen
                 ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200 font-medium'
                 : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800'
             }`}
             title="Share invite link & code with co-authors"
           >
-            <Link2 className="w-3.5 h-3.5" />
+            <Link2 className="w-3.5 h-3.5 shrink-0" />
             Share
           </button>
 
@@ -269,17 +385,17 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
         </div>
 
         {syncState === 'offline' && (
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-[11px] text-amber-800">
-            <WifiOff className="w-3 h-3" />
-            Offline (local cache)
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-[11px] text-amber-800 whitespace-nowrap shrink-0">
+            <WifiOff className="w-3 h-3 shrink-0" />
+            Offline
           </span>
         )}
       </div>
 
       {/* Center: Calmness Mode Selector + Breakpoint Digest Pill */}
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 shrink-0">
         <div
-          className="inline-flex items-center rounded-lg bg-gray-100 p-0.5 border border-gray-200/80"
+          className="inline-flex items-center rounded-lg bg-gray-100 p-0.5 border border-gray-200/80 shrink-0"
           role="group"
           aria-label="Calmness Mode"
         >
@@ -292,7 +408,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                 type="button"
                 onClick={() => setCalmnessMode(mode)}
                 title={info.description}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-all ${
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-all ${
                   active
                     ? 'bg-white text-gray-900 shadow-xs'
                     : 'text-gray-500 hover:text-gray-800'
@@ -306,13 +422,13 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
 
         {/* Breakpoint-Batched Digest Pill */}
         {digestSummary.total > 0 && (
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => setDigestPopoverOpen(!digestPopoverOpen)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 transition-colors"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 whitespace-nowrap shrink-0 transition-colors"
             >
-              <Bell className="w-3 h-3" />
+              <Bell className="w-3 h-3 shrink-0" />
               <span>{digestSummary.headline}</span>
             </button>
 
@@ -416,23 +532,23 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           <button
             type="button"
             onClick={() => setConnectAgentModalOpen(true)}
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
               agents.length > 0
                 ? 'border border-indigo-200 bg-indigo-50/70 text-indigo-800 hover:bg-indigo-100'
                 : 'border border-gray-200 bg-white text-gray-600 hover:bg-gray-50 hover:text-gray-900'
             }`}
             title="Connect an external agent (MCP, CLI Worktree, or REST/SSE)"
           >
-            <Bot className="w-3.5 h-3.5" />
+            <Bot className="w-3.5 h-3.5 shrink-0" />
             <span className="hidden sm:inline">{agents.length > 0 ? '+ Agent' : 'Connect Agent'}</span>
           </button>
         )}
 
-        {/* Local Compiler Status Pill */}
+        {/* Compact Compiler Status Pill (full engine/time/page details in tooltip) */}
         <button
           type="button"
           onClick={() => setDiagnosticsDrawerOpen(true)}
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors ${
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
             daemon.status === 'disconnected' || daemon.status === 'pna_blocked'
               ? 'border-gray-200 bg-gray-50 text-gray-600 hover:bg-gray-100'
               : errorCount > 0
@@ -441,14 +557,10 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                   ? 'border-amber-200 bg-amber-50 text-amber-800'
                   : 'border-emerald-200 bg-emerald-50 text-emerald-800'
           }`}
-          title={
-            daemon.compileBackend === 'hub_server'
-              ? 'Compiling on Hub server (zero local install). Start colatex daemon anytime for local compiling.'
-              : 'Local compiler status (colatex daemon @ 127.0.0.1:47821)'
-          }
+          title={compilerTooltip}
         >
           <Circle
-            className={`w-2 h-2 fill-current ${
+            className={`w-2 h-2 fill-current shrink-0 ${
               daemon.status === 'disconnected'
                 ? 'text-gray-400'
                 : errorCount > 0
@@ -462,20 +574,22 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           />
           <span className="hidden md:inline">
             {daemon.status === 'disconnected'
-              ? 'Compiler Offline'
+              ? 'Offline'
               : daemon.status === 'pna_blocked'
-                ? 'Daemon Blocked'
+                ? 'Blocked'
                 : daemon.status === 'compiling'
-                  ? daemon.stageLabel ?? 'Compiling...'
+                  ? 'Compiling…'
                   : errorCount > 0
                     ? `${errorCount} Error${errorCount === 1 ? '' : 's'}`
-                    : `${daemon.compileBackend === 'hub_server' ? 'Hub' : 'Local'} · ${daemon.engineName}${daemon.lastCompileCached ? ` · Cached · ${daemon.lastCompileMs ?? 0}ms` : daemon.lastCompileMs !== null ? ` · ${(daemon.lastCompileMs / 1000).toFixed(1)}s` : ''}${daemon.pageCount ? ` · ${daemon.pageCount}p` : ''}`}
+                    : daemon.compileBackend === 'hub_server'
+                      ? 'Hub'
+                      : 'Local'}
           </span>
         </button>
 
         {/* View Mode Segmented Toggle: Editor | Split | PDF */}
         <div
-          className="inline-flex items-center rounded-lg bg-gray-100 p-0.5 border border-gray-200/80"
+          className="inline-flex items-center rounded-lg bg-gray-100 p-0.5 border border-gray-200/80 shrink-0"
           role="group"
           aria-label="Workspace view mode"
         >
@@ -499,13 +613,13 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
                 type="button"
                 onClick={() => setViewMode(opt.id)}
                 title={opt.title}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-all ${
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-all ${
                   active
                     ? 'bg-white text-gray-900 shadow-xs'
                     : 'text-gray-500 hover:text-gray-800'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
+                <Icon className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden lg:inline">{opt.label}</span>
               </button>
             );
