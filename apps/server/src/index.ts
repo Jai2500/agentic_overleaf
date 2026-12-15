@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { DEFAULT_SERVER_PORT } from '@colatex/shared';
@@ -238,9 +239,24 @@ function parseCliArgs(argv: string[]): {
   };
 }
 
-const isMainModule =
-  typeof process.argv[1] === 'string' &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+function safeRealpath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export function isEntrypointMainModule(
+  argvEntry: string | undefined,
+  moduleUrl: string,
+): boolean {
+  if (typeof argvEntry !== 'string' || !argvEntry.trim()) return false;
+  return safeRealpath(argvEntry) === safeRealpath(fileURLToPath(moduleUrl));
+}
+
+const isMainModule = isEntrypointMainModule(process.argv[1], import.meta.url);
 
 if (isMainModule) {
   const opts = parseCliArgs(process.argv.slice(2));

@@ -1,7 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { isEntrypointMainModule } from '../src/index.js';
 import { apiJson, startTestServer, type TestHarness } from './helpers.js';
 
 describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
@@ -1402,6 +1404,25 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     } finally {
       await staticHarness.cleanup();
       rmSync(staticDir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects isEntrypointMainModule across symlinked directories (e.g. /home -> /mnt/home_lustre)', () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'colatex-symlink-main-'));
+    try {
+      const realDir = path.join(tmp, 'real_home', 'app');
+      mkdirSync(realDir, { recursive: true });
+      const realEntry = path.join(realDir, 'index.js');
+      writeFileSync(realEntry, '// entrypoint\n');
+      const symlinkHome = path.join(tmp, 'home_link');
+      symlinkSync(path.join(tmp, 'real_home'), symlinkHome, 'dir');
+      const symlinkEntry = path.join(symlinkHome, 'app', 'index.js');
+
+      expect(isEntrypointMainModule(symlinkEntry, pathToFileURL(realEntry).href)).toBe(true);
+      expect(isEntrypointMainModule(realEntry, pathToFileURL(symlinkEntry).href)).toBe(true);
+      expect(isEntrypointMainModule(path.join(realDir, 'other.js'), pathToFileURL(realEntry).href)).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

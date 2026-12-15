@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
 PORT="${PORT:-8443}"
 HOST="${HOST:-127.0.0.1}"
@@ -152,6 +152,8 @@ if [[ -z "$TUNNEL_URL" ]]; then
   exit 1
 fi
 
+cd "$REPO_ROOT"
+
 node "$SERVER_ENTRY" \
   --web-dir "$WEB_DIST" \
   --host "$HOST" \
@@ -161,12 +163,35 @@ node "$SERVER_ENTRY" \
   ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} &
 SERVER_PID=$!
 
-# Brief check to confirm Node server started cleanly
-sleep 0.5
-if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-  wait "$SERVER_PID" || true
-  echo "Error: CoLaTeX Hub server exited during startup." >&2
-  exit 1
+# Verify server stays alive and responds on /health (up to 8s)
+SERVER_READY=0
+for tick in $(seq 1 40); do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    SERVER_EXIT=0
+    wait "$SERVER_PID" || SERVER_EXIT=$?
+    echo "Error: CoLaTeX Hub server exited during startup (exit code: ${SERVER_EXIT})." >&2
+    exit 1
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    if curl -sf --max-time 1 "${LOCAL_URL}/health" >/dev/null 2>&1; then
+      SERVER_READY=1
+      break
+    fi
+  elif [[ "$tick" -ge 8 ]]; then
+    SERVER_READY=1
+    break
+  fi
+  sleep 0.2
+done
+
+if [[ "$SERVER_READY" -eq 0 ]]; then
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    SERVER_EXIT=0
+    wait "$SERVER_PID" || SERVER_EXIT=$?
+    echo "Error: CoLaTeX Hub server exited during startup (exit code: ${SERVER_EXIT})." >&2
+    exit 1
+  fi
+  echo "Warning: CoLaTeX Hub server is running (PID ${SERVER_PID}) but /health did not respond within 8s." >&2
 fi
 
 echo ""
