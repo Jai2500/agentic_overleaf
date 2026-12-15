@@ -13,6 +13,7 @@ import {
   FileArchive,
   Loader2,
   X,
+  HelpCircle,
 } from 'lucide-react';
 import type { Principal } from '@colatex/shared';
 import {
@@ -25,6 +26,7 @@ import {
 import { useCreateProject, useImportProjectZip, useProjects } from '../api/queries';
 import { PrincipalAvatar } from './PrincipalBadge';
 import { ThemePicker } from './ThemePicker';
+import { HelpGuideModal } from './HelpGuideModal';
 
 interface AuthOnboardingProps {
   principal: Principal | null;
@@ -97,6 +99,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [zipProjectName, setZipProjectName] = useState('');
   const [zipDragActive, setZipDragActive] = useState(false);
   const [zipError, setZipError] = useState<string | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
 
   const projectsQuery = useProjects(Boolean(principal));
@@ -231,7 +234,20 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   // Step 1: LAN Sign-in screen
   if (!principal) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F8F9FA] p-6">
+      <div className="min-h-screen flex items-center justify-center bg-[#F8F9FA] p-6 relative">
+        <div className="absolute top-4 right-4 flex items-center gap-1.5">
+          <ThemePicker />
+          <button
+            type="button"
+            onClick={() => setHelpOpen(true)}
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-gray-200 bg-white text-xs font-medium text-gray-600 hover:bg-gray-50 hover:text-gray-900 transition-colors"
+            title="How to use CoLaTeX (?)"
+            aria-label="How to use CoLaTeX"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span>Guide</span>
+          </button>
+        </div>
         <div className="w-full max-w-md bg-white rounded-2xl border border-gray-200 shadow-xs p-8 space-y-6">
           <div className="space-y-2">
             <div className="inline-flex items-center gap-2 text-indigo-700 font-semibold text-xs uppercase tracking-wider">
@@ -348,6 +364,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
             </button>
           </form>
         </div>
+        <HelpGuideModal open={helpOpen} onClose={() => setHelpOpen(false)} />
       </div>
     );
   }
@@ -372,6 +389,16 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
         <div className="flex items-center gap-3">
           <ThemePicker />
+          <button
+            type="button"
+            onClick={() => setHelpOpen(true)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 text-xs font-medium text-gray-600 hover:bg-gray-50 hover:text-gray-900 transition-colors"
+            title="How to use CoLaTeX (?)"
+            aria-label="How to use CoLaTeX"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span>Guide</span>
+          </button>
           <div className="flex items-center gap-2 text-xs text-gray-700">
             <PrincipalAvatar
               kind="human"
@@ -707,6 +734,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
           )}
         </aside>
       </main>
+      <HelpGuideModal open={helpOpen} onClose={() => setHelpOpen(false)} />
     </div>
   );
 };

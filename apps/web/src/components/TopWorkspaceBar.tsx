@@ -25,6 +25,7 @@ import {
   Trash2,
   Shield,
   Users,
+  HelpCircle,
 } from 'lucide-react';
 import type {
   CalmnessMode,
@@ -81,6 +82,7 @@ interface TopWorkspaceBarProps {
   onBackToProjects: () => void;
   onQuickCheckpoint: () => void;
   onOpenAgentsMd?: () => void;
+  onOpenHelp?: () => void;
   onJumpToUser?: (user: AwarenessPresenceUser) => void;
 }
 
@@ -96,6 +98,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   onBackToProjects,
   onQuickCheckpoint,
   onOpenAgentsMd,
+  onOpenHelp,
   onJumpToUser,
 }) => {
   const leftPaneOpen = useWorkspaceStore((s) => s.leftPaneOpen);
@@ -1075,6 +1078,18 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
         </button>
 
         <ThemePicker />
+
+        {onOpenHelp && (
+          <button
+            type="button"
+            onClick={onOpenHelp}
+            className="p-1.5 rounded-md text-gray-500 hover:bg-gray-100 hover:text-gray-900 transition-colors shrink-0"
+            title="How to use CoLaTeX (?)"
+            aria-label="How to use CoLaTeX"
+          >
+            <HelpCircle className="w-4 h-4" />
+          </button>
+        )}
       </div>
     </header>
   );

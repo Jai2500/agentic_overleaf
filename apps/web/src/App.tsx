@@ -38,6 +38,7 @@ import { LeftNavPane } from './components/LeftNavPane';
 import { ActivityRail } from './components/ActivityRail';
 import { ConnectAgentModal } from './components/ConnectAgentModal';
 import { AgentsMdModal } from './components/AgentsMdModal';
+import { HelpGuideModal } from './components/HelpGuideModal';
 import { ResizeHandle } from './components/ResizeHandle';
 import { LocalTerminalDrawer, isTerminalToggleShortcut } from './components/LocalTerminalDrawer';
 import { LatexEditor } from './editor/LatexEditor';
@@ -93,6 +94,7 @@ const ProjectWorkspace: React.FC<{
   const provenanceModalOpen = useWorkspaceStore((s) => s.provenanceModalOpen);
   const setProvenanceModalOpen = useWorkspaceStore((s) => s.setProvenanceModalOpen);
   const [agentsMdModalOpen, setAgentsMdModalOpen] = useState(false);
+  const [helpGuideOpen, setHelpGuideOpen] = useState(false);
   const terminalDock = useWorkspaceStore((s) => s.terminalDock);
   const daemon = useWorkspaceStore((s) => s.daemon);
 
@@ -349,6 +351,7 @@ const ProjectWorkspace: React.FC<{
         onOpenAgentsMd={() => {
           if (roleCaps.canEdit) setAgentsMdModalOpen(true);
         }}
+        onOpenHelp={() => setHelpGuideOpen(true)}
         onJumpToUser={handleJumpToUser}
       />
 
@@ -540,6 +543,8 @@ const ProjectWorkspace: React.FC<{
         open={roleCaps.canEdit && agentsMdModalOpen}
         onClose={() => setAgentsMdModalOpen(false)}
       />
+
+      <HelpGuideModal open={helpGuideOpen} onClose={() => setHelpGuideOpen(false)} />
     </div>
   );
 };
