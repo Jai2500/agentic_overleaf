@@ -75,6 +75,26 @@ export interface MultiLineMathBlock {
   expr: string;
 }
 
+export type TableColumnAlign = 'left' | 'center' | 'right' | null;
+
+export interface MarkdownTableRow {
+  lineNumber: number;
+  lineFrom: number;
+  cells: string[];
+}
+
+export interface MarkdownTableBlock {
+  from: number;
+  to: number;
+  startLine: number;
+  endLine: number;
+  headerLineFrom: number;
+  headers: string[];
+  alignments: TableColumnAlign[];
+  rows: MarkdownTableRow[];
+  hasMath: boolean;
+}
+
 export interface ParsedMarkdownLine {
   block: MarkdownBlockToken | null;
   inline: MarkdownInlineToken[];
@@ -218,14 +238,123 @@ function isDigitChar(ch: string | undefined): boolean {
   return Boolean(ch && ch >= '0' && ch <= '9');
 }
 
-function findUnescapedDoubleDollar(text: string, fromIndex = 0): number {
-  for (let i = fromIndex; i < text.length - 1; i += 1) {
+function findUnescapedDoubleDollar(text: string, fromIndex = 0, endOffset = text.length): number {
+  for (let i = fromIndex; i < endOffset - 1; i += 1) {
     if (text[i] === '\\') {
       i += 1;
       continue;
     }
     if (text[i] === '$' && text[i + 1] === '$') {
       return i;
+    }
+  }
+  return -1;
+}
+
+function matchInlineCodeSpan(
+  text: string,
+  start: number,
+  endOffset: number,
+): { to: number; contentFrom: number; contentTo: number } | null {
+  if (text[start] !== '`') return null;
+  let tickEnd = start;
+  while (tickEnd < endOffset && text[tickEnd] === '`') tickEnd += 1;
+  const tickLen = tickEnd - start;
+  const delim = '`'.repeat(tickLen);
+
+  let searchFrom = tickEnd;
+  while (searchFrom < endOffset) {
+    const candidate = text.indexOf(delim, searchFrom);
+    if (candidate === -1 || candidate + tickLen > endOffset) break;
+    const beforeOk = candidate === start || text[candidate - 1] !== '`';
+    const afterOk =
+      candidate + tickLen >= endOffset || text[candidate + tickLen] !== '`';
+    if (beforeOk && afterOk) {
+      if (candidate > tickEnd) {
+        return { to: candidate + tickLen, contentFrom: tickEnd, contentTo: candidate };
+      }
+      return null;
+    }
+    searchFrom = candidate + 1;
+  }
+  return null;
+}
+
+function matchDisplayMathSpan(
+  text: string,
+  start: number,
+  endOffset: number,
+): { to: number; contentFrom: number; contentTo: number; expr: string } | null {
+  if (start + 1 >= endOffset || text[start] !== '$' || text[start + 1] !== '$') return null;
+  const closeIdx = findUnescapedDoubleDollar(text, start + 2, endOffset);
+  if (closeIdx > start + 2) {
+    const expr = text.slice(start + 2, closeIdx).trim();
+    if (expr.length > 0) {
+      return {
+        to: closeIdx + 2,
+        contentFrom: start + 2,
+        contentTo: closeIdx,
+        expr,
+      };
+    }
+  }
+  return null;
+}
+
+function matchInlineMathSpan(
+  text: string,
+  start: number,
+  endOffset: number,
+): { to: number; contentFrom: number; contentTo: number; expr: string } | null {
+  if (text[start] !== '$' || (start + 1 < endOffset && text[start + 1] === '$')) return null;
+  const nextCh = start + 1 < endOffset ? text[start + 1] : undefined;
+  if (!nextCh || nextCh === ' ' || nextCh === '\t') return null;
+
+  for (let j = start + 1; j < endOffset; j += 1) {
+    if (text[j] === '\\') {
+      j += 1;
+      continue;
+    }
+    if (text[j] === '$') {
+      if (j + 1 < endOffset && text[j + 1] === '$') {
+        j += 1;
+        continue;
+      }
+      const prevCh = text[j - 1];
+      const afterCh = j + 1 < endOffset ? text[j + 1] : text[j + 1];
+      if (prevCh !== ' ' && prevCh !== '\t' && !isDigitChar(afterCh)) {
+        const expr = text.slice(start + 1, j);
+        if (expr.trim().length > 0) {
+          return {
+            to: j + 1,
+            contentFrom: start + 1,
+            contentTo: j,
+            expr,
+          };
+        }
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function skipAtomicSpan(text: string, index: number, endOffset: number): number {
+  const ch = text[index];
+  if (ch === '`') {
+    const code = matchInlineCodeSpan(text, index, endOffset);
+    if (code) return code.to;
+    let tickEnd = index;
+    while (tickEnd < endOffset && text[tickEnd] === '`') tickEnd += 1;
+    return tickEnd;
+  }
+  if (ch === '$') {
+    if (index + 1 < endOffset && text[index + 1] === '$') {
+      const dm = matchDisplayMathSpan(text, index, endOffset);
+      if (dm) return dm.to;
+    } else {
+      const im = matchInlineMathSpan(text, index, endOffset);
+      if (im) return im.to;
     }
   }
   return -1;
@@ -351,16 +480,196 @@ export function findMultiLineMathBlocks(
 }
 
 /**
- * Scans inline Markdown formatting & single-line math tokens on a single line
- * starting at `startOffset`. Emits strictly non-overlapping, ascending tokens:
- * - Escaped chars (`\$`, `\*`, `` \` ``) are skipped
- * - Inline code spans are scanned first so math/emphasis inside code are ignored
- * - Math (`$$...$$` and `$...$`) is scanned BEFORE `*`/`_` emphasis so `_` / `*`
- *   inside math expressions are never misparsed as italic/bold
+ * Splits a GFM Markdown table row into trimmed cells, respecting optional outer
+ * pipes, escaped `\|`, and pipes inside inline code spans (`` `a|b` ``) or
+ * math expressions (`$|x|$`). Returns `[]` if the line has no unescaped `|`
+ * outside atomic spans.
  */
-export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInlineToken[] {
+export function splitTableRowCells(line: string): string[] {
+  const trimmed = line.trim();
+  if (!trimmed) return [];
+
+  const pipePositions: number[] = [];
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '\\' && i + 1 < trimmed.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === '`' || ch === '$') {
+      const skipTo = skipAtomicSpan(trimmed, i, trimmed.length);
+      if (skipTo !== -1) {
+        i = skipTo - 1;
+        continue;
+      }
+    }
+    if (ch === '|') {
+      pipePositions.push(i);
+    }
+  }
+
+  if (pipePositions.length === 0) return [];
+
+  const hasLeadingPipe = pipePositions[0] === 0;
+  const hasTrailingPipe =
+    pipePositions.length > 0 && pipePositions[pipePositions.length - 1] === trimmed.length - 1;
+
+  const start = hasLeadingPipe ? 1 : 0;
+  const end = hasTrailingPipe && trimmed.length > 1 ? trimmed.length - 1 : trimmed.length;
+  const innerPipes = pipePositions.filter((pos) => pos >= start && pos < end);
+
+  const cells: string[] = [];
+  let segStart = start;
+  for (const p of innerPipes) {
+    cells.push(trimmed.slice(segStart, p).trim().replace(/\\\|/g, '|'));
+    segStart = p + 1;
+  }
+  cells.push(trimmed.slice(segStart, end).trim().replace(/\\\|/g, '|'));
+  return cells;
+}
+
+const TABLE_DELIMITER_CELL_RE = /^(:?)-+(:?)$/;
+
+function parseTableDelimiterRow(line: string): TableColumnAlign[] | null {
+  const cells = splitTableRowCells(line);
+  if (cells.length === 0) return null;
+  const alignments: TableColumnAlign[] = [];
+  for (const cell of cells) {
+    const m = TABLE_DELIMITER_CELL_RE.exec(cell);
+    if (!m) return null;
+    const leftColon = m[1] === ':';
+    const rightColon = m[2] === ':';
+    if (leftColon && rightColon) {
+      alignments.push('center');
+    } else if (rightColon) {
+      alignments.push('right');
+    } else if (leftColon) {
+      alignments.push('left');
+    } else {
+      alignments.push(null);
+    }
+  }
+  return alignments;
+}
+
+function cellContainsMath(cell: string): boolean {
+  if (!cell.includes('$')) return false;
+  return parseMarkdownInline(cell).some(
+    (tok) => tok.kind === 'math_inline' || tok.kind === 'math_display',
+  );
+}
+
+/**
+ * Scans GFM pipe tables outside fenced code blocks and multi-line display-math blocks.
+ */
+export function findMarkdownTables(
+  lineCount: number,
+  getLine: (lineNumber: number) => { from: number; to: number; text: string },
+  fenceStates?: Map<number, FenceLineInfo>,
+  mathBlocks?: MultiLineMathBlock[],
+): MarkdownTableBlock[] {
+  const resolvedFences =
+    fenceStates ?? computeFenceStates(lineCount, (ln) => getLine(ln).text, lineCount);
+  const resolvedMath =
+    mathBlocks ?? findMultiLineMathBlocks(lineCount, getLine, resolvedFences);
+
+  const isExcludedLine = (ln: number): boolean => {
+    if ((resolvedFences.get(ln)?.state ?? 'none') !== 'none') return true;
+    for (const m of resolvedMath) {
+      if (ln >= m.startLine && ln <= m.endLine) return true;
+    }
+    return false;
+  };
+
+  const tables: MarkdownTableBlock[] = [];
+
+  for (let ln = 1; ln < lineCount; ln += 1) {
+    if (isExcludedLine(ln) || isExcludedLine(ln + 1)) continue;
+
+    const headerLine = getLine(ln);
+    const delimLine = getLine(ln + 1);
+    if (
+      !headerLine.text.trim() ||
+      HEADING_RE.test(headerLine.text) ||
+      BLOCKQUOTE_RE.test(headerLine.text)
+    ) {
+      continue;
+    }
+
+    const alignments = parseTableDelimiterRow(delimLine.text);
+    if (!alignments) continue;
+
+    const headers = splitTableRowCells(headerLine.text);
+    if (headers.length === 0 || headers.length !== alignments.length) continue;
+
+    const rows: MarkdownTableRow[] = [];
+    let endLine = ln + 1;
+    let hasMath = headers.some(cellContainsMath);
+
+    for (let j = ln + 2; j <= lineCount; j += 1) {
+      if (isExcludedLine(j)) break;
+      const rowLine = getLine(j);
+      const trimmed = rowLine.text.trim();
+      if (
+        !trimmed ||
+        HEADING_RE.test(rowLine.text) ||
+        BLOCKQUOTE_RE.test(rowLine.text) ||
+        HR_RE.test(rowLine.text)
+      ) {
+        break;
+      }
+      const rawCells = splitTableRowCells(rowLine.text);
+      if (rawCells.length === 0) break;
+
+      const normalizedCells: string[] = [];
+      for (let c = 0; c < alignments.length; c += 1) {
+        const val = rawCells[c] ?? '';
+        if (!hasMath && cellContainsMath(val)) hasMath = true;
+        normalizedCells.push(val);
+      }
+      rows.push({
+        lineNumber: j,
+        lineFrom: rowLine.from,
+        cells: normalizedCells,
+      });
+      endLine = j;
+    }
+
+    const endLineObj = getLine(endLine);
+    tables.push({
+      from: headerLine.from,
+      to: endLineObj.to,
+      startLine: ln,
+      endLine,
+      headerLineFrom: headerLine.from,
+      headers,
+      alignments,
+      rows,
+      hasMath,
+    });
+    ln = endLine;
+  }
+
+  return tables;
+}
+
+const MAX_INLINE_NESTING_DEPTH = 4;
+
+/**
+ * Scans inline Markdown formatting & single-line math tokens on `[startOffset, endOffset)`.
+ * Recursively parses inside container spans (`bold`, `italic`, `strike`, `link`, capped at
+ * `depth < 4`) so math (`$...$`), inline code, and nested emphasis render inside formatted text,
+ * while keeping leaf spans (`code`, `math_inline`, `math_display`) strictly atomic and skipping
+ * over atomic spans when locating closing container delimiters.
+ */
+export function parseMarkdownInline(
+  text: string,
+  startOffset = 0,
+  endOffset = text.length,
+  depth = 0,
+): MarkdownInlineToken[] {
   const tokens: MarkdownInlineToken[] = [];
-  const len = text.length;
+  const len = Math.min(text.length, endOffset);
   let i = startOffset;
 
   while (i < len) {
@@ -372,104 +681,57 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
       continue;
     }
 
-    // Inline code span: `...` (supports multi-backtick spans)
+    // Inline code span: `...` (atomic leaf)
     if (ch === '`') {
-      let tickEnd = i;
-      while (tickEnd < len && text[tickEnd] === '`') tickEnd += 1;
-      const tickLen = tickEnd - i;
-      const delim = '`'.repeat(tickLen);
-
-      let searchFrom = tickEnd;
-      let closeIdx = -1;
-      while (searchFrom < len) {
-        const candidate = text.indexOf(delim, searchFrom);
-        if (candidate === -1) break;
-        const beforeOk = candidate === 0 || text[candidate - 1] !== '`';
-        const afterOk =
-          candidate + tickLen >= len || text[candidate + tickLen] !== '`';
-        if (beforeOk && afterOk) {
-          closeIdx = candidate;
-          break;
-        }
-        searchFrom = candidate + 1;
-      }
-
-      if (closeIdx > tickEnd) {
+      const code = matchInlineCodeSpan(text, i, len);
+      if (code) {
         tokens.push({
           kind: 'code',
           from: i,
-          to: closeIdx + tickLen,
-          contentFrom: tickEnd,
-          contentTo: closeIdx,
+          to: code.to,
+          contentFrom: code.contentFrom,
+          contentTo: code.contentTo,
         });
-        i = closeIdx + tickLen;
+        i = code.to;
         continue;
       }
-      i = tickEnd;
+      while (i < len && text[i] === '`') i += 1;
       continue;
     }
 
-    // Single-line display math: $$...$$
-    if (ch === '$' && text[i + 1] === '$') {
-      const closeIdx = findUnescapedDoubleDollar(text, i + 2);
-      if (closeIdx > i + 2) {
-        const expr = text.slice(i + 2, closeIdx).trim();
-        if (expr.length > 0) {
-          tokens.push({
-            kind: 'math_display',
-            from: i,
-            to: closeIdx + 2,
-            contentFrom: i + 2,
-            contentTo: closeIdx,
-            expr,
-          });
-          i = closeIdx + 2;
-          continue;
-        }
+    // Single-line display math: $$...$$ (atomic leaf)
+    if (ch === '$' && i + 1 < len && text[i + 1] === '$') {
+      const dm = matchDisplayMathSpan(text, i, len);
+      if (dm) {
+        tokens.push({
+          kind: 'math_display',
+          from: i,
+          to: dm.to,
+          contentFrom: dm.contentFrom,
+          contentTo: dm.contentTo,
+          expr: dm.expr,
+        });
+        i = dm.to;
+        continue;
       }
       i += 2;
       continue;
     }
 
-    // Inline math: $...$ (Pandoc/Obsidian rules to avoid currency false positives like `$5 and $10`)
-    if (ch === '$' && text[i + 1] !== '$') {
-      const nextCh = text[i + 1];
-      if (nextCh && nextCh !== ' ' && nextCh !== '\t') {
-        let closeIdx = -1;
-        for (let j = i + 1; j < len; j += 1) {
-          if (text[j] === '\\') {
-            j += 1;
-            continue;
-          }
-          if (text[j] === '$') {
-            // Do not match `$$` as an inline closer
-            if (text[j + 1] === '$') {
-              j += 1;
-              continue;
-            }
-            const prevCh = text[j - 1];
-            const afterCh = text[j + 1];
-            if (prevCh !== ' ' && prevCh !== '\t' && !isDigitChar(afterCh)) {
-              closeIdx = j;
-              break;
-            }
-          }
-        }
-        if (closeIdx > i + 1) {
-          const expr = text.slice(i + 1, closeIdx);
-          if (expr.trim().length > 0) {
-            tokens.push({
-              kind: 'math_inline',
-              from: i,
-              to: closeIdx + 1,
-              contentFrom: i + 1,
-              contentTo: closeIdx,
-              expr,
-            });
-            i = closeIdx + 1;
-            continue;
-          }
-        }
+    // Inline math: $...$ (atomic leaf; Pandoc/Obsidian rules avoid currency false positives)
+    if (ch === '$' && (i + 1 >= len || text[i + 1] !== '$')) {
+      const im = matchInlineMathSpan(text, i, len);
+      if (im) {
+        tokens.push({
+          kind: 'math_inline',
+          from: i,
+          to: im.to,
+          contentFrom: im.contentFrom,
+          contentTo: im.contentTo,
+          expr: im.expr,
+        });
+        i = im.to;
+        continue;
       }
     }
 
@@ -481,15 +743,22 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
           j += 1;
           continue;
         }
+        if (text[j] === '`' || text[j] === '$') {
+          const skipTo = skipAtomicSpan(text, j, len);
+          if (skipTo !== -1) {
+            j = skipTo - 1;
+            continue;
+          }
+        }
         if (text[j] === '[') break;
         if (text[j] === ']') {
           closeBracket = j;
           break;
         }
       }
-      if (closeBracket > i + 1 && text[closeBracket + 1] === '(') {
+      if (closeBracket > i + 1 && closeBracket + 1 < len && text[closeBracket + 1] === '(') {
         let closeParen = -1;
-        let depth = 0;
+        let parenDepth = 0;
         for (let j = closeBracket + 2; j < len; j += 1) {
           const c = text[j];
           if (c === '\\') {
@@ -498,13 +767,13 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
           }
           if (c === ' ' || c === '\t') break;
           if (c === '(') {
-            depth += 1;
+            parenDepth += 1;
           } else if (c === ')') {
-            if (depth === 0) {
+            if (parenDepth === 0) {
               closeParen = j;
               break;
             }
-            depth -= 1;
+            parenDepth -= 1;
           }
         }
         if (closeParen > closeBracket + 2) {
@@ -518,6 +787,9 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
               labelTo: closeBracket,
               url,
             });
+            if (depth < MAX_INLINE_NESTING_DEPTH) {
+              tokens.push(...parseMarkdownInline(text, i + 1, closeBracket, depth + 1));
+            }
             i = closeParen + 1;
             continue;
           }
@@ -526,30 +798,34 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
     }
 
     // Bold: **text** or __text__
-    if ((ch === '*' && text[i + 1] === '*') || (ch === '_' && text[i + 1] === '_')) {
-      const delim = ch + ch;
+    if (
+      i + 1 < len &&
+      ((ch === '*' && text[i + 1] === '*') || (ch === '_' && text[i + 1] === '_'))
+    ) {
       const wordBoundOk = ch === '*' || !isWordChar(text[i - 1]);
       if (wordBoundOk && i + 2 < len && text[i + 2] !== ' ' && text[i + 2] !== '\t') {
-        let searchFrom = i + 2;
         let closeIdx = -1;
-        while (searchFrom < len) {
-          const candidate = text.indexOf(delim, searchFrom);
-          if (candidate === -1) break;
-          const prevChar = text[candidate - 1];
-          const afterChar = text[candidate + 2];
-          const escaped = prevChar === '\\';
-          const trailingBoundOk = ch === '*' || !isWordChar(afterChar);
-          if (
-            !escaped &&
-            candidate > i + 2 &&
-            prevChar !== ' ' &&
-            prevChar !== '\t' &&
-            trailingBoundOk
-          ) {
-            closeIdx = candidate;
-            break;
+        for (let j = i + 2; j < len - 1; j += 1) {
+          if (text[j] === '\\') {
+            j += 1;
+            continue;
           }
-          searchFrom = candidate + 1;
+          if (text[j] === '`' || text[j] === '$') {
+            const skipTo = skipAtomicSpan(text, j, len);
+            if (skipTo !== -1) {
+              j = skipTo - 1;
+              continue;
+            }
+          }
+          if (text[j] === ch && text[j + 1] === ch) {
+            const prevChar = text[j - 1];
+            const afterChar = j + 2 < len ? text[j + 2] : text[j + 2];
+            const trailingBoundOk = ch === '*' || !isWordChar(afterChar);
+            if (j > i + 2 && prevChar !== ' ' && prevChar !== '\t' && trailingBoundOk) {
+              closeIdx = j;
+              break;
+            }
+          }
         }
         if (closeIdx !== -1) {
           tokens.push({
@@ -559,6 +835,9 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
             contentFrom: i + 2,
             contentTo: closeIdx,
           });
+          if (depth < MAX_INLINE_NESTING_DEPTH) {
+            tokens.push(...parseMarkdownInline(text, i + 2, closeIdx, depth + 1));
+          }
           i = closeIdx + 2;
           continue;
         }
@@ -566,19 +845,28 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
     }
 
     // Strikethrough: ~~text~~
-    if (ch === '~' && text[i + 1] === '~') {
+    if (i + 1 < len && ch === '~' && text[i + 1] === '~') {
       if (i + 2 < len && text[i + 2] !== ' ' && text[i + 2] !== '\t') {
-        let searchFrom = i + 2;
         let closeIdx = -1;
-        while (searchFrom < len) {
-          const candidate = text.indexOf('~~', searchFrom);
-          if (candidate === -1) break;
-          const prevChar = text[candidate - 1];
-          if (prevChar !== '\\' && candidate > i + 2 && prevChar !== ' ' && prevChar !== '\t') {
-            closeIdx = candidate;
-            break;
+        for (let j = i + 2; j < len - 1; j += 1) {
+          if (text[j] === '\\') {
+            j += 1;
+            continue;
           }
-          searchFrom = candidate + 1;
+          if (text[j] === '`' || text[j] === '$') {
+            const skipTo = skipAtomicSpan(text, j, len);
+            if (skipTo !== -1) {
+              j = skipTo - 1;
+              continue;
+            }
+          }
+          if (text[j] === '~' && text[j + 1] === '~') {
+            const prevChar = text[j - 1];
+            if (j > i + 2 && prevChar !== ' ' && prevChar !== '\t') {
+              closeIdx = j;
+              break;
+            }
+          }
         }
         if (closeIdx !== -1) {
           tokens.push({
@@ -588,6 +876,9 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
             contentFrom: i + 2,
             contentTo: closeIdx,
           });
+          if (depth < MAX_INLINE_NESTING_DEPTH) {
+            tokens.push(...parseMarkdownInline(text, i + 2, closeIdx, depth + 1));
+          }
           i = closeIdx + 2;
           continue;
         }
@@ -595,7 +886,10 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
     }
 
     // Italic: *text* or _text_
-    if ((ch === '*' && text[i + 1] !== '*') || (ch === '_' && text[i + 1] !== '_')) {
+    if (
+      (ch === '*' && (i + 1 >= len || text[i + 1] !== '*')) ||
+      (ch === '_' && (i + 1 >= len || text[i + 1] !== '_'))
+    ) {
       const wordBoundOk = ch === '*' || !isWordChar(text[i - 1]);
       if (wordBoundOk && i + 1 < len && text[i + 1] !== ' ' && text[i + 1] !== '\t') {
         let closeIdx = -1;
@@ -604,9 +898,16 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
             j += 1;
             continue;
           }
-          if (text[j] === ch && text[j + 1] !== ch && text[j - 1] !== ch) {
+          if (text[j] === '`' || text[j] === '$') {
+            const skipTo = skipAtomicSpan(text, j, len);
+            if (skipTo !== -1) {
+              j = skipTo - 1;
+              continue;
+            }
+          }
+          if (text[j] === ch && (j + 1 >= len || text[j + 1] !== ch) && text[j - 1] !== ch) {
             const prevChar = text[j - 1];
-            const afterChar = text[j + 1];
+            const afterChar = j + 1 < len ? text[j + 1] : text[j + 1];
             const trailingBoundOk = ch === '*' || !isWordChar(afterChar);
             if (j > i + 1 && prevChar !== ' ' && prevChar !== '\t' && trailingBoundOk) {
               closeIdx = j;
@@ -622,6 +923,9 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
             contentFrom: i + 1,
             contentTo: closeIdx,
           });
+          if (depth < MAX_INLINE_NESTING_DEPTH) {
+            tokens.push(...parseMarkdownInline(text, i + 1, closeIdx, depth + 1));
+          }
           i = closeIdx + 1;
           continue;
         }
@@ -897,48 +1201,246 @@ class TaskCheckboxWidget extends WidgetType {
   }
 }
 
-// ---- Multi-line Display Math StateField (CM6 requires block replacements in a StateField) ----
+function renderInlineRangeToFragment(
+  text: string,
+  start: number,
+  end: number,
+  depth = 0,
+): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  if (start >= end) return frag;
 
-interface MultiLineMathFieldValue {
-  blocks: MultiLineMathBlock[];
+  // Passing MAX_INLINE_NESTING_DEPTH yields only direct top-level tokens on [start, end)
+  const topTokens = parseMarkdownInline(text, start, end, MAX_INLINE_NESTING_DEPTH);
+  let cursor = start;
+
+  for (const tok of topTokens) {
+    if (tok.from > cursor) {
+      frag.appendChild(document.createTextNode(text.slice(cursor, tok.from)));
+    }
+
+    if (tok.kind === 'code') {
+      const codeEl = document.createElement('code');
+      codeEl.className = 'cx-md-inline-code';
+      codeEl.textContent = text.slice(tok.contentFrom, tok.contentTo);
+      frag.appendChild(codeEl);
+    } else if (tok.kind === 'math_inline' || tok.kind === 'math_display') {
+      const displayMode = tok.kind === 'math_display';
+      const html = renderKatexSafe(tok.expr, displayMode);
+      if (html) {
+        const span = document.createElement('span');
+        span.className = displayMode ? 'cx-md-math-block' : 'cx-md-math-inline';
+        span.innerHTML = html;
+        frag.appendChild(span);
+      } else {
+        frag.appendChild(document.createTextNode(text.slice(tok.from, tok.to)));
+      }
+    } else if (tok.kind === 'bold' || tok.kind === 'italic' || tok.kind === 'strike') {
+      const tag = tok.kind === 'bold' ? 'strong' : tok.kind === 'italic' ? 'em' : 'del';
+      const el = document.createElement(tag);
+      if (depth < MAX_INLINE_NESTING_DEPTH) {
+        el.appendChild(
+          renderInlineRangeToFragment(text, tok.contentFrom, tok.contentTo, depth + 1),
+        );
+      } else {
+        el.textContent = text.slice(tok.contentFrom, tok.contentTo);
+      }
+      frag.appendChild(el);
+    } else if (tok.kind === 'link') {
+      const safe = isSafeMarkdownLinkUrl(tok.url);
+      const el = document.createElement(safe ? 'a' : 'span');
+      el.className = 'cx-md-link';
+      if (safe) {
+        el.setAttribute('href', tok.url);
+        el.setAttribute('target', '_blank');
+        el.setAttribute('rel', 'noopener noreferrer');
+        el.setAttribute('title', `${tok.url} (Ctrl/Cmd+Click to open)`);
+      }
+      if (depth < MAX_INLINE_NESTING_DEPTH) {
+        el.appendChild(renderInlineRangeToFragment(text, tok.labelFrom, tok.labelTo, depth + 1));
+      } else {
+        el.textContent = text.slice(tok.labelFrom, tok.labelTo);
+      }
+      frag.appendChild(el);
+    }
+
+    cursor = tok.to;
+  }
+
+  if (cursor < end) {
+    frag.appendChild(document.createTextNode(text.slice(cursor, end)));
+  }
+  return frag;
+}
+
+class MarkdownTableWidget extends WidgetType {
+  private readonly signature: string;
+
+  constructor(
+    private readonly table: MarkdownTableBlock,
+    private readonly katexReady: boolean,
+  ) {
+    super();
+    this.signature = JSON.stringify({
+      from: table.from,
+      to: table.to,
+      headers: table.headers,
+      alignments: table.alignments,
+      rows: table.rows.map((r) => [r.lineFrom, r.cells]),
+      katexReady,
+    });
+  }
+
+  override eq(other: MarkdownTableWidget): boolean {
+    return this.signature === other.signature;
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cx-md-table-wrap';
+    wrap.setAttribute('data-md-table', 'true');
+    wrap.title = 'Click any row to edit Markdown table';
+
+    const tableEl = document.createElement('table');
+    tableEl.className = 'cx-md-table';
+
+    const thead = document.createElement('thead');
+    const headTr = document.createElement('tr');
+    headTr.setAttribute('data-row-from', String(this.table.headerLineFrom));
+    this.table.headers.forEach((cellText, colIdx) => {
+      const th = document.createElement('th');
+      const align = this.table.alignments[colIdx];
+      if (align) th.style.textAlign = align;
+      th.appendChild(renderInlineRangeToFragment(cellText, 0, cellText.length, 0));
+      headTr.appendChild(th);
+    });
+    thead.appendChild(headTr);
+    tableEl.appendChild(thead);
+
+    if (this.table.rows.length > 0) {
+      const tbody = document.createElement('tbody');
+      for (const row of this.table.rows) {
+        const tr = document.createElement('tr');
+        tr.setAttribute('data-row-from', String(row.lineFrom));
+        row.cells.forEach((cellText, colIdx) => {
+          const td = document.createElement('td');
+          const align = this.table.alignments[colIdx];
+          if (align) td.style.textAlign = align;
+          td.appendChild(renderInlineRangeToFragment(cellText, 0, cellText.length, 0));
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      }
+      tableEl.appendChild(tbody);
+    }
+
+    wrap.appendChild(tableEl);
+
+    wrap.addEventListener('mousedown', (ev) => {
+      const target = ev.target as HTMLElement | null;
+      const anchorEl = target?.closest('a[href]') as HTMLAnchorElement | null;
+      if (anchorEl && (ev.ctrlKey || ev.metaKey)) {
+        const href = anchorEl.getAttribute('href');
+        if (href && isSafeMarkdownLinkUrl(href)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          window.open(href, '_blank', 'noopener,noreferrer');
+          return;
+        }
+      }
+      ev.preventDefault();
+      const trEl = target?.closest('tr[data-row-from]') as HTMLElement | null;
+      const rawPos = Number(trEl?.getAttribute('data-row-from'));
+      const targetPos = Number.isFinite(rawPos)
+        ? Math.max(this.table.from, Math.min(rawPos, this.table.to))
+        : this.table.headerLineFrom;
+      view.dispatch({
+        selection: { anchor: targetPos },
+        scrollIntoView: true,
+      });
+      view.focus();
+    });
+
+    return wrap;
+  }
+
+  override ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+// ---- Multi-line Block StateField (display math $$...$$ + GFM tables) ----
+
+interface MarkdownBlocksFieldValue {
+  mathBlocks: MultiLineMathBlock[];
+  tables: MarkdownTableBlock[];
+  hasMath: boolean;
   decorations: DecorationSet;
 }
 
-function buildMultiLineMathDecorations(
-  blocks: MultiLineMathBlock[],
+function buildMarkdownBlockDecorations(
+  mathBlocks: MultiLineMathBlock[],
+  tables: MarkdownTableBlock[],
   selectionRanges: ReadonlyArray<{ from: number; to: number }>,
 ): DecorationSet {
-  if (blocks.length === 0 || !katexInstance) return Decoration.none;
   const decos: Range<Decoration>[] = [];
-  for (const block of blocks) {
-    if (isLineTouchedBySelection(block.from, block.to, selectionRanges)) {
+  const katexReady = Boolean(katexInstance);
+
+  if (katexReady) {
+    for (const block of mathBlocks) {
+      if (isLineTouchedBySelection(block.from, block.to, selectionRanges)) {
+        continue;
+      }
+      const html = renderKatexSafe(block.expr, true);
+      if (!html) continue;
+      decos.push(
+        Decoration.replace({
+          widget: new KatexMathWidget(block.expr, true, html, block.from, block.to),
+          block: true,
+        }).range(block.from, block.to),
+      );
+    }
+  }
+
+  for (const table of tables) {
+    if (isLineTouchedBySelection(table.from, table.to, selectionRanges)) {
       continue;
     }
-    const html = renderKatexSafe(block.expr, true);
-    if (!html) continue;
     decos.push(
       Decoration.replace({
-        widget: new KatexMathWidget(block.expr, true, html, block.from, block.to),
+        widget: new MarkdownTableWidget(table, katexReady),
         block: true,
-      }).range(block.from, block.to),
+      }).range(table.from, table.to),
     );
   }
+
   return Decoration.set(decos, true);
 }
 
-function scanMultiLineBlocksForDoc(doc: Text): MultiLineMathBlock[] {
-  return findMultiLineMathBlocks(doc.lines, (ln) => {
+function scanMarkdownBlocksForDoc(doc: Text): {
+  mathBlocks: MultiLineMathBlock[];
+  tables: MarkdownTableBlock[];
+  hasMath: boolean;
+} {
+  const getLine = (ln: number) => {
     const line = doc.line(ln);
     return { from: line.from, to: line.to, text: line.text };
-  });
+  };
+  const fenceStates = computeFenceStates(doc.lines, (ln) => doc.line(ln).text, doc.lines);
+  const mathBlocks = findMultiLineMathBlocks(doc.lines, getLine, fenceStates);
+  const tables = findMarkdownTables(doc.lines, getLine, fenceStates, mathBlocks);
+  const hasMath = mathBlocks.length > 0 || tables.some((t) => t.hasMath);
+  return { mathBlocks, tables, hasMath };
 }
 
-const multiLineMathStateField = StateField.define<MultiLineMathFieldValue>({
+const markdownBlocksStateField = StateField.define<MarkdownBlocksFieldValue>({
   create(state) {
-    const blocks = scanMultiLineBlocksForDoc(state.doc);
+    const { mathBlocks, tables, hasMath } = scanMarkdownBlocksForDoc(state.doc);
     return {
-      blocks,
-      decorations: buildMultiLineMathDecorations(blocks, state.selection.ranges),
+      mathBlocks,
+      tables,
+      hasMath,
+      decorations: buildMarkdownBlockDecorations(mathBlocks, tables, state.selection.ranges),
     };
   },
   update(value, tr) {
@@ -946,10 +1448,18 @@ const multiLineMathStateField = StateField.define<MultiLineMathFieldValue>({
     if (!tr.docChanged && !tr.selection && !katexJustLoaded) {
       return value;
     }
-    const blocks = tr.docChanged ? scanMultiLineBlocksForDoc(tr.state.doc) : value.blocks;
+    const scanned = tr.docChanged
+      ? scanMarkdownBlocksForDoc(tr.state.doc)
+      : { mathBlocks: value.mathBlocks, tables: value.tables, hasMath: value.hasMath };
     return {
-      blocks,
-      decorations: buildMultiLineMathDecorations(blocks, tr.state.selection.ranges),
+      mathBlocks: scanned.mathBlocks,
+      tables: scanned.tables,
+      hasMath: scanned.hasMath,
+      decorations: buildMarkdownBlockDecorations(
+        scanned.mathBlocks,
+        scanned.tables,
+        tr.state.selection.ranges,
+      ),
     };
   },
   provide: (field) => EditorView.decorations.from(field, (val) => val.decorations),
@@ -960,9 +1470,11 @@ function buildDecorationsForVisibleRanges(
   visibleRanges: ReadonlyArray<{ from: number; to: number }>,
   editable: boolean,
   multiLineBlocks: MultiLineMathBlock[],
+  tables: MarkdownTableBlock[],
+  blocksHaveMath: boolean,
 ): { decorations: DecorationSet; sawMath: boolean } {
   const doc: Text = state.doc;
-  let sawMath = multiLineBlocks.length > 0;
+  let sawMath = blocksHaveMath;
   if (visibleRanges.length === 0) return { decorations: Decoration.none, sawMath };
 
   let maxVisibleLine = 1;
@@ -980,9 +1492,12 @@ function buildDecorationsForVisibleRanges(
   const decos: Range<Decoration>[] = [];
   const visitedLines = new Set<number>();
 
-  const isLineInsideMultiLineMath = (ln: number): boolean => {
+  const isLineOwnedByBlockField = (ln: number): boolean => {
     for (const b of multiLineBlocks) {
       if (ln >= b.startLine && ln <= b.endLine) return true;
+    }
+    for (const t of tables) {
+      if (ln >= t.startLine && ln <= t.endLine) return true;
     }
     return false;
   };
@@ -998,9 +1513,9 @@ function buildDecorationsForVisibleRanges(
       }
       visitedLines.add(ln);
 
-      // Multi-line $$...$$ blocks are owned by multiLineMathStateField; do not run
-      // Markdown inline emphasis over raw LaTeX lines when a multi-line block is active.
-      if (isLineInsideMultiLineMath(ln)) {
+      // Multi-line $$...$$ blocks and GFM tables are owned by markdownBlocksStateField;
+      // skip them here so raw LaTeX/table rows are not double-decorated.
+      if (isLineOwnedByBlockField(ln)) {
         ln += 1;
         continue;
       }
@@ -1199,8 +1714,15 @@ export function buildMarkdownLivePreviewExtension(
         state: EditorState,
         visibleRanges: ReadonlyArray<{ from: number; to: number }>,
       ) {
-        const blocks = state.field(multiLineMathStateField, false)?.blocks ?? [];
-        return buildDecorationsForVisibleRanges(state, visibleRanges, editable, blocks);
+        const blockState = state.field(markdownBlocksStateField, false);
+        return buildDecorationsForVisibleRanges(
+          state,
+          visibleRanges,
+          editable,
+          blockState?.mathBlocks ?? [],
+          blockState?.tables ?? [],
+          blockState?.hasMath ?? false,
+        );
       }
 
       private requestKatex(): void {
@@ -1257,7 +1779,7 @@ export function buildMarkdownLivePreviewExtension(
 
   return [
     EditorView.editorAttributes.of({ class: 'cx-md-live-editor' }),
-    multiLineMathStateField,
+    markdownBlocksStateField,
     livePreviewPlugin,
     linkClickHandler,
   ];

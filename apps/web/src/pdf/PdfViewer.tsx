@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import {
   RefreshCw,
@@ -49,210 +49,350 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   import.meta.url,
 ).toString();
 
+export const PDF_MIN_SCALE = 0.5;
+export const PDF_MAX_SCALE = 2.5;
+export const PDF_DEFAULT_SCALE = 1.15;
+export const PDF_DEFAULT_PAGE_WIDTH = 612;
+export const PDF_DEFAULT_PAGE_HEIGHT = 792;
+export const PDF_ZOOM_DEBOUNCE_MS = 140;
+export const PDF_MAX_DPR = 2;
+
+const EMPTY_HIGHLIGHT_RECTS: SyncTeXRect[] = [];
+
+export function clampPdfScale(scale: number): number {
+  if (!Number.isFinite(scale)) return PDF_DEFAULT_SCALE;
+  const clamped = Math.max(PDF_MIN_SCALE, Math.min(PDF_MAX_SCALE, scale));
+  return Math.round(clamped * 100) / 100;
+}
+
+/**
+ * Preserves the reading midpoint in the PDF scroll container when zooming from
+ * `prevScale` to `nextScale`.
+ */
+export function computeZoomScrollTop(params: {
+  scrollTop: number;
+  clientHeight: number;
+  prevScale: number;
+  nextScale: number;
+}): number {
+  const { scrollTop, clientHeight, prevScale, nextScale } = params;
+  if (
+    !Number.isFinite(scrollTop) ||
+    !Number.isFinite(clientHeight) ||
+    !Number.isFinite(prevScale) ||
+    !Number.isFinite(nextScale) ||
+    prevScale <= 0 ||
+    nextScale <= 0
+  ) {
+    return Math.max(0, Number.isFinite(scrollTop) ? Math.round(scrollTop) : 0);
+  }
+  const midpoint = scrollTop + clientHeight / 2;
+  const nextTop = midpoint * (nextScale / prevScale) - clientHeight / 2;
+  return Math.max(0, Math.round(nextTop));
+}
+
+/**
+ * Computes a fallback/initial visible page window around `centerPage` clamped to `[1, numPages]`.
+ * On initial document load (`centerPage = 1, radius = 2`), yields pages `{1, 2, 3}`.
+ */
+export function computeVisiblePageWindow(
+  centerPage: number,
+  numPages: number,
+  radius = 2,
+): Set<number> {
+  const result = new Set<number>();
+  if (!Number.isFinite(numPages) || numPages <= 0) return result;
+  const total = Math.floor(numPages);
+  const safeCenter = Math.max(1, Math.min(total, Math.floor(centerPage || 1)));
+  const safeRadius = Math.max(0, Math.floor(radius));
+  const start = Math.max(1, safeCenter - safeRadius);
+  const end = Math.min(total, safeCenter + safeRadius);
+  for (let p = start; p <= end; p += 1) {
+    result.add(p);
+  }
+  return result;
+}
+
 interface PdfPageCardProps {
   doc: pdfjsLib.PDFDocumentProxy;
   docVersion: number;
   pageNumber: number;
   scale: number;
+  renderScale: number;
+  defaultWidth: number;
+  defaultHeight: number;
+  isVisible: boolean;
   shouldInvertPdf: boolean;
   modKeyHeld: boolean;
   highlightRects: SyncTeXRect[];
   registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
-  onInverseSync: (pageNumber: number, xPt: number, yPt: number) => void;
+  onInverseSync: (pageNumber: number, xPt: number, yPt: number) => void | Promise<void>;
 }
 
 /**
- * Single rendered PDF page with double-buffered zero-white-flash canvas swap,
+ * Single rendered PDF page with instant CSS zoom, debounced double-buffered
+ * zero-white-flash canvas rasterization, viewport-virtualized rendering,
  * selectable PDF.js TextLayer, per-page inverse SyncTeX, and forward SyncTeX highlights.
  */
-const PdfPageCard: React.FC<PdfPageCardProps> = ({
-  doc,
-  docVersion,
-  pageNumber,
-  scale,
-  shouldInvertPdf,
-  modKeyHeld,
-  highlightRects,
-  registerPageEl,
-  onInverseSync,
-}) => {
-  const visibleCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const textLayerRef = useRef<HTMLDivElement | null>(null);
-  const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
-  const textLayerTaskRef = useRef<pdfjsLib.TextLayer | null>(null);
-  const firstHighlightRef = useRef<HTMLDivElement | null>(null);
+const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
+  ({
+    doc,
+    docVersion,
+    pageNumber,
+    scale,
+    renderScale,
+    defaultWidth,
+    defaultHeight,
+    isVisible,
+    shouldInvertPdf,
+    modKeyHeld,
+    highlightRects,
+    registerPageEl,
+    onInverseSync,
+  }) => {
+    const visibleCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const textLayerRef = useRef<HTMLDivElement | null>(null);
+    const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
+    const textLayerTaskRef = useRef<pdfjsLib.TextLayer | null>(null);
+    const firstHighlightRef = useRef<HTMLDivElement | null>(null);
+    const lastRenderedRef = useRef<{
+      doc: pdfjsLib.PDFDocumentProxy;
+      docVersion: number;
+      renderScale: number;
+    } | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
+    const [intrinsicSize, setIntrinsicSize] = useState<{ width: number; height: number } | null>(
+      null,
+    );
+    const [textLayerMetrics, setTextLayerMetrics] = useState<{
+      width: number;
+      height: number;
+      scale: number;
+    } | null>(null);
 
-    (async () => {
-      const visibleCanvas = visibleCanvasRef.current;
-      if (!visibleCanvas) return;
+    const baseWidth = intrinsicSize?.width ?? defaultWidth;
+    const baseHeight = intrinsicSize?.height ?? defaultHeight;
+    const cssWidth = Math.max(1, Math.floor(baseWidth * scale));
+    const cssHeight = Math.max(1, Math.floor(baseHeight * scale));
 
-      const page = await doc.getPage(pageNumber);
-      if (cancelled) return;
+    const pageElRef = useCallback(
+      (el: HTMLDivElement | null) => {
+        registerPageEl(pageNumber, el);
+      },
+      [pageNumber, registerPageEl],
+    );
 
-      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-      const viewport = page.getViewport({ scale: scale * dpr });
-
-      if (!offscreenCanvasRef.current) {
-        offscreenCanvasRef.current = document.createElement('canvas');
+    useEffect(() => {
+      if (!isVisible) return;
+      if (
+        lastRenderedRef.current &&
+        lastRenderedRef.current.doc === doc &&
+        lastRenderedRef.current.docVersion === docVersion &&
+        lastRenderedRef.current.renderScale === renderScale
+      ) {
+        return;
       }
-      const buffer = offscreenCanvasRef.current;
-      buffer.width = Math.floor(viewport.width);
-      buffer.height = Math.floor(viewport.height);
 
-      const bufCtx = buffer.getContext('2d');
-      if (!bufCtx) return;
+      let cancelled = false;
 
-      if (renderTaskRef.current) {
-        try {
-          renderTaskRef.current.cancel();
-        } catch {
-          // ignore cancelled render task
+      (async () => {
+        const visibleCanvas = visibleCanvasRef.current;
+        if (!visibleCanvas) return;
+
+        const page = await doc.getPage(pageNumber);
+        if (cancelled) return;
+
+        const baseViewport = page.getViewport({ scale: 1 });
+        setIntrinsicSize((prev) =>
+          prev &&
+          Math.abs(prev.width - baseViewport.width) < 0.5 &&
+          Math.abs(prev.height - baseViewport.height) < 0.5
+            ? prev
+            : { width: baseViewport.width, height: baseViewport.height },
+        );
+
+        const dpr =
+          typeof window !== 'undefined'
+            ? Math.min(window.devicePixelRatio || 1, PDF_MAX_DPR)
+            : 1;
+        const viewport = page.getViewport({ scale: renderScale * dpr });
+
+        if (!offscreenCanvasRef.current) {
+          offscreenCanvasRef.current = document.createElement('canvas');
         }
-        renderTaskRef.current = null;
-      }
+        const buffer = offscreenCanvasRef.current;
+        buffer.width = Math.max(1, Math.floor(viewport.width));
+        buffer.height = Math.max(1, Math.floor(viewport.height));
 
-      const task = page.render({ canvasContext: bufCtx, viewport });
-      renderTaskRef.current = task;
-      try {
-        await task.promise;
-      } catch (err) {
-        if (err instanceof Error && err.name === 'RenderingCancelledException') return;
-        throw err;
-      } finally {
-        if (renderTaskRef.current === task) {
+        const bufCtx = buffer.getContext('2d');
+        if (!bufCtx) return;
+
+        if (renderTaskRef.current) {
+          try {
+            renderTaskRef.current.cancel();
+          } catch {
+            // ignore cancelled render task
+          }
           renderTaskRef.current = null;
         }
-      }
 
-      if (cancelled || !visibleCanvasRef.current) return;
-
-      // Atomic swap to visible canvas (zero blank flash)
-      visibleCanvas.width = buffer.width;
-      visibleCanvas.height = buffer.height;
-      visibleCanvas.style.width = `${Math.floor(viewport.width / dpr)}px`;
-      visibleCanvas.style.height = `${Math.floor(viewport.height / dpr)}px`;
-
-      const visCtx = visibleCanvas.getContext('2d');
-      if (visCtx) {
-        visCtx.drawImage(buffer, 0, 0);
-      }
-
-      // Render selectable PDF.js TextLayer aligned to CSS viewport
-      const textLayerEl = textLayerRef.current;
-      if (textLayerEl) {
-        if (textLayerTaskRef.current) {
-          try {
-            textLayerTaskRef.current.cancel();
-          } catch {
-            // ignore cancelled text layer
-          }
-          textLayerTaskRef.current = null;
-        }
-        textLayerEl.innerHTML = '';
-        const cssViewport = page.getViewport({ scale });
-        textLayerEl.style.width = `${Math.floor(cssViewport.width)}px`;
-        textLayerEl.style.height = `${Math.floor(cssViewport.height)}px`;
-        textLayerEl.style.setProperty('--scale-factor', String(scale));
-
-        const textLayer = new pdfjsLib.TextLayer({
-          textContentSource: page.streamTextContent(),
-          container: textLayerEl,
-          viewport: cssViewport,
-        });
-        textLayerTaskRef.current = textLayer;
+        const task = page.render({ canvasContext: bufCtx, viewport });
+        renderTaskRef.current = task;
         try {
-          await textLayer.render();
-        } catch {
-          // Non-fatal: canvas remains visible even if text layer is cancelled
+          await task.promise;
+        } catch (err) {
+          if (err instanceof Error && err.name === 'RenderingCancelledException') return;
+          throw err;
         } finally {
-          if (textLayerTaskRef.current === textLayer) {
+          if (renderTaskRef.current === task) {
+            renderTaskRef.current = null;
+          }
+        }
+
+        if (cancelled || !visibleCanvasRef.current) return;
+
+        // Atomic swap to visible canvas (zero blank flash)
+        visibleCanvas.width = buffer.width;
+        visibleCanvas.height = buffer.height;
+
+        const visCtx = visibleCanvas.getContext('2d');
+        if (visCtx) {
+          visCtx.drawImage(buffer, 0, 0);
+        }
+
+        lastRenderedRef.current = { doc, docVersion, renderScale };
+
+        // Render selectable PDF.js TextLayer aligned to CSS viewport
+        const textLayerEl = textLayerRef.current;
+        if (textLayerEl) {
+          if (textLayerTaskRef.current) {
+            try {
+              textLayerTaskRef.current.cancel();
+            } catch {
+              // ignore cancelled text layer
+            }
             textLayerTaskRef.current = null;
           }
-        }
-      }
-    })().catch(() => {
-      // Ignore cancelled page render during rapid recompile/zoom
-    });
+          textLayerEl.innerHTML = '';
+          const cssViewport = page.getViewport({ scale: renderScale });
+          const tlWidth = Math.max(1, Math.floor(cssViewport.width));
+          const tlHeight = Math.max(1, Math.floor(cssViewport.height));
+          textLayerEl.style.setProperty('--scale-factor', String(renderScale));
+          setTextLayerMetrics({ width: tlWidth, height: tlHeight, scale: renderScale });
 
-    return () => {
-      cancelled = true;
-      try {
-        renderTaskRef.current?.cancel();
-      } catch {
-        // ignore
-      }
-      try {
-        textLayerTaskRef.current?.cancel();
-      } catch {
-        // ignore
-      }
+          const textLayer = new pdfjsLib.TextLayer({
+            textContentSource: page.streamTextContent(),
+            container: textLayerEl,
+            viewport: cssViewport,
+          });
+          textLayerTaskRef.current = textLayer;
+          try {
+            await textLayer.render();
+          } catch {
+            // Non-fatal: canvas remains visible even if text layer is cancelled
+          } finally {
+            if (textLayerTaskRef.current === textLayer) {
+              textLayerTaskRef.current = null;
+            }
+          }
+        }
+      })().catch(() => {
+        // Ignore cancelled page render during rapid recompile/zoom
+      });
+
+      return () => {
+        cancelled = true;
+        try {
+          renderTaskRef.current?.cancel();
+        } catch {
+          // ignore
+        }
+        try {
+          textLayerTaskRef.current?.cancel();
+        } catch {
+          // ignore
+        }
+      };
+    }, [doc, docVersion, pageNumber, renderScale, isVisible]);
+
+    // Smoothly scroll first forward-SyncTeX highlight rect into view when active on this page
+    useEffect(() => {
+      if (highlightRects.length === 0) return;
+      const frame = requestAnimationFrame(() => {
+        firstHighlightRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      });
+      return () => cancelAnimationFrame(frame);
+    }, [highlightRects]);
+
+    const dispatchInverse = (e: React.MouseEvent<HTMLDivElement>) => {
+      const canvas = visibleCanvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const xPt = (e.clientX - rect.left) / scale;
+      const yPt = (e.clientY - rect.top) / scale;
+      void onInverseSync(pageNumber, xPt, yPt);
     };
-  }, [doc, docVersion, pageNumber, scale]);
 
-  // Smoothly scroll first forward-SyncTeX highlight rect into view when active on this page
-  useEffect(() => {
-    if (highlightRects.length === 0) return;
-    const frame = requestAnimationFrame(() => {
-      firstHighlightRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [highlightRects]);
+    const textLayerStyle = useMemo<React.CSSProperties | undefined>(() => {
+      if (!textLayerMetrics) return undefined;
+      const ratio = textLayerMetrics.scale > 0 ? scale / textLayerMetrics.scale : 1;
+      const needsTransform = Math.abs(ratio - 1) > 0.001;
+      return {
+        width: `${textLayerMetrics.width}px`,
+        height: `${textLayerMetrics.height}px`,
+        transformOrigin: '0 0',
+        ...(needsTransform ? { transform: `scale(${ratio})` } : {}),
+      };
+    }, [textLayerMetrics, scale]);
 
-  const dispatchInverse = (e: React.MouseEvent<HTMLDivElement>) => {
-    const canvas = visibleCanvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const xPt = (e.clientX - rect.left) / scale;
-    const yPt = (e.clientY - rect.top) / scale;
-    onInverseSync(pageNumber, xPt, yPt);
-  };
-
-  return (
-    <div
-      ref={(el) => registerPageEl(pageNumber, el)}
-      data-pdf-page={pageNumber}
-      onClick={(e) => {
-        if (e.ctrlKey || e.metaKey) {
-          e.preventDefault();
-          dispatchInverse(e);
-        }
-      }}
-      onDoubleClick={(e) => dispatchInverse(e)}
-      className={`group/page relative inline-block shadow-md bg-white border border-gray-200 rounded-xs ${
-        modKeyHeld ? 'cursor-pointer' : 'cursor-default'
-      }`}
-    >
-      <canvas
-        ref={visibleCanvasRef}
-        className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
-      />
+    return (
       <div
-        ref={textLayerRef}
-        className={`colatex-pdf-text-layer ${modKeyHeld ? 'synctex-mod-held' : ''}`}
-      />
-      {highlightRects.map((rect, idx) => (
-        <div
-          key={idx}
-          ref={idx === 0 ? firstHighlightRef : undefined}
-          className="pointer-events-none absolute z-10 bg-amber-300/35 border border-amber-500/70 rounded-xs transition-opacity"
-          style={{
-            left: `${rect.x * scale}px`,
-            top: `${rect.y * scale}px`,
-            width: `${Math.max(18, rect.width * scale)}px`,
-            height: `${Math.max(12, rect.height * scale)}px`,
-          }}
+        ref={pageElRef}
+        data-pdf-page={pageNumber}
+        onClick={(e) => {
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            dispatchInverse(e);
+          }
+        }}
+        onDoubleClick={(e) => dispatchInverse(e)}
+        style={{ width: `${cssWidth}px`, height: `${cssHeight}px` }}
+        className={`group/page relative inline-block shadow-md bg-white border border-gray-200 rounded-xs shrink-0 ${
+          modKeyHeld ? 'cursor-pointer' : 'cursor-default'
+        }`}
+      >
+        <canvas
+          ref={visibleCanvasRef}
+          style={{ width: `${cssWidth}px`, height: `${cssHeight}px` }}
+          className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
         />
-      ))}
-      <span className="pointer-events-none absolute bottom-1.5 right-2 z-10 px-1.5 py-0.5 rounded bg-gray-900/60 text-white text-[10px] font-mono opacity-0 group-hover/page:opacity-100 transition-opacity">
-        p.{pageNumber}
-      </span>
-    </div>
-  );
-};
+        <div
+          ref={textLayerRef}
+          style={textLayerStyle}
+          className={`colatex-pdf-text-layer ${modKeyHeld ? 'synctex-mod-held' : ''}`}
+        />
+        {highlightRects.map((rect, idx) => (
+          <div
+            key={idx}
+            ref={idx === 0 ? firstHighlightRef : undefined}
+            className="pointer-events-none absolute z-10 bg-amber-300/35 border border-amber-500/70 rounded-xs transition-opacity"
+            style={{
+              left: `${rect.x * scale}px`,
+              top: `${rect.y * scale}px`,
+              width: `${Math.max(18, rect.width * scale)}px`,
+              height: `${Math.max(12, rect.height * scale)}px`,
+            }}
+          />
+        ))}
+        <span className="pointer-events-none absolute bottom-1.5 right-2 z-10 px-1.5 py-0.5 rounded bg-gray-900/60 text-white text-[10px] font-mono opacity-0 group-hover/page:opacity-100 transition-opacity">
+          p.{pageNumber}
+        </span>
+      </div>
+    );
+  },
+);
+PdfPageCard.displayName = 'PdfPageCard';
 
 interface VisualDiffPageMetrics {
   hasVisualChange: boolean;
@@ -269,6 +409,10 @@ interface VisualDiffPageCardProps {
   docVersion: number;
   pageNumber: number;
   scale: number;
+  renderScale: number;
+  defaultWidth: number;
+  defaultHeight: number;
+  isVisible: boolean;
   layout: VisualDiffLayout;
   shouldInvertPdf: boolean;
   registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
@@ -320,112 +464,164 @@ const BandHighlightOverlay: React.FC<{
   );
 };
 
-const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = ({
-  baseDoc,
-  propDoc,
-  docVersion,
-  pageNumber,
-  scale,
-  layout,
-  shouldInvertPdf,
-  registerPageEl,
-  onMetrics,
-}) => {
-  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const propCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const swipeContainerRef = useRef<HTMLDivElement | null>(null);
-  const swipeDraggingRef = useRef(false);
+const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = React.memo(
+  ({
+    baseDoc,
+    propDoc,
+    docVersion,
+    pageNumber,
+    scale,
+    renderScale,
+    defaultWidth,
+    defaultHeight,
+    isVisible,
+    layout,
+    shouldInvertPdf,
+    registerPageEl,
+    onMetrics,
+  }) => {
+    const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const propCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const swipeContainerRef = useRef<HTMLDivElement | null>(null);
+    const swipeDraggingRef = useRef(false);
+    const lastRenderedRef = useRef<{
+      baseDoc: pdfjsLib.PDFDocumentProxy | null;
+      propDoc: pdfjsLib.PDFDocumentProxy;
+      docVersion: number;
+      renderScale: number;
+      layout: VisualDiffLayout;
+    } | null>(null);
 
-  const [pageSize, setPageSize] = useState<{ width: number; height: number }>({
-    width: 0,
-    height: 0,
-  });
-  const [removedBands, setRemovedBands] = useState<PdfContentBand[]>([]);
-  const [addedBands, setAddedBands] = useState<PdfContentBand[]>([]);
-  const [pageStatus, setPageStatus] = useState<VisualDiffPageMetrics | null>(null);
-  const [swipePct, setSwipePct] = useState(50);
+    const [intrinsicSize, setIntrinsicSize] = useState<{ width: number; height: number } | null>(
+      null,
+    );
+    const [removedBands, setRemovedBands] = useState<PdfContentBand[]>([]);
+    const [addedBands, setAddedBands] = useState<PdfContentBand[]>([]);
+    const [pageStatus, setPageStatus] = useState<VisualDiffPageMetrics | null>(null);
+    const [swipePct, setSwipePct] = useState(50);
 
-  const hasBase = Boolean(baseDoc && pageNumber <= baseDoc.numPages);
-  const hasProp = pageNumber <= propDoc.numPages;
+    const hasBase = Boolean(baseDoc && pageNumber <= baseDoc.numPages);
+    const hasProp = pageNumber <= propDoc.numPages;
 
-  useEffect(() => {
-    let cancelled = false;
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const cssScale = layout === 'side_by_side' ? Math.max(0.45, scale * 0.68) : scale;
-    const hiResScale = cssScale * dpr;
+    const effectiveCssScale = layout === 'side_by_side' ? Math.max(0.45, scale * 0.68) : scale;
+    const baseW = intrinsicSize?.width ?? defaultWidth;
+    const baseH = intrinsicSize?.height ?? defaultHeight;
+    const displayWidth = Math.max(1, Math.floor(baseW * effectiveCssScale));
+    const displayHeight = Math.max(1, Math.floor(baseH * effectiveCssScale));
 
-    (async () => {
-      const [baseOff, propOff] = await Promise.all([
-        hasBase && baseDoc
-          ? renderPdfPageToOffscreen(baseDoc, pageNumber, hiResScale)
-          : Promise.resolve(null),
-        hasProp
-          ? renderPdfPageToOffscreen(propDoc, pageNumber, hiResScale)
-          : Promise.resolve(null),
-      ]);
-      if (cancelled) return;
+    const pageElRef = useCallback(
+      (el: HTMLDivElement | null) => {
+        registerPageEl(pageNumber, el);
+      },
+      [pageNumber, registerPageEl],
+    );
 
-      const hiWidth = Math.max(baseOff?.width ?? 0, propOff?.width ?? 0, 1);
-      const hiHeight = Math.max(baseOff?.height ?? 0, propOff?.height ?? 0, 1);
-      const cssWidth = Math.max(1, Math.round(hiWidth / dpr));
-      const cssHeight = Math.max(1, Math.round(hiHeight / dpr));
+    useEffect(() => {
+      if (!isVisible) return;
+      if (
+        lastRenderedRef.current &&
+        lastRenderedRef.current.baseDoc === baseDoc &&
+        lastRenderedRef.current.propDoc === propDoc &&
+        lastRenderedRef.current.docVersion === docVersion &&
+        lastRenderedRef.current.renderScale === renderScale &&
+        lastRenderedRef.current.layout === layout
+      ) {
+        return;
+      }
 
-      // Compute shift-tolerant LCS content-band diff at crisp 1x CSS resolution
-      const baseRgba = extractNormalizedCanvasRgba(baseOff, cssWidth, cssHeight);
-      const propRgba = extractNormalizedCanvasRgba(propOff, cssWidth, cssHeight);
-      const bandDiff =
-        hasBase && hasProp
-          ? computePdfBandDiff(baseRgba, propRgba, cssWidth, cssHeight)
-          : {
-              removedBands: [],
-              addedBands: [],
-              hasVisualChange: true,
-              changedBandCount: 1,
-            };
+      let cancelled = false;
+      const dpr =
+        typeof window !== 'undefined'
+          ? Math.min(window.devicePixelRatio || 1, PDF_MAX_DPR)
+          : 1;
+      const cssScale = layout === 'side_by_side' ? Math.max(0.45, renderScale * 0.68) : renderScale;
+      const hiResScale = cssScale * dpr;
 
-      if (cancelled) return;
+      (async () => {
+        const [baseOff, propOff] = await Promise.all([
+          hasBase && baseDoc
+            ? renderPdfPageToOffscreen(baseDoc, pageNumber, hiResScale)
+            : Promise.resolve(null),
+          hasProp
+            ? renderPdfPageToOffscreen(propDoc, pageNumber, hiResScale)
+            : Promise.resolve(null),
+        ]);
+        if (cancelled) return;
 
-      const drawCrispCanvas = (
-        target: HTMLCanvasElement | null,
-        source: HTMLCanvasElement | null,
-      ) => {
-        if (!target) return;
-        target.width = hiWidth;
-        target.height = hiHeight;
-        target.style.width = `${cssWidth}px`;
-        target.style.height = `${cssHeight}px`;
-        const ctx = target.getContext('2d');
-        if (!ctx) return;
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, hiWidth, hiHeight);
-        if (source) {
-          ctx.drawImage(source, 0, 0);
+        const hiWidth = Math.max(baseOff?.width ?? 0, propOff?.width ?? 0, 1);
+        const hiHeight = Math.max(baseOff?.height ?? 0, propOff?.height ?? 0, 1);
+        const cssWidth = Math.max(1, Math.round(hiWidth / dpr));
+        const cssHeight = Math.max(1, Math.round(hiHeight / dpr));
+
+        // Compute shift-tolerant LCS content-band diff at crisp 1x CSS resolution
+        const baseRgba = extractNormalizedCanvasRgba(baseOff, cssWidth, cssHeight);
+        const propRgba = extractNormalizedCanvasRgba(propOff, cssWidth, cssHeight);
+        const bandDiff =
+          hasBase && hasProp
+            ? computePdfBandDiff(baseRgba, propRgba, cssWidth, cssHeight)
+            : {
+                removedBands: [],
+                addedBands: [],
+                hasVisualChange: true,
+                changedBandCount: 1,
+              };
+
+        if (cancelled) return;
+
+        const drawCrispCanvas = (
+          target: HTMLCanvasElement | null,
+          source: HTMLCanvasElement | null,
+        ) => {
+          if (!target) return;
+          target.width = hiWidth;
+          target.height = hiHeight;
+          const ctx = target.getContext('2d');
+          if (!ctx) return;
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, hiWidth, hiHeight);
+          if (source) {
+            ctx.drawImage(source, 0, 0);
+          }
+        };
+
+        drawCrispCanvas(baseCanvasRef.current, baseOff);
+        drawCrispCanvas(propCanvasRef.current, propOff);
+
+        lastRenderedRef.current = { baseDoc, propDoc, docVersion, renderScale, layout };
+
+        if (cssScale > 0) {
+          setIntrinsicSize({ width: cssWidth / cssScale, height: cssHeight / cssScale });
         }
+        setRemovedBands(bandDiff.removedBands);
+        setAddedBands(bandDiff.addedBands);
+
+        const metrics: VisualDiffPageMetrics = {
+          hasVisualChange: bandDiff.hasVisualChange || !hasBase || !hasProp,
+          changedBandCount: bandDiff.changedBandCount,
+          isNewPage: !hasBase && hasProp,
+          isDeletedPage: hasBase && !hasProp,
+        };
+        setPageStatus(metrics);
+        onMetrics(pageNumber, metrics);
+      })().catch(() => {
+        // Ignore cancelled visual diff render
+      });
+
+      return () => {
+        cancelled = true;
       };
-
-      drawCrispCanvas(baseCanvasRef.current, baseOff);
-      drawCrispCanvas(propCanvasRef.current, propOff);
-
-      setPageSize({ width: cssWidth, height: cssHeight });
-      setRemovedBands(bandDiff.removedBands);
-      setAddedBands(bandDiff.addedBands);
-
-      const metrics: VisualDiffPageMetrics = {
-        hasVisualChange: bandDiff.hasVisualChange || !hasBase || !hasProp,
-        changedBandCount: bandDiff.changedBandCount,
-        isNewPage: !hasBase && hasProp,
-        isDeletedPage: hasBase && !hasProp,
-      };
-      setPageStatus(metrics);
-      onMetrics(pageNumber, metrics);
-    })().catch(() => {
-      // Ignore cancelled visual diff render
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [baseDoc, propDoc, docVersion, pageNumber, scale, layout, hasBase, hasProp, onMetrics]);
+    }, [
+      baseDoc,
+      propDoc,
+      docVersion,
+      pageNumber,
+      renderScale,
+      layout,
+      hasBase,
+      hasProp,
+      isVisible,
+      onMetrics,
+    ]);
 
   const updateSwipeFromClientX = useCallback((clientX: number) => {
     const el = swipeContainerRef.current;
@@ -447,152 +643,156 @@ const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = ({
           }
         : { label: 'Unchanged', cls: 'bg-gray-100 text-gray-500 border-gray-200' };
 
-  return (
-    <div
-      ref={(el) => registerPageEl(pageNumber, el)}
-      data-pdf-page={pageNumber}
-      className="flex flex-col items-center gap-1.5"
-    >
-      <div className="flex items-center gap-2 text-[11px] font-mono text-gray-600">
-        <span className="font-semibold">Page {pageNumber}</span>
-        <span
-          className={`font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded border ${badge.cls}`}
-        >
-          {badge.label}
-        </span>
-      </div>
+    return (
+      <div
+        ref={pageElRef}
+        data-pdf-page={pageNumber}
+        className="flex flex-col items-center gap-1.5"
+      >
+        <div className="flex items-center gap-2 text-[11px] font-mono text-gray-600">
+          <span className="font-semibold">Page {pageNumber}</span>
+          <span
+            className={`font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded border ${badge.cls}`}
+          >
+            {badge.label}
+          </span>
+        </div>
 
-      {layout === 'side_by_side' ? (
-        <div className="flex flex-wrap items-start justify-center gap-3">
-          {/* Crisp Base (Live) Page */}
-          <div className="flex flex-col items-center gap-1">
-            <span className="text-[10px] font-medium text-gray-500">
-              Base (Live)
-              {removedBands.length > 0 ? ` · ${removedBands.length} removed/edited` : ''}
-            </span>
+        {layout === 'side_by_side' ? (
+          <div className="flex flex-wrap items-start justify-center gap-3">
+            {/* Crisp Base (Live) Page */}
+            <div className="flex flex-col items-center gap-1">
+              <span className="text-[10px] font-medium text-gray-500">
+                Base (Live)
+                {removedBands.length > 0 ? ` · ${removedBands.length} removed/edited` : ''}
+              </span>
+              <div
+                style={{ width: `${displayWidth}px`, height: `${displayHeight}px` }}
+                className={`relative shadow-md bg-white rounded-xs overflow-hidden ${
+                  pageStatus?.isDeletedPage
+                    ? 'border-2 border-red-400 ring-1 ring-red-200'
+                    : 'border border-gray-200'
+                }`}
+              >
+                <canvas
+                  ref={baseCanvasRef}
+                  style={{ width: `${displayWidth}px`, height: `${displayHeight}px` }}
+                  className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''} ${
+                    !hasBase ? 'opacity-20' : ''
+                  }`}
+                />
+                {hasBase && <BandHighlightOverlay bands={removedBands} variant="removed" />}
+                {!hasBase && (
+                  <div className="absolute inset-0 flex items-center justify-center bg-gray-50/80 border-2 border-dashed border-gray-300 text-xs text-gray-500 font-medium">
+                    Not in Base
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Crisp Proposal Page */}
+            <div className="flex flex-col items-center gap-1">
+              <span className="text-[10px] font-semibold text-emerald-700">
+                Proposal
+                {addedBands.length > 0 ? ` · ${addedBands.length} added/edited` : ''}
+              </span>
+              <div
+                style={{ width: `${displayWidth}px`, height: `${displayHeight}px` }}
+                className={`relative shadow-md bg-white rounded-xs overflow-hidden ${
+                  pageStatus?.isNewPage
+                    ? 'border-2 border-emerald-400 ring-1 ring-emerald-200'
+                    : 'border border-emerald-200'
+                }`}
+              >
+                <canvas
+                  ref={propCanvasRef}
+                  style={{ width: `${displayWidth}px`, height: `${displayHeight}px` }}
+                  className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''} ${
+                    !hasProp ? 'opacity-20' : ''
+                  }`}
+                />
+                {hasProp && <BandHighlightOverlay bands={addedBands} variant="added" />}
+                {!hasProp && (
+                  <div className="absolute inset-0 flex items-center justify-center bg-red-50/60 border-2 border-dashed border-red-300 text-xs text-red-700 font-medium">
+                    Removed in Proposal
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          /* Swipe Curtain (Before / After) — Two Crisp Canvases, Zero Ghosting */
+          <div
+            ref={swipeContainerRef}
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              swipeDraggingRef.current = true;
+              updateSwipeFromClientX(e.clientX);
+            }}
+            onPointerMove={(e) => {
+              if (!swipeDraggingRef.current) return;
+              updateSwipeFromClientX(e.clientX);
+            }}
+            onPointerUp={(e) => {
+              if (!swipeDraggingRef.current) return;
+              swipeDraggingRef.current = false;
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            }}
+            style={{ width: `${displayWidth}px`, height: `${displayHeight}px` }}
+            className="relative inline-block shadow-md bg-white border border-gray-300 rounded-xs overflow-hidden select-none cursor-ew-resize"
+            title="Drag horizontally to compare Base (left) vs Proposal (right)"
+          >
+            {/* Right / Underneath Layer: Proposal */}
+            <div className="relative">
+              <canvas
+                ref={propCanvasRef}
+                style={{ width: `${displayWidth}px`, height: `${displayHeight}px` }}
+                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
+              />
+              {hasProp && <BandHighlightOverlay bands={addedBands} variant="added" />}
+            </div>
+
+            {/* Left / Clipped Top Layer: Base */}
             <div
-              className={`relative shadow-md bg-white rounded-xs overflow-hidden ${
-                pageStatus?.isDeletedPage
-                  ? 'border-2 border-red-400 ring-1 ring-red-200'
-                  : 'border border-gray-200'
-              }`}
+              className="absolute inset-0 overflow-hidden"
+              style={{ clipPath: `inset(0 ${100 - swipePct}% 0 0)` }}
             >
               <canvas
                 ref={baseCanvasRef}
-                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''} ${
-                  !hasBase ? 'opacity-20' : ''
-                }`}
+                style={{ width: `${displayWidth}px`, height: `${displayHeight}px` }}
+                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
               />
               {hasBase && <BandHighlightOverlay bands={removedBands} variant="removed" />}
-              {!hasBase && pageSize.width > 0 && (
-                <div className="absolute inset-0 flex items-center justify-center bg-gray-50/80 border-2 border-dashed border-gray-300 text-xs text-gray-500 font-medium">
-                  Not in Base
-                </div>
-              )}
             </div>
-          </div>
 
-          {/* Crisp Proposal Page */}
-          <div className="flex flex-col items-center gap-1">
-            <span className="text-[10px] font-semibold text-emerald-700">
-              Proposal
-              {addedBands.length > 0 ? ` · ${addedBands.length} added/edited` : ''}
+            {/* Corner Labels */}
+            <span className="pointer-events-none absolute top-2 left-2 z-20 px-1.5 py-0.5 rounded bg-gray-900/75 text-white text-[10px] font-medium">
+              Base
             </span>
+            <span className="pointer-events-none absolute top-2 right-2 z-20 px-1.5 py-0.5 rounded bg-emerald-700/85 text-white text-[10px] font-medium">
+              Proposal
+            </span>
+
+            {/* Vertical Swipe Divider Line & Handle */}
             <div
-              className={`relative shadow-md bg-white rounded-xs overflow-hidden ${
-                pageStatus?.isNewPage
-                  ? 'border-2 border-emerald-400 ring-1 ring-emerald-200'
-                  : 'border border-emerald-200'
-              }`}
+              style={{ left: `${swipePct}%` }}
+              className="pointer-events-none absolute top-0 bottom-0 z-20 w-0.5 -ml-[1px] bg-indigo-500 shadow-sm"
             >
-              <canvas
-                ref={propCanvasRef}
-                className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''} ${
-                  !hasProp ? 'opacity-20' : ''
-                }`}
-              />
-              {hasProp && <BandHighlightOverlay bands={addedBands} variant="added" />}
-              {!hasProp && pageSize.width > 0 && (
-                <div className="absolute inset-0 flex items-center justify-center bg-red-50/60 border-2 border-dashed border-red-300 text-xs text-red-700 font-medium">
-                  Removed in Proposal
-                </div>
-              )}
+              <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-6 h-6 rounded-full bg-indigo-600 text-white border-2 border-white shadow-md flex items-center justify-center">
+                <SlidersHorizontal className="w-3 h-3" />
+              </div>
             </div>
           </div>
-        </div>
-      ) : (
-        /* Swipe Curtain (Before / After) — Two Crisp Canvases, Zero Ghosting */
-        <div
-          ref={swipeContainerRef}
-          onPointerDown={(e) => {
-            if (e.button !== 0) return;
-            e.preventDefault();
-            e.currentTarget.setPointerCapture(e.pointerId);
-            swipeDraggingRef.current = true;
-            updateSwipeFromClientX(e.clientX);
-          }}
-          onPointerMove={(e) => {
-            if (!swipeDraggingRef.current) return;
-            updateSwipeFromClientX(e.clientX);
-          }}
-          onPointerUp={(e) => {
-            if (!swipeDraggingRef.current) return;
-            swipeDraggingRef.current = false;
-            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-              e.currentTarget.releasePointerCapture(e.pointerId);
-            }
-          }}
-          style={
-            pageSize.width > 0
-              ? { width: `${pageSize.width}px`, height: `${pageSize.height}px` }
-              : undefined
-          }
-          className="relative inline-block shadow-md bg-white border border-gray-300 rounded-xs overflow-hidden select-none cursor-ew-resize"
-          title="Drag horizontally to compare Base (left) vs Proposal (right)"
-        >
-          {/* Right / Underneath Layer: Proposal */}
-          <div className="relative">
-            <canvas
-              ref={propCanvasRef}
-              className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
-            />
-            {hasProp && <BandHighlightOverlay bands={addedBands} variant="added" />}
-          </div>
-
-          {/* Left / Clipped Top Layer: Base */}
-          <div
-            className="absolute inset-0 overflow-hidden"
-            style={{ clipPath: `inset(0 ${100 - swipePct}% 0 0)` }}
-          >
-            <canvas
-              ref={baseCanvasRef}
-              className={`block ${shouldInvertPdf ? 'colatex-pdf-invert' : ''}`}
-            />
-            {hasBase && <BandHighlightOverlay bands={removedBands} variant="removed" />}
-          </div>
-
-          {/* Corner Labels */}
-          <span className="pointer-events-none absolute top-2 left-2 z-20 px-1.5 py-0.5 rounded bg-gray-900/75 text-white text-[10px] font-medium">
-            Base
-          </span>
-          <span className="pointer-events-none absolute top-2 right-2 z-20 px-1.5 py-0.5 rounded bg-emerald-700/85 text-white text-[10px] font-medium">
-            Proposal
-          </span>
-
-          {/* Vertical Swipe Divider Line & Handle */}
-          <div
-            style={{ left: `${swipePct}%` }}
-            className="pointer-events-none absolute top-0 bottom-0 z-20 w-0.5 -ml-[1px] bg-indigo-500 shadow-sm"
-          >
-            <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-6 h-6 rounded-full bg-indigo-600 text-white border-2 border-white shadow-md flex items-center justify-center">
-              <SlidersHorizontal className="w-3 h-3" />
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-};
+        )}
+      </div>
+    );
+  },
+);
+VisualDiffPageCard.displayName = 'VisualDiffPageCard';
 
 interface PdfViewerProps {
   projectId: string;
@@ -618,15 +818,25 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const pageElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
+  const observerRef = useRef<IntersectionObserver | null>(null);
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
   const baseDiffDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
+  const pendingScrollZoomRef = useRef<{ prevScale: number; nextScale: number } | null>(null);
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [baseDiffDoc, setBaseDiffDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [pdfVersion, setPdfVersion] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [numPages, setNumPages] = useState(0);
-  const [scale, setScale] = useState(1.15);
+  const [scale, setScale] = useState(PDF_DEFAULT_SCALE);
+  const [renderScale, setRenderScale] = useState(PDF_DEFAULT_SCALE);
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  const [defaultPageSize, setDefaultPageSize] = useState<{ width: number; height: number }>({
+    width: PDF_DEFAULT_PAGE_WIDTH,
+    height: PDF_DEFAULT_PAGE_HEIGHT,
+  });
+  const [visiblePages, setVisiblePages] = useState<Set<number>>(() => new Set([1, 2, 3]));
   const [loadingPdf, setLoadingPdf] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [diffLayout, setDiffLayout] = useState<VisualDiffLayout>('side_by_side');
@@ -678,13 +888,109 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const activePdfUrl = activePdfReq.url;
   const livePdfUrl = livePdfReq.url;
 
+  const applyZoom = useCallback((nextScaleInput: number) => {
+    const prev = scaleRef.current;
+    const next = clampPdfScale(nextScaleInput);
+    if (next === prev) return;
+    pendingScrollZoomRef.current = { prevScale: prev, nextScale: next };
+    scaleRef.current = next;
+    setScale(next);
+  }, []);
+
+  // Preserve viewport reading midpoint synchronously in the same paint frame as CSS zoom
+  useLayoutEffect(() => {
+    const pending = pendingScrollZoomRef.current;
+    const vp = viewportRef.current;
+    if (!pending || !vp) return;
+    pendingScrollZoomRef.current = null;
+    vp.scrollTop = computeZoomScrollTop({
+      scrollTop: vp.scrollTop,
+      clientHeight: vp.clientHeight,
+      prevScale: pending.prevScale,
+      nextScale: pending.nextScale,
+    });
+  }, [scale]);
+
+  // Debounce crisp PDF.js re-rasterization until zoom settles (140ms)
+  useEffect(() => {
+    if (renderScale === scale) return;
+    const timer = setTimeout(() => {
+      setRenderScale(scale);
+    }, PDF_ZOOM_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [scale, renderScale]);
+
+  // Smooth Ctrl/Cmd + Wheel (and trackpad pinch) zoom directly on the PDF viewport
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const rawFactor = Math.exp(-e.deltaY * 0.0022);
+      const clampedFactor = Math.max(0.85, Math.min(1.18, rawFactor));
+      applyZoom(scaleRef.current * clampedFactor);
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, [applyZoom]);
+
   const registerPageEl = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
+    const prevEl = pageElsRef.current.get(pageNumber);
+    if (prevEl && prevEl !== el && observerRef.current) {
+      observerRef.current.unobserve(prevEl);
+    }
     if (el) {
       pageElsRef.current.set(pageNumber, el);
+      observerRef.current?.observe(el);
     } else {
       pageElsRef.current.delete(pageNumber);
     }
   }, []);
+
+  // Shared IntersectionObserver for viewport-virtualized PDF page rendering
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp || daemonOffline || !activePdfUrl || typeof IntersectionObserver === 'undefined') {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setVisiblePages((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const entry of entries) {
+            const rawPage = (entry.target as HTMLElement).dataset.pdfPage;
+            const pageNum = Number(rawPage);
+            if (!Number.isFinite(pageNum) || pageNum < 1) continue;
+            if (entry.isIntersecting) {
+              if (!next.has(pageNum)) {
+                next.add(pageNum);
+                changed = true;
+              }
+            } else if (next.has(pageNum)) {
+              next.delete(pageNum);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      },
+      { root: vp, rootMargin: '600px 0px' },
+    );
+
+    observerRef.current = observer;
+    for (const el of pageElsRef.current.values()) {
+      observer.observe(el);
+    }
+
+    return () => {
+      observer.disconnect();
+      if (observerRef.current === observer) {
+        observerRef.current = null;
+      }
+    };
+  }, [pdfVersion, isVisualDiff, daemonOffline, activePdfUrl]);
 
   const handleDiffPageMetrics = useCallback(
     (pageNumber: number, metrics: VisualDiffPageMetrics) => {
@@ -806,9 +1112,33 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           ? Math.max(primaryDoc.numPages, maybeBaseDoc?.numPages ?? 0)
           : primaryDoc.numPages;
 
+        // Cache page 1's intrinsic 1x dimensions as placeholder default so unmeasured pages never jump
+        if (primaryDoc.numPages > 0) {
+          try {
+            const firstPage = await primaryDoc.getPage(1);
+            if (!cancelled) {
+              const vp1 = firstPage.getViewport({ scale: 1 });
+              if (vp1.width > 0 && vp1.height > 0) {
+                setDefaultPageSize({ width: vp1.width, height: vp1.height });
+              }
+            }
+          } catch {
+            // Keep default Letter dimensions if page 1 probe fails
+          }
+        }
+        if (cancelled) return;
+
         setPdfDoc(primaryDoc);
         setBaseDiffDoc(maybeBaseDoc);
         setNumPages(totalPages);
+        setRenderScale(scaleRef.current);
+        setVisiblePages((prev) => {
+          const seeded = computeVisiblePageWindow(1, totalPages, 2);
+          for (const p of prev) {
+            if (p >= 1 && p <= totalPages) seeded.add(p);
+          }
+          return seeded;
+        });
         if (
           !isVisualDiff &&
           daemon.pdfViewMode === 'live' &&
@@ -886,6 +1216,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     (targetPage: number) => {
       const clamped = Math.max(1, Math.min(targetPage, numPages || 1));
       setCurrentPage(clamped);
+      setVisiblePages((prev) => {
+        const next = new Set(prev);
+        for (const p of computeVisiblePageWindow(clamped, numPages, 1)) {
+          next.add(p);
+        }
+        return next;
+      });
       const el = pageElsRef.current.get(clamped);
       el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     },
@@ -916,6 +1253,12 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     if (!synctexPdfHighlight) return;
     if (synctexPdfHighlight.page >= 1 && synctexPdfHighlight.page <= numPages) {
       setCurrentPage(synctexPdfHighlight.page);
+      setVisiblePages((prev) => {
+        if (prev.has(synctexPdfHighlight.page)) return prev;
+        const next = new Set(prev);
+        next.add(synctexPdfHighlight.page);
+        return next;
+      });
       if (synctexPdfHighlight.rects.length === 0) {
         pageElsRef.current
           .get(synctexPdfHighlight.page)
@@ -1130,7 +1473,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           {/* Zoom Controls */}
           <button
             type="button"
-            onClick={() => setScale((s) => Math.max(0.5, Math.round((s - 0.15) * 100) / 100))}
+            onClick={() => applyZoom(scaleRef.current - 0.15)}
             className="p-1 rounded hover:bg-gray-100 text-gray-600 shrink-0"
             aria-label="Zoom out"
           >
@@ -1141,7 +1484,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           </span>
           <button
             type="button"
-            onClick={() => setScale((s) => Math.min(2.5, Math.round((s + 0.15) * 100) / 100))}
+            onClick={() => applyZoom(scaleRef.current + 0.15)}
             className="p-1 rounded hover:bg-gray-100 text-gray-600 shrink-0"
             aria-label="Zoom in"
           >
@@ -1399,6 +1742,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                     docVersion={pdfVersion}
                     pageNumber={pageNum}
                     scale={scale}
+                    renderScale={renderScale}
+                    defaultWidth={defaultPageSize.width}
+                    defaultHeight={defaultPageSize.height}
+                    isVisible={visiblePages.has(pageNum)}
                     layout={diffLayout}
                     shouldInvertPdf={shouldInvertPdf}
                     registerPageEl={registerPageEl}
@@ -1411,15 +1758,19 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                     docVersion={pdfVersion}
                     pageNumber={pageNum}
                     scale={scale}
+                    renderScale={renderScale}
+                    defaultWidth={defaultPageSize.width}
+                    defaultHeight={defaultPageSize.height}
+                    isVisible={visiblePages.has(pageNum)}
                     shouldInvertPdf={shouldInvertPdf}
                     modKeyHeld={modKeyHeld}
                     highlightRects={
                       synctexPdfHighlight && synctexPdfHighlight.page === pageNum
                         ? synctexPdfHighlight.rects
-                        : []
+                        : EMPTY_HIGHLIGHT_RECTS
                     }
                     registerPageEl={registerPageEl}
-                    onInverseSync={(p, x, y) => void handleInverseSync(p, x, y)}
+                    onInverseSync={handleInverseSync}
                   />
                 ),
               )}

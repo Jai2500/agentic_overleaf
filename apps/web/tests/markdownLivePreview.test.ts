@@ -3,12 +3,14 @@ import katex from 'katex';
 import {
   clearKatexRenderCache,
   computeFenceStates,
+  findMarkdownTables,
   findMultiLineMathBlocks,
   isLineTouchedBySelection,
   isSafeMarkdownLinkUrl,
   parseMarkdownInline,
   parseMarkdownLine,
   renderKatexSafe,
+  splitTableRowCells,
 } from '../src/editor/markdownLivePreview';
 
 describe('Obsidian-style Markdown Live Preview parser helpers', () => {
@@ -221,5 +223,105 @@ describe('Obsidian-style Markdown Live Preview parser helpers', () => {
     const untrustedHtml = renderKatexSafe('\\href{javascript:alert(1)}{click}', false, katex);
     expect(untrustedHtml).not.toBeNull();
     expect(untrustedHtml).not.toContain('href="javascript:');
+  });
+
+  it('recursively parses math, code, and nested formatting inside bold, italic, strikethrough, and link spans', () => {
+    const boldWithLoss = parseMarkdownInline('**The loss is $\\mathcal{L} = x^2$ here**');
+    expect(boldWithLoss.map((t) => t.kind)).toEqual(['bold', 'math_inline']);
+    expect(boldWithLoss[1]).toMatchObject({ kind: 'math_inline', expr: '\\mathcal{L} = x^2' });
+
+    const boldMathOnly = parseMarkdownInline('**$E = mc^2$**');
+    expect(boldMathOnly.map((t) => t.kind)).toEqual(['bold', 'math_inline']);
+    expect(boldMathOnly[0]).toMatchObject({ kind: 'bold', from: 0, to: 14, contentFrom: 2, contentTo: 12 });
+    expect(boldMathOnly[1]).toMatchObject({ kind: 'math_inline', from: 2, to: 12, expr: 'E = mc^2' });
+
+    // Must not prematurely close bold on `*` inside math or `**` inside code
+    const boldWithStarInMathAndCode = parseMarkdownInline('**$a * b$ and `code`**');
+    expect(boldWithStarInMathAndCode.map((t) => t.kind)).toEqual(['bold', 'math_inline', 'code']);
+    expect(boldWithStarInMathAndCode[0]).toMatchObject({ kind: 'bold', from: 0, to: 22 });
+    expect(boldWithStarInMathAndCode[1]).toMatchObject({ kind: 'math_inline', expr: 'a * b' });
+
+    const italicWithMath = parseMarkdownInline('*italic with $x_1$*');
+    expect(italicWithMath.map((t) => t.kind)).toEqual(['italic', 'math_inline']);
+    expect(italicWithMath[1]).toMatchObject({ kind: 'math_inline', expr: 'x_1' });
+
+    const linkWithMath = parseMarkdownInline('[$x^2$](https://example.com)');
+    expect(linkWithMath.map((t) => t.kind)).toEqual(['link', 'math_inline']);
+    expect(linkWithMath[0]).toMatchObject({ kind: 'link', url: 'https://example.com' });
+    expect(linkWithMath[1]).toMatchObject({ kind: 'math_inline', expr: 'x^2' });
+
+    const strikeWithMath = parseMarkdownInline('~~old $y_0$~~');
+    expect(strikeWithMath.map((t) => t.kind)).toEqual(['strike', 'math_inline']);
+    expect(strikeWithMath[1]).toMatchObject({ kind: 'math_inline', expr: 'y_0' });
+  });
+
+  it('splits GFM table cells while respecting optional outer pipes, escaped \\|, inline code, and $|x|$ math pipes', () => {
+    expect(splitTableRowCells('| Method | Loss | Accuracy |')).toEqual([
+      'Method',
+      'Loss',
+      'Accuracy',
+    ]);
+    expect(splitTableRowCells('Method | Loss | Accuracy')).toEqual([
+      'Method',
+      'Loss',
+      'Accuracy',
+    ]);
+    expect(splitTableRowCells('| Norm | $|x|_2$ | `a|b` | foo\\|bar |')).toEqual([
+      'Norm',
+      '$|x|_2$',
+      '`a|b`',
+      'foo|bar',
+    ]);
+    expect(splitTableRowCells('Not a table row at all')).toEqual([]);
+    expect(splitTableRowCells('Contains only math pipe $|x|$ here')).toEqual([]);
+  });
+
+  it('scans GFM tables with alignments and body rows, excludes fenced code blocks, and reveals on selection overlap', () => {
+    const lines = [
+      'Results summary:',
+      '| Method | Metric | Score |',
+      '|:---|:---:|---:|',
+      '| **Ours** | $|x|_2$ | 94.2 |',
+      '| Baseline | `l2` | 88.1 |',
+      '',
+      '```markdown',
+      '| Not | A | Table |',
+      '| --- | --- | --- |',
+      '| Inside | Code | Fence |',
+      '```',
+    ];
+    let offset = 0;
+    const lineInfos = lines.map((text) => {
+      const from = offset;
+      const to = offset + text.length;
+      offset = to + 1;
+      return { from, to, text };
+    });
+
+    const tables = findMarkdownTables(lineInfos.length, (ln) => lineInfos[ln - 1]);
+    expect(tables).toHaveLength(1);
+    expect(tables[0]).toMatchObject({
+      startLine: 2,
+      endLine: 5,
+      from: lineInfos[1].from,
+      to: lineInfos[4].to,
+      headers: ['Method', 'Metric', 'Score'],
+      alignments: ['left', 'center', 'right'],
+      hasMath: true,
+    });
+    expect(tables[0].rows).toEqual([
+      { lineNumber: 4, lineFrom: lineInfos[3].from, cells: ['**Ours**', '$|x|_2$', '94.2'] },
+      { lineNumber: 5, lineFrom: lineInfos[4].from, cells: ['Baseline', '`l2`', '88.1'] },
+    ]);
+
+    // Cursor outside table renders table widget; cursor inside reveals raw Markdown table
+    expect(isLineTouchedBySelection(tables[0].from, tables[0].to, [{ from: 0, to: 0 }])).toBe(
+      false,
+    );
+    expect(
+      isLineTouchedBySelection(tables[0].from, tables[0].to, [
+        { from: lineInfos[3].from + 4, to: lineInfos[3].from + 4 },
+      ]),
+    ).toBe(true);
   });
 });

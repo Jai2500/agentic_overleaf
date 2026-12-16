@@ -957,3 +957,60 @@ body,
 .cx-md-math-block .katex-display {
   margin: 0.2em 0;
 }
+
+/* Obsidian-style GFM Markdown Tables in Live Preview (theme-aware) */
+.cx-md-table-wrap {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  margin: 0.45em 0;
+  border: 1px solid var(--cx-border);
+  border-radius: 6px;
+  background-color: var(--cx-surface);
+  cursor: pointer;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.cx-md-table-wrap:hover {
+  border-color: color-mix(in srgb, var(--cx-accent) 40%, var(--cx-border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--cx-accent) 18%, transparent);
+}
+
+.cx-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-sans);
+  font-size: 0.94em;
+  line-height: 1.5;
+  color: var(--cx-text);
+}
+
+.cx-md-table thead th {
+  background-color: var(--cx-surface-subtle);
+  color: var(--cx-text);
+  font-weight: 600;
+  text-align: left;
+  padding: 0.45em 0.75em;
+  border-bottom: 1px solid var(--cx-border-strong);
+  border-right: 1px solid var(--cx-border);
+}
+
+.cx-md-table tbody td {
+  padding: 0.4em 0.75em;
+  border-bottom: 1px solid var(--cx-border);
+  border-right: 1px solid var(--cx-border);
+  vertical-align: top;
+}
+
+.cx-md-table thead th:last-child,
+.cx-md-table tbody td:last-child {
+  border-right: none;
+}
+
+.cx-md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.cx-md-table tbody tr:hover td {
+  background-color: color-mix(in srgb, var(--cx-accent) 5%, var(--cx-surface-subtle));
+}
