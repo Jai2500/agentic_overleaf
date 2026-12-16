@@ -5,6 +5,7 @@ import {
   PDF_MIN_SCALE,
   clampPdfScale,
   computeVisiblePageWindow,
+  computeZoomScrollLeft,
   computeZoomScrollTop,
 } from '../src/pdf/PdfViewer';
 
@@ -47,6 +48,41 @@ describe('PDF smooth zoom & viewport-virtualized page helpers', () => {
         clientHeight: 800,
         prevScale: 2.0,
         nextScale: 0.5,
+      }),
+    ).toBe(0);
+  });
+
+  it('preserves horizontal scrollLeft midpoint on zoom and clamps cleanly to [0, scrollWidth - clientWidth]', () => {
+    // Viewport width 600, zoomed page scrollWidth 1200 => maxScrollLeft = 600
+    expect(
+      computeZoomScrollLeft({
+        scrollLeft: 0,
+        clientWidth: 600,
+        scrollWidth: 1200,
+        prevScale: 1.0,
+        nextScale: 2.0,
+      }),
+    ).toBe(300);
+
+    // Clamps to maxScrollLeft when raw midpoint exceeds horizontal overflow
+    expect(
+      computeZoomScrollLeft({
+        scrollLeft: 400,
+        clientWidth: 600,
+        scrollWidth: 1000,
+        prevScale: 1.0,
+        nextScale: 2.5,
+      }),
+    ).toBe(400);
+
+    // Returns 0 when page fits inside viewport
+    expect(
+      computeZoomScrollLeft({
+        scrollLeft: 0,
+        clientWidth: 800,
+        scrollWidth: 800,
+        prevScale: 1.0,
+        nextScale: 1.2,
       }),
     ).toBe(0);
   });

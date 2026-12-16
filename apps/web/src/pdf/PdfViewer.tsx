@@ -92,6 +92,33 @@ export function computeZoomScrollTop(params: {
 }
 
 /**
+ * Preserves the horizontal reading midpoint when zooming, clamped to
+ * `[0, Math.max(0, scrollWidth - clientWidth)]` so zoomed pages stay centered
+ * horizontally and remain scrollable all the way to both left and right edges.
+ */
+export function computeZoomScrollLeft(params: {
+  scrollLeft: number;
+  clientWidth: number;
+  scrollWidth: number;
+  prevScale: number;
+  nextScale: number;
+}): number {
+  const { scrollLeft, clientWidth, scrollWidth, prevScale, nextScale } = params;
+  const maxScrollLeft =
+    Number.isFinite(scrollWidth) && Number.isFinite(clientWidth)
+      ? Math.max(0, Math.round(scrollWidth - clientWidth))
+      : 0;
+  if (maxScrollLeft === 0) return 0;
+  const raw = computeZoomScrollTop({
+    scrollTop: scrollLeft,
+    clientHeight: clientWidth,
+    prevScale,
+    nextScale,
+  });
+  return Math.max(0, Math.min(maxScrollLeft, raw));
+}
+
+/**
  * Computes a fallback/initial visible page window around `centerPage` clamped to `[1, numPages]`.
  * On initial document load (`centerPage = 1, radius = 2`), yields pages `{1, 2, 3}`.
  */
@@ -358,7 +385,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         }}
         onDoubleClick={(e) => dispatchInverse(e)}
         style={{ width: `${cssWidth}px`, height: `${cssHeight}px` }}
-        className={`group/page relative inline-block shadow-md bg-white border border-gray-200 rounded-xs shrink-0 ${
+        className={`group/page relative inline-block shadow-md bg-white border border-gray-200 rounded-xs shrink-0 mx-auto ${
           modKeyHeld ? 'cursor-pointer' : 'cursor-default'
         }`}
       >
@@ -647,7 +674,7 @@ const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = React.memo(
       <div
         ref={pageElRef}
         data-pdf-page={pageNumber}
-        className="flex flex-col items-center gap-1.5"
+        className="flex flex-col items-center gap-1.5 shrink-0 mx-auto"
       >
         <div className="flex items-center gap-2 text-[11px] font-mono text-gray-600">
           <span className="font-semibold">Page {pageNumber}</span>
@@ -897,7 +924,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setScale(next);
   }, []);
 
-  // Preserve viewport reading midpoint synchronously in the same paint frame as CSS zoom
+  // Preserve vertical & horizontal viewport reading midpoints synchronously on CSS zoom
   useLayoutEffect(() => {
     const pending = pendingScrollZoomRef.current;
     const vp = viewportRef.current;
@@ -906,6 +933,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     vp.scrollTop = computeZoomScrollTop({
       scrollTop: vp.scrollTop,
       clientHeight: vp.clientHeight,
+      prevScale: pending.prevScale,
+      nextScale: pending.nextScale,
+    });
+    vp.scrollLeft = computeZoomScrollLeft({
+      scrollLeft: vp.scrollLeft,
+      clientWidth: vp.clientWidth,
+      scrollWidth: vp.scrollWidth,
       prevScale: pending.prevScale,
       nextScale: pending.nextScale,
     });
@@ -1625,10 +1659,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       <div
         ref={viewportRef}
         onScroll={handleViewportScroll}
-        className="flex-1 overflow-auto p-4 flex flex-col items-center relative"
+        className="flex-1 overflow-auto p-4 relative"
       >
         {daemonOffline ? (
-          <div className="max-w-md w-full mt-8 bg-white rounded-xl border border-gray-200 shadow-xs p-5 space-y-3.5">
+          <div className="max-w-md w-full mt-8 mx-auto bg-white rounded-xl border border-gray-200 shadow-xs p-5 space-y-3.5">
             <div className="flex items-start gap-3">
               <div className="w-9 h-9 rounded-lg bg-slate-100 flex items-center justify-center shrink-0">
                 <Terminal className="w-5 h-5 text-slate-700" />
@@ -1709,7 +1743,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             </div>
           </div>
         ) : !activePdfUrl ? (
-          <div className="max-w-sm mt-12 text-center space-y-2">
+          <div className="max-w-sm mt-12 mx-auto text-center space-y-2">
             <FileWarning className="w-8 h-8 text-gray-400 mx-auto" />
             <p className="text-sm font-medium text-gray-800">
               {daemon.compileBackend === 'hub_server'
@@ -1721,7 +1755,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             </p>
           </div>
         ) : (
-          <div className="flex flex-col items-center gap-4 relative w-full">
+          <div className="flex flex-col gap-4 relative min-w-full w-max items-center">
             {loadingPdf && (
               <div className="sticky top-1 z-20 px-2.5 py-0.5 rounded-full bg-gray-900/80 text-white text-[10px] shadow-xs">
                 {isVisualDiff ? 'Rendering visual diff...' : 'Updating PDF...'}
@@ -1778,7 +1812,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         )}
 
         {activePdfUrl && !daemonOffline && !isVisualDiff && (
-          <div className="mt-4 pb-2 text-[11px] text-gray-500 text-center">
+          <div className="mt-4 pb-2 mx-auto text-[11px] text-gray-500 text-center">
             Double-click or{' '}
             <kbd className="px-1 py-0.5 bg-white border border-gray-300 rounded text-[10px]">Ctrl</kbd>/
             <kbd className="px-1 py-0.5 bg-white border border-gray-300 rounded text-[10px]">Cmd</kbd>+Click
