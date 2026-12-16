@@ -146,7 +146,7 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   const [avatarUrl, setAvatarUrl] = useState<string>(DEFAULT_HARNESS_AVATAR_URLS['claude-code']);
   const [customImageDraft, setCustomImageDraft] = useState<string>('');
   const [allowPaths, setAllowPaths] = useState('**');
-  const [denyPaths, setDenyPaths] = useState('figures/**');
+  const [denyPaths, setDenyPaths] = useState('');
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [previewSetup, setPreviewSetup] = useState(false);
   const [activeTab, setActiveTab] = useState<HarnessTab>('mcp');
@@ -657,7 +657,8 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                       <input
                         value={denyPaths}
                         onChange={(e) => setDenyPaths(e.target.value)}
-                        className="w-full rounded-lg border border-gray-300 bg-[var(--cx-surface)] text-[var(--cx-text)] px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        placeholder="Optional, e.g. figures/**, refs.bib"
+                        className="w-full rounded-lg border border-gray-300 bg-[var(--cx-surface)] text-[var(--cx-text)] placeholder:text-[var(--cx-text-muted)] px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
                   </div>
