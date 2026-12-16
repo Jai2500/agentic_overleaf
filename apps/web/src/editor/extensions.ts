@@ -145,8 +145,6 @@ export function createProposalGutter(
       const found = markers.find((m) => m.line === lineNo);
       return found ? new ProposalPillMarker(found, quiet, onClick) : null;
     },
-    initialSpacer: () =>
-      new ProposalPillMarker({ line: 1, count: 1, hasClash: false, proposalIds: [] }, quiet, onClick),
   });
 }
 
@@ -220,8 +218,6 @@ export function createCompileErrorGutter(
       const found = markers.find((m) => m.line === lineNo);
       return found ? new CompileErrorGutterMarker(found, onClick) : null;
     },
-    initialSpacer: () =>
-      new CompileErrorGutterMarker({ line: 1, messages: ['Error'], count: 1 }, onClick),
   });
 }
 

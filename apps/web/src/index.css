@@ -350,15 +350,20 @@ body,
   font-weight: 500;
 }
 
-/* Compact VS Code–style Proposal / Conflict & Compiler Error gutters */
-.cm-proposal-gutter {
-  width: 26px;
-  padding-right: 2px;
+.cm-lineNumbers .cm-gutterElement {
+  padding: 0 4px 0 6px !important;
+  min-width: 22px;
 }
 
+.cm-foldGutter .cm-gutterElement {
+  padding: 0 1px !important;
+}
+
+/* Compact VS Code–style Proposal / Conflict & Compiler Error gutters (auto-collapse to 0px when empty) */
+.cm-proposal-gutter,
 .cm-error-gutter {
-  width: 20px;
-  padding-left: 2px;
+  min-width: 0;
+  padding: 0;
 }
 
 .cm-proposal-gutter .cm-gutterElement,
@@ -377,6 +382,7 @@ body,
   cursor: pointer;
   user-select: none;
   padding: 0;
+  margin: 0 1px;
   line-height: 1;
   font-family: var(--font-sans);
   transition: transform 120ms ease, background-color 120ms ease;
@@ -387,8 +393,8 @@ body,
 }
 
 .cm-proposal-marker-dot {
-  width: 18px;
-  height: 18px;
+  width: 15px;
+  height: 15px;
   border: none;
   background: transparent;
 }
@@ -398,17 +404,17 @@ body,
 }
 
 .cm-proposal-dot-inner {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 9999px;
   background: var(--cx-accent);
   display: block;
 }
 
 .cm-proposal-marker-count {
-  width: 16px;
-  height: 16px;
-  font-size: 10px;
+  width: 15px;
+  height: 15px;
+  font-size: 9.5px;
   font-weight: 700;
   background: color-mix(in srgb, var(--cx-accent) 16%, var(--cx-surface));
   color: var(--cx-accent);
@@ -416,9 +422,9 @@ body,
 }
 
 .cm-proposal-marker-clash {
-  width: 18px;
-  height: 18px;
-  font-size: 11px;
+  width: 15px;
+  height: 15px;
+  font-size: 9.5px;
   font-weight: 700;
   background: rgba(220, 38, 38, 0.14);
   color: #dc2626;
@@ -432,16 +438,17 @@ body,
 }
 
 .cm-error-marker {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: 9999px;
   padding: 0;
+  margin: 0 1px;
   line-height: 1;
   font-family: var(--font-sans);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 800;
   cursor: pointer;
   user-select: none;
