@@ -6,7 +6,12 @@ import {
   readSavedDefaultAgentsMd,
   writeSavedDefaultAgentsMd,
 } from '../src/components/AgentsMdModal';
-import { buildClaudeCodeMcpCommand } from '../src/components/ConnectAgentModal';
+import {
+  buildAntigravityMcpCommand,
+  buildClaudeCodeMcpCommand,
+  buildCodexMcpCommand,
+  getHarnessMcpCliConfig,
+} from '../src/components/ConnectAgentModal';
 
 function createMemoryStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> {
   const store = new Map<string, string>();
@@ -58,5 +63,47 @@ describe('AGENTS.md Templates, Personal Default Storage & Claude MCP Reconnect C
     expect(cmd).toBe(
       'claude mcp remove colatex 2>/dev/null || true; claude mcp add --transport http colatex "https://warm-sky-123.trycloudflare.com/mcp?project=prj_abc123" --header "Authorization: Bearer colatex_agt_secret"',
     );
+  });
+
+  it('builds harness-aware Antigravity (agy) and Codex CLI MCP commands with exact flag placement', () => {
+    const origin = 'https://warm-sky-123.trycloudflare.com';
+    const projectId = 'prj_abc123';
+    const token = 'colatex_agt_secret';
+
+    const agyCmd = buildAntigravityMcpCommand(origin, projectId, token);
+    expect(agyCmd).toBe(
+      'agy mcp add --type http --header "Authorization: Bearer colatex_agt_secret" colatex "https://warm-sky-123.trycloudflare.com/mcp?project=prj_abc123"',
+    );
+    expect(agyCmd).not.toContain('--transport');
+    expect(agyCmd.indexOf('--type http')).toBeLessThan(agyCmd.indexOf(' colatex '));
+    expect(agyCmd.indexOf('--header')).toBeLessThan(agyCmd.indexOf(' colatex '));
+    expect(agyCmd.indexOf(' colatex ')).toBeLessThan(agyCmd.indexOf(origin));
+
+    const codexCmd = buildCodexMcpCommand(origin, projectId, token);
+    expect(codexCmd).toBe(
+      'export COLATEX_AGENT_TOKEN="colatex_agt_secret"; codex mcp remove colatex 2>/dev/null || true; codex mcp add colatex --url "https://warm-sky-123.trycloudflare.com/mcp?project=prj_abc123" --bearer-token-env-var COLATEX_AGENT_TOKEN',
+    );
+
+    const agyCfg = getHarnessMcpCliConfig('antigravity', origin, projectId, token);
+    expect(agyCfg.id).toBe('antigravity');
+    expect(agyCfg.label).toBe('Antigravity (agy) 1-Line CLI Setup');
+    expect(agyCfg.command).toBe(agyCmd);
+
+    const agyAliasCfg = getHarnessMcpCliConfig('agy', origin, projectId, token);
+    expect(agyAliasCfg.id).toBe('antigravity');
+
+    const codexCfg = getHarnessMcpCliConfig('codex', origin, projectId, token);
+    expect(codexCfg.id).toBe('codex');
+    expect(codexCfg.label).toBe('Codex CLI 1-Line Setup');
+    expect(codexCfg.command).toBe(codexCmd);
+
+    const claudeCfg = getHarnessMcpCliConfig('claude-code', origin, projectId, token);
+    expect(claudeCfg.id).toBe('claude-code');
+    expect(claudeCfg.label).toBe('Claude Code 1-Line CLI Setup');
+    expect(claudeCfg.command).toBe(buildClaudeCodeMcpCommand(origin, projectId, token));
+
+    // Unknown harness defaults cleanly to Claude Code
+    const fallbackCfg = getHarnessMcpCliConfig('custom', origin, projectId, token);
+    expect(fallbackCfg.id).toBe('claude-code');
   });
 });

@@ -60,6 +60,8 @@ export function buildGitCloneCommand(
   }
 }
 
+export type McpCliHarness = 'claude-code' | 'antigravity' | 'codex';
+
 export function buildClaudeCodeMcpCommand(
   origin: string,
   projectId: string,
@@ -67,6 +69,63 @@ export function buildClaudeCodeMcpCommand(
 ): string {
   return `claude mcp remove colatex 2>/dev/null || true; claude mcp add --transport http colatex "${origin}/mcp?project=${projectId}" --header "Authorization: Bearer ${token}"`;
 }
+
+export function buildAntigravityMcpCommand(
+  origin: string,
+  projectId: string,
+  token: string,
+): string {
+  return `agy mcp add --type http --header "Authorization: Bearer ${token}" colatex "${origin}/mcp?project=${projectId}"`;
+}
+
+export function buildCodexMcpCommand(
+  origin: string,
+  projectId: string,
+  token: string,
+): string {
+  return `export COLATEX_AGENT_TOKEN="${token}"; codex mcp remove colatex 2>/dev/null || true; codex mcp add colatex --url "${origin}/mcp?project=${projectId}" --bearer-token-env-var COLATEX_AGENT_TOKEN`;
+}
+
+export function normalizeMcpCliHarness(harnessHint?: string | null): McpCliHarness {
+  const normalized = (harnessHint ?? '').trim().toLowerCase();
+  if (normalized === 'antigravity' || normalized === 'agy') return 'antigravity';
+  if (normalized === 'codex') return 'codex';
+  return 'claude-code';
+}
+
+export function getHarnessMcpCliConfig(
+  harnessHint: string | null | undefined,
+  origin: string,
+  projectId: string,
+  token: string,
+): { id: McpCliHarness; label: string; command: string } {
+  const id = normalizeMcpCliHarness(harnessHint);
+  if (id === 'antigravity') {
+    return {
+      id,
+      label: 'Antigravity (agy) 1-Line CLI Setup',
+      command: buildAntigravityMcpCommand(origin, projectId, token),
+    };
+  }
+  if (id === 'codex') {
+    return {
+      id,
+      label: 'Codex CLI 1-Line Setup',
+      command: buildCodexMcpCommand(origin, projectId, token),
+    };
+  }
+  return {
+    id: 'claude-code',
+    label: 'Claude Code 1-Line CLI Setup',
+    command: buildClaudeCodeMcpCommand(origin, projectId, token),
+  };
+}
+
+const MCP_CLI_HARNESS_PILLS: ReadonlyArray<{ id: McpCliHarness; label: string }> = [
+  { id: 'claude-code', label: 'Claude Code' },
+  { id: 'antigravity', label: 'Antigravity (agy)' },
+  { id: 'codex', label: 'Codex CLI' },
+];
 
 export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   projectId,
@@ -82,6 +141,7 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   const [roleTag, setRoleTag] = useState('');
   const [capability, setCapability] = useState<AgentCapability>('proposer');
   const [harnessHint, setHarnessHint] = useState('claude-code');
+  const [cliSnippetHarness, setCliSnippetHarness] = useState<McpCliHarness>('claude-code');
   const [avatarColor, setAvatarColor] = useState<string>(AGENT_COLOR_SWATCHES[0].hex);
   const [avatarUrl, setAvatarUrl] = useState<string>(DEFAULT_HARNESS_AVATAR_URLS['claude-code']);
   const [customImageDraft, setCustomImageDraft] = useState<string>('');
@@ -100,6 +160,13 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
 
   const handleHarnessChange = (nextHarness: string) => {
     setHarnessHint(nextHarness);
+    if (
+      nextHarness === 'claude-code' ||
+      nextHarness === 'antigravity' ||
+      nextHarness === 'codex'
+    ) {
+      setCliSnippetHarness(nextHarness);
+    }
     const trimmed = avatarUrl.trim();
     if (!trimmed || trimmed === 'emoji:🤖' || isDefaultHarnessAvatarUrl(trimmed)) {
       setAvatarUrl(getDefaultHarnessAvatarUrl(nextHarness) ?? 'emoji:🤖');
@@ -154,7 +221,13 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
     2,
   );
 
-  const claudeCodeCliCmd = buildClaudeCodeMcpCommand(origin, projectId, tokenDisplay);
+  const activeCliConfig = getHarnessMcpCliConfig(
+    cliSnippetHarness,
+    origin,
+    projectId,
+    tokenDisplay,
+  );
+  const cliCmd = activeCliConfig.command;
 
   const mcpStdioCmd = `npm run colatex -- mcp-stdio --hub ${origin} --project ${projectId} --token ${tokenDisplay}`;
 
@@ -737,19 +810,44 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                   <code className="font-mono font-semibold">compile_proposal</code>, and participate in
                   Discussions from anywhere.
                 </div>
-                <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3 font-mono text-[11px]">
-                  <div className="flex items-center justify-between mb-1 text-[10px] text-slate-400 font-sans">
-                    <span>Claude Code 1-Line CLI Setup</span>
+                <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3 font-mono text-[11px] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400 font-sans">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-slate-200">{activeCliConfig.label}</span>
+                      <div
+                        className="inline-flex items-center rounded-md bg-slate-800 p-0.5 border border-slate-700"
+                        role="group"
+                        aria-label="Select MCP CLI harness"
+                      >
+                        {MCP_CLI_HARNESS_PILLS.map((pill) => {
+                          const active = cliSnippetHarness === pill.id;
+                          return (
+                            <button
+                              key={pill.id}
+                              type="button"
+                              onClick={() => setCliSnippetHarness(pill.id)}
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                                active
+                                  ? 'bg-indigo-600 text-white'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {pill.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => void copyText('claude-cli', claudeCodeCliCmd)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
+                      onClick={() => void copyText('mcp-cli', cliCmd)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white shrink-0"
                     >
-                      {copiedKey === 'claude-cli' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                      {copiedKey === 'claude-cli' ? 'Copied' : 'Copy'}
+                      {copiedKey === 'mcp-cli' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      {copiedKey === 'mcp-cli' ? 'Copied' : 'Copy'}
                     </button>
                   </div>
-                  <div className="break-all leading-relaxed">{claudeCodeCliCmd}</div>
+                  <div className="break-all leading-relaxed">{cliCmd}</div>
                 </div>
 
                 <div className="relative rounded-xl bg-slate-900 text-slate-100 p-3.5 font-mono text-[11px]">
