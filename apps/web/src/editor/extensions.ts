@@ -86,16 +86,17 @@ class ProposalPillMarker extends GutterMarker {
     btn.title = spec.title;
     btn.setAttribute('aria-label', spec.ariaLabel);
 
+    const quietCls = this.quiet ? ' cm-proposal-marker-quiet' : '';
     if (spec.variant === 'clash') {
-      btn.className = 'cm-proposal-marker cm-proposal-marker-clash';
+      btn.className = `cm-proposal-marker cm-proposal-marker-clash${quietCls}`;
       btn.textContent = spec.text;
     } else if (spec.variant === 'dot') {
-      btn.className = 'cm-proposal-marker cm-proposal-marker-dot';
+      btn.className = `cm-proposal-marker cm-proposal-marker-dot${quietCls}`;
       const dot = document.createElement('span');
       dot.className = 'cm-proposal-dot-inner';
       btn.appendChild(dot);
     } else {
-      btn.className = 'cm-proposal-marker cm-proposal-marker-count';
+      btn.className = `cm-proposal-marker cm-proposal-marker-count${quietCls}`;
       btn.textContent = spec.text;
     }
 

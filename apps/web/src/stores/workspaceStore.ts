@@ -27,6 +27,9 @@ export type TerminalDockMode = 'left' | 'bottom' | 'right' | 'float';
 export type EditingMode = 'editing' | 'suggesting';
 export type ReviewAlignmentMode = 'aligned' | 'list_all';
 export type CompileBackend = 'none' | 'local_daemon' | 'hub_server';
+export type OrchestrationNavTab = 'queue' | 'sections' | 'fleet';
+export type OrchestrationCompanionTab = 'discussion' | 'pdf' | 'editor';
+export type OrchestrationDiffLayout = 'side-by-side' | 'inline';
 
 export interface TerminalFloatRect {
   x: number;
@@ -46,6 +49,10 @@ export const PDF_SPLIT_DEFAULT = 44;
 export const RIGHT_DRAWER_MIN = 280;
 export const RIGHT_DRAWER_MAX = 640;
 export const RIGHT_DRAWER_DEFAULT = 360;
+
+export const ORCHESTRATION_COMPANION_MIN = 300;
+export const ORCHESTRATION_COMPANION_MAX = 720;
+export const ORCHESTRATION_COMPANION_DEFAULT = 420;
 
 export const TERMINAL_HEIGHT_MIN = 160;
 export const TERMINAL_HEIGHT_MAX = 560;
@@ -81,6 +88,13 @@ export function clampPdfSplitPercent(pct: number): number {
 export function clampRightDrawerWidth(px: number): number {
   if (!Number.isFinite(px)) return RIGHT_DRAWER_DEFAULT;
   return Math.round(Math.max(RIGHT_DRAWER_MIN, Math.min(RIGHT_DRAWER_MAX, px)));
+}
+
+export function clampOrchestrationCompanionWidth(px: number): number {
+  if (!Number.isFinite(px)) return ORCHESTRATION_COMPANION_DEFAULT;
+  return Math.round(
+    Math.max(ORCHESTRATION_COMPANION_MIN, Math.min(ORCHESTRATION_COMPANION_MAX, px)),
+  );
 }
 
 export function clampTerminalDrawerHeight(px: number): number {
@@ -249,6 +263,19 @@ export interface WorkspaceStoreState {
   connectAgentModalOpen: boolean;
   provenanceModalOpen: boolean;
 
+  // Orchestration Workbench (Editorial Control Room) state
+  selectedOrchestrationItemId: string | null;
+  orchestrationNavTab: OrchestrationNavTab;
+  orchestrationCompanionTab: OrchestrationCompanionTab;
+  orchestrationCompanionTabPinned: boolean;
+  orchestrationCompanionOpen: boolean;
+  orchestrationCompanionWidth: number;
+  orchestrationSectionFilter: string | null;
+  orchestrationAgentFilter: string | null;
+  orchestrationDiffLayout: OrchestrationDiffLayout;
+  reviewedProposalFiles: Record<string, boolean>;
+  orchestrationLiveEventCount: number;
+
   // Editor cursor / navigation telemetry & Track Changes + Aligned Margin state
   editingMode: EditingMode;
   reviewAlignmentMode: ReviewAlignmentMode;
@@ -311,6 +338,19 @@ export interface WorkspaceStoreState {
   openProposalInDrawer: (proposalId: string) => void;
   setConnectAgentModalOpen: (open: boolean) => void;
   setProvenanceModalOpen: (open: boolean) => void;
+
+  setSelectedOrchestrationItemId: (itemId: string | null) => void;
+  setOrchestrationNavTab: (tab: OrchestrationNavTab) => void;
+  setOrchestrationCompanionTab: (tab: OrchestrationCompanionTab, pin?: boolean) => void;
+  resetOrchestrationCompanionTabPin: () => void;
+  setOrchestrationCompanionOpen: (open: boolean) => void;
+  setOrchestrationCompanionWidth: (width: number) => void;
+  setOrchestrationSectionFilter: (sectionId: string | null) => void;
+  setOrchestrationAgentFilter: (agentId: string | null) => void;
+  setOrchestrationDiffLayout: (layout: OrchestrationDiffLayout) => void;
+  toggleReviewedProposalFile: (key: string) => void;
+  bumpOrchestrationLiveEventCount: () => void;
+  resetOrchestrationLiveEventCount: () => void;
 
   setCursorPosition: (line: number, col: number) => void;
   setEditingMode: (mode: EditingMode) => void;
@@ -423,6 +463,18 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       connectAgentModalOpen: false,
       provenanceModalOpen: false,
 
+      selectedOrchestrationItemId: null,
+      orchestrationNavTab: 'queue',
+      orchestrationCompanionTab: 'discussion',
+      orchestrationCompanionTabPinned: false,
+      orchestrationCompanionOpen: true,
+      orchestrationCompanionWidth: ORCHESTRATION_COMPANION_DEFAULT,
+      orchestrationSectionFilter: null,
+      orchestrationAgentFilter: null,
+      orchestrationDiffLayout: 'side-by-side',
+      reviewedProposalFiles: {},
+      orchestrationLiveEventCount: 0,
+
       editingMode: 'editing',
       reviewAlignmentMode: 'list_all',
       activeTrackedChangeId: null,
@@ -450,6 +502,11 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           activeCommentThreadId: null,
           selectedDiscussionId: null,
           digestItems: [],
+          selectedOrchestrationItemId: null,
+          orchestrationSectionFilter: null,
+          orchestrationAgentFilter: null,
+          orchestrationCompanionTabPinned: false,
+          orchestrationLiveEventCount: 0,
         }),
 
       openFile: (fileId) =>
@@ -621,6 +678,33 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       setConnectAgentModalOpen: (open) => set({ connectAgentModalOpen: open }),
       setProvenanceModalOpen: (open) => set({ provenanceModalOpen: open }),
 
+      setSelectedOrchestrationItemId: (itemId) => set({ selectedOrchestrationItemId: itemId }),
+      setOrchestrationNavTab: (tab) => set({ orchestrationNavTab: tab }),
+      setOrchestrationCompanionTab: (tab, pin = true) =>
+        set((state) => ({
+          orchestrationCompanionTab: tab,
+          orchestrationCompanionTabPinned: pin ? true : state.orchestrationCompanionTabPinned,
+        })),
+      resetOrchestrationCompanionTabPin: () => set({ orchestrationCompanionTabPinned: false }),
+      setOrchestrationCompanionOpen: (open) => set({ orchestrationCompanionOpen: open }),
+      setOrchestrationCompanionWidth: (width) =>
+        set({ orchestrationCompanionWidth: clampOrchestrationCompanionWidth(width) }),
+      setOrchestrationSectionFilter: (sectionId) => set({ orchestrationSectionFilter: sectionId }),
+      setOrchestrationAgentFilter: (agentId) => set({ orchestrationAgentFilter: agentId }),
+      setOrchestrationDiffLayout: (layout) => set({ orchestrationDiffLayout: layout }),
+      toggleReviewedProposalFile: (key) =>
+        set((state) => ({
+          reviewedProposalFiles: {
+            ...state.reviewedProposalFiles,
+            [key]: !state.reviewedProposalFiles[key],
+          },
+        })),
+      bumpOrchestrationLiveEventCount: () =>
+        set((state) => ({
+          orchestrationLiveEventCount: state.orchestrationLiveEventCount + 1,
+        })),
+      resetOrchestrationLiveEventCount: () => set({ orchestrationLiveEventCount: 0 }),
+
       setCursorPosition: (line, col) => set({ cursorLine: line, cursorCol: col }),
       setEditingMode: (editingMode) => set({ editingMode }),
       setReviewAlignmentMode: (reviewAlignmentMode) => set({ reviewAlignmentMode }),
@@ -739,6 +823,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         collapseAgentChatter: state.collapseAgentChatter,
         theme: state.theme,
         autocompleteAcceptKey: state.autocompleteAcceptKey,
+        orchestrationDiffLayout: state.orchestrationDiffLayout,
+        orchestrationCompanionWidth: state.orchestrationCompanionWidth,
         daemon: {
           daemonUrl: state.daemon.daemonUrl,
           autoCompile: state.daemon.autoCompile,
@@ -780,6 +866,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           leftPaneWidth: clampLeftPaneWidth(p.leftPaneWidth ?? current.leftPaneWidth),
           pdfSplitPercent: clampPdfSplitPercent(p.pdfSplitPercent ?? current.pdfSplitPercent),
           rightDrawerWidth: clampRightDrawerWidth(p.rightDrawerWidth ?? current.rightDrawerWidth),
+          orchestrationCompanionWidth: clampOrchestrationCompanionWidth(
+            p.orchestrationCompanionWidth ?? current.orchestrationCompanionWidth,
+          ),
+          orchestrationDiffLayout:
+            p.orchestrationDiffLayout === 'inline' || p.orchestrationDiffLayout === 'side-by-side'
+              ? p.orchestrationDiffLayout
+              : current.orchestrationDiffLayout,
           terminalDrawerHeight: clampTerminalDrawerHeight(
             p.terminalDrawerHeight ?? current.terminalDrawerHeight,
           ),

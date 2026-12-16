@@ -23,6 +23,8 @@ export function handleProjectEvent(
   if (type.startsWith('proposal.') || type === 'synthesis.requested') {
     void queryClient.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.sections(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.audit(projectId) });
     if (type === 'proposal.merged') {
       void queryClient.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
@@ -33,11 +35,13 @@ export function handleProjectEvent(
     }
   } else if (type.startsWith('comment.')) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.sections(projectId) });
     if (type === 'comment.promoted') {
       void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
     }
   } else if (type.startsWith('discussion.')) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.audit(projectId) });
     if (
       type === 'discussion.created' ||
       type === 'discussion.stage_changed' ||
@@ -53,8 +57,14 @@ export function handleProjectEvent(
     }
   } else if (type.startsWith('file.') || type.startsWith('agent.')) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.sections(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.audit(projectId) });
+  } else if (type.startsWith('lease.')) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.leases(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.audit(projectId) });
   } else if (type === 'revision.created') {
     void queryClient.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.sections(projectId) });
   } else if (type.startsWith('compile.')) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.diagnostics(projectId) });
     if (type === 'compile.report_published') {
@@ -124,6 +134,8 @@ export function handleProjectEvent(
             : undefined,
       createdAt: event.created_at,
     });
+  } else if (store.calmnessMode === 'review_orchestration') {
+    store.bumpOrchestrationLiveEventCount();
   }
 }
 

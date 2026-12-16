@@ -112,6 +112,7 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   const setDigestPopoverOpen = useWorkspaceStore((s) => s.setDigestPopoverOpen);
   const clearDigest = useWorkspaceStore((s) => s.clearDigest);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
+  const setOrchestrationNavTab = useWorkspaceStore((s) => s.setOrchestrationNavTab);
   const setConnectAgentModalOpen = useWorkspaceStore((s) => s.setConnectAgentModalOpen);
   const setDiagnosticsDrawerOpen = useWorkspaceStore((s) => s.setDiagnosticsDrawerOpen);
   const terminalDrawerOpen = useWorkspaceStore((s) => s.terminalDrawerOpen);
@@ -314,7 +315,11 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           className={`p-1.5 rounded-md transition-colors shrink-0 ${
             leftPaneOpen ? 'bg-gray-100 text-gray-800' : 'text-gray-500 hover:bg-gray-100'
           }`}
-          title="Toggle Files & Outline"
+          title={
+            calmnessMode === 'review_orchestration'
+              ? 'Toggle Queue & Sections Navigator'
+              : 'Toggle Files & Outline'
+          }
         >
           <PanelLeft className="w-4 h-4" />
         </button>
@@ -920,7 +925,14 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
             {activeAgents.length > 0 && (
               <button
                 type="button"
-                onClick={() => openDrawerTab('agents')}
+                onClick={() => {
+                  if (calmnessMode === 'review_orchestration') {
+                    setLeftPaneOpen(true);
+                    setOrchestrationNavTab('fleet');
+                  } else {
+                    openDrawerTab('agents');
+                  }
+                }}
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-300 bg-slate-50 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
                 title={activeAgents
                   .map((a) => {
@@ -1013,47 +1025,59 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           </span>
         </button>
 
-        {/* View Mode Segmented Toggle: Editor | Split | PDF */}
-        <div
-          className="inline-flex items-center rounded-lg bg-gray-100 p-0.5 border border-gray-200/80 shrink-0"
-          role="group"
-          aria-label="Workspace view mode"
-        >
-          {(
-            [
-              { id: 'editor_only', label: 'Editor', icon: Code2, title: 'Editor only' },
-              { id: 'split', label: 'Split', icon: Columns2, title: 'Split Editor & PDF' },
-              { id: 'pdf_only', label: 'PDF', icon: FileText, title: 'PDF only' },
-            ] as Array<{
-              id: WorkspaceViewMode;
-              label: string;
-              icon: React.ComponentType<{ className?: string }>;
-              title: string;
-            }>
-          ).map((opt) => {
-            const Icon = opt.icon;
-            const active = viewMode === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setViewMode(opt.id)}
-                title={opt.title}
-                aria-label={opt.title}
-                className={`group inline-flex items-center px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                  active
-                    ? 'bg-white text-gray-900 shadow-xs'
-                    : 'text-gray-500 hover:text-gray-800'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span className="cx-expand-label">
-                  <span className="cx-expand-label-inner">{opt.label}</span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        {/* View Mode Segmented Toggle (Manuscript modes) OR Back to Editor (Orchestration mode) */}
+        {calmnessMode === 'review_orchestration' ? (
+          <button
+            type="button"
+            onClick={() => setCalmnessMode('co_writing')}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-indigo-200 bg-indigo-50 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 whitespace-nowrap shrink-0 transition-colors"
+            title="Return to Co-Writing Manuscript Editor"
+          >
+            <PenLine className="w-3.5 h-3.5 shrink-0" />
+            <span>Back to Editor</span>
+          </button>
+        ) : (
+          <div
+            className="inline-flex items-center rounded-lg bg-gray-100 p-0.5 border border-gray-200/80 shrink-0"
+            role="group"
+            aria-label="Workspace view mode"
+          >
+            {(
+              [
+                { id: 'editor_only', label: 'Editor', icon: Code2, title: 'Editor only' },
+                { id: 'split', label: 'Split', icon: Columns2, title: 'Split Editor & PDF' },
+                { id: 'pdf_only', label: 'PDF', icon: FileText, title: 'PDF only' },
+              ] as Array<{
+                id: WorkspaceViewMode;
+                label: string;
+                icon: React.ComponentType<{ className?: string }>;
+                title: string;
+              }>
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const active = viewMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setViewMode(opt.id)}
+                  title={opt.title}
+                  aria-label={opt.title}
+                  className={`group inline-flex items-center px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                    active
+                      ? 'bg-white text-gray-900 shadow-xs'
+                      : 'text-gray-500 hover:text-gray-800'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="cx-expand-label">
+                    <span className="cx-expand-label-inner">{opt.label}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Subtle Opt-In Local Agent Terminal Toggle */}
         <button

@@ -33,6 +33,11 @@ export const queryKeys = {
   proposalConflicts: (projectId: string, proposalId: string) =>
     ['project', projectId, 'proposal-conflicts', proposalId] as const,
   clashGroups: (projectId: string) => ['project', projectId, 'clash-groups'] as const,
+  compareProposals: (projectId: string, proposalIds: readonly string[]) =>
+    ['project', projectId, 'compare-proposals', ...[...proposalIds].sort()] as const,
+  sections: (projectId: string) => ['project', projectId, 'sections'] as const,
+  audit: (projectId: string) => ['project', projectId, 'audit'] as const,
+  leases: (projectId: string) => ['project', projectId, 'leases'] as const,
   comments: (projectId: string) => ['project', projectId, 'comments'] as const,
   discussions: (projectId: string) => ['project', projectId, 'discussions'] as const,
   discussionMessages: (projectId: string, threadId: string) =>
@@ -93,11 +98,60 @@ export function useProposalDetail(projectId: string | null, proposalId: string |
   });
 }
 
-export function useClashGroups(projectId: string | null) {
+export function useClashGroups(projectId: string | null, enabled = true) {
   return useQuery({
     queryKey: projectId ? queryKeys.clashGroups(projectId) : ['project', 'none', 'clash-groups'],
     queryFn: () => apiClient.listClashGroups(projectId!),
-    enabled: Boolean(projectId),
+    enabled: Boolean(projectId && enabled),
+    staleTime: 20_000,
+    retry: false,
+  });
+}
+
+export function useProjectSections(projectId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.sections(projectId) : ['project', 'none', 'sections'],
+    queryFn: () => apiClient.listSections(projectId!),
+    enabled: Boolean(projectId && enabled),
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useCompareProposals(
+  projectId: string | null,
+  proposalIds: readonly string[],
+  enabled = true,
+) {
+  const normalizedIds = [...proposalIds].filter(Boolean);
+  return useQuery({
+    queryKey:
+      projectId && normalizedIds.length >= 2
+        ? queryKeys.compareProposals(projectId, normalizedIds)
+        : ['project', 'none', 'compare-proposals'],
+    queryFn: () => apiClient.compareProposals(projectId!, normalizedIds),
+    enabled: Boolean(projectId && enabled && normalizedIds.length >= 2),
+    staleTime: 20_000,
+    retry: false,
+  });
+}
+
+export function useProjectAudit(projectId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.audit(projectId) : ['project', 'none', 'audit'],
+    queryFn: () => apiClient.listAuditEvents(projectId!),
+    enabled: Boolean(projectId && enabled),
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useProjectLeases(projectId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: projectId ? queryKeys.leases(projectId) : ['project', 'none', 'leases'],
+    queryFn: () => apiClient.listLeases(projectId!),
+    enabled: Boolean(projectId && enabled),
+    staleTime: 15_000,
     retry: false,
   });
 }

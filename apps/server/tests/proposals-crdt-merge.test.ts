@@ -1434,4 +1434,217 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
       unsubscribe();
     }
   });
+
+  it('supports GET /leases with RBAC, attaches cached blocking_warning_count on GET /proposals, and isolates owner_staged proposals across sections, conflicts, compare, and audit', async () => {
+    const { pid, aliceToken, agentAToken } = await setupProjectWithAgents();
+
+    // Invite Bob as an editor collaborator and create Charlie (outsider non-member)
+    const projInfo = await apiJson<{ project: { invite_code: string; head_revision_id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: aliceToken },
+    );
+    const inviteCode = projInfo.data.project.invite_code;
+    const baseRevId = projInfo.data.project.head_revision_id;
+
+    const bob = await apiJson<{ token: string }>(harness.baseUrl, '/api/v1/auth/session', {
+      method: 'POST',
+      body: { handle: 'bob-orch', display_name: 'Bob Orchestrator' },
+    });
+    const bobToken = bob.data.token;
+    const joinRes = await apiJson(harness.baseUrl, '/api/v1/projects/join', {
+      method: 'POST',
+      token: bobToken,
+      body: { invite_code: inviteCode },
+    });
+    expect(joinRes.status).toBe(200);
+
+    const charlie = await apiJson<{ token: string }>(harness.baseUrl, '/api/v1/auth/session', {
+      method: 'POST',
+      body: { handle: 'charlie-outsider', display_name: 'Charlie Outsider' },
+    });
+    const charlieToken = charlie.data.token;
+
+    // 1. GET /leases: acquire lease, verify owner & collaborator can read, outsider gets 403, release removes it
+    const leaseAcquire = await apiJson<{ lease: { lease_id: string; path: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/leases`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          path: 'main.tex',
+          section_id: 'sec:intro',
+          intent: 'Refining methodology equations',
+          ttl_seconds: 120,
+        },
+      },
+    );
+    expect(leaseAcquire.status).toBe(201);
+    const leaseId = leaseAcquire.data.lease.lease_id;
+
+    const bobLeases = await apiJson<{
+      leases: Array<{ lease_id: string; path: string; section_id: string | null }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/leases`, { token: bobToken });
+    expect(bobLeases.status).toBe(200);
+    expect(bobLeases.data.leases.some((l) => l.lease_id === leaseId)).toBe(true);
+
+    const filteredLeases = await apiJson<{ leases: Array<{ lease_id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/leases?path=refs.bib`,
+      { token: bobToken },
+    );
+    expect(filteredLeases.status).toBe(200);
+    expect(filteredLeases.data.leases).toHaveLength(0);
+
+    const outsiderLeases = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/leases`, {
+      token: charlieToken,
+    });
+    expect(outsiderLeases.status).toBe(404);
+
+    const relRes = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/leases/${leaseId}`, {
+      method: 'DELETE',
+      token: agentAToken,
+    });
+    expect(relRes.status).toBe(204);
+    const leasesAfterRel = await apiJson<{ leases: Array<{ lease_id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/leases`,
+      { token: bobToken },
+    );
+    expect(leasesAfterRel.data.leases).toHaveLength(0);
+
+    // 2. Create one team_visible proposal with a blocking post_merge_syntax_error warning + one owner_staged proposal in same section
+    const readMain = await apiJson<{ content: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files/main.tex`,
+      { token: aliceToken },
+    );
+    const mainFile = harness.server.sqlite
+      .listDocumentFiles(pid, false)
+      .find((f) => f.path === 'main.tex')!;
+    // Advance canonical main in a disjoint region so 3-way merge runs and caches post_merge_syntax_error
+    harness.server.crdt.applyMinimalDeltaMerge(
+      pid,
+      mainFile.id,
+      readMain.data.content.replace('\\end{document}', '% Disjoint human note\n\\end{document}'),
+      { kind: 'human_edit' },
+    );
+    const publicBrokenContent = readMain.data.content.replace(
+      '\\section{Introduction}',
+      '\\section{Introduction}\nUnclosed brace here: \\textbf{broken',
+    );
+    const publicPropRes = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Public proposal with syntax warning',
+          rationale: 'Test blocking warning count propagation.',
+          base_revision_id: baseRevId,
+          visibility: 'team_visible',
+          edits: [{ path: 'main.tex', new_content: publicBrokenContent }],
+        },
+      },
+    );
+    expect(publicPropRes.status).toBe(201);
+    const publicPropId = publicPropRes.data.proposal.id;
+
+    const privateContent = readMain.data.content.replace(
+      '\\section{Introduction}',
+      '\\section{Introduction}\nPrivate owner-staged experiment.',
+    );
+    const privatePropRes = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Private owner_staged proposal',
+          rationale: 'Must stay isolated from other collaborators.',
+          base_revision_id: baseRevId,
+          visibility: 'owner_staged',
+          edits: [{ path: 'main.tex', new_content: privateContent }],
+        },
+      },
+    );
+    expect(privatePropRes.status).toBe(201);
+    const privatePropId = privatePropRes.data.proposal.id;
+
+    // GET /proposals exposes cached blocking_warning_count & merge_warning_count on open proposals
+    const aliceProposals = await apiJson<{
+      proposals: Array<{
+        id: string;
+        blocking_warning_count?: number;
+        merge_warning_count?: number;
+      }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, { token: aliceToken });
+    expect(aliceProposals.status).toBe(200);
+    const listedPublic = aliceProposals.data.proposals.find((p) => p.id === publicPropId)!;
+    const listedPrivate = aliceProposals.data.proposals.find((p) => p.id === privatePropId)!;
+    expect(listedPublic.blocking_warning_count).toBeGreaterThanOrEqual(1);
+    expect(listedPublic.merge_warning_count).toBeGreaterThanOrEqual(1);
+    expect(listedPrivate.blocking_warning_count).toBe(0);
+
+    // 3. owner_staged isolation across GET /sections, GET /proposals/conflicts, POST /proposals/compare, and GET /audit
+    const aliceSections = await apiJson<{
+      sections: Array<{ title: string; open_proposals: number }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/sections`, { token: aliceToken });
+    const bobSections = await apiJson<{
+      sections: Array<{ title: string; open_proposals: number }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/sections`, { token: bobToken });
+    expect(aliceSections.status).toBe(200);
+    expect(bobSections.status).toBe(200);
+    const aliceIntro = aliceSections.data.sections.find((s) => s.title === 'Introduction')!;
+    const bobIntro = bobSections.data.sections.find((s) => s.title === 'Introduction')!;
+    expect(aliceIntro.open_proposals).toBe(2);
+    expect(bobIntro.open_proposals).toBe(1);
+
+    const bobConflicts = await apiJson<{
+      clash_groups: Array<{ proposal_ids: string[] }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/conflicts`, { token: bobToken });
+    expect(bobConflicts.status).toBe(200);
+    for (const grp of bobConflicts.data.clash_groups) {
+      expect(grp.proposal_ids).not.toContain(privatePropId);
+    }
+
+    const aliceCompare = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/compare`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { proposal_ids: [publicPropId, privatePropId] },
+      },
+    );
+    expect(aliceCompare.status).toBe(200);
+
+    const bobCompare = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/proposals/compare`, {
+      method: 'POST',
+      token: bobToken,
+      body: { proposal_ids: [publicPropId, privatePropId] },
+    });
+    expect(bobCompare.status).toBe(404);
+
+    const aliceAudit = await apiJson<{
+      events: Array<{ target_id?: string | null; metadata?: Record<string, unknown> }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/audit`, { token: aliceToken });
+    const bobAudit = await apiJson<{
+      events: Array<{ target_id?: string | null; metadata?: Record<string, unknown> }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/audit`, { token: bobToken });
+    expect(aliceAudit.status).toBe(200);
+    expect(bobAudit.status).toBe(200);
+    expect(aliceAudit.data.events.some((e) => e.target_id === privatePropId)).toBe(true);
+    expect(
+      bobAudit.data.events.some(
+        (e) =>
+          e.target_id === privatePropId ||
+          e.metadata?.proposal_id === privatePropId ||
+          e.metadata?.linked_proposal_id === privatePropId,
+      ),
+    ).toBe(false);
+  });
 });

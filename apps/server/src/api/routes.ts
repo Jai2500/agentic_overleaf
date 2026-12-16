@@ -757,6 +757,15 @@ export function registerApiRoutes(
     },
   );
 
+  app.get<{ Params: { projectId: string }; Querystring: { path?: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/leases`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const leases = kernel.listActiveSoftLeases(ctx, req.params.projectId, req.query.path);
+      return { leases };
+    },
+  );
+
   app.post<{ Params: { projectId: string } }>(
     `${API_BASE_PATH}/projects/:projectId/leases`,
     async (req, reply) => {

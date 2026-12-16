@@ -118,6 +118,11 @@ export interface ProposalDetailFileEntry {
   no_op_merge: boolean;
 }
 
+export type ProposalListItem = Proposal & {
+  blocking_warning_count?: number;
+  merge_warning_count?: number;
+};
+
 export interface ProposalDetailResponse extends Proposal {
   conflicts: ConflictHunk[];
   files: Record<string, ProposalDetailFileEntry>;
@@ -2071,6 +2076,19 @@ export class DomainKernel {
     };
   }
 
+  listActiveSoftLeases(
+    ctx: AuthContext,
+    projectId: string,
+    filePath?: string,
+  ): SoftLease[] {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'lease.list',
+    });
+    const cleanPath = filePath?.trim() ? normalizeRelativePath(filePath) : undefined;
+    return this.sqlite.listActiveSoftLeases(projectId, cleanPath);
+  }
+
   acquireSoftLease(
     ctx: AuthContext,
     projectId: string,
@@ -2320,8 +2338,10 @@ export class DomainKernel {
         return false;
       }
       if (
-        typeof ev.metadata?.proposal_id === 'string' &&
-        invisibleProposalIds.has(ev.metadata.proposal_id)
+        (typeof ev.metadata?.proposal_id === 'string' &&
+          invisibleProposalIds.has(ev.metadata.proposal_id)) ||
+        (typeof ev.metadata?.linked_proposal_id === 'string' &&
+          invisibleProposalIds.has(ev.metadata.linked_proposal_id))
       ) {
         return false;
       }
@@ -2347,19 +2367,38 @@ export class DomainKernel {
     ctx: AuthContext,
     projectId: string,
     filters?: { status?: string; visibility?: string; author_principal_id?: string },
-  ): Proposal[] {
+  ): ProposalListItem[] {
     this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'observer',
       action: 'proposal.list',
     });
     const all = this.sqlite.listProposals(projectId, filters);
     // Filter out owner_staged proposals from other collaborators (Sponsor-to-Share P7)
-    return all.filter(
-      (p) =>
-        p.visibility === 'team_visible' ||
-        p.owner_user_id === ctx.principal.id ||
-        p.author_principal_id === ctx.principal.id,
-    );
+    // and attach O(1) cached merge-warning counts for open/draft proposals.
+    return all
+      .filter(
+        (p) =>
+          p.visibility === 'team_visible' ||
+          p.owner_user_id === ctx.principal.id ||
+          p.author_principal_id === ctx.principal.id,
+      )
+      .map((p): ProposalListItem => {
+        if (p.status !== 'open' && p.status !== 'draft') {
+          return p;
+        }
+        const evalSummary = this.mergeEngine.getLastEvaluationSummary(p.id);
+        if (!evalSummary) {
+          return p;
+        }
+        const blockingWarningCount = evalSummary.warnings.filter(
+          (w) => w.severity === 'blocking',
+        ).length;
+        return {
+          ...p,
+          blocking_warning_count: blockingWarningCount,
+          merge_warning_count: evalSummary.warnings.length,
+        };
+      });
   }
 
   async getProposalDetail(

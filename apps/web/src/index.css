@@ -411,6 +411,28 @@ body,
   display: block;
 }
 
+.cm-proposal-marker-quiet .cm-proposal-dot-inner {
+  background: var(--cx-text-muted);
+  opacity: 0.72;
+}
+
+.cm-proposal-marker-quiet:hover .cm-proposal-dot-inner {
+  background: var(--cx-accent);
+  opacity: 1;
+}
+
+.cm-proposal-marker-count.cm-proposal-marker-quiet {
+  background: var(--cx-surface-subtle);
+  color: var(--cx-text-secondary);
+  border-color: var(--cx-border-strong);
+}
+
+.cm-proposal-marker-count.cm-proposal-marker-quiet:hover {
+  background: color-mix(in srgb, var(--cx-accent) 16%, var(--cx-surface));
+  color: var(--cx-accent);
+  border-color: color-mix(in srgb, var(--cx-accent) 42%, var(--cx-border));
+}
+
 .cm-proposal-marker-count {
   width: 15px;
   height: 15px;

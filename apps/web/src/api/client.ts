@@ -1,5 +1,6 @@
 import {
   API_BASE_PATH,
+  type AuditEvent,
   type AuthSessionResponse,
   type ClashGroup,
   type CommentThread,
@@ -27,6 +28,7 @@ import {
   type ProjectMemberRole,
   type PromoteCommentRequest,
   type Proposal,
+  type ProposalHunk,
   type RegisterAgentRequest,
   type RegisterAgentResponse,
   type RegisterHumanRequest,
@@ -34,6 +36,7 @@ import {
   type RenameFileRequest,
   type Revision,
   type RoleInviteCodes,
+  type SoftLease,
   type SyncTeXForwardResult,
   type SyncTeXInverseResult,
   type TrackChangeOverlap,
@@ -44,6 +47,7 @@ import {
   type UpdateProposalRequest,
   type UpdateProposalVisibilityRequest,
 } from '@colatex/shared';
+import type { LatexSection } from '@colatex/latex-merge';
 
 const AUTH_TOKEN_STORAGE_KEY = 'colatex_session_token';
 
@@ -63,6 +67,41 @@ export class ApiClientError extends Error {
 
 export interface ProjectSummary extends Project {
   invite_code?: string;
+}
+
+export interface ProjectSectionSummary extends LatexSection {
+  open_proposals: number;
+  open_comments: number;
+}
+
+export interface ProjectSectionsResponse {
+  rev_id: string;
+  sections: ProjectSectionSummary[];
+}
+
+export interface CompareProposalsOverlap {
+  a: string;
+  b: string;
+  path: string;
+  overlap_lines: [number, number];
+  clash_type: 'adjacent' | 'overlapping';
+}
+
+export interface CompareProposalsFileGroup {
+  file_path: string;
+  proposals: Array<{
+    proposal_id: string;
+    title: string;
+    author_principal_id: string;
+    hunks: ProposalHunk[];
+  }>;
+}
+
+export interface CompareProposalsResult {
+  common_base_rev: string | null;
+  head_rev: string | null;
+  pairwise_overlaps: CompareProposalsOverlap[];
+  side_by_side_hunks: CompareProposalsFileGroup[];
 }
 
 export interface AgentsMdSource {
@@ -796,6 +835,33 @@ export const apiClient = {
   async listClashGroups(projectId: string): Promise<ClashGroup[]> {
     const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/proposals/conflicts'));
     return unwrapList<ClashGroup>(res, 'clash_groups', 'clashes');
+  },
+
+  async compareProposals(
+    projectId: string,
+    proposalIds: string[],
+  ): Promise<CompareProposalsResult> {
+    return apiRequest<CompareProposalsResult>(
+      buildProjectUrl(projectId, '/proposals/compare'),
+      {
+        method: 'POST',
+        body: { proposal_ids: proposalIds },
+      },
+    );
+  },
+
+  async listSections(projectId: string): Promise<ProjectSectionsResponse> {
+    return apiRequest<ProjectSectionsResponse>(buildProjectUrl(projectId, '/sections'));
+  },
+
+  async listAuditEvents(projectId: string): Promise<AuditEvent[]> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/audit'));
+    return unwrapList<AuditEvent>(res, 'events', 'audit');
+  },
+
+  async listLeases(projectId: string): Promise<SoftLease[]> {
+    const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/leases'));
+    return unwrapList<SoftLease>(res, 'leases');
   },
 
   async mergeProposal(

@@ -10,6 +10,8 @@ export interface CalmnessCapabilities {
   label: string;
   shortLabel: string;
   description: string;
+  workspaceLayout: 'manuscript' | 'workbench';
+  liveStreamBehavior: 'defer_to_digest' | 'update_queue_badge';
   showProposalGutter: boolean;
   showCommentMarks: boolean;
   showActivityRail: boolean;
@@ -47,6 +49,8 @@ export const CALMNESS_MODES: Record<CalmnessMode, CalmnessCapabilities> = {
     label: 'Focus Mode',
     shortLabel: 'Focus',
     description: 'Pure manuscript & PDF. Hides proposal pills, comment underlines, and agent UI.',
+    workspaceLayout: 'manuscript',
+    liveStreamBehavior: 'defer_to_digest',
     showProposalGutter: false,
     showCommentMarks: false,
     showActivityRail: false,
@@ -60,6 +64,8 @@ export const CALMNESS_MODES: Record<CalmnessMode, CalmnessCapabilities> = {
     label: 'Co-Writing',
     shortLabel: 'Co-Writing',
     description: 'Calm monochrome gutter pills with 15s Active Typing Shield and breakpoint digests.',
+    workspaceLayout: 'manuscript',
+    liveStreamBehavior: 'defer_to_digest',
     showProposalGutter: true,
     showCommentMarks: true,
     showActivityRail: true,
@@ -72,10 +78,12 @@ export const CALMNESS_MODES: Record<CalmnessMode, CalmnessCapabilities> = {
     mode: 'review_orchestration',
     label: 'Review & Orchestration',
     shortLabel: 'Orchestration',
-    description: 'Full diff overlays, verification badges, clash resolver, and live deliberation stream.',
+    description: 'Editorial Control Room: triage queue, section outline filter, wide diffs, clash deck, and coupled discussions.',
+    workspaceLayout: 'workbench',
+    liveStreamBehavior: 'update_queue_badge',
     showProposalGutter: true,
     showCommentMarks: true,
-    showActivityRail: true,
+    showActivityRail: false,
     showAgentPresence: true,
     autoOpenDrawer: true,
     allowLiveToasts: true,
