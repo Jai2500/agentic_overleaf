@@ -8,6 +8,7 @@ import type {
 } from '@colatex/shared';
 import type { ProjectSectionSummary } from '../src/api/client';
 import { getCalmnessCapabilities } from '../src/stores/calmness';
+import { useWorkspaceStore } from '../src/stores/workspaceStore';
 import {
   SYNTHETIC_OTHER_SECTION_ID,
   buildSectionActivityList,
@@ -482,5 +483,50 @@ describe('Orchestration Mode Workbench Core Logic', () => {
         closest: () => null,
       } as unknown as EventTarget),
     ).toBe(false);
+  });
+
+  it('keeps drawerOpen false and clears inspectedProposalId across co_writing -> review_orchestration -> co_writing', () => {
+    useWorkspaceStore.setState({
+      calmnessMode: 'co_writing',
+      drawerOpen: false,
+      inspectedProposalId: null,
+    });
+
+    // Entering Orchestration Mode must NOT open the ActivityRail drawer
+    useWorkspaceStore.getState().setCalmnessMode('review_orchestration');
+    expect(useWorkspaceStore.getState().calmnessMode).toBe('review_orchestration');
+    expect(useWorkspaceStore.getState().drawerOpen).toBe(false);
+
+    // Simulating inspecting a proposal while in Orchestration Mode
+    useWorkspaceStore.getState().setInspectedProposalId('prp_orchestration_active');
+    expect(useWorkspaceStore.getState().inspectedProposalId).toBe('prp_orchestration_active');
+
+    // Leaving Orchestration Mode back to Co-Writing must close drawer and clear proposal preview
+    useWorkspaceStore.getState().setCalmnessMode('co_writing');
+    expect(useWorkspaceStore.getState().calmnessMode).toBe('co_writing');
+    expect(useWorkspaceStore.getState().drawerOpen).toBe(false);
+    expect(useWorkspaceStore.getState().inspectedProposalId).toBeNull();
+
+    // Even if drawer was open before entering Orchestration, returning to Co-Writing keeps it closed
+    useWorkspaceStore.setState({
+      calmnessMode: 'co_writing',
+      drawerOpen: true,
+      inspectedProposalId: 'prp_prev',
+    });
+    useWorkspaceStore.getState().setCalmnessMode('review_orchestration');
+    expect(useWorkspaceStore.getState().drawerOpen).toBe(false);
+    useWorkspaceStore.getState().setCalmnessMode('co_writing');
+    expect(useWorkspaceStore.getState().drawerOpen).toBe(false);
+    expect(useWorkspaceStore.getState().inspectedProposalId).toBeNull();
+
+    // Entering Focus Mode also closes drawer and clears inspectedProposalId
+    useWorkspaceStore.setState({
+      calmnessMode: 'co_writing',
+      drawerOpen: true,
+      inspectedProposalId: 'prp_focus_clear',
+    });
+    useWorkspaceStore.getState().setCalmnessMode('focus');
+    expect(useWorkspaceStore.getState().drawerOpen).toBe(false);
+    expect(useWorkspaceStore.getState().inspectedProposalId).toBeNull();
   });
 });

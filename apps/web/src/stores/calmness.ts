@@ -85,7 +85,7 @@ export const CALMNESS_MODES: Record<CalmnessMode, CalmnessCapabilities> = {
     showCommentMarks: true,
     showActivityRail: false,
     showAgentPresence: true,
-    autoOpenDrawer: true,
+    autoOpenDrawer: false,
     allowLiveToasts: true,
     quietGutterStyle: false,
   },

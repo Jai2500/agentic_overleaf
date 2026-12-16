@@ -631,16 +631,19 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         set({ terminalFontSize: TERMINAL_FONT_DEFAULT }),
 
       setCalmnessMode: (mode) =>
-        set((state) => ({
-          calmnessMode: mode,
-          drawerOpen:
-            mode === 'focus'
-              ? false
-              : mode === 'review_orchestration'
-                ? true
+        set((state) => {
+          const resetDrawerAndPreview =
+            mode === 'focus' ||
+            (state.calmnessMode === 'review_orchestration' && mode === 'co_writing');
+          return {
+            calmnessMode: mode,
+            drawerOpen:
+              resetDrawerAndPreview || mode === 'review_orchestration'
+                ? false
                 : state.drawerOpen,
-          inspectedProposalId: mode === 'focus' ? null : state.inspectedProposalId,
-        })),
+            inspectedProposalId: resetDrawerAndPreview ? null : state.inspectedProposalId,
+          };
+        }),
 
       recordKeystroke: (timestamp) =>
         set({ lastKeystrokeAt: timestamp ?? Date.now() }),

@@ -31,11 +31,12 @@ describe('Calmness Modes & 15-second Active Typing Shield', () => {
     expect(cowriting.allowLiveToasts).toBe(false);
   });
 
-  it('configures Review & Orchestration with full drawer and live updates', () => {
+  it('configures Review & Orchestration as a dedicated workbench with live updates', () => {
     const orch = getCalmnessCapabilities('review_orchestration');
     expect(orch.showProposalGutter).toBe(true);
     expect(orch.quietGutterStyle).toBe(false);
-    expect(orch.autoOpenDrawer).toBe(true);
+    expect(orch.showActivityRail).toBe(false);
+    expect(orch.autoOpenDrawer).toBe(false);
     expect(orch.allowLiveToasts).toBe(true);
   });
 
