@@ -913,3 +913,47 @@ body,
   border-top: 1px solid var(--cx-border-strong);
   margin: 0;
 }
+
+/* Lazy-loaded KaTeX Math widgets in Markdown Live Preview (theme-aware) */
+.cx-md-math-inline {
+  display: inline-block;
+  color: var(--cx-text);
+  padding: 0 2px;
+  border-radius: 4px;
+  cursor: text;
+  transition: background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.cx-md-math-inline:hover {
+  background-color: color-mix(in srgb, var(--cx-accent) 10%, var(--cx-surface-subtle));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--cx-accent) 28%, var(--cx-border));
+}
+
+.cx-md-math-block {
+  display: block;
+  width: 100%;
+  color: var(--cx-text);
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.45em 0.75em;
+  margin: 0.35em 0;
+  border-radius: 6px;
+  background-color: color-mix(in srgb, var(--cx-surface-subtle) 55%, transparent);
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.cx-md-math-block:hover {
+  background-color: color-mix(in srgb, var(--cx-accent) 7%, var(--cx-surface-subtle));
+  border-color: color-mix(in srgb, var(--cx-accent) 30%, var(--cx-border));
+}
+
+.cx-md-math-inline .katex,
+.cx-md-math-block .katex {
+  color: var(--cx-text);
+}
+
+.cx-md-math-block .katex-display {
+  margin: 0.2em 0;
+}

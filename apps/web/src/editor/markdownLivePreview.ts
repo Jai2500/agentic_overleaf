@@ -1,4 +1,11 @@
-import type { EditorState, Extension, Range, Text } from '@codemirror/state';
+import {
+  StateEffect,
+  StateField,
+  type EditorState,
+  type Extension,
+  type Range,
+  type Text,
+} from '@codemirror/state';
 import {
   Decoration,
   EditorView,
@@ -32,6 +39,22 @@ export type MarkdownBlockToken =
 
 export type MarkdownInlineToken =
   | { kind: 'code'; from: number; to: number; contentFrom: number; contentTo: number }
+  | {
+      kind: 'math_inline';
+      from: number;
+      to: number;
+      contentFrom: number;
+      contentTo: number;
+      expr: string;
+    }
+  | {
+      kind: 'math_display';
+      from: number;
+      to: number;
+      contentFrom: number;
+      contentTo: number;
+      expr: string;
+    }
   | { kind: 'bold'; from: number; to: number; contentFrom: number; contentTo: number }
   | { kind: 'italic'; from: number; to: number; contentFrom: number; contentTo: number }
   | { kind: 'strike'; from: number; to: number; contentFrom: number; contentTo: number }
@@ -44,6 +67,14 @@ export type MarkdownInlineToken =
       url: string;
     };
 
+export interface MultiLineMathBlock {
+  from: number;
+  to: number;
+  startLine: number;
+  endLine: number;
+  expr: string;
+}
+
 export interface ParsedMarkdownLine {
   block: MarkdownBlockToken | null;
   inline: MarkdownInlineToken[];
@@ -53,6 +84,123 @@ export interface MarkdownLivePreviewOptions {
   editable: boolean;
 }
 
+// ---- Lazy-loaded KaTeX module + bounded LRU HTML cache ----
+
+export interface KatexRendererLike {
+  renderToString: (
+    tex: string,
+    options?: {
+      displayMode?: boolean;
+      throwOnError?: boolean;
+      strict?: 'ignore' | 'warn' | 'error' | boolean;
+      trust?: boolean;
+      maxExpand?: number;
+      maxSize?: number;
+    },
+  ) => string;
+}
+
+const KATEX_CACHE_MAX = 500;
+const katexHtmlCache = new Map<string, string>();
+let katexInstance: KatexRendererLike | null = null;
+let katexLoadPromise: Promise<KatexRendererLike | null> | null = null;
+const katexReadyListeners = new Set<() => void>();
+
+export const katexLoadedEffect = StateEffect.define<void>();
+
+/**
+ * Lazily imports `katex` and `katex/dist/katex.min.css` ONLY when a `.md`
+ * document actually contains math tokens. Zero initial-bundle or `.tex` cost.
+ */
+export function ensureKatexLoaded(onReady?: () => void): Promise<KatexRendererLike | null> {
+  if (katexInstance) {
+    return Promise.resolve(katexInstance);
+  }
+  if (onReady) {
+    katexReadyListeners.add(onReady);
+  }
+  if (!katexLoadPromise) {
+    katexLoadPromise = Promise.all([
+      import('katex'),
+      import('katex/dist/katex.min.css'),
+    ])
+      .then(([mod]) => {
+        const resolved = (
+          (mod as { default?: KatexRendererLike }).default ??
+          (mod as unknown as KatexRendererLike)
+        );
+        katexInstance = resolved;
+        const listeners = Array.from(katexReadyListeners);
+        katexReadyListeners.clear();
+        for (const fn of listeners) {
+          try {
+            fn();
+          } catch {
+            // ignore listener errors from unmounted views
+          }
+        }
+        return resolved;
+      })
+      .catch(() => {
+        katexLoadPromise = null;
+        return null;
+      });
+  }
+  return katexLoadPromise;
+}
+
+/**
+ * Renders LaTeX math via KaTeX using strict safe options (`trust: false`,
+ * `throwOnError: false`, `maxExpand: 200`, `maxSize: 100`) backed by a bounded
+ * 500-entry LRU cache. Returns `null` while KaTeX is still lazy-loading.
+ */
+export function renderKatexSafe(
+  expr: string,
+  displayMode: boolean,
+  overrideRenderer?: KatexRendererLike | null,
+): string | null {
+  const renderer = overrideRenderer !== undefined ? overrideRenderer : katexInstance;
+  if (!renderer) return null;
+
+  const cacheKey = `${displayMode ? 'D' : 'I'}:${expr}`;
+  if (overrideRenderer === undefined) {
+    const cached = katexHtmlCache.get(cacheKey);
+    if (cached !== undefined) {
+      // Refresh LRU recency
+      katexHtmlCache.delete(cacheKey);
+      katexHtmlCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
+
+  try {
+    const html = renderer.renderToString(expr, {
+      displayMode,
+      throwOnError: false,
+      strict: 'ignore',
+      trust: false,
+      maxExpand: 200,
+      maxSize: 100,
+    });
+    if (overrideRenderer === undefined) {
+      if (katexHtmlCache.size >= KATEX_CACHE_MAX) {
+        const oldestKey = katexHtmlCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          katexHtmlCache.delete(oldestKey);
+        }
+      }
+      katexHtmlCache.set(cacheKey, html);
+    }
+    return html;
+  } catch {
+    return null;
+  }
+}
+
+export function clearKatexRenderCache(): void {
+  katexHtmlCache.clear();
+}
+
 const OPEN_FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
 const CLOSE_FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/;
 const HR_RE = /^[ \t]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
@@ -60,9 +208,27 @@ const HEADING_RE = /^([ \t]{0,3})(#{1,6})([ \t]+)(.*)$/;
 const BLOCKQUOTE_RE = /^([ \t]{0,3})((?:>[ \t]?)+)(.*)$/;
 const TASK_RE = /^([ \t]*)([-*+])[ \t]+\[([ xX])\]([ \t]+)(.*)$/;
 const BULLET_RE = /^([ \t]*)([-*+])([ \t]+)(.*)$/;
+const MULTILINE_MATH_OPEN_RE = /^[ \t]*\$\$(.*)$/;
 
 function isWordChar(ch: string | undefined): boolean {
   return Boolean(ch && /[A-Za-z0-9]/.test(ch));
+}
+
+function isDigitChar(ch: string | undefined): boolean {
+  return Boolean(ch && ch >= '0' && ch <= '9');
+}
+
+function findUnescapedDoubleDollar(text: string, fromIndex = 0): number {
+  for (let i = fromIndex; i < text.length - 1; i += 1) {
+    if (text[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (text[i] === '$' && text[i + 1] === '$') {
+      return i;
+    }
+  }
+  return -1;
 }
 
 export function isSafeMarkdownLinkUrl(url: string): boolean {
@@ -120,9 +286,77 @@ export function computeFenceStates(
 }
 
 /**
- * Scans inline Markdown formatting tokens on a single line starting at `startOffset`.
- * Emits strictly non-overlapping, ascending tokens and skips inline code spans so
- * formatting syntax inside `` `...` `` is never misparsed.
+ * Scans multi-line `$$...\n...$$` display math blocks outside fenced code blocks.
+ * Single-line `$$...$$` expressions are excluded here so they stay in the ViewPlugin.
+ */
+export function findMultiLineMathBlocks(
+  lineCount: number,
+  getLine: (lineNumber: number) => { from: number; to: number; text: string },
+  fenceStates?: Map<number, FenceLineInfo>,
+): MultiLineMathBlock[] {
+  const resolvedFences =
+    fenceStates ?? computeFenceStates(lineCount, (ln) => getLine(ln).text, lineCount);
+  const blocks: MultiLineMathBlock[] = [];
+
+  for (let ln = 1; ln <= lineCount; ln += 1) {
+    if ((resolvedFences.get(ln)?.state ?? 'none') !== 'none') continue;
+    const openLine = getLine(ln);
+    const openMatch = MULTILINE_MATH_OPEN_RE.exec(openLine.text);
+    if (!openMatch) continue;
+
+    const afterOpen = openMatch[1] ?? '';
+    // If another unescaped `$$` appears on the same line, it's single-line display math
+    if (findUnescapedDoubleDollar(afterOpen, 0) !== -1) continue;
+
+    const bodyParts: string[] = [];
+    if (afterOpen.trim().length > 0) {
+      bodyParts.push(afterOpen);
+    }
+
+    let closedAt = -1;
+    for (let j = ln + 1; j <= lineCount; j += 1) {
+      if ((resolvedFences.get(j)?.state ?? 'none') !== 'none') {
+        break;
+      }
+      const curLine = getLine(j);
+      const closeIdx = findUnescapedDoubleDollar(curLine.text, 0);
+      if (closeIdx !== -1 && curLine.text.slice(closeIdx + 2).trim().length === 0) {
+        const beforeClose = curLine.text.slice(0, closeIdx);
+        if (beforeClose.trim().length > 0) {
+          bodyParts.push(beforeClose);
+        }
+        closedAt = j;
+        break;
+      }
+      bodyParts.push(curLine.text);
+    }
+
+    if (closedAt !== -1) {
+      const expr = bodyParts.join('\n').trim();
+      if (expr.length > 0) {
+        const endLineObj = getLine(closedAt);
+        blocks.push({
+          from: openLine.from,
+          to: endLineObj.to,
+          startLine: ln,
+          endLine: closedAt,
+          expr,
+        });
+      }
+      ln = closedAt;
+    }
+  }
+
+  return blocks;
+}
+
+/**
+ * Scans inline Markdown formatting & single-line math tokens on a single line
+ * starting at `startOffset`. Emits strictly non-overlapping, ascending tokens:
+ * - Escaped chars (`\$`, `\*`, `` \` ``) are skipped
+ * - Inline code spans are scanned first so math/emphasis inside code are ignored
+ * - Math (`$$...$$` and `$...$`) is scanned BEFORE `*`/`_` emphasis so `_` / `*`
+ *   inside math expressions are never misparsed as italic/bold
  */
 export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInlineToken[] {
   const tokens: MarkdownInlineToken[] = [];
@@ -132,7 +366,7 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
   while (i < len) {
     const ch = text[i];
 
-    // Escaped character: skip next character
+    // Escaped character: skip next character (respects `\$`, `\*`, `` \` ``, etc.)
     if (ch === '\\' && i + 1 < len) {
       i += 2;
       continue;
@@ -150,7 +384,6 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
       while (searchFrom < len) {
         const candidate = text.indexOf(delim, searchFrom);
         if (candidate === -1) break;
-        // Require exact backtick run length
         const beforeOk = candidate === 0 || text[candidate - 1] !== '`';
         const afterOk =
           candidate + tickLen >= len || text[candidate + tickLen] !== '`';
@@ -174,6 +407,70 @@ export function parseMarkdownInline(text: string, startOffset = 0): MarkdownInli
       }
       i = tickEnd;
       continue;
+    }
+
+    // Single-line display math: $$...$$
+    if (ch === '$' && text[i + 1] === '$') {
+      const closeIdx = findUnescapedDoubleDollar(text, i + 2);
+      if (closeIdx > i + 2) {
+        const expr = text.slice(i + 2, closeIdx).trim();
+        if (expr.length > 0) {
+          tokens.push({
+            kind: 'math_display',
+            from: i,
+            to: closeIdx + 2,
+            contentFrom: i + 2,
+            contentTo: closeIdx,
+            expr,
+          });
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+      i += 2;
+      continue;
+    }
+
+    // Inline math: $...$ (Pandoc/Obsidian rules to avoid currency false positives like `$5 and $10`)
+    if (ch === '$' && text[i + 1] !== '$') {
+      const nextCh = text[i + 1];
+      if (nextCh && nextCh !== ' ' && nextCh !== '\t') {
+        let closeIdx = -1;
+        for (let j = i + 1; j < len; j += 1) {
+          if (text[j] === '\\') {
+            j += 1;
+            continue;
+          }
+          if (text[j] === '$') {
+            // Do not match `$$` as an inline closer
+            if (text[j + 1] === '$') {
+              j += 1;
+              continue;
+            }
+            const prevCh = text[j - 1];
+            const afterCh = text[j + 1];
+            if (prevCh !== ' ' && prevCh !== '\t' && !isDigitChar(afterCh)) {
+              closeIdx = j;
+              break;
+            }
+          }
+        }
+        if (closeIdx > i + 1) {
+          const expr = text.slice(i + 1, closeIdx);
+          if (expr.trim().length > 0) {
+            tokens.push({
+              kind: 'math_inline',
+              from: i,
+              to: closeIdx + 1,
+              contentFrom: i + 1,
+              contentTo: closeIdx,
+              expr,
+            });
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+      }
     }
 
     // Inline link: [label](url) (skip image syntax `![alt](src)`)
@@ -439,15 +736,15 @@ export function parseMarkdownLine(
 }
 
 /**
- * Returns true if any active selection range overlaps `[lineFrom, lineTo]`.
+ * Returns true if any active selection range overlaps `[rangeFrom, rangeTo]`.
  */
 export function isLineTouchedBySelection(
-  lineFrom: number,
-  lineTo: number,
+  rangeFrom: number,
+  rangeTo: number,
   selectionRanges: ReadonlyArray<{ from: number; to: number }>,
 ): boolean {
   for (const r of selectionRanges) {
-    if (r.from <= lineTo && r.to >= lineFrom) {
+    if (r.from <= rangeTo && r.to >= rangeFrom) {
       return true;
     }
   }
@@ -500,6 +797,57 @@ class CodeFenceLangWidget extends WidgetType {
   }
 }
 
+class KatexMathWidget extends WidgetType {
+  constructor(
+    private readonly expr: string,
+    private readonly displayMode: boolean,
+    private readonly html: string,
+    private readonly blockFrom?: number,
+    private readonly blockTo?: number,
+  ) {
+    super();
+  }
+
+  override eq(other: KatexMathWidget): boolean {
+    return (
+      this.expr === other.expr &&
+      this.displayMode === other.displayMode &&
+      this.html === other.html &&
+      this.blockFrom === other.blockFrom &&
+      this.blockTo === other.blockTo
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const isMultiLineBlock =
+      this.displayMode && this.blockFrom !== undefined && this.blockTo !== undefined;
+    const el = document.createElement(isMultiLineBlock ? 'div' : 'span');
+    el.className = this.displayMode ? 'cx-md-math-block' : 'cx-md-math-inline';
+    el.setAttribute('data-md-math', this.displayMode ? 'display' : 'inline');
+    el.title = 'Click to edit LaTeX math';
+    el.innerHTML = this.html;
+
+    if (isMultiLineBlock) {
+      const from = this.blockFrom!;
+      const to = this.blockTo!;
+      el.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        const anchor = Math.min(from + 2, to);
+        view.dispatch({
+          selection: { anchor },
+          scrollIntoView: true,
+        });
+        view.focus();
+      });
+    }
+    return el;
+  }
+
+  override ignoreEvent(): boolean {
+    return this.displayMode && this.blockFrom !== undefined && this.blockTo !== undefined;
+  }
+}
+
 class TaskCheckboxWidget extends WidgetType {
   constructor(
     private readonly checked: boolean,
@@ -549,13 +897,73 @@ class TaskCheckboxWidget extends WidgetType {
   }
 }
 
+// ---- Multi-line Display Math StateField (CM6 requires block replacements in a StateField) ----
+
+interface MultiLineMathFieldValue {
+  blocks: MultiLineMathBlock[];
+  decorations: DecorationSet;
+}
+
+function buildMultiLineMathDecorations(
+  blocks: MultiLineMathBlock[],
+  selectionRanges: ReadonlyArray<{ from: number; to: number }>,
+): DecorationSet {
+  if (blocks.length === 0 || !katexInstance) return Decoration.none;
+  const decos: Range<Decoration>[] = [];
+  for (const block of blocks) {
+    if (isLineTouchedBySelection(block.from, block.to, selectionRanges)) {
+      continue;
+    }
+    const html = renderKatexSafe(block.expr, true);
+    if (!html) continue;
+    decos.push(
+      Decoration.replace({
+        widget: new KatexMathWidget(block.expr, true, html, block.from, block.to),
+        block: true,
+      }).range(block.from, block.to),
+    );
+  }
+  return Decoration.set(decos, true);
+}
+
+function scanMultiLineBlocksForDoc(doc: Text): MultiLineMathBlock[] {
+  return findMultiLineMathBlocks(doc.lines, (ln) => {
+    const line = doc.line(ln);
+    return { from: line.from, to: line.to, text: line.text };
+  });
+}
+
+const multiLineMathStateField = StateField.define<MultiLineMathFieldValue>({
+  create(state) {
+    const blocks = scanMultiLineBlocksForDoc(state.doc);
+    return {
+      blocks,
+      decorations: buildMultiLineMathDecorations(blocks, state.selection.ranges),
+    };
+  },
+  update(value, tr) {
+    const katexJustLoaded = tr.effects.some((e) => e.is(katexLoadedEffect));
+    if (!tr.docChanged && !tr.selection && !katexJustLoaded) {
+      return value;
+    }
+    const blocks = tr.docChanged ? scanMultiLineBlocksForDoc(tr.state.doc) : value.blocks;
+    return {
+      blocks,
+      decorations: buildMultiLineMathDecorations(blocks, tr.state.selection.ranges),
+    };
+  },
+  provide: (field) => EditorView.decorations.from(field, (val) => val.decorations),
+});
+
 function buildDecorationsForVisibleRanges(
   state: EditorState,
   visibleRanges: ReadonlyArray<{ from: number; to: number }>,
   editable: boolean,
-): DecorationSet {
+  multiLineBlocks: MultiLineMathBlock[],
+): { decorations: DecorationSet; sawMath: boolean } {
   const doc: Text = state.doc;
-  if (visibleRanges.length === 0) return Decoration.none;
+  let sawMath = multiLineBlocks.length > 0;
+  if (visibleRanges.length === 0) return { decorations: Decoration.none, sawMath };
 
   let maxVisibleLine = 1;
   for (const r of visibleRanges) {
@@ -572,6 +980,13 @@ function buildDecorationsForVisibleRanges(
   const decos: Range<Decoration>[] = [];
   const visitedLines = new Set<number>();
 
+  const isLineInsideMultiLineMath = (ln: number): boolean => {
+    for (const b of multiLineBlocks) {
+      if (ln >= b.startLine && ln <= b.endLine) return true;
+    }
+    return false;
+  };
+
   for (const range of visibleRanges) {
     let ln = doc.lineAt(Math.max(0, range.from)).number;
     const endLn = doc.lineAt(Math.min(range.to, doc.length)).number;
@@ -582,6 +997,13 @@ function buildDecorationsForVisibleRanges(
         continue;
       }
       visitedLines.add(ln);
+
+      // Multi-line $$...$$ blocks are owned by multiLineMathStateField; do not run
+      // Markdown inline emphasis over raw LaTeX lines when a multi-line block is active.
+      if (isLineInsideMultiLineMath(ln)) {
+        ln += 1;
+        continue;
+      }
 
       const line = doc.line(ln);
       const active = isLineTouchedBySelection(line.from, line.to, selectionRanges);
@@ -683,10 +1105,29 @@ function buildDecorationsForVisibleRanges(
         }
       }
 
-      if (!active && parsed.inline.length > 0) {
+      if (parsed.inline.length > 0) {
         for (const tok of parsed.inline) {
+          if (tok.kind === 'math_inline' || tok.kind === 'math_display') {
+            sawMath = true;
+          }
+          if (active) continue;
+
           const absFrom = line.from + tok.from;
           const absTo = line.from + tok.to;
+
+          if (tok.kind === 'math_inline' || tok.kind === 'math_display') {
+            const displayMode = tok.kind === 'math_display';
+            const html = renderKatexSafe(tok.expr, displayMode);
+            if (html) {
+              decos.push(
+                Decoration.replace({
+                  widget: new KatexMathWidget(tok.expr, displayMode, html),
+                }).range(absFrom, absTo),
+              );
+            }
+            continue;
+          }
+
           if (tok.kind === 'link') {
             const absLabelFrom = line.from + tok.labelFrom;
             const absLabelTo = line.from + tok.labelTo;
@@ -725,13 +1166,15 @@ function buildDecorationsForVisibleRanges(
     }
   }
 
-  return Decoration.set(decos, true);
+  return { decorations: Decoration.set(decos, true), sawMath };
 }
 
 /**
- * Zero-dependency Obsidian-style Markdown Live Preview extension for CodeMirror 6.
- * Operates strictly on `view.visibleRanges` and reveals raw Markdown syntax on
- * any line touched by the active selection.
+ * Obsidian-style Markdown Live Preview extension for CodeMirror 6 with
+ * lazy-loaded KaTeX math rendering (`$...$` inline + `$$...$$` display).
+ * Operates strictly on `view.visibleRanges` (with multi-line `$$...$$` blocks
+ * managed in a dedicated StateField) and reveals raw Markdown/LaTeX on any
+ * line or block touched by the active selection.
  */
 export function buildMarkdownLivePreviewExtension(
   options: MarkdownLivePreviewOptions,
@@ -741,23 +1184,55 @@ export function buildMarkdownLivePreviewExtension(
   const livePreviewPlugin = ViewPlugin.fromClass(
     class {
       decorations: DecorationSet;
+      private mounted = true;
+      private pendingKatexNotify = false;
 
-      constructor(view: EditorView) {
-        this.decorations = buildDecorationsForVisibleRanges(
-          view.state,
-          view.visibleRanges,
-          editable,
-        );
+      constructor(private readonly view: EditorView) {
+        const result = this.compute(view.state, view.visibleRanges);
+        this.decorations = result.decorations;
+        if (result.sawMath) {
+          this.requestKatex();
+        }
+      }
+
+      private compute(
+        state: EditorState,
+        visibleRanges: ReadonlyArray<{ from: number; to: number }>,
+      ) {
+        const blocks = state.field(multiLineMathStateField, false)?.blocks ?? [];
+        return buildDecorationsForVisibleRanges(state, visibleRanges, editable, blocks);
+      }
+
+      private requestKatex(): void {
+        if (katexInstance || this.pendingKatexNotify) return;
+        this.pendingKatexNotify = true;
+        void ensureKatexLoaded(() => {
+          this.pendingKatexNotify = false;
+          if (!this.mounted) return;
+          this.view.dispatch({ effects: katexLoadedEffect.of(undefined) });
+        });
       }
 
       update(update: ViewUpdate): void {
-        if (update.docChanged || update.selectionSet || update.viewportChanged) {
-          this.decorations = buildDecorationsForVisibleRanges(
-            update.state,
-            update.view.visibleRanges,
-            editable,
-          );
+        const katexJustLoaded = update.transactions.some((tr) =>
+          tr.effects.some((e) => e.is(katexLoadedEffect)),
+        );
+        if (
+          update.docChanged ||
+          update.selectionSet ||
+          update.viewportChanged ||
+          katexJustLoaded
+        ) {
+          const result = this.compute(update.state, update.view.visibleRanges);
+          this.decorations = result.decorations;
+          if (result.sawMath) {
+            this.requestKatex();
+          }
         }
+      }
+
+      destroy(): void {
+        this.mounted = false;
       }
     },
     {
@@ -782,6 +1257,7 @@ export function buildMarkdownLivePreviewExtension(
 
   return [
     EditorView.editorAttributes.of({ class: 'cx-md-live-editor' }),
+    multiLineMathStateField,
     livePreviewPlugin,
     linkClickHandler,
   ];

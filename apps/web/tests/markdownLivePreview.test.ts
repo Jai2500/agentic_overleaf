@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import katex from 'katex';
 import {
+  clearKatexRenderCache,
   computeFenceStates,
+  findMultiLineMathBlocks,
   isLineTouchedBySelection,
   isSafeMarkdownLinkUrl,
   parseMarkdownInline,
   parseMarkdownLine,
+  renderKatexSafe,
 } from '../src/editor/markdownLivePreview';
 
 describe('Obsidian-style Markdown Live Preview parser helpers', () => {
@@ -142,5 +146,80 @@ describe('Obsidian-style Markdown Live Preview parser helpers', () => {
     expect(isSafeMarkdownLinkUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeMarkdownLinkUrl('data:text/html,hi')).toBe(false);
     expect(isSafeMarkdownLinkUrl('./relative.md')).toBe(false);
+  });
+
+  it('parses inline $...$ and single-line $$...$$ math without misparsing underscores as italic', () => {
+    const line = 'Compute $x_1 + x_2 = y_n$ and $$E = m c^2$$ then *italic*.';
+    const tokens = parseMarkdownInline(line);
+
+    expect(tokens.map((t) => t.kind)).toEqual(['math_inline', 'math_display', 'italic']);
+    expect(tokens[0]).toMatchObject({ kind: 'math_inline', expr: 'x_1 + x_2 = y_n' });
+    expect(tokens[1]).toMatchObject({ kind: 'math_display', expr: 'E = m c^2' });
+  });
+
+  it('does not treat escaped \\$ or currency like $5 and $10 or inline code `$x$` as math', () => {
+    expect(parseMarkdownInline('Costs \\$5 and \\$10 total.')).toEqual([]);
+    expect(parseMarkdownInline('Budget is $5 and $10 per run.')).toEqual([]);
+    expect(parseMarkdownInline('Price range $5.00-$10.00.')).toEqual([]);
+
+    const codeMath = parseMarkdownInline('Literal `$x_1 + x_2$` stays code.');
+    expect(codeMath.map((t) => t.kind)).toEqual(['code']);
+  });
+
+  it('finds multi-line $$...$$ display blocks, skips fenced code blocks, and reveals on selection overlap', () => {
+    const lines = [
+      'Intro text',
+      '$$',
+      '\\begin{aligned}',
+      'a_1 &= b_1 + c_1 \\\\',
+      '\\end{aligned}',
+      '$$',
+      '```tex',
+      '$$',
+      'x = 1',
+      '$$',
+      '```',
+      'Single-line $$x + y$$ stays inline',
+    ];
+    let offset = 0;
+    const lineInfos = lines.map((text) => {
+      const from = offset;
+      const to = offset + text.length;
+      offset = to + 1;
+      return { from, to, text };
+    });
+
+    const blocks = findMultiLineMathBlocks(lineInfos.length, (ln) => lineInfos[ln - 1]);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toMatchObject({
+      startLine: 2,
+      endLine: 6,
+      from: lineInfos[1].from,
+      to: lineInfos[5].to,
+      expr: '\\begin{aligned}\na_1 &= b_1 + c_1 \\\\\n\\end{aligned}',
+    });
+
+    // Selection outside [from, to] renders math; selection inside reveals raw LaTeX
+    expect(isLineTouchedBySelection(blocks[0].from, blocks[0].to, [{ from: 0, to: 0 }])).toBe(
+      false,
+    );
+    expect(
+      isLineTouchedBySelection(blocks[0].from, blocks[0].to, [
+        { from: lineInfos[3].from + 2, to: lineInfos[3].from + 2 },
+      ]),
+    ).toBe(true);
+  });
+
+  it('renders KaTeX safely with trust: false (blocks javascript: href XSS) and returns null while unloaded', () => {
+    clearKatexRenderCache();
+    expect(renderKatexSafe('x_1 + x_2', false, null)).toBeNull();
+
+    const safeHtml = renderKatexSafe('x_1 + x_2', false, katex);
+    expect(safeHtml).toContain('katex');
+
+    // trust: false must refuse \href{javascript:...} (never emit an executable javascript: href)
+    const untrustedHtml = renderKatexSafe('\\href{javascript:alert(1)}{click}', false, katex);
+    expect(untrustedHtml).not.toBeNull();
+    expect(untrustedHtml).not.toContain('href="javascript:');
   });
 });
