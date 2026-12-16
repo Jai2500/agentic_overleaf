@@ -38,6 +38,13 @@ export function handleProjectEvent(
     }
   } else if (type.startsWith('discussion.')) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+    if (
+      type === 'discussion.created' ||
+      type === 'discussion.stage_changed' ||
+      (type as string) === 'discussion.proposal_linked'
+    ) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+    }
     const threadId = typeof event.payload.thread_id === 'string' ? event.payload.thread_id : null;
     if (threadId) {
       void queryClient.invalidateQueries({
@@ -50,6 +57,32 @@ export function handleProjectEvent(
     void queryClient.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
   } else if (type.startsWith('compile.')) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.diagnostics(projectId) });
+    if (type === 'compile.report_published') {
+      const target = event.payload.target as { kind?: unknown } | null | undefined;
+      const buildId = event.payload.build_id;
+      const status = event.payload.status;
+      const hasPdf = event.payload.has_pdf;
+      const pageCount = event.payload.page_count;
+      const durationMs = event.payload.duration_ms;
+      if (
+        target?.kind === 'canonical' &&
+        typeof buildId === 'string' &&
+        buildId.length > 0 &&
+        status !== 'failed' &&
+        hasPdf !== false
+      ) {
+        const store = useWorkspaceStore.getState();
+        if (store.daemon.compileBackend === 'hub_server') {
+          store.updateDaemon({
+            activeBuildId: buildId,
+            lastCompileStatus: status === 'warnings' ? 'warnings' : 'success',
+            ...(typeof pageCount === 'number' ? { pageCount } : {}),
+            ...(typeof durationMs === 'number' ? { lastCompileMs: durationMs } : {}),
+            pdfReloadNonce: (store.daemon.pdfReloadNonce ?? 0) + 1,
+          });
+        }
+      }
+    }
   }
 
   // Skip self-originated digest noise

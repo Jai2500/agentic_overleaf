@@ -74,8 +74,9 @@ export function useProposals(projectId: string | null) {
     queryKey: projectId ? queryKeys.proposals(projectId) : ['project', 'none', 'proposals'],
     queryFn: () => apiClient.listProposals(projectId!),
     enabled: Boolean(projectId),
-    refetchOnWindowFocus: true,
-    refetchInterval: 10_000,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    refetchInterval: 60_000,
     refetchIntervalInBackground: false,
   });
 }
@@ -88,6 +89,7 @@ export function useProposalDetail(projectId: string | null, proposalId: string |
         : ['project', 'none', 'proposal'],
     queryFn: () => apiClient.getProposal(projectId!, proposalId!),
     enabled: Boolean(projectId && proposalId),
+    staleTime: 30_000,
   });
 }
 
@@ -105,8 +107,8 @@ export function useComments(projectId: string | null) {
     queryKey: projectId ? queryKeys.comments(projectId) : ['project', 'none', 'comments'],
     queryFn: () => apiClient.listComments(projectId!),
     enabled: Boolean(projectId),
-    refetchOnWindowFocus: true,
-    refetchInterval: 10_000,
+    refetchOnWindowFocus: false,
+    refetchInterval: 60_000,
     refetchIntervalInBackground: false,
   });
 }
@@ -116,8 +118,9 @@ export function useDiscussions(projectId: string | null) {
     queryKey: projectId ? queryKeys.discussions(projectId) : ['project', 'none', 'discussions'],
     queryFn: () => apiClient.listDiscussions(projectId!),
     enabled: Boolean(projectId),
-    refetchOnWindowFocus: true,
-    refetchInterval: 10_000,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    refetchInterval: 60_000,
     refetchIntervalInBackground: false,
   });
 }
@@ -130,6 +133,7 @@ export function useDiscussionMessages(projectId: string | null, threadId: string
         : ['project', 'none', 'discussion', 'messages'],
     queryFn: () => apiClient.listDiscussionMessages(projectId!, threadId!),
     enabled: Boolean(projectId && threadId),
+    staleTime: 30_000,
   });
 }
 
@@ -343,6 +347,18 @@ export function useUpdateDiscussionStage(projectId: string, threadId: string) {
       apiClient.updateDiscussionStage(projectId, threadId, input),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+    },
+  });
+}
+
+export function useLinkProposalToDiscussion(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ threadId, proposalId }: { threadId: string; proposalId: string }) =>
+      apiClient.linkProposalToDiscussion(projectId, threadId, proposalId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
     },
   });
 }

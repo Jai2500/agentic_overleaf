@@ -365,6 +365,7 @@ export async function triggerLocalCompileFromStore(opts?: {
         activeProjectId ?? undefined,
         compileOpts,
       );
+      const latest = useWorkspaceStore.getState().daemon;
       updateDaemon({
         status: 'connected',
         lastCompileStatus: report.status,
@@ -373,6 +374,7 @@ export async function triggerLocalCompileFromStore(opts?: {
         pageCount: report.page_count,
         proposalPreviewBuildId: report.build_id || String(Date.now()),
         proposalPreviewPageDelta: report.page_count_delta ?? null,
+        pdfReloadNonce: (latest.pdfReloadNonce ?? 0) + 1,
         diagnostics: report.diagnostics,
         stageLabel: null,
         lastError: null,
@@ -390,6 +392,7 @@ export async function triggerLocalCompileFromStore(opts?: {
         status: 'connected',
         compileBackend: 'hub_server',
         activeBuildId: res.build_id || res.report?.build_id || latest.activeBuildId,
+        pdfReloadNonce: (latest.pdfReloadNonce ?? 0) + 1,
         lastCompileStatus: res.report?.status ?? 'success',
         lastCompileMs: res.report?.duration_ms ?? latest.lastCompileMs,
         lastCompileCached: Boolean(res.cached),
@@ -405,6 +408,7 @@ export async function triggerLocalCompileFromStore(opts?: {
         status: 'connected',
         compileBackend: 'local_daemon',
         activeBuildId: res.build_id ?? res.report?.build_id ?? latest.activeBuildId,
+        pdfReloadNonce: (latest.pdfReloadNonce ?? 0) + 1,
         lastCompileStatus: res.report?.status ?? 'success',
         lastCompileMs: res.report?.duration_ms ?? latest.lastCompileMs,
         lastCompileCached: Boolean(res.cached),

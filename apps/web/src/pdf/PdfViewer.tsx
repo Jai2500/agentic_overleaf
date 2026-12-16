@@ -715,24 +715,63 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setPdfError(null);
     setDiffMetricsByPage({});
 
+    const waitForRetryDelay = (ms: number): Promise<void> =>
+      new Promise((resolve, reject) => {
+        if (cancelled || controller.signal.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+        const timer = setTimeout(() => {
+          controller.signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
     const fetchPdfDoc = async (req: {
       url: string;
       headers: Record<string, string>;
       credentials?: RequestCredentials;
     }): Promise<pdfjsLib.PDFDocumentProxy> => {
-      const res = await fetch(req.url, {
-        headers: req.headers,
-        credentials: req.credentials,
-        cache: 'no-store',
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        throw new Error(`Failed to fetch compiled PDF (HTTP ${res.status})`);
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const res = await fetch(req.url, {
+            headers: req.headers,
+            credentials: req.credentials,
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          if (!res.ok) {
+            const httpErr = new Error(
+              `Failed to fetch compiled PDF (HTTP ${res.status})`,
+            ) as Error & { status?: number };
+            httpErr.status = res.status;
+            throw httpErr;
+          }
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          const task = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
+          loadingTasks.push(task);
+          return await task.promise;
+        } catch (err) {
+          if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
+            throw err;
+          }
+          lastErr = err;
+          const status = (err as { status?: number } | null)?.status;
+          const isTransient = status === undefined || status >= 500;
+          if (attempt === 0 && isTransient) {
+            await waitForRetryDelay(500);
+            continue;
+          }
+          throw err;
+        }
       }
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      const task = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
-      loadingTasks.push(task);
-      return task.promise;
+      throw lastErr instanceof Error ? lastErr : new Error('Unable to load compiled PDF');
     };
 
     (async () => {
@@ -809,6 +848,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     livePdfUrl,
     isVisualDiff,
     daemon.pdfViewMode,
+    daemon.pdfReloadNonce,
     daemonOffline,
     daemon.pairingToken,
     updateDaemon,

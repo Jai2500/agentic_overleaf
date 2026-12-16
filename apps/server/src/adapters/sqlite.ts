@@ -1273,11 +1273,12 @@ export class SqliteStore {
     const rows = this.db
       .prepare(`SELECT * FROM proposals WHERE ${conditions.join(' AND ')} ORDER BY created_at DESC`)
       .all(...params) as Array<Record<string, unknown>>;
-    return rows.map((r) => {
-      const p = this.mapProposal(r);
-      p.hunks = this.listProposalHunks(p.id);
-      return p;
-    });
+    const proposals = rows.map((r) => this.mapProposal(r));
+    const hunksByProposal = this.listProposalHunksBatch(proposals.map((p) => p.id));
+    for (const p of proposals) {
+      p.hunks = hunksByProposal.get(p.id) ?? [];
+    }
+    return proposals;
   }
 
   countOpenProposalsByAuthor(projectId: string, authorPrincipalId: string): number {
@@ -1416,11 +1417,8 @@ export class SqliteStore {
     tx();
   }
 
-  listProposalHunks(proposalId: string): ProposalHunk[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM proposal_hunks WHERE proposal_id = ? ORDER BY start_line ASC, id ASC`)
-      .all(proposalId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
+  private mapProposalHunk(r: Record<string, unknown>): ProposalHunk {
+    return {
       id: r.id as string,
       proposal_id: r.proposal_id as string,
       file_id: r.file_id as string,
@@ -1436,7 +1434,40 @@ export class SqliteStore {
       canonical_text_at_eval: (r.canonical_text_at_eval as string | null) ?? null,
       status: r.status as ProposalHunk['status'],
       syntax_risk: r.syntax_risk as ProposalHunk['syntax_risk'],
-    }));
+    };
+  }
+
+  listProposalHunks(proposalId: string): ProposalHunk[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM proposal_hunks WHERE proposal_id = ? ORDER BY file_path ASC, start_line ASC, id ASC`)
+      .all(proposalId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapProposalHunk(r));
+  }
+
+  listProposalHunksBatch(proposalIds: string[]): Map<string, ProposalHunk[]> {
+    const byProposal = new Map<string, ProposalHunk[]>();
+    if (proposalIds.length === 0) return byProposal;
+    const uniqueIds = Array.from(new Set(proposalIds));
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM proposal_hunks WHERE proposal_id IN (${placeholders}) ORDER BY file_path ASC, start_line ASC, id ASC`,
+        )
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const hunk = this.mapProposalHunk(r);
+        let list = byProposal.get(hunk.proposal_id);
+        if (!list) {
+          list = [];
+          byProposal.set(hunk.proposal_id, list);
+        }
+        list.push(hunk);
+      }
+    }
+    return byProposal;
   }
 
   // ---- Inline Comments ----
@@ -1730,6 +1761,63 @@ export class SqliteStore {
       .prepare(`SELECT * FROM discussion_threads WHERE project_id = ? ORDER BY updated_at DESC`)
       .all(projectId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapDiscussionThread(r));
+  }
+
+  /**
+   * Finds an existing discussion thread associated with a proposal via:
+   * (a) `proposal.linked_discussion_id`,
+   * (b) `scope_type = 'proposal' AND scope_ref = proposalId`, or
+   * (c) `linked_proposal_ids_json` containing `proposalId`.
+   * Prefers an open thread whenever multiple historical threads exist.
+   */
+  findDiscussionThreadForProposal(
+    projectId: string,
+    proposalId: string,
+    opts?: { proposalScopedOnly?: boolean },
+  ): DiscussionThreadInternal | null {
+    const proposalScopedOnly = Boolean(opts?.proposalScopedOnly);
+    const candidates: DiscussionThreadInternal[] = [];
+    const seenIds = new Set<string>();
+    const addCandidate = (thread: DiscussionThreadInternal | null) => {
+      if (!thread || seenIds.has(thread.id)) return;
+      if (proposalScopedOnly && thread.scope_type !== 'proposal') return;
+      seenIds.add(thread.id);
+      candidates.push(thread);
+    };
+
+    const proposal = this.getProposalById(projectId, proposalId);
+    if (proposal?.linked_discussion_id) {
+      addCandidate(this.getDiscussionThreadById(projectId, proposal.linked_discussion_id));
+    }
+
+    const scopedRows = this.db
+      .prepare(
+        `SELECT * FROM discussion_threads
+         WHERE project_id = ? AND scope_type = 'proposal' AND scope_ref = ?
+         ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC, updated_at DESC`,
+      )
+      .all(projectId, proposalId) as Array<Record<string, unknown>>;
+    for (const row of scopedRows) {
+      addCandidate(this.mapDiscussionThread(row));
+    }
+
+    const linkedRows = this.db
+      .prepare(
+        `SELECT * FROM discussion_threads
+         WHERE project_id = ? AND linked_proposal_ids_json LIKE ?
+         ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC, updated_at DESC`,
+      )
+      .all(projectId, `%${proposalId}%`) as Array<Record<string, unknown>>;
+    for (const row of linkedRows) {
+      const thread = this.mapDiscussionThread(row);
+      if (thread.linked_proposal_ids.includes(proposalId)) {
+        addCandidate(thread);
+      }
+    }
+
+    if (candidates.length === 0) return null;
+    const openCandidate = candidates.find((t) => t.status === 'open');
+    return openCandidate ?? candidates[0];
   }
 
   updateDiscussionThread(

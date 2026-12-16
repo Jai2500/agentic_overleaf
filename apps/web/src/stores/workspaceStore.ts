@@ -187,6 +187,7 @@ export interface LocalDaemonState {
   hubCompileEngine: string | null;
   engineName: string;
   activeBuildId: string | null;
+  pdfReloadNonce: number;
   lastCompileStatus: 'idle' | 'compiling' | 'success' | 'warnings' | 'failed';
   lastCompileMs: number | null;
   lastCompileCached: boolean;
@@ -348,6 +349,7 @@ const initialDaemonState: LocalDaemonState = {
   hubCompileEngine: null,
   engineName: 'latexmk',
   activeBuildId: null,
+  pdfReloadNonce: 0,
   lastCompileStatus: 'idle',
   lastCompileMs: null,
   lastCompileCached: false,

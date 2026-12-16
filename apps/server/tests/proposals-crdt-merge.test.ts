@@ -1317,4 +1317,121 @@ describe('Proposals, Minimal-Delta CRDT Merge, Two-Stage LaTeX/BibTeX Merge & Co
       unsubscribe();
     }
   });
+
+  it('inherits linked_discussion_id when superseding a proposal, emits discussion.updated, and batch-loads hunks in listProposals', async () => {
+    const { pid, aliceToken, agentAToken } = await setupProjectWithAgents();
+
+    const manifest = await apiJson<{ project: { head_revision_id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: aliceToken },
+    );
+    const baseRevId = manifest.data.project.head_revision_id;
+    const readMain = await apiJson<{ content: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files/main.tex`,
+      { token: aliceToken },
+    );
+
+    // 1. Create Proposal 1 and start a linked discussion on it
+    const p1Res = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'First draft of ablation section',
+          rationale: 'Initial ablation table draft.',
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: `${readMain.data.content}\n% Ablation v1\n`,
+            },
+          ],
+        },
+      },
+    );
+    expect(p1Res.status).toBe(201);
+    const p1Id = p1Res.data.proposal.id;
+
+    const discRes = await apiJson<{ discussion: { id: string; linked_proposal_ids: string[] } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          title: 'Discuss ablation draft',
+          scope_type: 'proposal',
+          scope_ref: p1Id,
+          stage: 'open_qa',
+        },
+      },
+    );
+    expect(discRes.status).toBe(201);
+    const discId = discRes.data.discussion.id;
+
+    // 2. Create Proposal 2 superseding Proposal 1 WITHOUT passing linked_discussion_id
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = harness.server.eventBus.subscribe(pid, (ev) => {
+      events.push({ type: ev.type, payload: ev.payload });
+    });
+
+    try {
+      const p2Res = await apiJson<{
+        proposal: { id: string; linked_discussion_id: string | null; hunks: unknown[] };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+        method: 'POST',
+        token: agentAToken,
+        body: {
+          title: 'Revised ablation section v2',
+          rationale: 'Supersedes v1 with requested variance column.',
+          base_revision_id: baseRevId,
+          supersedes_proposal_ids: [p1Id],
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: `${readMain.data.content}\n% Ablation v2 with variance\n`,
+            },
+          ],
+        },
+      });
+      expect(p2Res.status).toBe(201);
+      const p2Id = p2Res.data.proposal.id;
+      expect(p2Res.data.proposal.linked_discussion_id).toBe(discId);
+
+      // Discussion's linked_proposal_ids includes both p1 and p2
+      const discAfter = await apiJson<{
+        discussions: Array<{ id: string; linked_proposal_ids: string[] }>;
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+      const thread = discAfter.data.discussions.find((d) => d.id === discId)!;
+      expect(thread.linked_proposal_ids).toEqual([p1Id, p2Id]);
+
+      // discussion.updated SSE event was emitted for the inherited link
+      expect(
+        events.some(
+          (e) =>
+            e.type === 'discussion.updated' &&
+            e.payload.thread_id === discId &&
+            e.payload.linked_proposal_id === p2Id,
+        ),
+      ).toBe(true);
+
+      // 3. Batch-loaded hunks in GET /proposals accurately populate hunks for all proposals
+      const listRes = await apiJson<{
+        proposals: Array<{ id: string; hunks: Array<{ proposed_text: string }> }>;
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, { token: aliceToken });
+      expect(listRes.status).toBe(200);
+      const listedP1 = listRes.data.proposals.find((p) => p.id === p1Id)!;
+      const listedP2 = listRes.data.proposals.find((p) => p.id === p2Id)!;
+      expect(listedP1.hunks.length).toBeGreaterThan(0);
+      expect(listedP1.hunks[0].proposed_text).toContain('Ablation v1');
+      expect(listedP2.hunks.length).toBeGreaterThan(0);
+      expect(listedP2.hunks[0].proposed_text).toContain('Ablation v2');
+    } finally {
+      unsubscribe();
+    }
+  });
 });

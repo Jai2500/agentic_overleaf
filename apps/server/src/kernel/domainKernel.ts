@@ -246,6 +246,29 @@ export function normalizeRelativePath(raw: string): string {
   return cleaned;
 }
 
+const REFERENCED_DISCUSSION_ID_RE = /(?<![a-zA-Z0-9_])(dsc_[a-zA-Z0-9-]{8,64})(?![a-zA-Z0-9_])/g;
+
+/**
+ * Extracts unique GitHub-style `dsc_...` discussion thread references from proposal rationale or
+ * description text, preserving order of appearance and stripping trailing punctuation/hyphens.
+ */
+export function extractReferencedDiscussionIds(text: string): string[] {
+  if (!text || typeof text !== 'string') return [];
+  const seen = new Set<string>();
+  const results: string[] = [];
+  REFERENCED_DISCUSSION_ID_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REFERENCED_DISCUSSION_ID_RE.exec(text)) !== null) {
+    const cleaned = match[1].replace(/-+$/, '');
+    if (cleaned.length < 12 || cleaned.length > 68) continue;
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      results.push(cleaned);
+    }
+  }
+  return results;
+}
+
 function sha256Hex(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
@@ -2574,11 +2597,20 @@ export class DomainKernel {
       }
     }
 
-    if (req.linked_discussion_id) {
-      const linkedThread = this.sqlite.getDiscussionThreadById(projectId, req.linked_discussion_id);
-      if (linkedThread) {
-        this.assertDiscussionVisibleTo(ctx, projectId, linkedThread);
+    const explicitLinkedDiscussionId = req.linked_discussion_id?.trim() || null;
+    if (explicitLinkedDiscussionId) {
+      const linkedThread = this.sqlite.getDiscussionThreadById(
+        projectId,
+        explicitLinkedDiscussionId,
+      );
+      if (!linkedThread) {
+        throw new AppError(
+          404,
+          'discussion_not_found',
+          `Discussion thread ${explicitLinkedDiscussionId} not found`,
+        );
       }
+      this.assertDiscussionVisibleTo(ctx, projectId, linkedThread);
     }
 
     let baseRev = liveHeadRev;
@@ -2818,6 +2850,88 @@ export class DomainKernel {
       }
     }
 
+    // Resolve effective linked_discussion_id:
+    // (a) explicit param, (b) inherited from superseded proposals, (c) GitHub-style `dsc_...`
+    // references parsed from rationale/description_md (strictly enforcing visibility & owner_staged privacy).
+    let effectiveLinkedDiscussionId: string | null = explicitLinkedDiscussionId;
+    if (!effectiveLinkedDiscussionId && normalizedSupersedesIds.length > 0) {
+      for (const supId of normalizedSupersedesIds) {
+        const old = this.sqlite.getProposalById(projectId, supId);
+        if (!old) continue;
+        const candidateThread =
+          (old.linked_discussion_id
+            ? this.sqlite.getDiscussionThreadById(projectId, old.linked_discussion_id)
+            : null) ?? this.sqlite.findDiscussionThreadForProposal(projectId, old.id);
+        if (candidateThread && this.isDiscussionVisibleTo(ctx, projectId, candidateThread)) {
+          effectiveLinkedDiscussionId = candidateThread.id;
+          break;
+        }
+      }
+    }
+
+    if (!effectiveLinkedDiscussionId) {
+      const referencedCandidates = extractReferencedDiscussionIds(
+        `${req.rationale}\n${req.description_md ?? ''}`,
+      );
+      if (referencedCandidates.length > 0) {
+        const privateProposalScope =
+          visibility === 'owner_staged'
+            ? Array.from(new Set([ownerUserId, ctx.principal.id]))
+            : undefined;
+        const canAutoLinkThread = (thread: DiscussionThreadInternal): boolean => {
+          if (!this.isDiscussionVisibleTo(ctx, projectId, thread)) return false;
+          if (privateProposalScope) {
+            // Never auto-link a private `owner_staged` proposal into a team-visible discussion
+            const threadScope = this.getDiscussionVisibilityScope(projectId, thread);
+            if (!threadScope) return false;
+            return threadScope.every((id) => privateProposalScope.includes(id));
+          }
+          return true;
+        };
+
+        let cachedProjectThreads: DiscussionThreadInternal[] | null = null;
+        const resolvedThreads: DiscussionThreadInternal[] = [];
+        const seenResolvedIds = new Set<string>();
+        for (const cand of referencedCandidates) {
+          let resolved: DiscussionThreadInternal | null = null;
+          const exact = this.sqlite.getDiscussionThreadById(projectId, cand);
+          if (exact) {
+            if (canAutoLinkThread(exact)) {
+              resolved = exact;
+            }
+          } else if (cand.length >= 10) {
+            if (!cachedProjectThreads) {
+              cachedProjectThreads = this.sqlite.listDiscussionThreads(projectId);
+            }
+            const matches = cachedProjectThreads.filter(
+              (t) => t.id.startsWith(cand) && canAutoLinkThread(t),
+            );
+            if (matches.length === 1) {
+              resolved = matches[0];
+            } else if (matches.length > 1) {
+              const openMatches = matches.filter(
+                (t) => t.status === 'open' && t.stage !== 'closed',
+              );
+              if (openMatches.length === 1) {
+                resolved = openMatches[0];
+              }
+            }
+          }
+          if (resolved && !seenResolvedIds.has(resolved.id)) {
+            seenResolvedIds.add(resolved.id);
+            resolvedThreads.push(resolved);
+          }
+        }
+
+        const preferred =
+          resolvedThreads.find((t) => t.status === 'open' && t.stage !== 'closed') ??
+          resolvedThreads[0];
+        if (preferred) {
+          effectiveLinkedDiscussionId = preferred.id;
+        }
+      }
+    }
+
     const proposal: ProposalInternal = {
       id: proposalId,
       project_id: projectId,
@@ -2840,7 +2954,7 @@ export class DomainKernel {
       superseded_by_proposal_id: null,
       merged_revision_id: null,
       merged_by_principal_id: null,
-      linked_discussion_id: req.linked_discussion_id ?? null,
+      linked_discussion_id: effectiveLinkedDiscussionId,
       linked_comment_id: req.linked_comment_id ?? null,
       files_touched: allTouchedPaths,
       proposed_assets: proposedAssets,
@@ -2891,8 +3005,32 @@ export class DomainKernel {
       });
     }
 
-    if (req.linked_discussion_id) {
-      this.sqlite.addLinkedProposalToDiscussion(projectId, req.linked_discussion_id, proposalId);
+    if (effectiveLinkedDiscussionId) {
+      this.sqlite.addLinkedProposalToDiscussion(projectId, effectiveLinkedDiscussionId, proposalId);
+      const linkedThread = this.sqlite.getDiscussionThreadById(
+        projectId,
+        effectiveLinkedDiscussionId,
+      );
+      const threadVisibleTo = linkedThread
+        ? this.getDiscussionVisibilityScope(projectId, linkedThread)
+        : undefined;
+      const proposalVisibleTo = this.getProposalVisibilityScope(proposal);
+      let eventVisibleTo: string[] | undefined = threadVisibleTo;
+      if (proposalVisibleTo) {
+        eventVisibleTo = eventVisibleTo
+          ? eventVisibleTo.filter((id) => proposalVisibleTo.includes(id))
+          : proposalVisibleTo;
+      }
+      this.eventBus.publish({
+        projectId,
+        type: 'discussion.updated',
+        actorPrincipalId: ctx.principal.id,
+        payload: {
+          thread_id: effectiveLinkedDiscussionId,
+          linked_proposal_id: proposalId,
+          ...(eventVisibleTo ? { visible_to_principal_ids: eventVisibleTo } : {}),
+        },
+      });
     }
 
     // Compute and store proposal hunks for text files with CRDT relative anchors
@@ -4066,6 +4204,73 @@ export class DomainKernel {
       if (linkedProposal) {
         this.assertProposalVisibleTo(ctx, linkedProposal);
       }
+
+      // Server-side atomic deduplication for Proposal discussions (eliminates concurrent "Discuss" races)
+      if (!req.promoted_from_comment_thread_id) {
+        const existing = this.sqlite.findDiscussionThreadForProposal(projectId, scopeRef, {
+          proposalScopedOnly: true,
+        });
+        if (existing && this.isDiscussionVisibleTo(ctx, projectId, existing)) {
+          const existingVisibleTo = this.getDiscussionVisibilityScope(projectId, existing);
+          if (linkedProposal && !linkedProposal.linked_discussion_id) {
+            const proposalVisibleTo = this.getProposalVisibilityScope(linkedProposal);
+            this.sqlite.setProposalLinkedDiscussionId(projectId, linkedProposal.id, existing.id);
+            this.eventBus.publish({
+              projectId,
+              type: 'proposal.updated',
+              actorPrincipalId: ctx.principal.id,
+              payload: {
+                proposal_id: linkedProposal.id,
+                linked_discussion_id: existing.id,
+                ...(proposalVisibleTo ? { visible_to_principal_ids: proposalVisibleTo } : {}),
+              },
+            });
+          }
+          if (!existing.linked_proposal_ids.includes(scopeRef)) {
+            this.sqlite.addLinkedProposalToDiscussion(projectId, existing.id, scopeRef);
+          }
+          if (req.initial_message) {
+            if (existing.status !== 'open' || existing.stage === 'closed') {
+              this.sqlite.updateDiscussionThread(projectId, existing.id, {
+                status: 'open',
+                stage: 'open_qa',
+              });
+              this.eventBus.publish({
+                projectId,
+                type: 'discussion.updated',
+                actorPrincipalId: ctx.principal.id,
+                payload: {
+                  thread_id: existing.id,
+                  status: 'open',
+                  stage: 'open_qa',
+                  ...(existingVisibleTo ? { visible_to_principal_ids: existingVisibleTo } : {}),
+                },
+              });
+            }
+            this.postDiscussionMessage(ctx, projectId, existing.id, {
+              message_type: req.initial_message.message_type ?? 'comment',
+              body_md: req.initial_message.body_md,
+              mentions: req.initial_message.mentions ?? [],
+              referenced_hunk_ids: [],
+              linked_proposal_ids: [],
+            });
+          }
+          const refreshedExisting = this.sanitizeDiscussionForCaller(
+            ctx,
+            projectId,
+            this.sqlite.getDiscussionThreadById(projectId, existing.id)!,
+          );
+          if (req.idempotency_key) {
+            this.sqlite.saveIdempotentResponse(
+              projectId,
+              ctx.principal.id,
+              `create_discussion:${req.idempotency_key}`,
+              refreshedExisting,
+            );
+          }
+          return refreshedExisting;
+        }
+      }
     }
 
     const thread: DiscussionThreadInternal = {
@@ -4147,6 +4352,80 @@ export class DomainKernel {
     }
 
     return refreshed;
+  }
+
+  linkProposalToDiscussion(
+    ctx: AuthContext,
+    projectId: string,
+    threadId: string,
+    proposalId: string,
+  ): { discussion: DiscussionThreadInternal; proposal: ProposalInternal } {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      isWrite: true,
+      action: 'discussion.link_proposal',
+      targetType: 'discussion',
+      targetId: threadId,
+    });
+
+    const thread = this.sqlite.getDiscussionThreadById(projectId, threadId);
+    if (!thread) {
+      throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
+    }
+    this.assertDiscussionVisibleTo(ctx, projectId, thread);
+
+    const proposal = this.sqlite.getProposalById(projectId, proposalId);
+    if (!proposal) {
+      throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
+    }
+    this.assertProposalVisibleTo(ctx, proposal);
+
+    this.sqlite.setProposalLinkedDiscussionId(projectId, proposal.id, thread.id);
+    this.sqlite.addLinkedProposalToDiscussion(projectId, thread.id, proposal.id);
+
+    const updatedDiscussion = this.sqlite.getDiscussionThreadById(projectId, thread.id)!;
+    const updatedProposal = this.sqlite.getProposalById(projectId, proposal.id)!;
+
+    this.middleware.logAudit(ctx, projectId, 'discussion.link_proposal', 'discussion', thread.id, {
+      proposal_id: proposal.id,
+    });
+
+    const proposalVisibleTo = this.getProposalVisibilityScope(updatedProposal);
+    this.eventBus.publish({
+      projectId,
+      type: 'proposal.updated',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        proposal_id: updatedProposal.id,
+        linked_discussion_id: thread.id,
+        ...(proposalVisibleTo ? { visible_to_principal_ids: proposalVisibleTo } : {}),
+      },
+    });
+
+    const threadVisibleTo = this.getDiscussionVisibilityScope(projectId, updatedDiscussion);
+    let discussionEventVisibleTo: string[] | undefined = threadVisibleTo;
+    if (proposalVisibleTo) {
+      discussionEventVisibleTo = discussionEventVisibleTo
+        ? discussionEventVisibleTo.filter((id) => proposalVisibleTo.includes(id))
+        : proposalVisibleTo;
+    }
+    this.eventBus.publish({
+      projectId,
+      type: 'discussion.updated',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        thread_id: thread.id,
+        linked_proposal_id: updatedProposal.id,
+        ...(discussionEventVisibleTo
+          ? { visible_to_principal_ids: discussionEventVisibleTo }
+          : {}),
+      },
+    });
+
+    return {
+      discussion: this.sanitizeDiscussionForCaller(ctx, projectId, updatedDiscussion),
+      proposal: updatedProposal,
+    };
   }
 
   /**
@@ -4819,6 +5098,9 @@ export class DomainKernel {
         error_count: errorDiags.length,
         page_count: report.page_count,
         page_count_delta: report.page_count_delta ?? null,
+        has_pdf: Boolean(report.pdf_url),
+        duration_ms: report.duration_ms,
+        engine: report.engine,
         ...(reportVisibleTo ? { visible_to_principal_ids: reportVisibleTo } : {}),
       },
     });

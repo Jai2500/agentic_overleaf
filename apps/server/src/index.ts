@@ -80,7 +80,7 @@ export {
   applyResolutionsToMergedText,
   computeVerificationBadges,
 } from './vcs/merge.js';
-export { DomainKernel } from './kernel/domainKernel.js';
+export { DomainKernel, extractReferencedDiscussionIds } from './kernel/domainKernel.js';
 export {
   parseGitReceivePackCommands,
   registerGitHttpRoutes,

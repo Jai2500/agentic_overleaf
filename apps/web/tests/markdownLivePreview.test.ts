@@ -1,0 +1,146 @@
+import { describe, expect, it } from 'vitest';
+import {
+  computeFenceStates,
+  isLineTouchedBySelection,
+  isSafeMarkdownLinkUrl,
+  parseMarkdownInline,
+  parseMarkdownLine,
+} from '../src/editor/markdownLivePreview';
+
+describe('Obsidian-style Markdown Live Preview parser helpers', () => {
+  it('parses headings (# through ######) and inline tokens inside headings', () => {
+    const h1 = parseMarkdownLine('# Introduction to **CoLaTeX**');
+    expect(h1.block).toEqual({
+      kind: 'heading',
+      level: 1,
+      markerFrom: 0,
+      markerTo: 2,
+    });
+    expect(h1.inline).toHaveLength(1);
+    expect(h1.inline[0]).toMatchObject({ kind: 'bold' });
+
+    const h6 = parseMarkdownLine('###### Deep Note');
+    expect(h6.block).toEqual({
+      kind: 'heading',
+      level: 6,
+      markerFrom: 0,
+      markerTo: 7,
+    });
+  });
+
+  it('parses blockquotes, horizontal rules, unordered bullets, and interactive task checkboxes', () => {
+    expect(parseMarkdownLine('> Important *caveat*').block).toEqual({
+      kind: 'blockquote',
+      markerFrom: 0,
+      markerTo: 2,
+    });
+
+    expect(parseMarkdownLine('---').block).toEqual({ kind: 'hr', from: 0, to: 3 });
+    expect(parseMarkdownLine('***').block).toEqual({ kind: 'hr', from: 0, to: 3 });
+    expect(parseMarkdownLine('_ _ _').block).toEqual({ kind: 'hr', from: 0, to: 5 });
+
+    const bullet = parseMarkdownLine('  - Bullet item');
+    expect(bullet.block).toEqual({ kind: 'bullet', markerFrom: 2, markerTo: 3 });
+
+    const todoText = '- [ ] Write theorem proof';
+    const todo = parseMarkdownLine(todoText);
+    expect(todo.block).toEqual({
+      kind: 'task',
+      markerFrom: 0,
+      markerTo: 5,
+      checkCharOffset: 3,
+      checked: false,
+    });
+    expect(todoText[3]).toBe(' ');
+
+    const doneText = '  * [X] Verify bibliography';
+    const done = parseMarkdownLine(doneText);
+    expect(done.block).toEqual({
+      kind: 'task',
+      markerFrom: 2,
+      markerTo: 7,
+      checkCharOffset: 5,
+      checked: true,
+    });
+    expect(doneText[5]).toBe('X');
+  });
+
+  it('parses bold, italic, strikethrough, inline code, and links without misparsing code spans or snake_case', () => {
+    const line =
+      'Use `**not_bold**` with **bold**, *italic*, ~~old~~, snake_case_var, and [arXiv](https://arxiv.org/abs/1234.5678).';
+    const tokens = parseMarkdownInline(line);
+
+    expect(tokens.map((t) => t.kind)).toEqual(['code', 'bold', 'italic', 'strike', 'link']);
+    expect(line.slice(tokens[0].kind === 'code' ? tokens[0].contentFrom : 0, tokens[0].kind === 'code' ? tokens[0].contentTo : 0)).toBe('**not_bold**');
+    expect(line.slice(tokens[1].kind === 'bold' ? tokens[1].contentFrom : 0, tokens[1].kind === 'bold' ? tokens[1].contentTo : 0)).toBe('bold');
+    expect(line.slice(tokens[2].kind === 'italic' ? tokens[2].contentFrom : 0, tokens[2].kind === 'italic' ? tokens[2].contentTo : 0)).toBe('italic');
+    expect(line.slice(tokens[3].kind === 'strike' ? tokens[3].contentFrom : 0, tokens[3].kind === 'strike' ? tokens[3].contentTo : 0)).toBe('old');
+    expect(tokens[4]).toMatchObject({
+      kind: 'link',
+      url: 'https://arxiv.org/abs/1234.5678',
+    });
+    if (tokens[4].kind === 'link') {
+      expect(line.slice(tokens[4].labelFrom, tokens[4].labelTo)).toBe('arXiv');
+    }
+
+    // Underscore emphasis works on word boundaries
+    const underscoreTokens = parseMarkdownInline('This is __strong__ and _em_ here.');
+    expect(underscoreTokens.map((t) => t.kind)).toEqual(['bold', 'italic']);
+  });
+
+  it('tracks fenced code blocks across lines and suppresses Markdown formatting inside fences', () => {
+    const lines = [
+      '# Title',
+      '```tex',
+      '# Not a heading',
+      '**not bold** and [not a link](https://example.com)',
+      '```',
+      '**bold again**',
+      '~~~',
+      '- not a bullet',
+      '~~~',
+    ];
+    const fenceStates = computeFenceStates(lines.length, (ln) => lines[ln - 1]);
+
+    expect(fenceStates.get(1)).toEqual({ state: 'none' });
+    expect(fenceStates.get(2)).toEqual({ state: 'fence_open', lang: 'tex' });
+    expect(fenceStates.get(3)).toEqual({ state: 'fence_body' });
+    expect(fenceStates.get(4)).toEqual({ state: 'fence_body' });
+    expect(fenceStates.get(5)).toEqual({ state: 'fence_close' });
+    expect(fenceStates.get(6)).toEqual({ state: 'none' });
+    expect(fenceStates.get(7)).toEqual({ state: 'fence_open', lang: undefined });
+    expect(fenceStates.get(8)).toEqual({ state: 'fence_body' });
+    expect(fenceStates.get(9)).toEqual({ state: 'fence_close' });
+
+    const insideHeading = parseMarkdownLine(lines[2], fenceStates.get(3));
+    expect(insideHeading.block).toEqual({ kind: 'code_fence_body' });
+    expect(insideHeading.inline).toEqual([]);
+
+    const insideInline = parseMarkdownLine(lines[3], fenceStates.get(4));
+    expect(insideInline.block).toEqual({ kind: 'code_fence_body' });
+    expect(insideInline.inline).toEqual([]);
+
+    const afterFence = parseMarkdownLine(lines[5], fenceStates.get(6));
+    expect(afterFence.block).toBeNull();
+    expect(afterFence.inline.map((t) => t.kind)).toEqual(['bold']);
+  });
+
+  it('detects active-line overlap accurately so focused lines reveal raw Markdown syntax', () => {
+    // Line spans [10, 30]
+    expect(isLineTouchedBySelection(10, 30, [{ from: 0, to: 9 }])).toBe(false);
+    expect(isLineTouchedBySelection(10, 30, [{ from: 10, to: 10 }])).toBe(true);
+    expect(isLineTouchedBySelection(10, 30, [{ from: 20, to: 20 }])).toBe(true);
+    expect(isLineTouchedBySelection(10, 30, [{ from: 30, to: 30 }])).toBe(true);
+    expect(isLineTouchedBySelection(10, 30, [{ from: 31, to: 45 }])).toBe(false);
+    // Multi-line selection spanning across the line
+    expect(isLineTouchedBySelection(10, 30, [{ from: 5, to: 40 }])).toBe(true);
+  });
+
+  it('validates safe HTTP(S) link URLs for Ctrl/Cmd+Click opening', () => {
+    expect(isSafeMarkdownLinkUrl('https://colatex.org/docs')).toBe(true);
+    expect(isSafeMarkdownLinkUrl('http://127.0.0.1:8443')).toBe(true);
+    expect(isSafeMarkdownLinkUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeMarkdownLinkUrl('data:text/html,hi')).toBe(false);
+    expect(isSafeMarkdownLinkUrl('./relative.md')).toBe(false);
+  });
+});

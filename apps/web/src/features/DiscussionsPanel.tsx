@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   MessagesSquare,
   Plus,
@@ -35,6 +36,7 @@ import type {
 } from '@colatex/shared';
 import { apiClient } from '../api/client';
 import {
+  queryKeys,
   useCreateDiscussion,
   useCreateProposal,
   useDiscussionMessages,
@@ -64,12 +66,66 @@ export function isDiscussionClosed(
   return thread.stage === 'closed' || thread.status !== 'open';
 }
 
-export function resolveDiscussionLinkedProposalId(thread: DiscussionThread): string | null {
-  if (thread.scope_type === 'proposal' && thread.scope_ref?.trim()) {
-    return thread.scope_ref.trim();
+export function resolveDiscussionLinkedProposalIds(thread: DiscussionThread): string[] {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const scopeRef = thread.scope_type === 'proposal' ? (thread.scope_ref?.trim() ?? '') : '';
+  const linkedArr = (thread.linked_proposal_ids ?? [])
+    .map((id) => id?.trim() ?? '')
+    .filter(Boolean);
+
+  // Preserve chronological order: linked_proposal_ids first if scopeRef is already inside it,
+  // otherwise scopeRef (original anchor) followed by follow-up linked_proposal_ids.
+  if (scopeRef && !linkedArr.includes(scopeRef)) {
+    ordered.push(scopeRef);
+    seen.add(scopeRef);
   }
-  const firstLinked = thread.linked_proposal_ids?.[0]?.trim();
-  return firstLinked || null;
+  for (const id of linkedArr) {
+    if (!seen.has(id)) {
+      ordered.push(id);
+      seen.add(id);
+    }
+  }
+  return ordered;
+}
+
+export function resolveDiscussionLinkedProposalId(
+  thread: DiscussionThread,
+  proposals?: Proposal[],
+): string | null {
+  const linkedArr = (thread.linked_proposal_ids ?? [])
+    .map((id) => id?.trim() ?? '')
+    .filter(Boolean);
+  const scopeRef = thread.scope_type === 'proposal' ? (thread.scope_ref?.trim() ?? '') : '';
+  const allIds = resolveDiscussionLinkedProposalIds(thread);
+
+  if (allIds.length === 0) return null;
+
+  if (proposals && proposals.length > 0) {
+    const byId = new Map(proposals.map((p) => [p.id, p]));
+    let bestOpenId: string | null = null;
+    let bestOpenTs = -Infinity;
+    let bestOpenIdx = -1;
+
+    allIds.forEach((id, idx) => {
+      const p = byId.get(id);
+      if (!p || (p.status !== 'open' && p.status !== 'draft')) return;
+      const parsedTs = Date.parse(p.created_at);
+      const ts = Number.isFinite(parsedTs) ? parsedTs : 0;
+      if (bestOpenId === null || ts > bestOpenTs || (ts === bestOpenTs && idx > bestOpenIdx)) {
+        bestOpenId = id;
+        bestOpenTs = ts;
+        bestOpenIdx = idx;
+      }
+    });
+
+    if (bestOpenId) return bestOpenId;
+  }
+
+  if (linkedArr.length > 0) {
+    return linkedArr[linkedArr.length - 1];
+  }
+  return scopeRef || null;
 }
 
 export function buildDiscussionAgentPrompt(
@@ -78,9 +134,9 @@ export function buildDiscussionAgentPrompt(
 ): string {
   const proposalId = linkedProposal?.id ?? resolveDiscussionLinkedProposalId(thread);
   if (proposalId) {
-    return `Run \`colatex workspace sync\`, read discussion \`${thread.id}\` ("${thread.title}") on proposal \`${proposalId}\` in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), reply on that thread via MCP \`post_discussion\`, and if revisions are requested update the proposal with \`colatex propose\`.`;
+    return `Run \`colatex workspace sync\`, read discussion \`${thread.id}\` ("${thread.title}") on proposal \`${proposalId}\` in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), reply on that thread via MCP \`post_discussion\`, and if follow-up revisions are requested submit them with \`colatex propose\` or MCP \`create_proposal\` passing \`linked_discussion_id: "${thread.id}"\`.`;
   }
-  return `Run \`colatex workspace sync\`, read discussion \`${thread.id}\` ("${thread.title}") in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), and reply via MCP \`post_discussion\`.`;
+  return `Run \`colatex workspace sync\`, read discussion \`${thread.id}\` ("${thread.title}") in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), reply via MCP \`post_discussion\`, and if proposing edits pass \`linked_discussion_id: "${thread.id}"\` to MCP \`create_proposal\`.`;
 }
 
 const STAGE_PILL_BASE =
@@ -141,6 +197,8 @@ const ThreadDetailView: React.FC<{
   thread: DiscussionThread;
   linkedProposal: Proposal | null;
   linkedProposalId: string | null;
+  linkedProposalIds: string[];
+  proposalsById: Map<string, Proposal>;
   principalsById: Map<string, Principal>;
   onBack: () => void;
 }> = ({
@@ -152,6 +210,8 @@ const ThreadDetailView: React.FC<{
   thread,
   linkedProposal,
   linkedProposalId,
+  linkedProposalIds,
+  proposalsById,
   principalsById,
   onBack,
 }) => {
@@ -434,19 +494,43 @@ const ThreadDetailView: React.FC<{
           {thread.title}
         </h3>
 
-        {linkedProposalId && (
-          <div className="flex items-center">
-            <button
-              type="button"
-              onClick={() => openProposalInDrawer(linkedProposalId)}
-              className="inline-flex items-center gap-1.5 max-w-full px-2 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 transition-colors"
-              title={`Jump back to Proposal ${linkedProposalId}`}
-            >
-              <GitPullRequest className="w-3 h-3 shrink-0" />
-              <span className="truncate">
-                {linkedProposal ? linkedProposal.title : linkedProposalId}
-              </span>
-            </button>
+        {linkedProposalIds.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(() => {
+              const orderedIds = linkedProposalId
+                ? [
+                    linkedProposalId,
+                    ...linkedProposalIds.filter((id) => id !== linkedProposalId).reverse(),
+                  ]
+                : [...linkedProposalIds].reverse();
+              const hasMultiple = orderedIds.length > 1;
+              return orderedIds.map((pid, idx) => {
+                const prop = proposalsById.get(pid) ?? (pid === linkedProposalId ? linkedProposal : null);
+                const isPrimary = idx === 0;
+                const isPropOpen = prop ? prop.status === 'open' || prop.status === 'draft' : isPrimary;
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    onClick={() => openProposalInDrawer(pid)}
+                    className={`inline-flex items-center gap-1.5 max-w-full px-2 py-0.5 rounded-md border text-[11px] font-medium transition-colors ${
+                      isPrimary && isPropOpen
+                        ? 'border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                        : 'border-gray-200 bg-gray-50 text-gray-700 hover:bg-gray-100'
+                    }`}
+                    title={`Jump to Proposal ${pid}${prop ? ` (${prop.status})` : ''}`}
+                  >
+                    <GitPullRequest className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{prop ? prop.title : pid}</span>
+                    {hasMultiple && prop && (
+                      <span className="text-[9.5px] uppercase tracking-wide opacity-70 shrink-0">
+                        · {prop.status}
+                      </span>
+                    )}
+                  </button>
+                );
+              });
+            })()}
           </div>
         )}
 
@@ -883,6 +967,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
   proposals = [],
 }) => {
   const { canEdit, canComment } = getRoleCapabilities(currentUserRole);
+  const queryClient = useQueryClient();
   const createDiscussion = useCreateDiscussion(project.id);
   const selectedDiscussionId = useWorkspaceStore((s) => s.selectedDiscussionId);
   const setSelectedDiscussionId = useWorkspaceStore((s) => s.setSelectedDiscussionId);
@@ -892,6 +977,17 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
   const [newTitle, setNewTitle] = useState('');
   const [newStage, setNewStage] = useState<DiscussionStage>('open_qa');
   const [newBody, setNewBody] = useState('');
+
+  const prefetchThreadMessages = useCallback(
+    (threadId: string) => {
+      void queryClient.prefetchQuery({
+        queryKey: queryKeys.discussionMessages(project.id, threadId),
+        queryFn: () => apiClient.listDiscussionMessages(project.id, threadId),
+        staleTime: 30_000,
+      });
+    },
+    [queryClient, project.id],
+  );
 
   const isHuman = !currentPrincipal || currentPrincipal.kind === 'human';
 
@@ -913,7 +1009,8 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
   const selectedThread = discussions.find((d) => d.id === selectedDiscussionId) ?? null;
 
   if (selectedThread) {
-    const linkedProposalId = resolveDiscussionLinkedProposalId(selectedThread);
+    const linkedProposalIds = resolveDiscussionLinkedProposalIds(selectedThread);
+    const linkedProposalId = resolveDiscussionLinkedProposalId(selectedThread, proposals);
     const linkedProposal = linkedProposalId ? proposalsById.get(linkedProposalId) ?? null : null;
     return (
       <ThreadDetailView
@@ -926,6 +1023,8 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
         thread={selectedThread}
         linkedProposal={linkedProposal}
         linkedProposalId={linkedProposalId}
+        linkedProposalIds={linkedProposalIds}
+        proposalsById={proposalsById}
         principalsById={principalsById}
         onBack={() => setSelectedDiscussionId(null)}
       />
@@ -1079,7 +1178,8 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
             const stageMeta = isDiscussionClosed(thread)
               ? STAGE_STYLES.closed
               : (STAGE_STYLES[thread.stage] ?? STAGE_STYLES.open_qa);
-            const linkedProposalId = resolveDiscussionLinkedProposalId(thread);
+            const linkedProposalIds = resolveDiscussionLinkedProposalIds(thread);
+            const linkedProposalId = resolveDiscussionLinkedProposalId(thread, proposals);
             const linkedProposal = linkedProposalId
               ? proposalsById.get(linkedProposalId) ?? null
               : null;
@@ -1088,6 +1188,8 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
                 key={thread.id}
                 role="button"
                 tabIndex={0}
+                onPointerEnter={() => prefetchThreadMessages(thread.id)}
+                onFocus={() => prefetchThreadMessages(thread.id)}
                 onClick={() => setSelectedDiscussionId(thread.id)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -1123,6 +1225,11 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
                       <span className="truncate">
                         {linkedProposal ? linkedProposal.title : linkedProposalId}
                       </span>
+                      {linkedProposalIds.length > 1 && (
+                        <span className="text-[9px] opacity-75 shrink-0">
+                          +{linkedProposalIds.length - 1}
+                        </span>
+                      )}
                     </button>
                   )}
                   {thread.synthesis_card && (

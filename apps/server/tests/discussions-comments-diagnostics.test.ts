@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { extractReferencedDiscussionIds } from '../src/kernel/domainKernel.js';
 import { truncateAtWordBoundary } from '../src/middleware/guardrails.js';
 import { apiJson, startTestServer, type TestHarness } from './helpers.js';
 
@@ -1130,5 +1131,414 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
     const qBody = qItem.slice(qItem.indexOf(': ') + 2, -1);
     expect(qBody.length).toBeLessThan(600);
     expect(longWords.split(' ')).toContain(qBody.split(' ').pop()!);
+  });
+
+  it('atomically deduplicates concurrent/duplicate proposal discussions, links follow-up proposals via POST link-proposal, and enriches compile.report_published SSE events', async () => {
+    const { pid, aliceToken, agentA } = await setupDeliberationEnv();
+    const manifest = await apiJson<{ project: { head_revision_id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: aliceToken },
+    );
+    const baseRevId = manifest.data.project.head_revision_id;
+
+    // 1. Create a proposal and fire 3 concurrent createDiscussion calls for the same proposal
+    const prop1Res = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Initial theorem refinement',
+          rationale: 'Tighten convergence proof.',
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content:
+                '\\documentclass{article}\n\\begin{document}\n\\section{Theorem}\nTighter proof.\n\\end{document}\n',
+            },
+          ],
+        },
+      },
+    );
+    expect(prop1Res.status).toBe(201);
+    const prop1Id = prop1Res.data.proposal.id;
+
+    const [d1, d2, d3] = await Promise.all([
+      apiJson<{ discussion: { id: string; linked_proposal_ids: string[] } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/discussions`,
+        {
+          method: 'POST',
+          token: aliceToken,
+          body: {
+            title: `Discuss: ${prop1Id}`,
+            scope_type: 'proposal',
+            scope_ref: prop1Id,
+            stage: 'open_qa',
+          },
+        },
+      ),
+      apiJson<{ discussion: { id: string; linked_proposal_ids: string[] } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/discussions`,
+        {
+          method: 'POST',
+          token: agentA.token,
+          body: {
+            title: `Concurrent Discuss: ${prop1Id}`,
+            scope_type: 'proposal',
+            scope_ref: prop1Id,
+            stage: 'open_qa',
+          },
+        },
+      ),
+      apiJson<{ discussion: { id: string; linked_proposal_ids: string[] } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/discussions`,
+        {
+          method: 'POST',
+          token: aliceToken,
+          body: {
+            title: `Third Discuss: ${prop1Id}`,
+            scope_type: 'proposal',
+            scope_ref: prop1Id,
+            stage: 'open_qa',
+          },
+        },
+      ),
+    ]);
+
+    expect(d1.status).toBe(201);
+    expect(d2.status).toBe(201);
+    expect(d3.status).toBe(201);
+    const threadId = d1.data.discussion.id;
+    expect(d2.data.discussion.id).toBe(threadId);
+    expect(d3.data.discussion.id).toBe(threadId);
+
+    const listRes = await apiJson<{ discussions: Array<{ id: string; scope_ref: string | null }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      { token: aliceToken },
+    );
+    const threadsForProp1 = listRes.data.discussions.filter((t) => t.scope_ref === prop1Id);
+    expect(threadsForProp1).toHaveLength(1);
+
+    // 2. Close the discussion, then reopen + post via deduplicated createDiscussion with initial_message
+    const closeRes = await apiJson<{ discussion: { status: string; stage: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${threadId}/stage`,
+      {
+        method: 'PATCH',
+        token: aliceToken,
+        body: { stage: 'closed' },
+      },
+    );
+    expect(closeRes.status).toBe(200);
+    expect(closeRes.data.discussion.stage).toBe('closed');
+    expect(closeRes.data.discussion.status).toBe('resolved');
+
+    const reopenViaDedup = await apiJson<{
+      discussion: { id: string; status: string; stage: string };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, {
+      method: 'POST',
+      token: aliceToken,
+      body: {
+        title: 'Reopen proposal discussion',
+        scope_type: 'proposal',
+        scope_ref: prop1Id,
+        stage: 'open_qa',
+        initial_message: { body_md: 'Reopening for follow-up revision.' },
+      },
+    });
+    expect(reopenViaDedup.status).toBe(201);
+    expect(reopenViaDedup.data.discussion.id).toBe(threadId);
+    expect(reopenViaDedup.data.discussion.status).toBe('open');
+
+    // 3. Create an unlinked follow-up proposal and link it bidirectionally via POST .../link-proposal
+    const prop2Res = await apiJson<{ proposal: { id: string; linked_discussion_id: string | null } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Follow-up proof polish',
+          rationale: 'Address reopened discussion feedback.',
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content:
+                '\\documentclass{article}\n\\begin{document}\n\\section{Theorem}\nPolished proof v2.\n\\end{document}\n',
+            },
+          ],
+        },
+      },
+    );
+    expect(prop2Res.status).toBe(201);
+    const prop2Id = prop2Res.data.proposal.id;
+    expect(prop2Res.data.proposal.linked_discussion_id).toBeNull();
+
+    const receivedEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = harness.server.eventBus.subscribe(pid, (ev) => {
+      receivedEvents.push({ type: ev.type, payload: ev.payload });
+    });
+
+    try {
+      const linkRes = await apiJson<{
+        discussion: { id: string; linked_proposal_ids: string[] };
+        proposal: { id: string; linked_discussion_id: string | null };
+      }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/discussions/${threadId}/link-proposal`,
+        {
+          method: 'POST',
+          token: aliceToken,
+          body: { proposal_id: prop2Id },
+        },
+      );
+      expect(linkRes.status).toBe(200);
+      expect(linkRes.data.proposal.linked_discussion_id).toBe(threadId);
+      expect(linkRes.data.discussion.linked_proposal_ids).toEqual([prop1Id, prop2Id]);
+
+      expect(
+        receivedEvents.some(
+          (e) =>
+            e.type === 'proposal.updated' &&
+            e.payload.proposal_id === prop2Id &&
+            e.payload.linked_discussion_id === threadId,
+        ),
+      ).toBe(true);
+      expect(
+        receivedEvents.some(
+          (e) =>
+            e.type === 'discussion.updated' &&
+            e.payload.thread_id === threadId &&
+            e.payload.linked_proposal_id === prop2Id,
+        ),
+      ).toBe(true);
+
+      // 4. compile.report_published SSE event includes has_pdf, duration_ms, and engine
+      const diagWithPdf = await apiJson<{ report: { build_id: string } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/diagnostics`,
+        {
+          method: 'POST',
+          token: aliceToken,
+          body: {
+            build_id: 'bld_sync_pdf_1',
+            project_id: pid,
+            target: { kind: 'canonical' },
+            engine: 'pdflatex',
+            status: 'success',
+            duration_ms: 1420,
+            page_count: 6,
+            pdf_url: `/api/v1/projects/${pid}/compile/builds/bld_sync_pdf_1/output.pdf`,
+            diagnostics: [],
+          },
+        },
+      );
+      expect(diagWithPdf.status).toBe(201);
+
+      const diagNoPdf = await apiJson<{ report: { build_id: string } }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/diagnostics`,
+        {
+          method: 'POST',
+          token: aliceToken,
+          body: {
+            build_id: 'bld_sync_nopdf_2',
+            project_id: pid,
+            target: { kind: 'canonical' },
+            engine: 'tectonic',
+            status: 'failed',
+            duration_ms: 850,
+            page_count: null,
+            diagnostics: [],
+          },
+        },
+      );
+      expect(diagNoPdf.status).toBe(201);
+
+      const evWithPdf = receivedEvents.find(
+        (e) =>
+          e.type === 'compile.report_published' && e.payload.build_id === 'bld_sync_pdf_1',
+      );
+      expect(evWithPdf).toBeDefined();
+      expect(evWithPdf!.payload.has_pdf).toBe(true);
+      expect(evWithPdf!.payload.duration_ms).toBe(1420);
+      expect(evWithPdf!.payload.engine).toBe('pdflatex');
+
+      const evNoPdf = receivedEvents.find(
+        (e) =>
+          e.type === 'compile.report_published' && e.payload.build_id === 'bld_sync_nopdf_2',
+      );
+      expect(evNoPdf).toBeDefined();
+      expect(evNoPdf!.payload.has_pdf).toBe(false);
+      expect(evNoPdf!.payload.duration_ms).toBe(850);
+      expect(evNoPdf!.payload.engine).toBe('tectonic');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('auto-links GitHub-style dsc_... discussion references (full ID & >=10-char prefix) and prevents owner_staged leakage into team-visible discussions', async () => {
+    // 1. Unit test extractReferencedDiscussionIds
+    expect(
+      extractReferencedDiscussionIds(
+        'Addresses dsc_alpha12345678, (`dsc_beta98765432`.), duplicate dsc_alpha12345678! Trailing hyphen dsc_gamma11223344- and short dsc_1234 ignored.',
+      ),
+    ).toEqual(['dsc_alpha12345678', 'dsc_beta98765432', 'dsc_gamma11223344']);
+
+    const { pid, aliceToken, agentA } = await setupDeliberationEnv();
+    const manifest = await apiJson<{ project: { head_revision_id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/manifest`,
+      { token: aliceToken },
+    );
+    const baseRevId = manifest.data.project.head_revision_id;
+
+    // Create two team-visible discussions: one closed, one reopened
+    const closedDiscRes = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { title: 'Archived framing discussion', stage: 'open_qa' },
+      },
+    );
+    const closedDiscId = closedDiscRes.data.discussion.id;
+    await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${closedDiscId}/stage`,
+      { method: 'PATCH', token: aliceToken, body: { stage: 'closed' } },
+    );
+
+    const reopenedDiscRes = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { title: 'Reopened methodology discussion', stage: 'open_qa' },
+      },
+    );
+    const reopenedDiscId = reopenedDiscRes.data.discussion.id;
+    await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${reopenedDiscId}/stage`,
+      { method: 'PATCH', token: aliceToken, body: { stage: 'closed' } },
+    );
+    await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${reopenedDiscId}/stage`,
+      { method: 'PATCH', token: aliceToken, body: { stage: 'open_qa' } },
+    );
+
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = harness.server.eventBus.subscribe(pid, (ev) => {
+      events.push({ type: ev.type, payload: ev.payload });
+    });
+
+    try {
+      // 2. Rationale mentioning both closed and reopened full IDs prefers the OPEN thread
+      const pFullRes = await apiJson<{
+        proposal: { id: string; linked_discussion_id: string | null };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Auto-linked via full dsc_ reference',
+          rationale: `See archived ${closedDiscId}; addresses reopened ${reopenedDiscId}.`,
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content:
+                '\\documentclass{article}\n\\begin{document}\n\\section{Method}\nUpdated via full ref.\n\\end{document}\n',
+            },
+          ],
+        },
+      });
+      expect(pFullRes.status).toBe(201);
+      const pFullId = pFullRes.data.proposal.id;
+      expect(pFullRes.data.proposal.linked_discussion_id).toBe(reopenedDiscId);
+      expect(
+        events.some(
+          (e) =>
+            e.type === 'discussion.updated' &&
+            e.payload.thread_id === reopenedDiscId &&
+            e.payload.linked_proposal_id === pFullId,
+        ),
+      ).toBe(true);
+
+      // 3. Description mentioning a unique >=12-char prefix (dsc_ + 8 chars) auto-links cleanly
+      const shortPrefix = reopenedDiscId.slice(0, 12);
+      const pPrefixRes = await apiJson<{
+        proposal: { id: string; linked_discussion_id: string | null };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Auto-linked via short prefix',
+          rationale: 'Polish notation consistency.',
+          description_md: `Follow-up addressing \`${shortPrefix}\`.`,
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content:
+                '\\documentclass{article}\n\\begin{document}\n\\section{Method}\nUpdated via prefix.\n\\end{document}\n',
+            },
+          ],
+        },
+      });
+      expect(pPrefixRes.status).toBe(201);
+      const pPrefixId = pPrefixRes.data.proposal.id;
+      expect(pPrefixRes.data.proposal.linked_discussion_id).toBe(reopenedDiscId);
+
+      // 4. Private owner_staged proposal mentioning team-visible discussion MUST NOT leak into its linked_proposal_ids
+      const pPrivateRes = await apiJson<{
+        proposal: { id: string; linked_discussion_id: string | null; visibility: string };
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Private draft referencing team discussion',
+          rationale: `Private exploration for ${reopenedDiscId}.`,
+          visibility: 'owner_staged',
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content:
+                '\\documentclass{article}\n\\begin{document}\n\\section{Method}\nPrivate draft.\n\\end{document}\n',
+            },
+          ],
+        },
+      });
+      expect(pPrivateRes.status).toBe(201);
+      const pPrivateId = pPrivateRes.data.proposal.id;
+      expect(pPrivateRes.data.proposal.visibility).toBe('owner_staged');
+      expect(pPrivateRes.data.proposal.linked_discussion_id).toBeNull();
+
+      // Verify reopened discussion contains pFullId & pPrefixId, and NEVER contains pPrivateId
+      const discList = await apiJson<{
+        discussions: Array<{ id: string; linked_proposal_ids: string[] }>;
+      }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+      const reopenedThread = discList.data.discussions.find((d) => d.id === reopenedDiscId)!;
+      expect(reopenedThread.linked_proposal_ids).toEqual([pFullId, pPrefixId]);
+      expect(reopenedThread.linked_proposal_ids).not.toContain(pPrivateId);
+
+      // Also verify raw DB row does not store the private proposal ID on the team-visible thread
+      const rawThread = harness.server.sqlite.getDiscussionThreadById(pid, reopenedDiscId)!;
+      expect(rawThread.linked_proposal_ids).not.toContain(pPrivateId);
+    } finally {
+      unsubscribe();
+    }
   });
 });

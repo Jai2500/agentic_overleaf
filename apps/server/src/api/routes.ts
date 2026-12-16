@@ -40,6 +40,10 @@ import type { FlexibleHunkResolutionAction } from '../vcs/merge.js';
 
 const LARGE_UPLOAD_BODY_LIMIT_BYTES = 50 * 1024 * 1024;
 
+const LinkProposalToDiscussionRequestSchema = z.object({
+  proposal_id: z.string().min(1),
+});
+
 const RegisterHumanExtendedSchema = RegisterHumanRequestSchema.extend({
   access_secret: z.string().max(256).optional(),
 });
@@ -1030,6 +1034,20 @@ export function registerApiRoutes(
         body,
       );
       return { discussion };
+    },
+  );
+
+  app.post<{ Params: { projectId: string; threadId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/discussions/:threadId/link-proposal`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(LinkProposalToDiscussionRequestSchema, req.body);
+      return kernel.linkProposalToDiscussion(
+        ctx,
+        req.params.projectId,
+        req.params.threadId,
+        body.proposal_id,
+      );
     },
   );
 

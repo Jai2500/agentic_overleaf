@@ -702,7 +702,7 @@ export function createBoundMcpServer(
   // 5. create_proposal
   server.tool(
     'create_proposal',
-    'Create an isolated Git-backed Proposal on refs/proposals/<id> without mutating live canonical main. Requires non-empty rationale and `base_rev_id` from `read_document` whenever modifying any existing file (may be omitted only for brand-new-file or asset-only proposals). Defaults to `conflict_policy: "reject_on_conflict"` (returns 409 stale_base_conflict with diff3 hunks on overlapping/adjacent drift).',
+    'Create an isolated Git-backed Proposal on refs/proposals/<id> without mutating live canonical main. Requires non-empty rationale and `base_rev_id` from `read_document` whenever modifying any existing file (may be omitted only for brand-new-file or asset-only proposals). Always pass `linked_discussion_id` whenever creating a proposal in response to an open or reopened discussion thread so collaborators can jump straight between the discussion and the proposal. Defaults to `conflict_policy: "reject_on_conflict"` (returns 409 stale_base_conflict with diff3 hunks on overlapping/adjacent drift).',
     {
       project_id: z.string().optional(),
       title: z.string().min(1).max(200),
@@ -798,7 +798,7 @@ export function createBoundMcpServer(
   // 6. update_proposal
   server.tool(
     'update_proposal',
-    'Update or withdraw your own existing proposal (increments revision_number). Pass `base_rev_id` from `read_document` to rebase cleanly onto the latest revision while carrying forward untouched files.',
+    'Update or withdraw your own existing proposal (increments revision_number). Pass `base_rev_id` from `read_document` to rebase cleanly onto the latest revision while carrying forward untouched files. Optionally pass `linked_discussion_id` to link the proposal to an open or reopened discussion thread.',
     {
       project_id: z.string().optional(),
       proposal_id: z.string().min(1),
@@ -811,6 +811,7 @@ export function createBoundMcpServer(
         .default('reject_on_conflict'),
       rebase_to_latest: z.boolean().optional(),
       status: z.enum(['draft', 'open', 'withdrawn']).optional(),
+      linked_discussion_id: z.string().min(1).optional(),
       edits: z
         .array(
           z.object({
@@ -841,18 +842,38 @@ export function createBoundMcpServer(
           args.assets,
           args.proposed_assets,
         );
-        const proposal = await kernel.updateProposal(ctx, pid, args.proposal_id, {
-          title: args.title,
-          rationale_append: args.rationale_append,
-          base_revision_id: args.base_rev_id,
-          apply_to: args.apply_to,
-          conflict_policy: args.conflict_policy ?? 'reject_on_conflict',
-          rebase_to_latest: args.rebase_to_latest,
-          status: args.status,
-          edits: args.edits,
-          assets: resolvedAssets,
-          idempotency_key: args.idempotency_key,
-        });
+        const hasProposalMutation =
+          args.title !== undefined ||
+          args.rationale_append !== undefined ||
+          args.base_rev_id !== undefined ||
+          args.apply_to !== undefined ||
+          args.rebase_to_latest !== undefined ||
+          args.status !== undefined ||
+          (args.edits !== undefined && args.edits.length > 0) ||
+          (resolvedAssets !== undefined && resolvedAssets.length > 0);
+        let proposal = hasProposalMutation || !args.linked_discussion_id
+          ? await kernel.updateProposal(ctx, pid, args.proposal_id, {
+              title: args.title,
+              rationale_append: args.rationale_append,
+              base_revision_id: args.base_rev_id,
+              apply_to: args.apply_to,
+              conflict_policy: args.conflict_policy ?? 'reject_on_conflict',
+              rebase_to_latest: args.rebase_to_latest,
+              status: args.status,
+              edits: args.edits,
+              assets: resolvedAssets,
+              idempotency_key: args.idempotency_key,
+            })
+          : kernel.getVisibleProposal(ctx, pid, args.proposal_id);
+        if (args.linked_discussion_id) {
+          const linked = kernel.linkProposalToDiscussion(
+            ctx,
+            pid,
+            args.linked_discussion_id,
+            proposal.id,
+          );
+          proposal = linked.proposal;
+        }
         const evalSummary = kernel.mergeEngine.getLastEvaluationSummary(proposal.id);
         const autoRebased = proposal.mergeability === 'auto_rebased';
         const mergeWarnings = evalSummary?.warnings ?? [];

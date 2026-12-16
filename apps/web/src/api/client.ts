@@ -951,6 +951,21 @@ export const apiClient = {
     return unwrapObject<DiscussionThread>(res, 'discussion', 'thread');
   },
 
+  async linkProposalToDiscussion(
+    projectId: string,
+    threadId: string,
+    proposalId: string,
+  ): Promise<DiscussionThread> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/discussions/${encodeURIComponent(threadId)}/link-proposal`),
+      {
+        method: 'POST',
+        body: { proposal_id: proposalId },
+      },
+    );
+    return unwrapObject<DiscussionThread>(res, 'discussion', 'thread');
+  },
+
   // Revisions & Provenance
   async listRevisions(projectId: string): Promise<Revision[]> {
     const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/revisions'));

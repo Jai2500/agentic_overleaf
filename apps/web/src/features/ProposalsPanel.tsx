@@ -25,6 +25,7 @@ import {
   MessagesSquare,
   GitMerge,
   MoreHorizontal,
+  Link2,
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import type {
@@ -48,6 +49,7 @@ import {
   queryKeys,
   useCreateDiscussion,
   useCreateProposal,
+  useLinkProposalToDiscussion,
   useMergeProposal,
   useProposalDetail,
   useRejectProposal,
@@ -75,6 +77,24 @@ import {
   type ProposalDiffLens,
   type ProposalFileChangeSummary,
 } from './lineDiff';
+
+/**
+ * Resolves the discussion thread linked to a proposal across all 3 linkage paths:
+ * 1. Explicit `proposal.linked_discussion_id`
+ * 2. Bidirectional `discussion.linked_proposal_ids` inclusion (including follow-up/reopened links)
+ * 3. Legacy/direct `discussion.scope_type === 'proposal' && discussion.scope_ref === proposal.id`
+ */
+export function findLinkedDiscussionForProposal(
+  proposal: Pick<Proposal, 'id' | 'linked_discussion_id'>,
+  discussions: DiscussionThread[],
+): DiscussionThread | null {
+  return (
+    discussions.find((d) => d.id === proposal.linked_discussion_id) ??
+    discussions.find((d) => d.linked_proposal_ids?.includes(proposal.id)) ??
+    discussions.find((d) => d.scope_type === 'proposal' && d.scope_ref === proposal.id) ??
+    null
+  );
+}
 
 interface ProposalsPanelProps {
   projectId: string;
@@ -667,6 +687,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const daemon = useWorkspaceStore((s) => s.daemon);
 
   const createDiscussion = useCreateDiscussion(projectId);
+  const linkProposalToDiscussion = useLinkProposalToDiscussion(projectId);
   const createProposal = useCreateProposal(projectId);
   const updateVisibility = useUpdateProposalVisibility(projectId);
   const mergeProposal = useMergeProposal(projectId);
@@ -678,10 +699,14 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const [expandedNestedDiffId, setExpandedNestedDiffId] = useState<string | null>(null);
   const [expandedRationaleIds, setExpandedRationaleIds] = useState<Record<string, boolean>>({});
   const [openActionMenuId, setOpenActionMenuId] = useState<string | null>(null);
+  const [linkingMenuProposalId, setLinkingMenuProposalId] = useState<string | null>(null);
   const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
 
   useEffect(() => {
-    if (!openActionMenuId) return;
+    if (!openActionMenuId) {
+      setLinkingMenuProposalId(null);
+      return;
+    }
     const handleMouseDown = (ev: MouseEvent) => {
       const target = ev.target as HTMLElement | null;
       if (target?.closest('[data-proposal-menu]')) return;
@@ -705,8 +730,6 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   } | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const [openingDiscussionForId, setOpeningDiscussionForId] = useState<string | null>(null);
-  const [revisingProposalId, setRevisingProposalId] = useState<string | null>(null);
-  const [revisionReason, setRevisionReason] = useState('');
   const [promoteTcOpen, setPromoteTcOpen] = useState(false);
   const [promoteTcTitle, setPromoteTcTitle] = useState('');
   const [promoteTcRationale, setPromoteTcRationale] = useState('');
@@ -714,6 +737,10 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
   const existingFilePaths = useMemo(
     () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
     [files],
+  );
+  const openDiscussions = useMemo(
+    () => discussions.filter((d) => d.status === 'open' && d.stage !== 'closed'),
+    [discussions],
   );
   const activeFile = useMemo(
     () => (activeFileId ? files.find((f) => f.id === activeFileId) ?? null : null),
@@ -1020,25 +1047,18 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     }
   };
 
-  const handleReject = async (proposalId: string, requestRevision: boolean, customReason?: string) => {
+  const handleReject = async (proposalId: string, customReason?: string) => {
     setActionError(null);
     const trimmedReason = customReason?.trim();
     try {
       await rejectProposal.mutateAsync({
         proposalId,
         input: {
-          request_revision: requestRevision,
-          reason: requestRevision
-            ? trimmedReason || 'Please revise and re-submit.'
-            : trimmedReason || 'Rejected during review.',
+          request_revision: false,
+          reason: trimmedReason || 'Rejected during review.',
         },
       });
-      if (requestRevision) {
-        setRevisingProposalId(null);
-        setRevisionReason('');
-      } else {
-        closeProposalTabsForProposal(proposalId);
-      }
+      closeProposalTabsForProposal(proposalId);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Action failed');
     }
@@ -1102,12 +1122,29 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
         scope_ref: proposal.id,
         stage: 'open_qa',
         topics: ['proposal-review'],
+        idempotency_key: `proposal-discuss:${proposal.id}`,
       });
       openDiscussionThread(created.id);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to open proposal discussion');
     } finally {
       setOpeningDiscussionForId(null);
+    }
+  };
+
+  const handleLinkToDiscussion = async (proposal: Proposal, thread: DiscussionThread) => {
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await linkProposalToDiscussion.mutateAsync({
+        threadId: thread.id,
+        proposalId: proposal.id,
+      });
+      setOpenActionMenuId(null);
+      setLinkingMenuProposalId(null);
+      setActionNotice(`Linked to discussion "${thread.title}".`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to link proposal to discussion');
     }
   };
 
@@ -1122,12 +1159,8 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
     const isInspecting = inspectedProposalId === proposal.id;
     const isDiffExpanded = expandedDiffId === proposal.id;
     const isOpen = proposal.status === 'open' || proposal.status === 'draft';
-    const isRevising = revisingProposalId === proposal.id;
     const revisionNotes = parseRevisionRequests(proposal.description_md);
-    const linkedDiscussion =
-      discussions.find((d) => d.id === proposal.linked_discussion_id) ??
-      discussions.find((d) => d.scope_type === 'proposal' && d.scope_ref === proposal.id) ??
-      null;
+    const linkedDiscussion = findLinkedDiscussionForProposal(proposal, discussions);
     const isOpeningDiscussion = openingDiscussionForId === proposal.id;
     const fileChanges = classifyProposalFileChanges(proposal, existingFilePaths);
     const fileChangeByPath = new Map(fileChanges.map((fc) => [fc.path, fc]));
@@ -1515,13 +1548,9 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
           proposal={proposal}
           isOpen={isOpen}
           canEdit={canEdit}
-          shouldLoad={
-            isDiffExpanded ||
-            isInspecting ||
-            (isOpen && proposal.mergeability === 'auto_rebased')
-          }
+          shouldLoad={isDiffExpanded || isInspecting}
           onCloseAsAlreadyApplied={() =>
-            void handleReject(proposal.id, false, 'Already applied on main.')
+            void handleReject(proposal.id, 'Already applied on main.')
           }
           closingAlreadyApplied={rejectProposal.isPending}
         />
@@ -1714,25 +1743,48 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                     </button>
                   )}
 
-                  {canEdit && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        if (isRevising) {
-                          setRevisingProposalId(null);
-                          setRevisionReason('');
-                        } else {
-                          setRevisingProposalId(proposal.id);
-                          setRevisionReason('');
+                  {!linkedDiscussion && canComment && openDiscussions.length > 0 && (
+                    <div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        aria-expanded={linkingMenuProposalId === proposal.id}
+                        disabled={linkProposalToDiscussion.isPending}
+                        onClick={() =>
+                          setLinkingMenuProposalId((cur) =>
+                            cur === proposal.id ? null : proposal.id,
+                          )
                         }
-                        setOpenActionMenuId(null);
-                      }}
-                      className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-gray-50 transition-colors"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5 text-gray-500 shrink-0" />
-                      <span>Request Revision</span>
-                    </button>
+                        className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-gray-50 disabled:opacity-50 transition-colors"
+                      >
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <Link2 className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                          <span className="truncate">Link to Discussion</span>
+                        </span>
+                        {linkingMenuProposalId === proposal.id ? (
+                          <ChevronUp className="w-3 h-3 text-gray-400 shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3 text-gray-400 shrink-0" />
+                        )}
+                      </button>
+                      {linkingMenuProposalId === proposal.id && (
+                        <div className="mx-2 mb-1 mt-0.5 rounded-md border border-gray-200 bg-gray-50/80 max-h-40 overflow-y-auto divide-y divide-gray-100">
+                          {openDiscussions.map((thread) => (
+                            <button
+                              key={thread.id}
+                              type="button"
+                              role="menuitem"
+                              disabled={linkProposalToDiscussion.isPending}
+                              onClick={() => void handleLinkToDiscussion(proposal, thread)}
+                              className="w-full px-2.5 py-1.5 text-left text-[11px] text-gray-700 hover:bg-indigo-50 hover:text-indigo-800 disabled:opacity-50 transition-colors truncate"
+                              title={`Link proposal to "${thread.title}"`}
+                            >
+                              {thread.title}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   )}
 
                   {canEdit && isStaged && proposal.owner_user_id === currentPrincipal.id && (
@@ -1759,7 +1811,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
                         role="menuitem"
                         onClick={() => {
                           setOpenActionMenuId(null);
-                          void handleReject(proposal.id, false);
+                          void handleReject(proposal.id);
                         }}
                         className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-red-600 hover:bg-red-50 transition-colors"
                       >
@@ -1823,60 +1875,6 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = ({
             </div>
           </div>
         )}
-
-                {/* Inline Request Revision Form */}
-                {isOpen && isRevising && (
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (!revisionReason.trim()) return;
-                      void handleReject(proposal.id, true, revisionReason);
-                    }}
-                    style={{
-                      backgroundColor: 'var(--cx-surface-subtle)',
-                      borderColor: 'var(--cx-border-strong)',
-                      color: 'var(--cx-text)',
-                    }}
-                    className="rounded-lg border border-l-2 border-l-amber-500 p-2.5 space-y-2"
-                  >
-                    <label className="block text-[11px] font-medium">
-                      Request Revision from Author / Agent
-                    </label>
-                    <textarea
-                      value={revisionReason}
-                      onChange={(e) => setRevisionReason(e.target.value)}
-                      placeholder="Describe what the author/agent should revise..."
-                      rows={2}
-                      style={{
-                        backgroundColor: 'var(--cx-surface)',
-                        borderColor: 'var(--cx-border-strong)',
-                        color: 'var(--cx-text)',
-                      }}
-                      className="w-full rounded-md border px-2 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-500/50"
-                      autoFocus
-                    />
-                    <div className="flex items-center justify-end gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRevisingProposalId(null);
-                          setRevisionReason('');
-                        }}
-                        className="px-2 py-1 rounded text-[11px] text-gray-600 hover:text-gray-900"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={!revisionReason.trim() || rejectProposal.isPending}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-600 text-white text-[11px] font-medium hover:bg-amber-700 disabled:opacity-50"
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                        {rejectProposal.isPending ? 'Sending...' : 'Send Request'}
-                      </button>
-                    </div>
-                  </form>
-                )}
       </article>
     );
   };

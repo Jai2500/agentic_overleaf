@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   GitPullRequest,
   MessageSquare,
@@ -77,10 +77,25 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
   const closeDrawer = useWorkspaceStore((s) => s.closeDrawer);
   const trackedChangesCount = useWorkspaceStore((s) => s.activeFileTrackedChanges.length);
 
+  const [visitedTabs, setVisitedTabs] = useState<ActivityTab[]>(() =>
+    drawerOpen ? [activeDrawerTab] : [],
+  );
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    setVisitedTabs((prev) =>
+      prev.includes(activeDrawerTab) ? prev : [...prev, activeDrawerTab],
+    );
+  }, [drawerOpen, activeDrawerTab]);
+
   const caps = getCalmnessCapabilities(calmnessMode);
   if (!caps.showActivityRail) {
     return null;
   }
+
+  const hasVisited = (tab: ActivityTab): boolean =>
+    visitedTabs.includes(tab) || (drawerOpen && activeDrawerTab === tab);
+  const keepDrawerMounted = drawerOpen || visitedTabs.length > 0;
 
   const agents = principals.filter((p) => p.kind === 'agent' && p.status !== 'revoked');
   const openProposalCount = proposals.filter((p) => p.status === 'open' || p.status === 'draft').length;
@@ -113,20 +128,26 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
 
   return (
     <div className="flex h-full shrink-0">
-      {/* Collapsible & Resizable Collaboration Drawer */}
+      {/* Collapsible & Resizable Collaboration Drawer (keeps visited tabs mounted via CSS hidden) */}
       {drawerOpen && (
-        <>
-          <ResizeHandle
-            ariaLabel="Resize collaboration drawer"
-            onDragDelta={(dx) =>
-              setRightDrawerWidth(useWorkspaceStore.getState().rightDrawerWidth - dx)
-            }
-            onReset={() => setRightDrawerWidth(RIGHT_DRAWER_DEFAULT)}
-          />
-          <aside
-            style={{ width: `${rightDrawerWidth}px` }}
-            className="max-w-[90vw] bg-[#FBFBFC] flex flex-col h-full overflow-hidden"
-          >
+        <ResizeHandle
+          ariaLabel="Resize collaboration drawer"
+          onDragDelta={(dx) =>
+            setRightDrawerWidth(useWorkspaceStore.getState().rightDrawerWidth - dx)
+          }
+          onReset={() => setRightDrawerWidth(RIGHT_DRAWER_DEFAULT)}
+        />
+      )}
+      {keepDrawerMounted && (
+        <aside
+          style={{ width: `${rightDrawerWidth}px` }}
+          aria-hidden={!drawerOpen}
+          className={
+            drawerOpen
+              ? 'max-w-[90vw] bg-[#FBFBFC] flex flex-col h-full overflow-hidden'
+              : 'hidden'
+          }
+        >
           <div className="h-9 px-3 bg-white border-b border-gray-200 flex items-center justify-between shrink-0">
             <span className="text-xs font-semibold text-gray-800">{activeTitle}</span>
             <button
@@ -139,62 +160,71 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
             </button>
           </div>
 
-          <div className="flex-1 min-h-0">
-            {activeDrawerTab === 'proposals' && (
-              <ProposalsPanel
-                projectId={project.id}
-                currentPrincipal={currentPrincipal}
-                currentUserRole={currentUserRole}
-                principalsById={principalsById}
-                files={files}
-                yjsManager={yjsManager}
-                proposals={proposals}
-                discussions={discussions}
-                loading={proposalsLoading}
-                fetching={proposalsFetching}
-                loadError={proposalsError}
-                onRefresh={onRefreshProposals}
-              />
+          <div key={project.id} className="flex-1 min-h-0">
+            {hasVisited('proposals') && (
+              <div className={activeDrawerTab === 'proposals' ? 'h-full' : 'hidden'}>
+                <ProposalsPanel
+                  projectId={project.id}
+                  currentPrincipal={currentPrincipal}
+                  currentUserRole={currentUserRole}
+                  principalsById={principalsById}
+                  files={files}
+                  yjsManager={yjsManager}
+                  proposals={proposals}
+                  discussions={discussions}
+                  loading={proposalsLoading}
+                  fetching={proposalsFetching}
+                  loadError={proposalsError}
+                  onRefresh={onRefreshProposals}
+                />
+              </div>
             )}
-            {activeDrawerTab === 'comments' && (
-              <CommentsPanel
-                projectId={project.id}
-                currentUserRole={currentUserRole}
-                files={files}
-                yjsManager={yjsManager}
-                principalsById={principalsById}
-                comments={comments}
-              />
+            {hasVisited('comments') && (
+              <div className={activeDrawerTab === 'comments' ? 'h-full' : 'hidden'}>
+                <CommentsPanel
+                  projectId={project.id}
+                  currentUserRole={currentUserRole}
+                  files={files}
+                  yjsManager={yjsManager}
+                  principalsById={principalsById}
+                  comments={comments}
+                />
+              </div>
             )}
-            {activeDrawerTab === 'discussions' && (
-              <DiscussionsPanel
-                project={project}
-                currentPrincipal={currentPrincipal}
-                currentUserRole={currentUserRole}
-                files={files}
-                principalsById={principalsById}
-                discussions={discussions}
-                proposals={proposals}
-              />
+            {hasVisited('discussions') && (
+              <div className={activeDrawerTab === 'discussions' ? 'h-full' : 'hidden'}>
+                <DiscussionsPanel
+                  project={project}
+                  currentPrincipal={currentPrincipal}
+                  currentUserRole={currentUserRole}
+                  files={files}
+                  principalsById={principalsById}
+                  discussions={discussions}
+                  proposals={proposals}
+                />
+              </div>
             )}
-            {activeDrawerTab === 'history' && (
-              <HistoryPanel
-                projectId={project.id}
-                principalsById={principalsById}
-                revisions={revisions}
-                activeCollaboratorCount={activeCollaboratorCount}
-              />
+            {hasVisited('history') && (
+              <div className={activeDrawerTab === 'history' ? 'h-full' : 'hidden'}>
+                <HistoryPanel
+                  projectId={project.id}
+                  principalsById={principalsById}
+                  revisions={revisions}
+                  activeCollaboratorCount={activeCollaboratorCount}
+                />
+              </div>
             )}
-            {activeDrawerTab === 'agents' && (
-              <AgentsPanel
-                project={project}
-                principals={principals}
-                principalsById={principalsById}
-              />
+            {hasVisited('agents') && (
+              <div className={activeDrawerTab === 'agents' ? 'h-full' : 'hidden'}>
+                <AgentsPanel
+                  project={project}
+                  principals={principals}
+                  principalsById={principalsById}
+                />
+              </div>
             )}
           </div>
         </aside>
-        </>
       )}
 
       {/* 36px Vertical Activity Rail */}

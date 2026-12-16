@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Compartment, EditorState, Prec, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { indentWithTab } from '@codemirror/commands';
@@ -52,6 +52,7 @@ import {
   createLatexThemeExtensions,
   latexLanguageSupport,
 } from './latexLanguage';
+import { buildMarkdownLivePreviewExtension } from './markdownLivePreview';
 import {
   buildAnchoredOverlayHunks,
   classifyProposalFileChanges,
@@ -116,6 +117,50 @@ interface SelectionDraft {
 const editorThemeCompartment = new Compartment();
 const autocompleteCompartment = new Compartment();
 const readOnlyCompartment = new Compartment();
+const markdownPreviewCompartment = new Compartment();
+
+export type ProposalGutterClickAction =
+  | { type: 'open_clash'; proposalId: string }
+  | { type: 'close_clash' }
+  | { type: 'open_proposal'; proposalId: string; openDrawer: boolean }
+  | { type: 'close_proposal'; closeDrawer: boolean }
+  | { type: 'open_drawer_only' };
+
+export function resolveProposalGutterClickAction(
+  data: { hasClash: boolean; proposalIds: string[] },
+  state: {
+    canEdit: boolean;
+    clashResolverProposalId: string | null;
+    inspectedProposalId: string | null;
+    drawerOpen: boolean;
+    activeDrawerTab: string;
+  },
+): ProposalGutterClickAction {
+  const firstId = data.proposalIds[0];
+  if (data.hasClash && firstId && state.canEdit) {
+    if (
+      state.clashResolverProposalId &&
+      data.proposalIds.includes(state.clashResolverProposalId)
+    ) {
+      return { type: 'close_clash' };
+    }
+    return { type: 'open_clash', proposalId: firstId };
+  }
+  if (firstId) {
+    if (state.inspectedProposalId && data.proposalIds.includes(state.inspectedProposalId)) {
+      return {
+        type: 'close_proposal',
+        closeDrawer: state.drawerOpen && state.activeDrawerTab === 'proposals',
+      };
+    }
+    return {
+      type: 'open_proposal',
+      proposalId: firstId,
+      openDrawer: !state.drawerOpen || state.activeDrawerTab !== 'proposals',
+    };
+  }
+  return { type: 'open_drawer_only' };
+}
 
 export function buildAutocompleteExtensions(
   completionSource: CompletionSource,
@@ -197,6 +242,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const activeCommentThreadId = useWorkspaceStore((s) => s.activeCommentThreadId);
   const setActiveCommentThreadId = useWorkspaceStore((s) => s.setActiveCommentThreadId);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
+  const closeDrawer = useWorkspaceStore((s) => s.closeDrawer);
   const setDiagnosticsDrawerOpen = useWorkspaceStore((s) => s.setDiagnosticsDrawerOpen);
   const setCursorPosition = useWorkspaceStore((s) => s.setCursorPosition);
   const editingMode = useWorkspaceStore((s) => s.editingMode);
@@ -239,9 +285,52 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const [promoteTcTitle, setPromoteTcTitle] = useState('');
   const [promoteTcRationale, setPromoteTcRationale] = useState('');
   const [promoteTcError, setPromoteTcError] = useState<string | null>(null);
+  const [markdownPreviewMode, setMarkdownPreviewMode] = useState<'live' | 'source'>('live');
+  const markdownPreviewModeRef = useRef<'live' | 'source'>(markdownPreviewMode);
+  markdownPreviewModeRef.current = markdownPreviewMode;
 
   const fileMap = useMemo(() => new Map(files.map((f) => [f.id, f])), [files]);
   const activeFile = activeFileId ? fileMap.get(activeFileId) ?? null : null;
+  const isMarkdownFile = Boolean(
+    activeFile && activeFile.kind === 'text' && activeFile.path.toLowerCase().endsWith('.md'),
+  );
+
+  const handleProposalGutterClick = useCallback(
+    (data: { hasClash: boolean; proposalIds: string[] }) => {
+      const store = useWorkspaceStore.getState();
+      const action = resolveProposalGutterClickAction(data, {
+        canEdit: canEditRef.current,
+        clashResolverProposalId: store.clashResolverProposalId,
+        inspectedProposalId: store.inspectedProposalId,
+        drawerOpen: store.drawerOpen,
+        activeDrawerTab: store.activeDrawerTab,
+      });
+      switch (action.type) {
+        case 'close_clash':
+          setClashResolverProposalId(null);
+          break;
+        case 'open_clash':
+          setClashResolverProposalId(action.proposalId);
+          break;
+        case 'close_proposal':
+          setInspectedProposalId(null);
+          if (action.closeDrawer) {
+            closeDrawer();
+          }
+          break;
+        case 'open_proposal':
+          setInspectedProposalId(action.proposalId);
+          if (action.openDrawer) {
+            openDrawerTab('proposals');
+          }
+          break;
+        case 'open_drawer_only':
+          openDrawerTab('proposals');
+          break;
+      }
+    },
+    [closeDrawer, openDrawerTab, setClashResolverProposalId, setInspectedProposalId],
+  );
   const activeProposalTab = useMemo(
     () =>
       activeProposalTabId
@@ -435,16 +524,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     });
     completionSourceRef.current = completionSource;
 
-    const handleGutterClick = (data: { hasClash: boolean; proposalIds: string[] }) => {
-      if (data.hasClash && data.proposalIds[0] && canEditRef.current) {
-        setClashResolverProposalId(data.proposalIds[0]);
-      } else {
-        if (data.proposalIds[0]) {
-          setInspectedProposalId(data.proposalIds[0]);
-        }
-        openDrawerTab('proposals');
-      }
-    };
+    const activeFileIsMarkdown = activeFile.path.toLowerCase().endsWith('.md');
 
     const editorKeymap = keymap.of([
       indentWithTab,
@@ -483,9 +563,16 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       doc: managed.ytext.toString(),
       extensions: [
         basicSetup,
-        latexLanguageSupport,
-        createLatexMathPairExtension(
-          () => useWorkspaceStore.getState().editingMode === 'suggesting',
+        activeFileIsMarkdown ? [] : latexLanguageSupport,
+        activeFileIsMarkdown
+          ? []
+          : createLatexMathPairExtension(
+              () => useWorkspaceStore.getState().editingMode === 'suggesting',
+            ),
+        markdownPreviewCompartment.of(
+          activeFileIsMarkdown && markdownPreviewModeRef.current === 'live'
+            ? buildMarkdownLivePreviewExtension({ editable: canEditRef.current })
+            : [],
         ),
         editorThemeCompartment.of(
           createLatexThemeExtensions(activeTheme, themeConfig.editorFontSize),
@@ -523,7 +610,12 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
             }
           },
         })),
-        calmnessCompartment.of(buildCalmnessExtensions(useWorkspaceStore.getState().calmnessMode, handleGutterClick)),
+        calmnessCompartment.of(
+          buildCalmnessExtensions(
+            useWorkspaceStore.getState().calmnessMode,
+            handleProposalGutterClick,
+          ),
+        ),
         createCompileDiagnosticsLinter(() => activeFileDiagnosticsRef.current),
         createActiveTypingShieldExtension(() => recordKeystroke()),
         editorKeymap,
@@ -673,23 +765,29 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     });
   }, [autocompleteAcceptKey]);
 
+  // Reconfigure Obsidian-style Markdown Live Preview compartment reactively for .md files
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: markdownPreviewCompartment.reconfigure(
+        isMarkdownFile && markdownPreviewMode === 'live'
+          ? buildMarkdownLivePreviewExtension({ editable: canEdit })
+          : [],
+      ),
+    });
+  }, [isMarkdownFile, markdownPreviewMode, canEdit, activeFile?.id]);
+
   // Reconfigure calmness compartment without remounting CM6
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
       effects: calmnessCompartment.reconfigure(
-        buildCalmnessExtensions(calmnessMode, (data) => {
-          if (data.hasClash && data.proposalIds[0]) {
-            setClashResolverProposalId(data.proposalIds[0]);
-          } else {
-            if (data.proposalIds[0]) setInspectedProposalId(data.proposalIds[0]);
-            openDrawerTab('proposals');
-          }
-        }),
+        buildCalmnessExtensions(calmnessMode, handleProposalGutterClick),
       ),
     });
-  }, [calmnessMode, openDrawerTab, setClashResolverProposalId, setInspectedProposalId]);
+  }, [calmnessMode, handleProposalGutterClick]);
 
   // Sync proposal gutter markers
   useEffect(() => {
@@ -995,6 +1093,46 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 pl-2 shrink-0">
+          {/* Obsidian-style Live | Source Toggle Pill for Markdown (.md) files */}
+          {isMarkdownFile && !activeProposalTab && (
+            <div
+              style={{
+                backgroundColor: 'var(--cx-surface-subtle)',
+                borderColor: 'var(--cx-border-strong)',
+              }}
+              className="inline-flex items-center rounded-md border p-0.5 text-[11px] shrink-0"
+              role="group"
+              aria-label="Markdown view mode"
+            >
+              <button
+                type="button"
+                aria-pressed={markdownPreviewMode === 'live'}
+                onClick={() => setMarkdownPreviewMode('live')}
+                className={`px-2 py-0.5 rounded font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  markdownPreviewMode === 'live'
+                    ? 'bg-white text-gray-900 shadow-2xs'
+                    : 'text-gray-500 hover:text-gray-800'
+                }`}
+                title="Live Preview: renders formatted Markdown and reveals syntax on the active line"
+              >
+                Live
+              </button>
+              <button
+                type="button"
+                aria-pressed={markdownPreviewMode === 'source'}
+                onClick={() => setMarkdownPreviewMode('source')}
+                className={`px-2 py-0.5 rounded font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  markdownPreviewMode === 'source'
+                    ? 'bg-white text-gray-900 shadow-2xs'
+                    : 'text-gray-500 hover:text-gray-800'
+                }`}
+                title="Source: raw Markdown source view"
+              >
+                Source
+              </button>
+            </div>
+          )}
+
           {/* Calm Read-Only / Reviewer Role Badge when user cannot edit */}
           {activeFile?.kind === 'text' && !activeProposalTab && !canEdit && (
             <span

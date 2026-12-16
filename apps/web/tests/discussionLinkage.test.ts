@@ -6,7 +6,9 @@ import {
   formatMessageTypeBadge,
   isDiscussionClosed,
   resolveDiscussionLinkedProposalId,
+  resolveDiscussionLinkedProposalIds,
 } from '../src/features/DiscussionsPanel';
+import { findLinkedDiscussionForProposal } from '../src/features/ProposalsPanel';
 import { useWorkspaceStore } from '../src/stores/workspaceStore';
 
 function makeThread(overrides: Partial<DiscussionThread> = {}): DiscussionThread {
@@ -89,6 +91,8 @@ describe('Proposal ↔ Discussion Linkage & Agent Prompt Builder', () => {
     expect(prompt).toContain('`list_discussions`');
     expect(prompt).toContain('`post_discussion`');
     expect(prompt).toContain('`colatex propose`');
+    expect(prompt).toContain('`create_proposal`');
+    expect(prompt).toContain('linked_discussion_id: "dsc_101"');
 
     // Also resolves via linked_proposal_ids when scope_type is project
     const spawnedThread = makeThread({
@@ -100,9 +104,10 @@ describe('Proposal ↔ Discussion Linkage & Agent Prompt Builder', () => {
     });
     expect(resolveDiscussionLinkedProposalId(spawnedThread)).toBe('prp_spawned99');
     expect(buildDiscussionAgentPrompt(spawnedThread)).toContain('on proposal `prp_spawned99`');
+    expect(buildDiscussionAgentPrompt(spawnedThread)).toContain('linked_discussion_id: "dsc_202"');
   });
 
-  it('builds a clean project-level agent prompt when no proposal is linked', () => {
+  it('builds a clean project-level agent prompt with linked_discussion_id guidance when no proposal is linked', () => {
     const generalThread = makeThread({
       id: 'dsc_303',
       title: 'Paper framing & contributions',
@@ -113,10 +118,106 @@ describe('Proposal ↔ Discussion Linkage & Agent Prompt Builder', () => {
 
     expect(resolveDiscussionLinkedProposalId(generalThread)).toBeNull();
     const prompt = buildDiscussionAgentPrompt(generalThread);
-    expect(prompt).toBe(
-      'Run `colatex workspace sync`, read discussion `dsc_303` ("Paper framing & contributions") in `.colatex/discussions.md` (or via MCP `list_discussions`), and reply via MCP `post_discussion`.',
-    );
+    expect(prompt).toContain('`dsc_303`');
+    expect(prompt).toContain('("Paper framing & contributions")');
+    expect(prompt).toContain('`post_discussion`');
+    expect(prompt).toContain('`create_proposal`');
+    expect(prompt).toContain('linked_discussion_id: "dsc_303"');
     expect(prompt).not.toContain('colatex propose');
+  });
+
+  it('prefers the newest open proposal on reopened multi-proposal discussions', () => {
+    const olderMerged = makeProposal({
+      id: 'prp_old_merged',
+      status: 'merged',
+      created_at: '2026-01-01T10:00:00.000Z',
+    });
+    const newerOpen = makeProposal({
+      id: 'prp_followup_open',
+      status: 'open',
+      created_at: '2026-01-02T12:00:00.000Z',
+    });
+    const latestClosed = makeProposal({
+      id: 'prp_followup_rejected',
+      status: 'rejected',
+      created_at: '2026-01-03T14:00:00.000Z',
+    });
+
+    const reopenedThread = makeThread({
+      id: 'dsc_reopen',
+      scope_type: 'proposal',
+      scope_ref: 'prp_old_merged',
+      linked_proposal_ids: ['prp_old_merged', 'prp_followup_open', 'prp_followup_rejected'],
+    });
+
+    expect(resolveDiscussionLinkedProposalIds(reopenedThread)).toEqual([
+      'prp_old_merged',
+      'prp_followup_open',
+      'prp_followup_rejected',
+    ]);
+
+    // When proposals are supplied, prefers the newest open/draft linked proposal
+    expect(
+      resolveDiscussionLinkedProposalId(reopenedThread, [olderMerged, newerOpen, latestClosed]),
+    ).toBe('prp_followup_open');
+
+    // When all linked proposals are closed, falls back to the latest entry in linked_proposal_ids
+    expect(
+      resolveDiscussionLinkedProposalId(reopenedThread, [
+        olderMerged,
+        { ...newerOpen, status: 'merged' },
+        latestClosed,
+      ]),
+    ).toBe('prp_followup_rejected');
+
+    // Without proposals array, falls back to the latest entry in linked_proposal_ids
+    expect(resolveDiscussionLinkedProposalId(reopenedThread)).toBe('prp_followup_rejected');
+  });
+
+  it('resolves a proposal’s linked discussion across linked_discussion_id, linked_proposal_ids, and scope_ref', () => {
+    const byDirectId = makeThread({ id: 'dsc_direct', linked_proposal_ids: [] });
+    const byBidirectionalArray = makeThread({
+      id: 'dsc_array',
+      scope_type: 'project',
+      scope_ref: null,
+      linked_proposal_ids: ['prp_first', 'prp_followup'],
+    });
+    const byLegacyScopeRef = makeThread({
+      id: 'dsc_scope',
+      scope_type: 'proposal',
+      scope_ref: 'prp_legacy',
+      linked_proposal_ids: [],
+    });
+
+    const allThreads = [byDirectId, byBidirectionalArray, byLegacyScopeRef];
+
+    expect(
+      findLinkedDiscussionForProposal(
+        makeProposal({ id: 'prp_1', linked_discussion_id: 'dsc_direct' }),
+        allThreads,
+      )?.id,
+    ).toBe('dsc_direct');
+
+    expect(
+      findLinkedDiscussionForProposal(
+        makeProposal({ id: 'prp_followup', linked_discussion_id: null }),
+        allThreads,
+      )?.id,
+    ).toBe('dsc_array');
+
+    expect(
+      findLinkedDiscussionForProposal(
+        makeProposal({ id: 'prp_legacy', linked_discussion_id: null }),
+        allThreads,
+      )?.id,
+    ).toBe('dsc_scope');
+
+    expect(
+      findLinkedDiscussionForProposal(
+        makeProposal({ id: 'prp_unlinked', linked_discussion_id: null }),
+        allThreads,
+      ),
+    ).toBeNull();
   });
 
   it('navigates between linked discussions and proposals via workspaceStore actions', () => {
