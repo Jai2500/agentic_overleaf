@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   CreateCommentRequest,
@@ -6,6 +7,7 @@ import type {
   CreateProjectRequest,
   CreateProposalRequest,
   CreateRevisionRequest,
+  DiscussionThread,
   EndorseMessageRequest,
   MergeProposalRequest,
   PostDiscussionMessageRequest,
@@ -24,6 +26,7 @@ import type {
 } from '@colatex/shared';
 import { apiClient } from './client';
 import { isProjectSseConnected } from './sse';
+import { applyMarkDiscussionReadToThreads } from '../features/discussionMentions';
 
 export const queryKeys = {
   me: ['auth', 'me'] as const,
@@ -461,6 +464,89 @@ export function useLinkProposalToDiscussion(projectId: string) {
       void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
     },
   });
+}
+
+export function useMarkDiscussionRead(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (threadId: string) => apiClient.markDiscussionRead(projectId, threadId),
+    onSuccess: (res) => {
+      qc.setQueryData<DiscussionThread[]>(queryKeys.discussions(projectId), (prev) =>
+        applyMarkDiscussionReadToThreads(prev, res),
+      );
+    },
+  });
+}
+
+/**
+ * Snapshots the thread's pre-open `last_read_at` for the active viewing session
+ * and marks the thread read on the server only while both the panel (`isVisible`)
+ * and the browser tab (`document.visibilityState !== 'hidden'`) are actively visible.
+ * Keeping the snapshot stable during the session lets newly-unread messages
+ * stay gently highlighted while the user reads them even as rail/list badges clear.
+ */
+export function useDiscussionReadTracker(
+  projectId: string,
+  thread: Pick<DiscussionThread, 'id' | 'unread_mention_count' | 'last_mentioned_at' | 'last_read_at'>,
+  isVisible = true,
+): string | null {
+  const { mutate: markRead } = useMarkDiscussionRead(projectId);
+  const [isTabVisible, setIsTabVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const handleVisibilityChange = () => {
+      setIsTabVisible(document.visibilityState !== 'hidden');
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, []);
+
+  const activeViewing = isVisible && isTabVisible;
+
+  const [baseline, setBaseline] = useState<{ threadId: string; readAt: string | null }>(() => ({
+    threadId: thread.id,
+    readAt: thread.last_read_at ?? null,
+  }));
+  const prevViewingRef = useRef<{ threadId: string; active: boolean }>({
+    threadId: thread.id,
+    active: activeViewing,
+  });
+  const lastMarkedKeyRef = useRef<string | null>(null);
+
+  const unreadCount = thread.unread_mention_count ?? 0;
+  const lastMentionedAt = thread.last_mentioned_at ?? '';
+  const threadLastReadAt = thread.last_read_at ?? null;
+
+  useEffect(() => {
+    const prev = prevViewingRef.current;
+    const threadChanged = prev.threadId !== thread.id;
+    const becameVisible = !prev.active && activeViewing;
+
+    if (threadChanged || becameVisible) {
+      lastMarkedKeyRef.current = null;
+      setBaseline({ threadId: thread.id, readAt: threadLastReadAt });
+    }
+    prevViewingRef.current = { threadId: thread.id, active: activeViewing };
+
+    if (!activeViewing || unreadCount <= 0) return;
+
+    const dedupeKey = `${thread.id}:${lastMentionedAt}:${unreadCount}`;
+    if (lastMarkedKeyRef.current === dedupeKey) return;
+    lastMarkedKeyRef.current = dedupeKey;
+
+    markRead(thread.id, {
+      onError: () => {
+        if (lastMarkedKeyRef.current === dedupeKey) {
+          lastMarkedKeyRef.current = null;
+        }
+      },
+    });
+  }, [activeViewing, thread.id, threadLastReadAt, unreadCount, lastMentionedAt, markRead]);
+
+  return baseline.threadId === thread.id ? baseline.readAt : threadLastReadAt;
 }
 
 export function useCreateRevision(projectId: string) {

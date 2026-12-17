@@ -13,6 +13,7 @@ import {
   CreateFileRequestSchema,
   CreateProposalRequestSchema,
   DiscussionThreadSchema,
+  MarkDiscussionReadResponseSchema,
   MergeProposalRequestSchema,
   MergeWarningKindSchema,
   MergeWarningSchema,
@@ -152,6 +153,36 @@ describe('@colatex/shared schemas & permissions', () => {
     expect(thread.stage).toBe('open_qa');
     expect(thread.max_agent_turns_without_human).toBe(6);
     expect(thread.max_turns_per_agent_per_round).toBe(2);
+    expect(thread.unread_mention_count).toBeUndefined();
+
+    const now = new Date().toISOString();
+    const threadWithMentions = DiscussionThreadSchema.parse({
+      id: createPrefixedId('dsc'),
+      project_id: createPrefixedId('prj'),
+      title: 'Please review Table 2',
+      created_by_principal_id: createPrefixedId('usr'),
+      created_at: now,
+      updated_at: now,
+      unread_mention_count: 3,
+      last_mentioned_at: now,
+      last_read_at: null,
+    });
+    expect(threadWithMentions.unread_mention_count).toBe(3);
+    expect(threadWithMentions.last_mentioned_at).toBe(now);
+    expect(threadWithMentions.last_read_at).toBeNull();
+
+    const markRead = MarkDiscussionReadResponseSchema.parse({
+      thread_id: threadWithMentions.id,
+      last_read_at: now,
+    });
+    expect(markRead.thread_id).toBe(threadWithMentions.id);
+    expect(markRead.last_read_at).toBe(now);
+    expect(
+      MarkDiscussionReadResponseSchema.safeParse({
+        thread_id: threadWithMentions.id,
+        last_read_at: 'not-a-timestamp',
+      }).success,
+    ).toBe(false);
   });
 
   it('validates ProposalAssetSchema and asset-only Create/UpdateProposalRequest', () => {

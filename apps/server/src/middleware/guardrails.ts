@@ -180,7 +180,8 @@ export function extractMentionsFromText(text: string): string[] {
   const re = /(?:^|[\s(])@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    found.add(m[1].toLowerCase());
+    const cleaned = m[1].replace(/\.+$/, '').toLowerCase();
+    if (cleaned) found.add(cleaned);
   }
   return Array.from(found);
 }
@@ -450,7 +451,9 @@ export class MiddlewarePipeline {
     bodyMd: string,
     targetId: string | null,
   ): string[] {
-    const normalizedExplicit = mentions.map((m) => m.replace(/^@/, '').trim().toLowerCase()).filter(Boolean);
+    const normalizedExplicit = mentions
+      .map((m) => m.replace(/^@/, '').trim().replace(/\.+$/, '').toLowerCase())
+      .filter(Boolean);
     const fromBody = extractMentionsFromText(bodyMd);
     const merged = Array.from(new Set([...normalizedExplicit, ...fromBody]));
 

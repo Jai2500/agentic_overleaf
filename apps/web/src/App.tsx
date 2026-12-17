@@ -1153,6 +1153,7 @@ const ProjectWorkspace: React.FC<{
                     />
                     <OrchestrationDiscussionCompanion
                       project={manifest.project}
+                      currentPrincipal={currentPrincipal}
                       currentUserRole={currentUserRole}
                       principalsById={principalsById}
                       proposals={proposals}

@@ -1,9 +1,19 @@
 import React, { useMemo } from 'react';
 import { GitPullRequest } from 'lucide-react';
 import type { Proposal } from '@colatex/shared';
+import { DISCUSSION_MENTION_RE, normalizeMentionToken } from '../features/discussionMentions';
 
 export type MessageReferenceSegment =
   | { kind: 'text'; value: string }
+  | { kind: 'proposal'; rawId: string; proposal: Proposal }
+  | { kind: 'unknown_proposal'; rawId: string };
+
+export type TextMentionSegment =
+  | { kind: 'text'; value: string }
+  | { kind: 'mention'; raw: string; handle: string; isSelf: boolean };
+
+export type LinkedMessageSegment =
+  | TextMentionSegment
   | { kind: 'proposal'; rawId: string; proposal: Proposal }
   | { kind: 'unknown_proposal'; rawId: string };
 
@@ -82,6 +92,86 @@ export function parseProposalReferenceSegments(
   return segments;
 }
 
+export interface MentionHighlightOptions {
+  highlightHandle?: string;
+  /** Whether `@all` should render as a self-directed amber highlight (true for human authors, false for agent authors). Defaults to true. */
+  highlightAllMention?: boolean;
+}
+
+export function splitMentionSegments(
+  text: string,
+  options?: MentionHighlightOptions,
+): TextMentionSegment[] {
+  if (!text) return [];
+  if (!text.includes('@')) {
+    return [{ kind: 'text', value: text }];
+  }
+
+  const normalizedTarget = options?.highlightHandle
+    ? normalizeMentionToken(options.highlightHandle)
+    : '';
+  const highlightAll = options?.highlightAllMention ?? true;
+
+  const segments: TextMentionSegment[] = [];
+  let cursor = 0;
+  DISCUSSION_MENTION_RE.lastIndex = 0;
+
+  let m: RegExpExecArray | null;
+  while ((m = DISCUSSION_MENTION_RE.exec(text)) !== null) {
+    const rawHandle = m[1] ?? '';
+    const trimmedHandle = rawHandle.replace(/\.+$/, '');
+    if (!trimmedHandle) continue;
+
+    const matchStart = m.index;
+    const mentionEnd = matchStart + 1 + trimmedHandle.length;
+
+    if (matchStart > cursor) {
+      segments.push({ kind: 'text', value: text.slice(cursor, matchStart) });
+    }
+
+    const handleLower = trimmedHandle.toLowerCase();
+    const isSelf =
+      (normalizedTarget !== '' && handleLower === normalizedTarget) ||
+      (highlightAll && handleLower === 'all');
+
+    segments.push({
+      kind: 'mention',
+      raw: `@${trimmedHandle}`,
+      handle: trimmedHandle,
+      isSelf,
+    });
+    cursor = mentionEnd;
+  }
+
+  if (cursor < text.length) {
+    segments.push({ kind: 'text', value: text.slice(cursor) });
+  }
+
+  return segments;
+}
+
+export function parseLinkedMessageSegments(
+  text: string,
+  proposals?: readonly Proposal[] | ReadonlyMap<string, Proposal>,
+  options?: MentionHighlightOptions,
+): LinkedMessageSegment[] {
+  const refSegments = parseProposalReferenceSegments(text, proposals);
+  if (refSegments.length === 0) return [];
+  if (!text.includes('@')) return refSegments;
+
+  const combined: LinkedMessageSegment[] = [];
+  for (const seg of refSegments) {
+    if (seg.kind !== 'text') {
+      combined.push(seg);
+      continue;
+    }
+    for (const part of splitMentionSegments(seg.value, options)) {
+      combined.push(part);
+    }
+  }
+  return combined;
+}
+
 function getProposalPillClasses(status: Proposal['status']): string {
   switch (status) {
     case 'open':
@@ -101,13 +191,20 @@ export interface LinkedMessageTextProps {
   text: string;
   proposals?: readonly Proposal[] | ReadonlyMap<string, Proposal>;
   onOpenProposal?: (proposalId: string) => void;
+  highlightHandle?: string;
+  /** Whether `@all` receives the self-directed amber highlight (pass `author?.kind !== 'agent'`). Defaults to true. */
+  highlightAllMention?: boolean;
 }
 
 export const LinkedMessageText: React.FC<LinkedMessageTextProps> = React.memo(
-  ({ text, proposals, onOpenProposal }) => {
+  ({ text, proposals, onOpenProposal, highlightHandle, highlightAllMention = true }) => {
     const segments = useMemo(
-      () => parseProposalReferenceSegments(text, proposals),
-      [text, proposals],
+      () =>
+        parseLinkedMessageSegments(text, proposals, {
+          highlightHandle,
+          highlightAllMention,
+        }),
+      [text, proposals, highlightHandle, highlightAllMention],
     );
 
     if (segments.length === 0) return null;
@@ -120,6 +217,20 @@ export const LinkedMessageText: React.FC<LinkedMessageTextProps> = React.memo(
         {segments.map((seg, idx) => {
           if (seg.kind === 'text') {
             return <React.Fragment key={idx}>{seg.value}</React.Fragment>;
+          }
+          if (seg.kind === 'mention') {
+            return (
+              <span
+                key={idx}
+                className={
+                  seg.isSelf
+                    ? 'bg-amber-100/90 text-amber-900 border border-amber-200/80 font-semibold px-1 py-0.25 rounded'
+                    : 'bg-indigo-50 text-indigo-800 border border-indigo-200/70 font-medium px-1 py-0.25 rounded'
+                }
+              >
+                {seg.raw}
+              </span>
+            );
           }
           if (seg.kind === 'unknown_proposal' || !onOpenProposal) {
             return (

@@ -49,6 +49,7 @@ import {
   useCreateComment,
   useCreateDiscussion,
   useDiscussionMessages,
+  useDiscussionReadTracker,
   useEndorseMessage,
   useMergeProposal,
   usePostDiscussionMessage,
@@ -99,6 +100,7 @@ import {
   isDiscussionClosed,
   resolveDiscussionLinkedProposalIds,
 } from '../DiscussionsPanel';
+import { extractInlineMentions, isDiscussionMessageUnreadMention } from '../discussionMentions';
 import {
   buildDiagnosticAgentPrompt,
   getProposalReviewedFileKey,
@@ -179,6 +181,7 @@ const WordDiffLineText: React.FC<{
 
 const WideDiscussionView: React.FC<{
   project: Project;
+  currentPrincipal?: Principal;
   thread: DiscussionThread;
   canEdit: boolean;
   canComment: boolean;
@@ -187,6 +190,7 @@ const WideDiscussionView: React.FC<{
   onSelectProposalById: (proposalId: string) => void;
 }> = ({
   project,
+  currentPrincipal,
   thread,
   canEdit,
   canComment,
@@ -196,6 +200,7 @@ const WideDiscussionView: React.FC<{
 }) => {
   const collapseAgentChatter = useWorkspaceStore((s) => s.collapseAgentChatter);
   const setCollapseAgentChatter = useWorkspaceStore((s) => s.setCollapseAgentChatter);
+  const viewedBaselineReadAt = useDiscussionReadTracker(project.id, thread);
   const messagesQuery = useDiscussionMessages(project.id, thread.id);
   const postMessage = usePostDiscussionMessage(project.id, thread.id);
   const endorseMessage = useEndorseMessage(project.id, thread.id);
@@ -228,7 +233,7 @@ const WideDiscussionView: React.FC<{
     if (!body.trim() || !canComment) return;
     const effectiveMsgType: DiscussionMessageType =
       msgType === 'decision' && !canEdit ? 'comment' : msgType;
-    const mentions = Array.from(body.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]);
+    const mentions = extractInlineMentions(body);
     try {
       await postMessage.mutateAsync({
         message_type: effectiveMsgType,
@@ -373,6 +378,7 @@ const WideDiscussionView: React.FC<{
                           text={c}
                           proposals={proposals}
                           onOpenProposal={onSelectProposalById}
+                          highlightHandle={currentPrincipal?.handle}
                         />
                       </li>
                     ))}
@@ -391,6 +397,7 @@ const WideDiscussionView: React.FC<{
                           text={t}
                           proposals={proposals}
                           onOpenProposal={onSelectProposalById}
+                          highlightHandle={currentPrincipal?.handle}
                         />
                       </li>
                     ))}
@@ -410,6 +417,7 @@ const WideDiscussionView: React.FC<{
                             text={q}
                             proposals={proposals}
                             onOpenProposal={onSelectProposalById}
+                            highlightHandle={currentPrincipal?.handle}
                           />
                         </li>
                       ))}
@@ -423,10 +431,20 @@ const WideDiscussionView: React.FC<{
         {visibleMessages.map((msg) => {
           const author = principalsById.get(msg.author_principal_id);
           const badge = formatMessageTypeBadge(msg.message_type);
+          const isUnreadMention = isDiscussionMessageUnreadMention(
+            msg,
+            currentPrincipal,
+            viewedBaselineReadAt,
+            author?.kind,
+          );
           return (
             <div
               key={msg.id}
-              className="rounded-xl border border-gray-200 bg-white p-3.5 space-y-2"
+              className={`rounded-xl border p-3.5 space-y-2 ${
+                isUnreadMention
+                  ? 'border-amber-300 bg-amber-50/60'
+                  : 'border-gray-200 bg-white'
+              }`}
             >
               <div className="flex items-center justify-between gap-2">
                 <PrincipalBadge
@@ -436,6 +454,11 @@ const WideDiscussionView: React.FC<{
                   size="sm"
                 />
                 <div className="flex items-center gap-2">
+                  {isUnreadMention && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-semibold whitespace-nowrap">
+                      Tagged you
+                    </span>
+                  )}
                   {badge && (
                     <span className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-semibold">
                       {badge}
@@ -456,6 +479,8 @@ const WideDiscussionView: React.FC<{
                   text={msg.body_md}
                   proposals={proposals}
                   onOpenProposal={onSelectProposalById}
+                  highlightHandle={currentPrincipal?.handle}
+                  highlightAllMention={author?.kind !== 'agent'}
                 />
               </p>
               {canComment && (
@@ -1297,9 +1322,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
     }
     setActionError(null);
     try {
-      const mentions = Array.from(inlineCommentBody.matchAll(/@([a-z0-9._-]+)/gi)).map(
-        (m) => m[1],
-      );
+      const mentions = extractInlineMentions(inlineCommentBody);
       await createComment.mutateAsync({
         file_id: file.id,
         proposal_id: selectedProposal?.id ?? null,
@@ -1397,7 +1420,9 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
   if (selectedItem.kind === 'discussion') {
     return (
       <WideDiscussionView
+        key={selectedItem.discussion.id}
         project={project}
+        currentPrincipal={currentPrincipal}
         thread={selectedItem.discussion}
         canEdit={canEdit}
         canComment={canComment}

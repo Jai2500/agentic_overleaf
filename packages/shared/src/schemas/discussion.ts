@@ -119,5 +119,15 @@ export const DiscussionThreadSchema = z.object({
   created_by_principal_id: z.string().min(1),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
+  /** Per-caller unread @mention tracking fields (computed server-side per principal). */
+  unread_mention_count: z.number().int().min(0).optional(),
+  last_mentioned_at: z.string().datetime().nullable().optional(),
+  last_read_at: z.string().datetime().nullable().optional(),
 });
 export type DiscussionThread = z.infer<typeof DiscussionThreadSchema>;
+
+export const MarkDiscussionReadResponseSchema = z.object({
+  thread_id: z.string().min(1),
+  last_read_at: z.string().datetime(),
+});
+export type MarkDiscussionReadResponse = z.infer<typeof MarkDiscussionReadResponseSchema>;

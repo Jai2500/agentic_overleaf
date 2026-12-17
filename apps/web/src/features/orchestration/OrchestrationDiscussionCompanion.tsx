@@ -25,10 +25,12 @@ import type {
 import {
   useCreateDiscussion,
   useDiscussionMessages,
+  useDiscussionReadTracker,
   useEndorseMessage,
   usePostDiscussionMessage,
   useUpdateDiscussionStage,
 } from '../../api/queries';
+import { extractInlineMentions, isDiscussionMessageUnreadMention } from '../discussionMentions';
 import { getRoleCapabilities } from '../../stores/permissions';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { PrincipalBadge } from '../../components/PrincipalBadge';
@@ -45,6 +47,7 @@ import type { TriageQueueItem } from './triageQueue';
 
 interface OrchestrationDiscussionCompanionProps {
   project: Project;
+  currentPrincipal?: Principal;
   currentUserRole?: ProjectMemberRole;
   principalsById: Map<string, Principal>;
   proposals: Proposal[];
@@ -56,6 +59,7 @@ interface OrchestrationDiscussionCompanionProps {
 
 const CoupledThreadBody: React.FC<{
   project: Project;
+  currentPrincipal?: Principal;
   thread: DiscussionThread;
   linkedProposal?: Proposal | null;
   proposals: Proposal[];
@@ -67,6 +71,7 @@ const CoupledThreadBody: React.FC<{
   composerPrefill?: string;
 }> = ({
   project,
+  currentPrincipal,
   thread,
   linkedProposal,
   proposals,
@@ -79,6 +84,7 @@ const CoupledThreadBody: React.FC<{
 }) => {
   const collapseAgentChatter = useWorkspaceStore((s) => s.collapseAgentChatter);
   const setCollapseAgentChatter = useWorkspaceStore((s) => s.setCollapseAgentChatter);
+  const viewedBaselineReadAt = useDiscussionReadTracker(project.id, thread);
   const messagesQuery = useDiscussionMessages(project.id, thread.id);
   const postMessage = usePostDiscussionMessage(project.id, thread.id);
   const endorseMessage = useEndorseMessage(project.id, thread.id);
@@ -124,7 +130,7 @@ const CoupledThreadBody: React.FC<{
     if (!body.trim() || !canComment) return;
     const effectiveMsgType: DiscussionMessageType =
       msgType === 'decision' && !canEdit ? 'comment' : msgType;
-    const mentions = Array.from(body.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]);
+    const mentions = extractInlineMentions(body);
     try {
       await postMessage.mutateAsync({
         message_type: effectiveMsgType,
@@ -259,6 +265,7 @@ const CoupledThreadBody: React.FC<{
                             text={c}
                             proposals={proposals}
                             onOpenProposal={onSelectProposalById}
+                            highlightHandle={currentPrincipal?.handle}
                           />
                         </li>
                       ))}
@@ -277,6 +284,7 @@ const CoupledThreadBody: React.FC<{
                             text={t}
                             proposals={proposals}
                             onOpenProposal={onSelectProposalById}
+                            highlightHandle={currentPrincipal?.handle}
                           />
                         </li>
                       ))}
@@ -296,6 +304,7 @@ const CoupledThreadBody: React.FC<{
                               text={q}
                               proposals={proposals}
                               onOpenProposal={onSelectProposalById}
+                              highlightHandle={currentPrincipal?.handle}
                             />
                           </li>
                         ))}
@@ -327,10 +336,20 @@ const CoupledThreadBody: React.FC<{
           visibleMessages.map((msg) => {
             const author = principalsById.get(msg.author_principal_id);
             const typeBadge = formatMessageTypeBadge(msg.message_type);
+            const isUnreadMention = isDiscussionMessageUnreadMention(
+              msg,
+              currentPrincipal,
+              viewedBaselineReadAt,
+              author?.kind,
+            );
             return (
               <div
                 key={msg.id}
-                className="rounded-lg border border-gray-200 bg-white p-2.5 space-y-1.5"
+                className={`rounded-lg border p-2.5 space-y-1.5 ${
+                  isUnreadMention
+                    ? 'border-amber-300 bg-amber-50/60'
+                    : 'border-gray-200 bg-white'
+                }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <PrincipalBadge
@@ -340,6 +359,11 @@ const CoupledThreadBody: React.FC<{
                     size="xs"
                   />
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {isUnreadMention && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[9.5px] font-semibold whitespace-nowrap">
+                        Tagged you
+                      </span>
+                    )}
                     {typeBadge && (
                       <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[9.5px] font-semibold">
                         {typeBadge}
@@ -358,6 +382,8 @@ const CoupledThreadBody: React.FC<{
                     text={msg.body_md}
                     proposals={proposals}
                     onOpenProposal={onSelectProposalById}
+                    highlightHandle={currentPrincipal?.handle}
+                    highlightAllMention={author?.kind !== 'agent'}
                   />
                 </p>
                 {canComment && (
@@ -431,6 +457,7 @@ export const OrchestrationDiscussionCompanion: React.FC<
   OrchestrationDiscussionCompanionProps
 > = ({
   project,
+  currentPrincipal,
   currentUserRole,
   principalsById,
   proposals,
@@ -480,6 +507,7 @@ export const OrchestrationDiscussionCompanion: React.FC<
         <CoupledThreadBody
           key={selectedItem.linkedDiscussion.id}
           project={project}
+          currentPrincipal={currentPrincipal}
           thread={selectedItem.linkedDiscussion}
           linkedProposal={proposal}
           proposals={proposals}
@@ -498,7 +526,7 @@ export const OrchestrationDiscussionCompanion: React.FC<
       if (!starterBody.trim() || !canComment) return;
       setStarterError(null);
       try {
-        const mentions = Array.from(starterBody.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]);
+        const mentions = extractInlineMentions(starterBody);
         await createDiscussion.mutateAsync({
           title: `Proposal: ${proposal.title}`,
           scope_type: 'proposal',

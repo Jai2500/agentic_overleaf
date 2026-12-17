@@ -1076,10 +1076,19 @@ export function registerApiRoutes(
   // ---- Structured Discussion Board ----
   app.get<{ Params: { projectId: string } }>(
     `${API_BASE_PATH}/projects/:projectId/discussions`,
-    async (req) => {
+    async (req, reply) => {
       const ctx = authenticate(req);
+      reply.header('Cache-Control', 'private, no-cache');
       const discussions = kernel.listDiscussions(ctx, req.params.projectId);
       return { discussions };
+    },
+  );
+
+  app.post<{ Params: { projectId: string; threadId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/discussions/:threadId/read`,
+    async (req) => {
+      const ctx = authenticate(req);
+      return kernel.markDiscussionRead(ctx, req.params.projectId, req.params.threadId);
     },
   );
 

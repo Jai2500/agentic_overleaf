@@ -40,11 +40,19 @@ import {
   useCreateDiscussion,
   useCreateProposal,
   useDiscussionMessages,
+  useDiscussionReadTracker,
   useEndorseMessage,
   usePostDiscussionMessage,
   useUpdateDiscussionStage,
   useUpdateProjectPolicy,
 } from '../api/queries';
+import {
+  countTotalUnreadDiscussionMentions,
+  extractInlineMentions,
+  formatUnreadMentionBadge,
+  isDiscussionMessageUnreadMention,
+  sortDiscussionsWithUnreadMentionsFirst,
+} from './discussionMentions';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { getRoleCapabilities } from '../stores/permissions';
 import {
@@ -64,6 +72,7 @@ interface DiscussionsPanelProps {
   principalsById: Map<string, Principal>;
   discussions: DiscussionThread[];
   proposals?: Proposal[];
+  isVisible?: boolean;
 }
 
 export function isDiscussionClosed(
@@ -207,6 +216,7 @@ export function countSynthesisPoints(card: SynthesisCard): number {
 
 const ThreadDetailView: React.FC<{
   project: Project;
+  currentPrincipal?: Principal;
   isHuman: boolean;
   canManagePolicy: boolean;
   canEdit: boolean;
@@ -218,9 +228,11 @@ const ThreadDetailView: React.FC<{
   linkedProposalIds: string[];
   proposalsById: Map<string, Proposal>;
   principalsById: Map<string, Principal>;
+  isVisible: boolean;
   onBack: () => void;
 }> = ({
   project,
+  currentPrincipal,
   isHuman,
   canManagePolicy,
   canEdit,
@@ -232,6 +244,7 @@ const ThreadDetailView: React.FC<{
   linkedProposalIds,
   proposalsById,
   principalsById,
+  isVisible,
   onBack,
 }) => {
   const collapseAgentChatter = useWorkspaceStore((s) => s.collapseAgentChatter);
@@ -239,6 +252,7 @@ const ThreadDetailView: React.FC<{
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
   const openProposalInDrawer = useWorkspaceStore((s) => s.openProposalInDrawer);
 
+  const viewedBaselineReadAt = useDiscussionReadTracker(project.id, thread, isVisible);
   const messagesQuery = useDiscussionMessages(project.id, thread.id);
   const postMessage = usePostDiscussionMessage(project.id, thread.id);
   const endorseMessage = useEndorseMessage(project.id, thread.id);
@@ -314,7 +328,7 @@ const ThreadDetailView: React.FC<{
     if (!body.trim()) return;
     const effectiveMsgType: DiscussionMessageType =
       msgType === 'decision' && !canEdit ? 'comment' : msgType;
-    const mentionMatches = Array.from(body.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]);
+    const mentionMatches = extractInlineMentions(body);
     try {
       await postMessage.mutateAsync({
         message_type: effectiveMsgType,
@@ -676,6 +690,7 @@ const ThreadDetailView: React.FC<{
                               text={c}
                               proposals={proposalsById}
                               onOpenProposal={openProposalInDrawer}
+                              highlightHandle={currentPrincipal?.handle}
                             />
                           </li>
                         ))}
@@ -695,6 +710,7 @@ const ThreadDetailView: React.FC<{
                               text={t}
                               proposals={proposalsById}
                               onOpenProposal={openProposalInDrawer}
+                              highlightHandle={currentPrincipal?.handle}
                             />
                           </li>
                         ))}
@@ -717,6 +733,7 @@ const ThreadDetailView: React.FC<{
                             text={opt.summary}
                             proposals={proposalsById}
                             onOpenProposal={openProposalInDrawer}
+                            highlightHandle={currentPrincipal?.handle}
                           />
                         </div>
                       ))}
@@ -735,6 +752,7 @@ const ThreadDetailView: React.FC<{
                               text={q}
                               proposals={proposalsById}
                               onOpenProposal={openProposalInDrawer}
+                              highlightHandle={currentPrincipal?.handle}
                             />
                           </li>
                         ))}
@@ -767,12 +785,22 @@ const ThreadDetailView: React.FC<{
           const author = principalsById.get(msg.author_principal_id);
           const isDecision = msg.message_type === 'decision';
           const badgeLabel = formatMessageTypeBadge(msg.message_type);
+          const isUnreadMention = isDiscussionMessageUnreadMention(
+            msg,
+            currentPrincipal,
+            viewedBaselineReadAt,
+            author?.kind,
+          );
 
           return (
             <div
               key={msg.id}
-              className={`rounded-xl border p-3 space-y-2 bg-white ${
-                isDecision ? 'border-emerald-300 bg-emerald-50/30' : 'border-gray-200'
+              className={`rounded-xl border p-3 space-y-2 ${
+                isUnreadMention
+                  ? 'border-amber-300 bg-amber-50/60'
+                  : isDecision
+                    ? 'border-emerald-300 bg-emerald-50/30'
+                    : 'border-gray-200 bg-white'
               }`}
             >
               <div className="flex items-center justify-between gap-2">
@@ -782,17 +810,24 @@ const ThreadDetailView: React.FC<{
                   fallbackId={msg.author_principal_id}
                   size="xs"
                 />
-                {badgeLabel && (
-                  <span
-                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap shrink-0 ${
-                      isDecision
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : 'bg-gray-100 text-gray-600'
-                    }`}
-                  >
-                    {badgeLabel}
-                  </span>
-                )}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isUnreadMention && (
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 whitespace-nowrap shrink-0">
+                      Tagged you
+                    </span>
+                  )}
+                  {badgeLabel && (
+                    <span
+                      className={`text-[10px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap shrink-0 ${
+                        isDecision
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-gray-100 text-gray-600'
+                      }`}
+                    >
+                      {badgeLabel}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <p className="text-xs text-gray-800 whitespace-pre-wrap break-words leading-relaxed">
@@ -800,6 +835,8 @@ const ThreadDetailView: React.FC<{
                   text={msg.body_md}
                   proposals={proposalsById}
                   onOpenProposal={openProposalInDrawer}
+                  highlightHandle={currentPrincipal?.handle}
+                  highlightAllMention={author?.kind !== 'agent'}
                 />
               </p>
 
@@ -1023,6 +1060,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
   principalsById,
   discussions,
   proposals = [],
+  isVisible = true,
 }) => {
   const { canManagePolicy, canEdit, canComment } = getRoleCapabilities(currentUserRole);
   const queryClient = useQueryClient();
@@ -1055,12 +1093,22 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
   );
 
   const openDiscussions = useMemo(
-    () => discussions.filter((d) => !isDiscussionClosed(d)),
+    () =>
+      sortDiscussionsWithUnreadMentionsFirst(
+        discussions.filter((d) => !isDiscussionClosed(d)),
+      ),
     [discussions],
   );
   const closedDiscussions = useMemo(
-    () => discussions.filter((d) => isDiscussionClosed(d)),
+    () =>
+      sortDiscussionsWithUnreadMentionsFirst(
+        discussions.filter((d) => isDiscussionClosed(d)),
+      ),
     [discussions],
+  );
+  const closedUnreadMentions = useMemo(
+    () => countTotalUnreadDiscussionMentions(closedDiscussions),
+    [closedDiscussions],
   );
   const visibleDiscussions = statusFilter === 'open' ? openDiscussions : closedDiscussions;
 
@@ -1074,6 +1122,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
       <ThreadDetailView
         key={selectedThread.id}
         project={project}
+        currentPrincipal={currentPrincipal}
         isHuman={isHuman}
         canManagePolicy={canManagePolicy}
         canEdit={canEdit}
@@ -1085,6 +1134,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
         linkedProposalIds={linkedProposalIds}
         proposalsById={proposalsById}
         principalsById={principalsById}
+        isVisible={isVisible}
         onBack={() => setSelectedDiscussionId(null)}
       />
     );
@@ -1103,7 +1153,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
             initial_message: {
               message_type: 'question',
               body_md: newBody.trim(),
-              mentions: Array.from(newBody.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]),
+              mentions: extractInlineMentions(newBody),
             },
           }
         : {}),
@@ -1136,13 +1186,18 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
           <button
             type="button"
             onClick={() => setStatusFilter('closed')}
-            className={`px-2 py-1 rounded-md font-medium transition-colors ${
+            className={`px-2 py-1 rounded-md font-medium transition-colors inline-flex items-center gap-1 ${
               statusFilter === 'closed'
                 ? 'bg-white text-gray-900 shadow-xs'
                 : 'text-gray-500 hover:text-gray-800'
             }`}
           >
-            Closed ({closedDiscussions.length})
+            <span>Closed ({closedDiscussions.length})</span>
+            {closedUnreadMentions > 0 && (
+              <span className="px-1 py-0.25 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[9.5px] font-semibold leading-none">
+                @{closedUnreadMentions > 99 ? '99+' : closedUnreadMentions}
+              </span>
+            )}
           </button>
         </div>
         {canComment && (
@@ -1237,6 +1292,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
             const stageMeta = isDiscussionClosed(thread)
               ? STAGE_STYLES.closed
               : (STAGE_STYLES[thread.stage] ?? STAGE_STYLES.open_qa);
+            const unreadMentions = thread.unread_mention_count ?? 0;
             const linkedProposalIds = resolveDiscussionLinkedProposalIds(thread);
             const linkedProposalId = resolveDiscussionLinkedProposalId(thread, proposalsById);
             const linkedProposal = linkedProposalId
@@ -1256,13 +1312,27 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
                     setSelectedDiscussionId(thread.id);
                   }
                 }}
-                className="w-full text-left rounded-xl border border-gray-200 hover:border-indigo-300 bg-white p-3 space-y-1.5 transition-colors cursor-pointer"
+                className={`w-full text-left rounded-xl border p-3 space-y-1.5 transition-colors cursor-pointer ${
+                  unreadMentions > 0
+                    ? 'border-amber-300 hover:border-amber-400 bg-amber-50/50'
+                    : 'border-gray-200 hover:border-indigo-300 bg-white'
+                }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className={`${STAGE_PILL_BASE} ${stageMeta.className}`}>
-                    {stageMeta.label}
-                  </span>
-                  <span className="text-[10px] text-gray-400">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className={`${STAGE_PILL_BASE} ${stageMeta.className}`}>
+                      {stageMeta.label}
+                    </span>
+                    {unreadMentions > 0 && (
+                      <span
+                        className="inline-flex items-center px-1.5 py-0.5 rounded-full border border-amber-300 bg-amber-100 text-amber-900 text-[10px] font-semibold leading-none whitespace-nowrap"
+                        title={`${unreadMentions} unread @mention${unreadMentions === 1 ? '' : 's'} for you`}
+                      >
+                        {formatUnreadMentionBadge(unreadMentions)}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[10px] text-gray-400 shrink-0">
                     Turns {thread.agent_turns_since_human}/{thread.max_agent_turns_without_human}
                   </span>
                 </div>

@@ -17,6 +17,7 @@ import {
   type DiscussionThread,
   type DocumentFile,
   type EndorseMessageRequest,
+  type MarkDiscussionReadResponse,
   type MergeProposalRequest,
   type MergeWarning,
   type PostDiscussionMessageRequest,
@@ -1060,6 +1061,19 @@ export const apiClient = {
       },
     );
     return unwrapObject<DiscussionThread>(res, 'discussion', 'thread');
+  },
+
+  async markDiscussionRead(
+    projectId: string,
+    threadId: string,
+  ): Promise<MarkDiscussionReadResponse> {
+    return apiRequest<MarkDiscussionReadResponse>(
+      buildProjectUrl(projectId, `/discussions/${encodeURIComponent(threadId)}/read`),
+      {
+        method: 'POST',
+        body: {},
+      },
+    );
   },
 
   // Revisions & Provenance

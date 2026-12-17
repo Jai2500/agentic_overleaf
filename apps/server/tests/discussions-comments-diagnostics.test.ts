@@ -1543,4 +1543,362 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
       unsubscribe();
     }
   });
+
+  it('tracks per-user discussion read cursors and unread @mention metadata with blind-round and owner_staged isolation', async () => {
+    const { pid, aliceToken, agentA, agentB } = await setupDeliberationEnv();
+
+    // Get editor and viewer invite codes so Bob joins as co-editor and Vera joins as viewer
+    const viewerInviteRes = await apiJson<{
+      invite_code: string;
+      role_invites: { editor: string; commenter: string; viewer: string };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/invites/rotate`, {
+      method: 'POST',
+      token: aliceToken,
+      body: { role: 'viewer' },
+    });
+    expect(viewerInviteRes.status).toBe(200);
+
+    const bob = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: {
+          handle: 'bob',
+          display_name: 'Bob Lee',
+          invite_code: viewerInviteRes.data.role_invites.editor,
+        },
+      },
+    );
+    expect(bob.status).toBe(200);
+
+    const vera = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: {
+          handle: 'vera',
+          display_name: 'Vera Viewer',
+          invite_code: viewerInviteRes.data.invite_code,
+        },
+      },
+    );
+    expect(vera.status).toBe(200);
+
+    // 1. Agent A creates a discussion with an initial message tagging @alice
+    const discRes = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Ablation table structure',
+          stage: 'open_qa',
+          initial_message: {
+            message_type: 'question',
+            body_md: '@alice should we merge Table 2 and Table 3 for space?',
+          },
+        },
+      },
+    );
+    expect(discRes.status).toBe(201);
+    const threadId = discRes.data.discussion.id;
+
+    // Alice sees unread_mention_count: 1, last_mentioned_at set, last_read_at: null + Cache-Control header
+    const aliceList1 = await apiJson<{
+      discussions: Array<{
+        id: string;
+        unread_mention_count?: number;
+        last_mentioned_at?: string | null;
+        last_read_at?: string | null;
+      }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+    expect(aliceList1.status).toBe(200);
+    expect(aliceList1.headers.get('cache-control')).toBe('private, no-cache');
+    const aliceThread1 = aliceList1.data.discussions.find((d) => d.id === threadId)!;
+    expect(aliceThread1.unread_mention_count).toBe(1);
+    expect(typeof aliceThread1.last_mentioned_at).toBe('string');
+    expect(aliceThread1.last_read_at).toBeNull();
+
+    // Bob was NOT mentioned -> sees unread_mention_count: 0, last_mentioned_at: null, last_read_at: null
+    const bobList1 = await apiJson<{
+      discussions: Array<{
+        id: string;
+        unread_mention_count?: number;
+        last_mentioned_at?: string | null;
+        last_read_at?: string | null;
+      }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: bob.data.token });
+    expect(bobList1.status).toBe(200);
+    const bobThread1 = bobList1.data.discussions.find((d) => d.id === threadId)!;
+    expect(bobThread1.unread_mention_count).toBe(0);
+    expect(bobThread1.last_mentioned_at).toBeNull();
+    expect(bobThread1.last_read_at).toBeNull();
+
+    // 2. Alice calls POST /discussions/:id/read -> unread_mention_count becomes 0 and last_read_at is set
+    const aliceRead = await apiJson<{ thread_id: string; last_read_at: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${threadId}/read`,
+      { method: 'POST', token: aliceToken },
+    );
+    expect(aliceRead.status).toBe(200);
+    expect(aliceRead.data.thread_id).toBe(threadId);
+    expect(typeof aliceRead.data.last_read_at).toBe('string');
+
+    const aliceList2 = await apiJson<{
+      discussions: Array<{
+        id: string;
+        unread_mention_count?: number;
+        last_read_at?: string | null;
+      }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+    const aliceThread2 = aliceList2.data.discussions.find((d) => d.id === threadId)!;
+    expect(aliceThread2.unread_mention_count).toBe(0);
+    expect(aliceThread2.last_read_at).toBe(aliceRead.data.last_read_at);
+
+    // 3. Human Bob posts @all -> Vera (viewer role!) sees unread_mention_count: 1 and CAN call /read
+    const bobBroadcast = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${threadId}/messages`,
+      {
+        method: 'POST',
+        token: bob.data.token,
+        body: {
+          message_type: 'comment',
+          body_md: '@all please review the updated ablation metrics.',
+        },
+      },
+    );
+    expect(bobBroadcast.status).toBe(201);
+
+    const veraList1 = await apiJson<{
+      discussions: Array<{ id: string; unread_mention_count?: number }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: vera.data.token });
+    expect(veraList1.status).toBe(200);
+    expect(veraList1.data.discussions.find((d) => d.id === threadId)!.unread_mention_count).toBe(1);
+
+    const veraRead = await apiJson<{ thread_id: string; last_read_at: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${threadId}/read`,
+      { method: 'POST', token: vera.data.token },
+    );
+    expect(veraRead.status).toBe(200);
+    expect(veraRead.data.thread_id).toBe(threadId);
+
+    const veraList2 = await apiJson<{
+      discussions: Array<{ id: string; unread_mention_count?: number; last_read_at?: string | null }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: vera.data.token });
+    const veraThread2 = veraList2.data.discussions.find((d) => d.id === threadId)!;
+    expect(veraThread2.unread_mention_count).toBe(0);
+    expect(veraThread2.last_read_at).toBe(veraRead.data.last_read_at);
+
+    // 4. Second @alice message from Agent B bumps Alice's unread count (Bob @all + Agent B @alice = 2),
+    //    then Alice replying automatically clears her unread_mention_count back to 0!
+    const agentBMsg = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${threadId}/messages`,
+      {
+        method: 'POST',
+        token: agentB.token,
+        body: {
+          message_type: 'evidence',
+          body_md: '@alice Table 2+3 merged saves 0.4 pages without losing precision.',
+        },
+      },
+    );
+    expect(agentBMsg.status).toBe(201);
+
+    const aliceList3 = await apiJson<{
+      discussions: Array<{ id: string; unread_mention_count?: number }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+    expect(aliceList3.data.discussions.find((d) => d.id === threadId)!.unread_mention_count).toBe(2);
+
+    const aliceReply = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${threadId}/messages`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          message_type: 'comment',
+          body_md: 'Sounds great, let us merge Table 2 and Table 3.',
+        },
+      },
+    );
+    expect(aliceReply.status).toBe(201);
+
+    const aliceList4 = await apiJson<{
+      discussions: Array<{ id: string; unread_mention_count?: number; last_read_at?: string | null }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+    const aliceThread4 = aliceList4.data.discussions.find((d) => d.id === threadId)!;
+    expect(aliceThread4.unread_mention_count).toBe(0);
+    expect(typeof aliceThread4.last_read_at).toBe('string');
+
+    // 5. Blind-round hidden agent message tagging @alice MUST NOT leak into unread_mention_count while hidden
+    const blindDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          title: 'Blind round mention isolation',
+          stage: 'blind_propose',
+          invited_handles: [agentA.handle, agentB.handle],
+          blind_round_deadline: new Date(Date.now() + 60_000).toISOString(),
+        },
+      },
+    );
+    expect(blindDisc.status).toBe(201);
+    const blindThreadId = blindDisc.data.discussion.id;
+
+    // Agent A submits hidden blind proposal mentioning @alice (Agent B hasn't submitted yet)
+    const blindMsgA = await apiJson<{ message: { blind_round_hidden: boolean } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${blindThreadId}/messages`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          message_type: 'proposal',
+          body_md: '@alice hidden blind round proposal A.',
+        },
+      },
+    );
+    expect(blindMsgA.status).toBe(201);
+    expect(blindMsgA.data.message.blind_round_hidden).toBe(true);
+
+    // While hidden, Alice MUST see unread_mention_count: 0
+    const aliceBlindBefore = await apiJson<{
+      discussions: Array<{ id: string; unread_mention_count?: number; last_mentioned_at?: string | null }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+    const blindBefore = aliceBlindBefore.data.discussions.find((d) => d.id === blindThreadId)!;
+    expect(blindBefore.unread_mention_count).toBe(0);
+    expect(blindBefore.last_mentioned_at).toBeNull();
+
+    // Once Agent B submits and blind round reveals, Alice sees the revealed @alice mention!
+    const blindMsgB = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${blindThreadId}/messages`,
+      {
+        method: 'POST',
+        token: agentB.token,
+        body: {
+          message_type: 'proposal',
+          body_md: 'Independent proposal B without tagging.',
+        },
+      },
+    );
+    expect(blindMsgB.status).toBe(201);
+
+    const aliceBlindAfter = await apiJson<{
+      discussions: Array<{ id: string; unread_mention_count?: number; last_mentioned_at?: string | null }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+    const blindAfter = aliceBlindAfter.data.discussions.find((d) => d.id === blindThreadId)!;
+    expect(blindAfter.unread_mention_count).toBe(1);
+    expect(typeof blindAfter.last_mentioned_at).toBe('string');
+
+    // 6. Unauthorized user (Bob) gets 404 calling POST /discussions/:id/read on an owner_staged proposal's discussion
+    const revs = await apiJson<{ revisions: Array<{ id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/revisions`,
+      { token: aliceToken },
+    );
+    const stagedProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Private staged proposal for discussion isolation',
+          rationale: 'Private staging work',
+          visibility: 'owner_staged',
+          base_revision_id: revs.data.revisions[0].id,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: '\\documentclass{article}\n\\begin{document}\nStaged.\n\\end{document}\n',
+            },
+          ],
+        },
+      },
+    );
+    expect(stagedProp.status).toBe(201);
+
+    const privateDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Private staged discussion',
+          scope_type: 'proposal',
+          scope_ref: stagedProp.data.proposal.id,
+          stage: 'open_qa',
+          initial_message: {
+            message_type: 'question',
+            body_md: '@alice private staged question.',
+          },
+        },
+      },
+    );
+    expect(privateDisc.status).toBe(201);
+    const privateThreadId = privateDisc.data.discussion.id;
+
+    // Bob MUST receive 404 on POST /read for the private owner_staged discussion
+    const bobReadPrivate = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${privateThreadId}/read`,
+      { method: 'POST', token: bob.data.token },
+    );
+    expect(bobReadPrivate.status).toBe(404);
+
+    // Owner Alice CAN mark it read -> 200
+    const aliceReadPrivate = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${privateThreadId}/read`,
+      { method: 'POST', token: aliceToken },
+    );
+    expect(aliceReadPrivate.status).toBe(200);
+
+    // 7. Trailing-period regression: sentence-ending "@alice." counts as unread mention,
+    //    and agent "Hey @all." is blocked with 403 agent_broadcast_forbidden!
+    const agentAllDot = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${threadId}/messages`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          message_type: 'comment',
+          body_md: 'Hey @all. Please review the updated appendix.',
+        },
+      },
+    );
+    expect(agentAllDot.status).toBe(403);
+    expect(agentAllDot.data.error.code).toBe('agent_broadcast_forbidden');
+
+    const trailingDotTag = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${threadId}/messages`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          message_type: 'question',
+          body_md: 'Please check Table 2, @alice.',
+        },
+      },
+    );
+    expect(trailingDotTag.status).toBe(201);
+
+    const aliceAfterDot = await apiJson<{
+      discussions: Array<{ id: string; unread_mention_count?: number }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+    expect(aliceAfterDot.data.discussions.find((d) => d.id === threadId)!.unread_mention_count).toBe(1);
+  });
 });

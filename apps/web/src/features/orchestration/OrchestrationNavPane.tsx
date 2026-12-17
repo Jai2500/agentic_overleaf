@@ -54,6 +54,7 @@ import {
   type TriageQuickFilter,
 } from './triageQueue';
 import { sanitizePromptField } from '../../utils/security';
+import { formatUnreadMentionBadge } from '../discussionMentions';
 
 interface OrchestrationNavPaneProps {
   project: Project;
@@ -287,6 +288,12 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
 
   const renderQueueRow = (item: TriageQueueItem) => {
     const selected = selectedItemId === item.id;
+    const unreadMentionCount =
+      item.kind === 'discussion'
+        ? (item.discussion.unread_mention_count ?? 0)
+        : item.kind === 'proposal'
+          ? (item.linkedDiscussion?.unread_mention_count ?? 0)
+          : 0;
 
     let icon: React.ReactNode;
     let badges: React.ReactNode = null;
@@ -308,15 +315,28 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
       icon = (
         <MessageSquare
           className={`w-3.5 h-3.5 shrink-0 ${
-            item.needsHumanDecision ? 'text-amber-600' : 'text-indigo-600'
+            item.needsHumanDecision || unreadMentionCount > 0 ? 'text-amber-600' : 'text-indigo-600'
           }`}
         />
       );
-      badges = item.needsHumanDecision ? (
-        <span className="px-1.5 py-0.2 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[9.5px] font-semibold">
-          Decision
-        </span>
-      ) : null;
+      badges =
+        item.needsHumanDecision || unreadMentionCount > 0 ? (
+          <div className="flex flex-wrap items-center gap-1 mt-1">
+            {unreadMentionCount > 0 && (
+              <span
+                className="px-1.5 py-0.25 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[9.5px] font-semibold leading-none"
+                title={`${unreadMentionCount} unread @mention${unreadMentionCount === 1 ? '' : 's'} for you`}
+              >
+                {formatUnreadMentionBadge(unreadMentionCount)}
+              </span>
+            )}
+            {item.needsHumanDecision && (
+              <span className="px-1.5 py-0.2 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[9.5px] font-semibold">
+                Decision
+              </span>
+            )}
+          </div>
+        ) : null;
     } else if (item.kind === 'track_change_group') {
       icon = <FileDiff className="w-3.5 h-3.5 text-emerald-600 shrink-0" />;
     } else {
@@ -389,14 +409,21 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
                 {p.verification_badges.page_delta.toFixed(1)}p
               </span>
             )}
-          {item.linkedDiscussion && (
+          {item.linkedDiscussion && unreadMentionCount > 0 ? (
+            <span
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.25 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[9.5px] font-semibold leading-none"
+              title={`${unreadMentionCount} unread @mention${unreadMentionCount === 1 ? '' : 's'} in linked discussion: ${item.linkedDiscussion.title}`}
+            >
+              {formatUnreadMentionBadge(unreadMentionCount)}
+            </span>
+          ) : item.linkedDiscussion ? (
             <span
               className="inline-flex items-center text-[9.5px] text-indigo-700"
               title={`Linked discussion: ${item.linkedDiscussion.title}`}
             >
               <MessageSquare className="w-2.5 h-2.5" />
             </span>
-          )}
+          ) : null}
         </div>
       );
     }
@@ -411,7 +438,9 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
         className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors ${
           selected
             ? 'bg-indigo-50/90 border-indigo-300 ring-1 ring-indigo-200'
-            : 'bg-white border-gray-200/80 hover:border-indigo-200 hover:bg-gray-50/70'
+            : unreadMentionCount > 0
+              ? 'bg-amber-50/50 border-amber-300 hover:border-amber-400 hover:bg-amber-50/80'
+              : 'bg-white border-gray-200/80 hover:border-indigo-200 hover:bg-gray-50/70'
         }`}
       >
         <div className="flex items-start gap-2">

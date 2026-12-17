@@ -197,6 +197,7 @@ body,
   color: var(--cx-text) !important;
 }
 [data-appearance='dark'] .border-indigo-200,
+[data-appearance='dark'] .border-indigo-200\/70,
 [data-appearance='dark'] .border-indigo-100,
 [data-appearance='dark'] .border-indigo-300,
 [data-appearance='dark'] .border-indigo-400 {
@@ -218,10 +219,15 @@ body,
 [data-appearance='dark'] .bg-amber-50,
 [data-appearance='dark'] .bg-amber-50\/80,
 [data-appearance='dark'] .bg-amber-50\/60,
+[data-appearance='dark'] .bg-amber-50\/50,
 [data-appearance='dark'] .bg-amber-50\/40,
 [data-appearance='dark'] .bg-amber-100,
+[data-appearance='dark'] .bg-amber-100\/90,
 [data-appearance='dark'] .bg-amber-100\/80 {
   background-color: rgba(217, 119, 6, 0.16) !important;
+}
+[data-appearance='dark'] .hover\:bg-amber-50\/80:hover {
+  background-color: rgba(217, 119, 6, 0.24) !important;
 }
 [data-appearance='dark'] .text-amber-900,
 [data-appearance='dark'] .text-amber-800,

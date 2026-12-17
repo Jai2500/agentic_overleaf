@@ -34,6 +34,7 @@ import {
   type DocumentFile,
   type EndorseMessageRequest,
   type HumanProjectRole,
+  type MarkDiscussionReadResponse,
   type MergeWarning,
   type PostDiscussionMessageRequest,
   type Principal,
@@ -4809,6 +4810,29 @@ export class DomainKernel {
   // Structured Discussion Board (5-Stage SOP + Blind Round-1 + Guardrails)
   // =========================================================================
 
+  private attachDiscussionMentionSummaries(
+    ctx: AuthContext,
+    projectId: string,
+    threads: DiscussionThreadInternal[],
+  ): DiscussionThreadInternal[] {
+    if (threads.length === 0) return threads;
+    const summaries = this.sqlite.getDiscussionMentionSummaryBatch(
+      projectId,
+      ctx.principal.id,
+      ctx.principal.handle,
+      threads.map((t) => t.id),
+    );
+    return threads.map((t) => {
+      const s = summaries.get(t.id);
+      return {
+        ...t,
+        unread_mention_count: s?.unread_mention_count ?? 0,
+        last_mentioned_at: s?.last_mentioned_at ?? null,
+        last_read_at: s?.last_read_at ?? null,
+      };
+    });
+  }
+
   getDiscussion(
     ctx: AuthContext,
     projectId: string,
@@ -4825,11 +4849,12 @@ export class DomainKernel {
       throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
     }
     this.assertDiscussionVisibleTo(ctx, projectId, thread);
-    return this.sanitizeDiscussionForCaller(
+    const sanitized = this.sanitizeDiscussionForCaller(
       ctx,
       projectId,
       this.checkAndRevealBlindRoundIfReady(projectId, thread),
     );
+    return this.attachDiscussionMentionSummaries(ctx, projectId, [sanitized])[0];
   }
 
   listDiscussions(ctx: AuthContext, projectId: string): DiscussionThreadInternal[] {
@@ -4842,7 +4867,7 @@ export class DomainKernel {
       .listDiscussionThreads(projectId)
       .filter((t) => this.isDiscussionVisibleTo(ctx, projectId, t, proposalMeta));
     // Lazily reveal any expired blind_propose rounds and filter linked_proposal_ids by caller visibility
-    return threads.map((t) =>
+    const sanitized = threads.map((t) =>
       this.sanitizeDiscussionForCaller(
         ctx,
         projectId,
@@ -4850,6 +4875,42 @@ export class DomainKernel {
         proposalMeta,
       ),
     );
+    return this.attachDiscussionMentionSummaries(ctx, projectId, sanitized);
+  }
+
+  markDiscussionRead(
+    ctx: AuthContext,
+    projectId: string,
+    threadId: string,
+  ): MarkDiscussionReadResponse {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      isWrite: false,
+      action: 'discussion.mark_read',
+      targetType: 'discussion',
+      targetId: threadId,
+    });
+    const thread = this.sqlite.getDiscussionThreadById(projectId, threadId);
+    if (!thread) {
+      throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
+    }
+    this.assertDiscussionVisibleTo(ctx, projectId, thread);
+    this.checkAndRevealBlindRoundIfReady(projectId, thread);
+
+    const nowIso = new Date().toISOString();
+    const latestVisibleAt = this.sqlite.getLatestVisibleDiscussionMessageAt(threadId);
+    const candidateReadAt =
+      latestVisibleAt && latestVisibleAt > nowIso ? latestVisibleAt : nowIso;
+    const effectiveReadAt = this.sqlite.upsertDiscussionRead(
+      projectId,
+      threadId,
+      ctx.principal.id,
+      candidateReadAt,
+    );
+    return {
+      thread_id: threadId,
+      last_read_at: effectiveReadAt,
+    };
   }
 
   createDiscussion(
@@ -5039,6 +5100,7 @@ export class DomainKernel {
     };
 
     this.sqlite.insertDiscussionThread(thread);
+    this.sqlite.upsertDiscussionRead(projectId, threadId, ctx.principal.id, now);
 
     const threadVisibleTo = this.getDiscussionVisibilityScope(projectId, thread);
     if (
@@ -5483,7 +5545,12 @@ export class DomainKernel {
     const blindRoundHidden =
       thread.stage === 'blind_propose' && ctx.principal.kind === 'agent';
 
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const latestReadAt = this.sqlite.getLatestDiscussionReadAt(projectId, threadId);
+    const latestReadMs = latestReadAt ? Date.parse(latestReadAt) : 0;
+    const effectiveNowMs =
+      Number.isFinite(latestReadMs) && latestReadMs >= nowMs ? latestReadMs + 1 : nowMs;
+    const now = new Date(effectiveNowMs).toISOString();
     const message: DiscussionMessageInternal = {
       id: createPrefixedId('msg'),
       thread_id: threadId,
@@ -5586,6 +5653,10 @@ export class DomainKernel {
 
     // Check if blind_propose just satisfied all invited agents -> auto-reveal!
     updatedThread = this.checkAndRevealBlindRoundIfReady(projectId, updatedThread);
+    const latestVisibleAfterPost = this.sqlite.getLatestVisibleDiscussionMessageAt(threadId);
+    const authorReadAt =
+      latestVisibleAfterPost && latestVisibleAfterPost > now ? latestVisibleAfterPost : now;
+    this.sqlite.upsertDiscussionRead(projectId, threadId, ctx.principal.id, authorReadAt);
     const postVisibleTo = this.getDiscussionVisibilityScope(projectId, updatedThread);
 
     if (synthesisCardPinned && updatedThread.synthesis_card) {

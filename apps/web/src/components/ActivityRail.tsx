@@ -28,6 +28,7 @@ import { ResizeHandle } from './ResizeHandle';
 import { ProposalsPanel } from '../features/ProposalsPanel';
 import { CommentsPanel } from '../features/CommentsPanel';
 import { DiscussionsPanel, isDiscussionClosed } from '../features/DiscussionsPanel';
+import { countTotalUnreadDiscussionMentions } from '../features/discussionMentions';
 import { HistoryPanel } from '../features/HistoryPanel';
 import { AgentsPanel } from '../features/AgentsPanel';
 
@@ -101,17 +102,35 @@ export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
   const openProposalCount = proposals.filter((p) => p.status === 'open' || p.status === 'draft').length;
   const openCommentCount = comments.filter((c) => c.status !== 'resolved').length + trackedChangesCount;
   const openDiscussionCount = discussions.filter((d) => !isDiscussionClosed(d)).length;
+  const unreadDiscussionMentions = countTotalUnreadDiscussionMentions(discussions);
 
   const railItems: Array<{
     id: ActivityTab;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
+    badgeLabel?: string;
+    badgeTone?: 'indigo' | 'amber';
+    tooltip?: string;
     hidden?: boolean;
   }> = [
     { id: 'proposals', label: 'Proposals', icon: GitPullRequest, badge: openProposalCount },
     { id: 'comments', label: 'Comments', icon: MessageSquare, badge: openCommentCount },
-    { id: 'discussions', label: 'Discussions', icon: MessagesSquare, badge: openDiscussionCount },
+    {
+      id: 'discussions',
+      label: 'Discussions',
+      icon: MessagesSquare,
+      badge: unreadDiscussionMentions > 0 ? unreadDiscussionMentions : openDiscussionCount,
+      badgeLabel:
+        unreadDiscussionMentions > 0
+          ? `@${unreadDiscussionMentions > 99 ? '99+' : unreadDiscussionMentions}`
+          : undefined,
+      badgeTone: unreadDiscussionMentions > 0 ? 'amber' : 'indigo',
+      tooltip:
+        unreadDiscussionMentions > 0
+          ? `Discussions · ${unreadDiscussionMentions} unread @mention${unreadDiscussionMentions === 1 ? '' : 's'}`
+          : 'Discussions',
+    },
     { id: 'history', label: 'History', icon: History },
     // Zero-Agent Parity: hide Agents icon on the rail when 0 agents are connected (unless explicitly opened)
     {
@@ -203,6 +222,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
                   principalsById={principalsById}
                   discussions={discussions}
                   proposals={proposals}
+                  isVisible={drawerOpen && activeDrawerTab === 'discussions'}
                 />
               </div>
             )}
@@ -247,7 +267,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
                 key={item.id}
                 type="button"
                 onClick={() => openDrawerTab(item.id)}
-                title={item.label}
+                title={item.tooltip ?? item.label}
                 className={`relative w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
                   active
                     ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200'
@@ -256,8 +276,14 @@ export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
               >
                 <Icon className="w-4 h-4" />
                 {item.badge !== undefined && item.badge > 0 && (
-                  <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-indigo-600 text-white text-[9px] font-semibold flex items-center justify-center">
-                    {item.badge > 99 ? '99+' : item.badge}
+                  <span
+                    className={`absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full text-[9px] font-semibold flex items-center justify-center ${
+                      item.badgeTone === 'amber'
+                        ? 'bg-amber-500 text-white'
+                        : 'bg-indigo-600 text-white'
+                    }`}
+                  >
+                    {item.badgeLabel ?? (item.badge > 99 ? '99+' : item.badge)}
                   </span>
                 )}
               </button>

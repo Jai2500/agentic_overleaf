@@ -66,6 +66,12 @@ export interface DiscussionMessageInternal extends DiscussionMessage {
   artifact_hash: string | null;
 }
 
+export interface DiscussionMentionSummary {
+  unread_mention_count: number;
+  last_mentioned_at: string | null;
+  last_read_at: string | null;
+}
+
 export interface ProposalInternal extends Proposal {
   content_hash: string | null;
 }
@@ -325,6 +331,16 @@ CREATE TABLE IF NOT EXISTS discussion_messages (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_discussion_messages_thread ON discussion_messages(thread_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS discussion_reads (
+  project_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  last_read_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, thread_id, principal_id),
+  FOREIGN KEY (thread_id) REFERENCES discussion_threads(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_discussion_reads_principal ON discussion_reads(project_id, principal_id);
 
 CREATE TABLE IF NOT EXISTS compile_reports (
   build_id TEXT PRIMARY KEY,
@@ -2134,6 +2150,150 @@ export class SqliteStore {
     this.db
       .prepare(`UPDATE discussion_messages SET endorsements_json = ? WHERE thread_id = ? AND id = ?`)
       .run(JSON.stringify(endorsements), threadId, messageId);
+  }
+
+  upsertDiscussionRead(
+    projectId: string,
+    threadId: string,
+    principalId: string,
+    readAtIso: string,
+  ): string {
+    this.db
+      .prepare(
+        `INSERT INTO discussion_reads (project_id, thread_id, principal_id, last_read_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(project_id, thread_id, principal_id) DO UPDATE SET
+           last_read_at = CASE
+             WHEN excluded.last_read_at > discussion_reads.last_read_at THEN excluded.last_read_at
+             ELSE discussion_reads.last_read_at
+           END`,
+      )
+      .run(projectId, threadId, principalId, readAtIso);
+    const row = this.db
+      .prepare(
+        `SELECT last_read_at FROM discussion_reads
+         WHERE project_id = ? AND thread_id = ? AND principal_id = ?`,
+      )
+      .get(projectId, threadId, principalId) as { last_read_at: string } | undefined;
+    return row?.last_read_at ?? readAtIso;
+  }
+
+  getLatestVisibleDiscussionMessageAt(threadId: string): string | null {
+    const row = this.db
+      .prepare(
+        `SELECT MAX(created_at) AS latest_at
+         FROM discussion_messages
+         WHERE thread_id = ? AND blind_round_hidden = 0`,
+      )
+      .get(threadId) as { latest_at: string | null } | undefined;
+    return row?.latest_at ?? null;
+  }
+
+  getLatestDiscussionReadAt(projectId: string, threadId: string): string | null {
+    const row = this.db
+      .prepare(
+        `SELECT MAX(last_read_at) AS latest_at
+         FROM discussion_reads
+         WHERE project_id = ? AND thread_id = ?`,
+      )
+      .get(projectId, threadId) as { latest_at: string | null } | undefined;
+    return row?.latest_at ?? null;
+  }
+
+  /**
+   * Batch-compute per-caller unread `@mention` metadata across a set of discussion threads
+   * with zero N+1 queries. Skips self-authored messages, excludes `blind_round_hidden = 1`
+   * messages, and honors `@all` ONLY when authored by a human principal.
+   */
+  getDiscussionMentionSummaryBatch(
+    projectId: string,
+    principalId: string,
+    principalHandle: string,
+    threadIds: string[],
+  ): Map<string, DiscussionMentionSummary> {
+    const uniqueThreadIds = Array.from(new Set(threadIds));
+    const summaryMap = new Map<string, DiscussionMentionSummary>();
+    if (uniqueThreadIds.length === 0) return summaryMap;
+
+    for (const tid of uniqueThreadIds) {
+      summaryMap.set(tid, {
+        unread_mention_count: 0,
+        last_mentioned_at: null,
+        last_read_at: null,
+      });
+    }
+
+    const readRows = this.db
+      .prepare(
+        `SELECT thread_id, last_read_at
+         FROM discussion_reads
+         WHERE project_id = ? AND principal_id = ?`,
+      )
+      .all(projectId, principalId) as Array<{ thread_id: string; last_read_at: string }>;
+
+    for (const row of readRows) {
+      const entry = summaryMap.get(row.thread_id);
+      if (entry) {
+        entry.last_read_at = row.last_read_at;
+      }
+    }
+
+    const handleLower = principalHandle.trim().toLowerCase();
+    const idLower = principalId.trim().toLowerCase();
+    const CHUNK_SIZE = 500;
+
+    for (let offset = 0; offset < uniqueThreadIds.length; offset += CHUNK_SIZE) {
+      const chunk = uniqueThreadIds.slice(offset, offset + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const msgRows = this.db
+        .prepare(
+          `SELECT m.thread_id, m.mentions_json, m.created_at, p.kind AS author_kind
+           FROM discussion_messages m
+           LEFT JOIN principals p ON p.id = m.author_principal_id
+           WHERE m.thread_id IN (${placeholders})
+             AND m.author_principal_id != ?
+             AND m.mentions_json != '[]'
+             AND m.blind_round_hidden = 0`,
+        )
+        .all(...chunk, principalId) as Array<{
+        thread_id: string;
+        mentions_json: string;
+        created_at: string;
+        author_kind: string | null;
+      }>;
+
+      for (const row of msgRows) {
+        const entry = summaryMap.get(row.thread_id);
+        if (!entry) continue;
+        const rawMentions = safeParseJson<unknown[]>(row.mentions_json, []);
+        if (!Array.isArray(rawMentions) || rawMentions.length === 0) continue;
+
+        let matched = false;
+        for (const raw of rawMentions) {
+          if (typeof raw !== 'string') continue;
+          const norm = raw.replace(/^@/, '').trim().replace(/\.+$/, '').toLowerCase();
+          if (!norm) continue;
+          if (norm === handleLower || norm === idLower) {
+            matched = true;
+            break;
+          }
+          if (norm === 'all' && row.author_kind === 'human') {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) continue;
+
+        if (!entry.last_mentioned_at || row.created_at > entry.last_mentioned_at) {
+          entry.last_mentioned_at = row.created_at;
+        }
+        if (!entry.last_read_at || row.created_at > entry.last_read_at) {
+          entry.unread_mention_count += 1;
+        }
+      }
+    }
+
+    return summaryMap;
   }
 
   // ---- Compile Reports ----
