@@ -910,6 +910,80 @@ describe('Read-Only Git Smart HTTP, Signed Canonical PDF Links & MCP Search/PDF 
       'accuracy, throughput, and clarity',
     );
 
+    // 4b. Move figures/plot.png -> figures/cn_sections/plot.png via `git mv` and push v3 to the SAME proposal:
+    //     Server MUST replace rev 2's proposed_assets/files_touched snapshot cleanly (no ghost figures/plot.png upsert or delete!)
+    await fs.mkdir(path.join(cloneDir, 'figures', 'cn_sections'), { recursive: true });
+    await execFileAsync('git', ['mv', 'figures/plot.png', 'figures/cn_sections/plot.png'], {
+      cwd: cloneDir,
+    });
+    await execFileAsync(
+      'git',
+      ['commit', '-m', 'Move plot under figures/cn_sections/'],
+      { cwd: cloneDir },
+    );
+    await execFileAsync(
+      'git',
+      ['push', links.signed_git_push_url, `HEAD:refs/for/proposal/${created.id}`],
+      {
+        cwd: cloneDir,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      },
+    );
+
+    const detailV3 = await apiJson<{
+      proposal: {
+        id: string;
+        revision_number: number;
+        head_commit_oid: string;
+        files_touched: string[];
+        proposed_assets: Array<{ path: string; action: string; blob_sha256: string }>;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${created.id}`, { token: proposerToken });
+    expect(detailV3.status).toBe(200);
+    expect(detailV3.data.proposal.revision_number).toBe(3);
+    expect(detailV3.data.proposal.proposed_assets).toHaveLength(1);
+    expect(detailV3.data.proposal.proposed_assets[0].path).toBe('figures/cn_sections/plot.png');
+    expect(detailV3.data.proposal.proposed_assets[0].action).toBe('upsert');
+    expect(detailV3.data.proposal.files_touched).toContain('figures/cn_sections/plot.png');
+    expect(detailV3.data.proposal.files_touched).not.toContain('figures/plot.png');
+    const v3TreePaths = await harness.server.git.listTreePaths(
+      pid,
+      detailV3.data.proposal.head_commit_oid,
+    );
+    expect(v3TreePaths).toContain('figures/cn_sections/plot.png');
+    expect(v3TreePaths).not.toContain('figures/plot.png');
+
+    // 4c. Incremental MCP update_proposal with action:'delete' on an uncommitted proposed binary asset
+    //     cleanly withdraws it from proposed_assets & files_touched (no ghost delete entry).
+    const withdrawAssetCall = await mcpCall(harness.baseUrl, pid, proposerToken, 'tools/call', {
+      name: 'update_proposal',
+      arguments: {
+        proposal_id: created.id,
+        rationale_append: 'Drop uncommitted plot asset cleanly',
+        assets: [
+          {
+            path: 'figures/cn_sections/plot.png',
+            blob_sha256: detailV3.data.proposal.proposed_assets[0].blob_sha256,
+            mime_type: 'image/png',
+            action: 'delete',
+          },
+        ],
+      },
+    });
+    expect(withdrawAssetCall.body.result?.isError).toBeFalsy();
+    const detailV4 = await apiJson<{
+      proposal: {
+        revision_number: number;
+        files_touched: string[];
+        proposed_assets: Array<{ path: string; action: string }>;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${created.id}`, { token: proposerToken });
+    expect(detailV4.status).toBe(200);
+    expect(detailV4.data.proposal.revision_number).toBe(4);
+    expect(detailV4.data.proposal.proposed_assets).toEqual([]);
+    expect(detailV4.data.proposal.files_touched).not.toContain('figures/cn_sections/plot.png');
+    expect(detailV4.data.proposal.files_touched).toContain('main.tex');
+
     // 5. Direct push to HEAD:refs/heads/main with signed_git_push_url MUST be rejected (403) and main untouched!
     let directMainFailed = false;
     try {

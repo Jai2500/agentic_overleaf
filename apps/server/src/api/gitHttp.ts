@@ -944,14 +944,20 @@ export function registerGitHttpRoutes(
           }
 
           const proposal = targetProposalId
-            ? await kernel.updateProposal(auth.ctx, projectId, targetProposalId, {
-                title,
-                rationale_append: rationale,
-                base_revision_id: resolvedBaseRev.id,
-                conflict_policy: 'stage_with_conflicts',
-                edits: edits.length > 0 ? edits : undefined,
-                assets: proposedAssets.length > 0 ? proposedAssets : undefined,
-              })
+            ? await kernel.updateProposal(
+                auth.ctx,
+                projectId,
+                targetProposalId,
+                {
+                  title,
+                  rationale_append: rationale,
+                  base_revision_id: resolvedBaseRev.id,
+                  conflict_policy: 'stage_with_conflicts',
+                  edits,
+                  assets: proposedAssets,
+                },
+                { replaceSnapshot: true },
+              )
             : await kernel.createProposal(auth.ctx, projectId, {
                 title,
                 rationale,

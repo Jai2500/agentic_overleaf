@@ -2875,6 +2875,13 @@ export class DomainKernel {
             `Cannot delete non-binary canonical file '${cleanPath}' via proposed binary assets`,
           );
         }
+        // If this path does not exist on canonical main, deleting it simply withdraws any
+        // prior uncommitted upsert in this proposal rather than leaving a no-op delete entry.
+        if (!existingCanonical) {
+          byPath.delete(cleanPath);
+          buffers.delete(cleanPath);
+          continue;
+        }
       }
       const normalized: ProposalAsset = {
         path: cleanPath,
@@ -3542,6 +3549,7 @@ export class DomainKernel {
     projectId: string,
     proposalId: string,
     req: UpdateProposalRequest,
+    options?: { replaceSnapshot?: boolean },
   ): Promise<ProposalInternal> {
     if (req.idempotency_key) {
       const cached = this.sqlite.getIdempotentResponse<ProposalInternal>(
@@ -3623,6 +3631,7 @@ export class DomainKernel {
 
     const hasEdits = Boolean(req.edits && req.edits.length > 0);
     const hasAssets = Boolean(req.assets && req.assets.length > 0);
+    const replaceSnapshot = Boolean(options?.replaceSnapshot);
 
     if (req.rebase_to_latest && !req.base_revision_id && hasEdits) {
       throw new AppError(
@@ -3682,10 +3691,12 @@ export class DomainKernel {
       nextBaseOid = explicitNewBaseRev.git_commit_oid;
     }
 
-    if (hasEdits || hasAssets || isBaseAdvancing) {
-      // Re-authorize across existing.files_touched ∪ touchedPaths so tightened deny_paths
-      // cannot be bypassed via `rebase_to_latest` or `base_revision_id` carry-forward.
-      const combinedMutationPaths = Array.from(new Set([...existing.files_touched, ...touchedPaths]));
+    if (hasEdits || hasAssets || isBaseAdvancing || replaceSnapshot) {
+      // Re-authorize across carried-forward paths (or strictly touchedPaths on authoritative Git
+      // replaceSnapshot pushes, where prior files outside touchedPaths are dropped rather than carried).
+      const combinedMutationPaths = replaceSnapshot
+        ? touchedPaths
+        : Array.from(new Set([...existing.files_touched, ...touchedPaths]));
       const updateAccess = this.middleware.authorize(ctx, projectId, {
         requiredCapability: 'proposer',
         isWrite: true,
@@ -3698,7 +3709,9 @@ export class DomainKernel {
         ctx.principal.kind === 'human' &&
         capabilityAtLeast(updateAccess.effectiveCapability, 'co-editor');
 
-      const mergedAssetList = [...nextProposedAssets, ...(req.assets ?? [])];
+      const mergedAssetList = replaceSnapshot
+        ? [...(req.assets ?? [])]
+        : [...nextProposedAssets, ...(req.assets ?? [])];
       const { assets: validatedAssets, buffers: assetBuffers } =
         await this.normalizeAndValidateProposedAssets(projectId, mergedAssetList, {
           isHumanCoEditor,
@@ -3736,17 +3749,17 @@ export class DomainKernel {
           ? newBaseFiles
           : filterText(await this.git.readAllTextFilesAtCommit(projectId, liveHead.git_commit_oid));
 
-      // Always preserve untouched prior proposal edits when `!isBaseAdvancing`, even if
-      // `apply_to === 'base'` (which applies only to files explicitly listed in `req.edits`).
-      const updatedFiles: Record<string, string> = isBaseAdvancing
-        ? { ...newBaseFiles }
-        : { ...oldHeadFiles };
+      // Always preserve untouched prior proposal edits when `!isBaseAdvancing && !replaceSnapshot`,
+      // even if `apply_to === 'base'` (which applies only to files explicitly listed in `req.edits`).
+      // For authoritative Git push updates (`replaceSnapshot: true`), rebuild strictly from `newBaseFiles`.
+      const updatedFiles: Record<string, string> =
+        replaceSnapshot || isBaseAdvancing ? { ...newBaseFiles } : { ...oldHeadFiles };
 
       const editPathSet = new Set(editPaths);
 
-      // When advancing base_revision_id (or pure server rebase_to_latest), 3-way carry-forward
-      // previously touched text files NOT explicitly overwritten in req.edits!
-      if (isBaseAdvancing) {
+      // When advancing base_revision_id (or pure server rebase_to_latest) on incremental updates,
+      // 3-way carry-forward previously touched text files NOT explicitly overwritten in req.edits!
+      if (isBaseAdvancing && !replaceSnapshot) {
         for (const prevPath of existing.files_touched) {
           if (binaryPathSet.has(prevPath) || editPathSet.has(prevPath)) continue;
           const oldBaseText = oldBaseFiles[prevPath] ?? '';
@@ -3806,18 +3819,32 @@ export class DomainKernel {
 
       for (const edit of req.edits ?? []) {
         const cleanPath = normalizeRelativePath(edit.path);
-        const sourceText = isBaseAdvancing
-          ? (newBaseFiles[cleanPath] ?? '')
-          : req.apply_to === 'base'
-            ? (oldBaseFiles[cleanPath] ?? '')
-            : (updatedFiles[cleanPath] ?? '');
+        const sourceText =
+          replaceSnapshot || isBaseAdvancing
+            ? (newBaseFiles[cleanPath] ?? '')
+            : req.apply_to === 'base'
+              ? (oldBaseFiles[cleanPath] ?? '')
+              : (updatedFiles[cleanPath] ?? '');
         updatedFiles[cleanPath] = applyFileEditSpec(sourceText, {
           ...edit,
           path: cleanPath,
         });
       }
 
-      const candidateFilesTouched = Array.from(new Set([...existing.files_touched, ...touchedPaths]));
+      const droppedAssetPaths = new Set(
+        (existing.proposed_assets ?? [])
+          .map((a) => a.path)
+          .filter((p) => !assetPathSet.has(p)),
+      );
+      const candidateFilesTouched = replaceSnapshot
+        ? Array.from(new Set([...editPaths, ...assetPathSet]))
+        : Array.from(
+            new Set([
+              ...existing.files_touched.filter((p) => !droppedAssetPaths.has(p)),
+              ...editPaths,
+              ...assetPathSet,
+            ]),
+          );
       const candidateTextTouched = candidateFilesTouched.filter((p) => !binaryPathSet.has(p));
 
       // Enforce conflict_policy: 'reject_on_conflict' against any newer liveHead edits BEFORE persisting!
