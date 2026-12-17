@@ -35,7 +35,7 @@ import { getRoleCapabilities } from '../../stores/permissions';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { PrincipalBadge } from '../../components/PrincipalBadge';
 import { MentionTextarea } from '../../components/MentionTextarea';
-import { LinkedMessageText } from '../../components/LinkedMessageText';
+import { LinkedMarkdownMessage, LinkedMessageText } from '../../components/LinkedMessageText';
 import {
   buildDiscussionAgentPrompt,
   countSynthesisPoints,
@@ -266,6 +266,7 @@ const CoupledThreadBody: React.FC<{
                             proposals={proposals}
                             onOpenProposal={onSelectProposalById}
                             highlightHandle={currentPrincipal?.handle}
+                            enableInlineMarkdown
                           />
                         </li>
                       ))}
@@ -285,6 +286,7 @@ const CoupledThreadBody: React.FC<{
                             proposals={proposals}
                             onOpenProposal={onSelectProposalById}
                             highlightHandle={currentPrincipal?.handle}
+                            enableInlineMarkdown
                           />
                         </li>
                       ))}
@@ -305,6 +307,7 @@ const CoupledThreadBody: React.FC<{
                               proposals={proposals}
                               onOpenProposal={onSelectProposalById}
                               highlightHandle={currentPrincipal?.handle}
+                              enableInlineMarkdown
                             />
                           </li>
                         ))}
@@ -377,15 +380,15 @@ const CoupledThreadBody: React.FC<{
                     </span>
                   </div>
                 </div>
-                <p className="text-[11.5px] text-gray-800 whitespace-pre-wrap break-words leading-relaxed">
-                  <LinkedMessageText
+                <div className="text-[11.5px] text-gray-800">
+                  <LinkedMarkdownMessage
                     text={msg.body_md}
                     proposals={proposals}
                     onOpenProposal={onSelectProposalById}
                     highlightHandle={currentPrincipal?.handle}
                     highlightAllMention={author?.kind !== 'agent'}
                   />
-                </p>
+                </div>
                 {canComment && (
                   <div className="flex items-center justify-end">
                     <button

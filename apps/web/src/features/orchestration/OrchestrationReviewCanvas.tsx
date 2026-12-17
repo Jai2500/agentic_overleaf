@@ -71,7 +71,7 @@ import {
 } from '../../editor/trackChanges';
 import { PrincipalBadge } from '../../components/PrincipalBadge';
 import { MentionTextarea } from '../../components/MentionTextarea';
-import { LinkedMessageText } from '../../components/LinkedMessageText';
+import { LinkedMarkdownMessage, LinkedMessageText } from '../../components/LinkedMessageText';
 import {
   buildSideBySideRows,
   classifyProposalFileChanges,
@@ -379,6 +379,7 @@ const WideDiscussionView: React.FC<{
                           proposals={proposals}
                           onOpenProposal={onSelectProposalById}
                           highlightHandle={currentPrincipal?.handle}
+                          enableInlineMarkdown
                         />
                       </li>
                     ))}
@@ -398,6 +399,7 @@ const WideDiscussionView: React.FC<{
                           proposals={proposals}
                           onOpenProposal={onSelectProposalById}
                           highlightHandle={currentPrincipal?.handle}
+                          enableInlineMarkdown
                         />
                       </li>
                     ))}
@@ -418,6 +420,7 @@ const WideDiscussionView: React.FC<{
                             proposals={proposals}
                             onOpenProposal={onSelectProposalById}
                             highlightHandle={currentPrincipal?.handle}
+                            enableInlineMarkdown
                           />
                         </li>
                       ))}
@@ -474,15 +477,15 @@ const WideDiscussionView: React.FC<{
                   </span>
                 </div>
               </div>
-              <p className="text-xs text-gray-800 whitespace-pre-wrap break-words leading-relaxed">
-                <LinkedMessageText
+              <div className="text-xs text-gray-800">
+                <LinkedMarkdownMessage
                   text={msg.body_md}
                   proposals={proposals}
                   onOpenProposal={onSelectProposalById}
                   highlightHandle={currentPrincipal?.handle}
                   highlightAllMention={author?.kind !== 'agent'}
                 />
-              </p>
+              </div>
               {canComment && (
                 <div className="flex justify-end">
                   <button

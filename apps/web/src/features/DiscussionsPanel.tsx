@@ -62,7 +62,7 @@ import {
 } from '../utils/security';
 import { PrincipalBadge } from '../components/PrincipalBadge';
 import { MentionTextarea } from '../components/MentionTextarea';
-import { LinkedMessageText } from '../components/LinkedMessageText';
+import { LinkedMarkdownMessage, LinkedMessageText } from '../components/LinkedMessageText';
 
 interface DiscussionsPanelProps {
   project: Project;
@@ -691,6 +691,7 @@ const ThreadDetailView: React.FC<{
                               proposals={proposalsById}
                               onOpenProposal={openProposalInDrawer}
                               highlightHandle={currentPrincipal?.handle}
+                              enableInlineMarkdown
                             />
                           </li>
                         ))}
@@ -711,6 +712,7 @@ const ThreadDetailView: React.FC<{
                               proposals={proposalsById}
                               onOpenProposal={openProposalInDrawer}
                               highlightHandle={currentPrincipal?.handle}
+                              enableInlineMarkdown
                             />
                           </li>
                         ))}
@@ -734,6 +736,7 @@ const ThreadDetailView: React.FC<{
                             proposals={proposalsById}
                             onOpenProposal={openProposalInDrawer}
                             highlightHandle={currentPrincipal?.handle}
+                            enableInlineMarkdown
                           />
                         </div>
                       ))}
@@ -753,6 +756,7 @@ const ThreadDetailView: React.FC<{
                               proposals={proposalsById}
                               onOpenProposal={openProposalInDrawer}
                               highlightHandle={currentPrincipal?.handle}
+                              enableInlineMarkdown
                             />
                           </li>
                         ))}
@@ -830,15 +834,15 @@ const ThreadDetailView: React.FC<{
                 </div>
               </div>
 
-              <p className="text-xs text-gray-800 whitespace-pre-wrap break-words leading-relaxed">
-                <LinkedMessageText
+              <div className="text-xs text-gray-800">
+                <LinkedMarkdownMessage
                   text={msg.body_md}
                   proposals={proposalsById}
                   onOpenProposal={openProposalInDrawer}
                   highlightHandle={currentPrincipal?.handle}
                   highlightAllMention={author?.kind !== 'agent'}
                 />
-              </p>
+              </div>
 
               {/* Non-turn +1 Endorsement & Spawn Proposal */}
               {(canComment || msg.endorsements.length > 0 || (canEdit && isDecision)) && (
