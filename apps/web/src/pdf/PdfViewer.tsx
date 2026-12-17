@@ -1985,29 +1985,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
               </button>
             )}
           </div>
-
-          {/* Diagnostics Toggle */}
-          <button
-            type="button"
-            onClick={() => setDiagnosticsDrawerOpen(!diagnosticsDrawerOpen)}
-            className={`inline-flex items-center gap-1 ml-1 px-1.5 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-              errorCount > 0
-                ? 'bg-red-50 border-red-200 text-red-700'
-                : warningCount > 0
-                  ? 'bg-amber-50 border-amber-200 text-amber-800'
-                  : 'bg-gray-50 border-gray-200 text-gray-600 hover:bg-gray-100'
-            }`}
-          >
-            {errorCount > 0 ? (
-              <AlertCircle className="w-3 h-3 shrink-0" />
-            ) : (
-              <AlertTriangle className="w-3 h-3 shrink-0" />
-            )}
-            <span>Log</span>
-            {(errorCount > 0 || warningCount > 0) && (
-              <span>({errorCount + warningCount})</span>
-            )}
-          </button>
         </div>
       </div>
 
