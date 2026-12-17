@@ -43,6 +43,12 @@ import {
   extractNormalizedCanvasRgba,
   type PdfContentBand,
 } from './visualPdfDiff';
+import {
+  MAX_JUMP_BACK_STACK,
+  extractDestinationYOffsetPt,
+  extractPageLinkAnnotations,
+  type PdfPageLink,
+} from './pdfLinks';
 
 // Configure PDF.js worker using Vite-resolvable ESM worker URL
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -161,6 +167,9 @@ interface PdfPageCardProps {
   highlightRects: SyncTeXRect[];
   registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
   onInverseSync: (pageNumber: number, xPt: number, yPt: number) => void | Promise<void>;
+  onNavigateLink: (
+    link: Extract<PdfPageLink, { kind: 'internal' | 'action' }>,
+  ) => void | Promise<void>;
 }
 
 /**
@@ -182,6 +191,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     highlightRects,
     registerPageEl,
     onInverseSync,
+    onNavigateLink,
   }) => {
     const visibleCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -194,6 +204,10 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       docVersion: number;
       renderScale: number;
     } | null>(null);
+    const linksLoadedForRef = useRef<{
+      doc: pdfjsLib.PDFDocumentProxy;
+      docVersion: number;
+    } | null>(null);
 
     const [intrinsicSize, setIntrinsicSize] = useState<{ width: number; height: number } | null>(
       null,
@@ -203,6 +217,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       height: number;
       scale: number;
     } | null>(null);
+    const [pageLinks, setPageLinks] = useState<PdfPageLink[]>([]);
 
     const baseWidth = intrinsicSize?.width ?? defaultWidth;
     const baseHeight = intrinsicSize?.height ?? defaultHeight;
@@ -354,6 +369,37 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       };
     }, [doc, docVersion, pageNumber, renderScale, isVisible]);
 
+    // Lazily fetch & cache clickable PDF link annotations per (doc, docVersion); never re-fetches on zoom
+    useEffect(() => {
+      const loaded = linksLoadedForRef.current;
+      const matchesCurrentDoc =
+        loaded !== null && loaded.doc === doc && loaded.docVersion === docVersion;
+
+      if (!matchesCurrentDoc && loaded !== null) {
+        linksLoadedForRef.current = null;
+        setPageLinks([]);
+      }
+      if (!isVisible || matchesCurrentDoc) return;
+
+      let cancelled = false;
+      (async () => {
+        const page = await doc.getPage(pageNumber);
+        if (cancelled) return;
+        const baseViewport = page.getViewport({ scale: 1 });
+        const annotations = await page.getAnnotations({ intent: 'display' });
+        if (cancelled) return;
+        const extracted = extractPageLinkAnnotations(annotations, baseViewport);
+        linksLoadedForRef.current = { doc, docVersion };
+        setPageLinks(extracted);
+      })().catch(() => {
+        // Non-fatal: PDF page remains readable and SyncTeX-clickable without link overlay
+      });
+
+      return () => {
+        cancelled = true;
+      };
+    }, [doc, docVersion, pageNumber, isVisible]);
+
     useEffect(() => {
       return () => {
         releaseCanvasBuffer(offscreenCanvasRef.current);
@@ -415,6 +461,71 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
           style={textLayerStyle}
           className="colatex-pdf-text-layer"
         />
+        {pageLinks.length > 0 && (
+          <div className="colatex-pdf-link-layer pointer-events-none absolute inset-0 z-10">
+            {pageLinks.map((link) => {
+              const boxStyle: React.CSSProperties = {
+                left: `${link.left * scale}px`,
+                top: `${link.top * scale}px`,
+                width: `${link.width * scale}px`,
+                height: `${link.height * scale}px`,
+              };
+              const linkClasses =
+                'colatex-pdf-link pointer-events-auto absolute block cursor-pointer rounded-[2px] hover:bg-indigo-500/15 hover:ring-1 hover:ring-indigo-400/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 transition-colors';
+
+              if (link.kind === 'external') {
+                return (
+                  <a
+                    key={link.id}
+                    href={link.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={link.url}
+                    aria-label={`Open external link ${link.url}`}
+                    onClick={(e) => {
+                      if (e.ctrlKey || e.metaKey) {
+                        // Let Ctrl/Cmd+Click bubble to SyncTeX inverse-sync instead of opening a background tab
+                        e.preventDefault();
+                        return;
+                      }
+                      e.stopPropagation();
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    style={boxStyle}
+                    className={linkClasses}
+                  />
+                );
+              }
+
+              const destLabel =
+                link.kind === 'internal'
+                  ? typeof link.dest === 'string'
+                    ? `Jump to ${link.dest.slice(0, 120)}`
+                    : 'Jump to destination'
+                  : `Go to ${link.action}`;
+              return (
+                <button
+                  key={link.id}
+                  type="button"
+                  title={destLabel}
+                  aria-label={destLabel}
+                  onClick={(e) => {
+                    if (e.ctrlKey || e.metaKey) {
+                      // Let Ctrl/Cmd+Click bubble to SyncTeX inverse-sync
+                      return;
+                    }
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void onNavigateLink(link);
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  style={boxStyle}
+                  className={linkClasses}
+                />
+              );
+            })}
+          </div>
+        )}
         {highlightRects.map((rect, idx) => (
           <div
             key={idx}
@@ -903,7 +1014,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
   const [baseDiffDoc, setBaseDiffDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [pdfVersion, setPdfVersion] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
+  const currentPageRef = useRef(currentPage);
   const [numPages, setNumPages] = useState(0);
+  const [jumpBackStack, setJumpBackStack] = useState<
+    Array<{ scrollTop: number; page: number; scale: number }>
+  >([]);
+  const jumpBackStackRef = useRef(jumpBackStack);
+  const linkNavNonceRef = useRef(0);
   const [scale, setScale] = useState(PDF_DEFAULT_SCALE);
   const [renderScale, setRenderScale] = useState(PDF_DEFAULT_SCALE);
   const scaleRef = useRef(scale);
@@ -1268,6 +1385,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
           updateDaemon({ pageCount: primaryDoc.numPages });
         }
         setCurrentPage((prevPage) => Math.max(1, Math.min(prevPage, totalPages || 1)));
+        linkNavNonceRef.current += 1;
+        jumpBackStackRef.current = [];
+        setJumpBackStack([]);
         setPdfVersion((v) => v + 1);
         setLoadingPdf(false);
 
@@ -1374,6 +1494,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
     };
   }, []);
 
+  useEffect(() => {
+    currentPageRef.current = currentPage;
+  }, [currentPage]);
+
+  useEffect(() => {
+    linkNavNonceRef.current += 1;
+    jumpBackStackRef.current = [];
+    setJumpBackStack([]);
+  }, [projectId]);
+
   const scrollToPage = useCallback(
     (targetPage: number) => {
       const clamped = Math.max(1, Math.min(targetPage, numPages || 1));
@@ -1389,6 +1519,163 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
       el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     },
     [numPages],
+  );
+
+  const pushJumpBack = useCallback(() => {
+    const vp = viewportRef.current;
+    const entry = {
+      scrollTop: vp ? vp.scrollTop : 0,
+      page: currentPageRef.current,
+      scale: scaleRef.current,
+    };
+    const nextRaw = [...jumpBackStackRef.current, entry];
+    const next =
+      nextRaw.length > MAX_JUMP_BACK_STACK
+        ? nextRaw.slice(nextRaw.length - MAX_JUMP_BACK_STACK)
+        : nextRaw;
+    jumpBackStackRef.current = next;
+    setJumpBackStack(next);
+  }, []);
+
+  const handleJumpBack = useCallback(() => {
+    const stack = jumpBackStackRef.current;
+    if (stack.length === 0) return;
+    linkNavNonceRef.current += 1;
+    const target = stack[stack.length - 1];
+    const next = stack.slice(0, -1);
+    jumpBackStackRef.current = next;
+    setJumpBackStack(next);
+
+    const clampedPage = Math.max(1, Math.min(target.page, numPages || 1));
+    setCurrentPage(clampedPage);
+    setVisiblePages((prev) => {
+      const vis = new Set(prev);
+      for (const p of computeVisiblePageWindow(clampedPage, numPages, 1)) {
+        vis.add(p);
+      }
+      return vis;
+    });
+    const vp = viewportRef.current;
+    if (vp) {
+      const scaledTop =
+        target.scale > 0 ? target.scrollTop * (scaleRef.current / target.scale) : target.scrollTop;
+      vp.scrollTo({ top: Math.max(0, Math.round(scaledTop)), behavior: 'smooth' });
+    } else {
+      pageElsRef.current.get(clampedPage)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [numPages]);
+
+  const handleNavigatePdfLink = useCallback(
+    async (link: Extract<PdfPageLink, { kind: 'internal' | 'action' }>) => {
+      if (link.kind === 'action') {
+        switch (link.action) {
+          case 'GoBack':
+            handleJumpBack();
+            return;
+          case 'FirstPage':
+            linkNavNonceRef.current += 1;
+            pushJumpBack();
+            scrollToPage(1);
+            return;
+          case 'LastPage':
+            linkNavNonceRef.current += 1;
+            pushJumpBack();
+            scrollToPage(numPages || 1);
+            return;
+          case 'NextPage':
+            linkNavNonceRef.current += 1;
+            pushJumpBack();
+            scrollToPage(currentPageRef.current + 1);
+            return;
+          case 'PrevPage':
+            linkNavNonceRef.current += 1;
+            pushJumpBack();
+            scrollToPage(currentPageRef.current - 1);
+            return;
+        }
+      }
+
+      const doc = pdfDocRef.current;
+      if (!doc) return;
+      const navNonce = ++linkNavNonceRef.current;
+
+      let destArray: unknown[] | null = null;
+      try {
+        if (typeof link.dest === 'string') {
+          const resolved = await doc.getDestination(link.dest);
+          destArray = Array.isArray(resolved) ? resolved : null;
+        } else if (Array.isArray(link.dest)) {
+          destArray = link.dest;
+        }
+      } catch {
+        return;
+      }
+      if (
+        !destArray ||
+        destArray.length === 0 ||
+        pdfDocRef.current !== doc ||
+        linkNavNonceRef.current !== navNonce
+      ) {
+        return;
+      }
+
+      let pageIndex: number;
+      const pageRef = destArray[0];
+      try {
+        if (typeof pageRef === 'number' && Number.isInteger(pageRef)) {
+          pageIndex = pageRef;
+        } else if (pageRef && typeof pageRef === 'object') {
+          pageIndex = await doc.getPageIndex(
+            pageRef as Parameters<pdfjsLib.PDFDocumentProxy['getPageIndex']>[0],
+          );
+        } else {
+          return;
+        }
+      } catch {
+        return;
+      }
+      if (pdfDocRef.current !== doc || linkNavNonceRef.current !== navNonce) return;
+
+      const targetPage = pageIndex + 1;
+      if (!Number.isInteger(targetPage) || targetPage < 1 || targetPage > doc.numPages) return;
+
+      let yOffsetPt: number | null = null;
+      try {
+        const targetPdfPage = await doc.getPage(targetPage);
+        if (pdfDocRef.current !== doc || linkNavNonceRef.current !== navNonce) return;
+        const baseViewport = targetPdfPage.getViewport({ scale: 1 });
+        yOffsetPt = extractDestinationYOffsetPt(destArray, baseViewport);
+      } catch {
+        yOffsetPt = null;
+      }
+      if (pdfDocRef.current !== doc || linkNavNonceRef.current !== navNonce) return;
+
+      pushJumpBack();
+      setCurrentPage(targetPage);
+      setVisiblePages((prev) => {
+        const next = new Set(prev);
+        for (const p of computeVisiblePageWindow(targetPage, doc.numPages, 1)) {
+          next.add(p);
+        }
+        return next;
+      });
+
+      const pageEl = pageElsRef.current.get(targetPage);
+      const vp = viewportRef.current;
+      if (pageEl && vp && yOffsetPt !== null) {
+        const vpRect = vp.getBoundingClientRect();
+        const pageRect = pageEl.getBoundingClientRect();
+        const pageTopInViewport =
+          pageRect.height > 0
+            ? pageRect.top - vpRect.top + vp.scrollTop
+            : pageEl.offsetTop;
+        const targetTop = Math.max(0, pageTopInViewport + yOffsetPt * scaleRef.current - 48);
+        vp.scrollTo({ top: targetTop, behavior: 'smooth' });
+      } else if (pageEl) {
+        pageEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    },
+    [handleJumpBack, numPages, pushJumpBack, scrollToPage],
   );
 
   // Toggle DOM class directly on viewportRef when Ctrl/Meta is held (zero React re-renders!)
@@ -1687,6 +1974,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
             >
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
+            {jumpBackStack.length > 0 && (
+              <button
+                type="button"
+                onClick={handleJumpBack}
+                className="inline-flex items-center gap-0.5 ml-1 px-1.5 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 text-[11px] font-mono font-medium whitespace-nowrap shrink-0 transition-colors"
+                title={`Jump back to page ${jumpBackStack[jumpBackStack.length - 1].page}`}
+              >
+                ← p.{jumpBackStack[jumpBackStack.length - 1].page}
+              </button>
+            )}
           </div>
 
           {/* Diagnostics Toggle */}
@@ -1942,6 +2239,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
                     }
                     registerPageEl={registerPageEl}
                     onInverseSync={handleInverseSync}
+                    onNavigateLink={handleNavigatePdfLink}
                   />
                 ),
               )}

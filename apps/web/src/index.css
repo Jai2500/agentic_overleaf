@@ -651,6 +651,10 @@ body,
   cursor: pointer;
 }
 
+.synctex-mod-held .colatex-pdf-link {
+  cursor: crosshair !important;
+}
+
 /* Smooth intrinsic-width CSS Grid 0fr → 1fr hover/focus label reveal with intent & exit grace delay */
 .cx-expand-label {
   display: inline-grid;
