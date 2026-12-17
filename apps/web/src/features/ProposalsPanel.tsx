@@ -98,6 +98,36 @@ export function findLinkedDiscussionForProposal(
 
 const EMPTY_LINE_OFFSETS: Record<number, number> = {};
 
+export const DEFAULT_VISIBLE_FILE_PILLS = 3;
+export const DEFAULT_VISIBLE_DIFF_FILES = 3;
+
+export interface CollapsibleSlice<T> {
+  visible: readonly T[];
+  hiddenCount: number;
+  hasOverflow: boolean;
+}
+
+export function sliceCollapsibleList<T>(
+  items: readonly T[],
+  expanded: boolean,
+  defaultLimit: number,
+): CollapsibleSlice<T> {
+  const safeLimit = Math.max(0, Math.floor(defaultLimit));
+  const hasOverflow = items.length > safeLimit;
+  if (!hasOverflow || expanded) {
+    return {
+      visible: items,
+      hiddenCount: 0,
+      hasOverflow,
+    };
+  }
+  return {
+    visible: items.slice(0, safeLimit),
+    hiddenCount: items.length - safeLimit,
+    hasOverflow: true,
+  };
+}
+
 interface ProposalsPanelProps {
   projectId: string;
   currentPrincipal: Principal;
@@ -375,6 +405,11 @@ const ProposalExpandedDiff: React.FC<{
 }) => {
   const detailQuery = useProposalDetail(projectId, proposal.id);
   const [preferredLens, setPreferredLens] = useState<ProposalDiffLens | undefined>(undefined);
+  const [allDiffFilesExpanded, setAllDiffFilesExpanded] = useState(false);
+
+  useEffect(() => {
+    setAllDiffFilesExpanded(false);
+  }, [proposal.id]);
 
   const isConflicted =
     proposal.mergeability === 'conflicted' ||
@@ -395,8 +430,8 @@ const ProposalExpandedDiff: React.FC<{
   const activeLens: ProposalDiffLens =
     anyCanToggleLens ? (preferredLens ?? defaultLens) : 'author_diff';
 
-  const computedBlocks = useMemo(() => {
-    const rawItems =
+  const rawDiffItems = useMemo(
+    () =>
       fileEntries && fileEntries.length > 0
         ? fileEntries.map(({ filePath, view }) => ({
             key: filePath,
@@ -415,9 +450,17 @@ const ProposalExpandedDiff: React.FC<{
             startLine: hunk.start_line ?? 1,
             statusLabel: hunk.status,
             noOpBadge: false,
-          }));
+          })),
+    [fileEntries, proposal.hunks],
+  );
 
-    return rawItems.map((item) => {
+  const diffSlice = useMemo(
+    () => sliceCollapsibleList(rawDiffItems, allDiffFilesExpanded, DEFAULT_VISIBLE_DIFF_FILES),
+    [rawDiffItems, allDiffFilesExpanded],
+  );
+
+  const computedBlocks = useMemo(() => {
+    return diffSlice.visible.map((item) => {
       const diffLines = computeLineDiff(item.oldText, item.newText, item.startLine);
       const displayRows = collapseDiffContext(diffLines, 2);
       const sideBySideRows =
@@ -438,7 +481,7 @@ const ProposalExpandedDiff: React.FC<{
         delCount,
       };
     });
-  }, [fileEntries, proposal.hunks, diffLayout]);
+  }, [diffSlice.visible, diffLayout]);
 
   return (
     <div className="mt-2 space-y-2">
@@ -659,6 +702,18 @@ const ProposalExpandedDiff: React.FC<{
           </div>
         );
       })}
+
+      {diffSlice.hasOverflow && (
+        <button
+          type="button"
+          onClick={() => setAllDiffFilesExpanded((prev) => !prev)}
+          className="w-full py-1.5 px-2.5 rounded-lg border border-gray-200 bg-gray-50 hover:bg-gray-100 text-[11px] font-medium text-gray-700 hover:text-gray-900 transition-colors cursor-pointer text-center"
+        >
+          {allDiffFilesExpanded
+            ? 'Show less'
+            : `+${diffSlice.hiddenCount} more file${diffSlice.hiddenCount === 1 ? '' : 's'}`}
+        </button>
+      )}
     </div>
   );
 });
@@ -716,6 +771,9 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
   const [expandedSupersedesId, setExpandedSupersedesId] = useState<string | null>(null);
   const [expandedNestedDiffId, setExpandedNestedDiffId] = useState<string | null>(null);
   const [expandedRationaleIds, setExpandedRationaleIds] = useState<Record<string, boolean>>({});
+  const [expandedFilesByProposalId, setExpandedFilesByProposalId] = useState<
+    Record<string, boolean>
+  >({});
   const [openActionMenuId, setOpenActionMenuId] = useState<string | null>(null);
   const [linkingMenuProposalId, setLinkingMenuProposalId] = useState<string | null>(null);
   const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
@@ -1346,6 +1404,12 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
     }
     const authorTooltip = authorTooltipParts.join(' · ');
     const isRationaleExpanded = Boolean(expandedRationaleIds[proposal.id]);
+    const isFileListExpanded = Boolean(expandedFilesByProposalId[proposal.id]);
+    const filePillsSlice = sliceCollapsibleList(
+      fileChanges,
+      isFileListExpanded,
+      DEFAULT_VISIBLE_FILE_PILLS,
+    );
     const hasLongRationale = (proposal.rationale?.length ?? 0) > 140;
     const isActionMenuOpen = openActionMenuId === proposal.id;
     const hasHunks = Boolean(proposal.hunks && proposal.hunks.length > 0);
@@ -1480,7 +1544,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
             className="flex flex-wrap items-center gap-1.5 text-[10px]"
             title={verificationSummary}
           >
-            {fileChanges.map((fc) => {
+            {filePillsSlice.visible.map((fc) => {
               const badgeCls =
                 fc.changeKind === 'added'
                   ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
@@ -1540,6 +1604,26 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
                 </button>
               );
             })}
+
+            {filePillsSlice.hasOverflow && (
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedFilesByProposalId((prev) => ({
+                    ...prev,
+                    [proposal.id]: !prev[proposal.id],
+                  }))
+                }
+                className="inline-flex items-center px-1.5 py-0.5 rounded border border-gray-200 bg-gray-100 text-gray-700 hover:bg-gray-200 hover:text-gray-900 font-medium transition-colors cursor-pointer shrink-0"
+                title={
+                  isFileListExpanded
+                    ? 'Collapse file list'
+                    : `Show all ${fileChanges.length} files`
+                }
+              >
+                {isFileListExpanded ? 'Show less' : `+${filePillsSlice.hiddenCount} more`}
+              </button>
+            )}
 
             {anchorLine !== null && activeFile && (
               <button
