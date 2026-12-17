@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import type { ProposalRevisionSummary } from '@colatex/shared';
 import { AppError } from '../errors.js';
 
 const execFileAsync = promisify(execFile);
@@ -153,12 +154,23 @@ function formatCommitMessageWithTrailers(
   message: string,
   trailers?: Record<string, string | undefined>,
 ): string {
-  const base = message.trimEnd();
+  // Strip NUL bytes globally and strip ASCII control chars from the commit subject (first line)
+  // for defense-in-depth against log parser / terminal control-character injection.
+  const normalized = message.replace(/\r\n/g, '\n').replace(/\x00/g, '').trimEnd();
+  const nlIdx = normalized.indexOf('\n');
+  const sanitizedSubject = (nlIdx === -1 ? normalized : normalized.slice(0, nlIdx))
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .trim();
+  const body = nlIdx === -1 ? '' : normalized.slice(nlIdx);
+  const base = `${sanitizedSubject}${body}`;
   if (!trailers) return `${base}\n`;
   const lines: string[] = [];
   for (const [k, v] of Object.entries(trailers)) {
     if (v !== undefined && v.trim().length > 0) {
-      lines.push(`${k}: ${v.trim()}`);
+      const cleanVal = v.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
+      if (cleanVal.length > 0) {
+        lines.push(`${k}: ${cleanVal}`);
+      }
     }
   }
   if (lines.length === 0) return `${base}\n`;
@@ -183,6 +195,16 @@ function parseTrailers(message: string): Record<string, string[]> {
 
 export function assertSafeGitPath(filePath: string): string {
   return normalizePosixPath(filePath);
+}
+
+export function isBinaryCommitPath(filePath: string): boolean {
+  const extLower = path.posix.extname(filePath).toLowerCase();
+  return SKIP_COMMIT_TEXT_BINARY_EXTS.has(extLower);
+}
+
+export interface ProposalCommitChainResult {
+  revisions: ProposalRevisionSummary[];
+  truncated: boolean;
 }
 
 export interface GitTreeBlobEntry {
@@ -943,5 +965,171 @@ export class BareGitStore {
       message,
       trailers: parseTrailers(message),
     };
+  }
+
+  /**
+   * Walk a single proposal's commit chain in-memory from a single env-scrubbed NUL-delimited
+   * `git log -z` invocation scoped strictly to `${fallbackBase}..${head}` so canonical `main`
+   * commits (and any spoofed trailers on `main`) are excluded at the Git DAG level and cannot
+   * starve or pollute the proposal chain. Follows parent commits carrying `Proposal-Id: <proposalId>`
+   * across both 1-parent in-place updates (`[prevOid]`) and 2-parent rebases (`[nextBaseOid, prevOid]`).
+   * Returns revisions ordered ascending (`v1..vN`, capped to the latest `maxRevisions`).
+   */
+  async readProposalCommitChain(
+    projectId: string,
+    proposalId: string,
+    headCommitOid: string,
+    fallbackBaseCommitOid: string,
+    currentRevisionNumber: number,
+    maxRevisions = 50,
+  ): Promise<ProposalCommitChainResult> {
+    const repoPath = this.getRepoPath(projectId);
+    const safeHead = assertValidGitOid(headCommitOid, 'proposal head commit OID');
+    const safeFallbackBase = assertValidGitOid(fallbackBaseCommitOid, 'proposal base commit OID');
+    const clampedMax = Math.max(1, Math.min(200, Math.floor(maxRevisions)));
+
+    if (safeFallbackBase === safeHead) {
+      return { revisions: [], truncated: false };
+    }
+
+    // Because `updateProposal` enforces monotonic forward base movement (`isAncestor(oldBase, newBase)`),
+    // scoping to `${safeFallbackBase}..${safeHead}` excludes ALL canonical `main` commits at the DAG
+    // level (zero starvation across arbitrary `main` history and zero `main` trailer spoofing).
+    const rangeSpec = `${safeFallbackBase}..${safeHead}`;
+    const logLimit = Math.max(1000, (clampedMax + 1) * 4);
+
+    const res = await this.runGit(
+      repoPath,
+      [
+        'log',
+        '-z',
+        `--max-count=${logLimit}`,
+        '--format=%H%x00%P%x00%an%x00%aI%x00%s%x00%(trailers:key=Proposal-Id,valueonly,separator=,)',
+        '--end-of-options',
+        rangeSpec,
+      ],
+      { allowFailure: true },
+    );
+
+    if (res.exitCode !== 0 || !res.stdout) {
+      return { revisions: [], truncated: false };
+    }
+
+    interface ParsedLogNode {
+      oid: string;
+      parents: string[];
+      authorName: string;
+      createdAt: string;
+      subject: string;
+      proposalIds: string[];
+    }
+
+    const byOid = new Map<string, ParsedLogNode>();
+    const parts = res.stdout.split('\0');
+    for (let i = 0; i + 5 < parts.length; i += 6) {
+      const oid = parts[i].trim();
+      if (!GIT_OID_RE.test(oid) || byOid.has(oid)) continue;
+      const parents = parts[i + 1]
+        .trim()
+        .split(/\s+/)
+        .filter((p) => GIT_OID_RE.test(p));
+      const authorName = parts[i + 2].replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 200);
+      const createdAt = parts[i + 3].trim();
+      const subject = parts[i + 4].replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 400);
+      const proposalIds = parts[i + 5]
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      byOid.set(oid, { oid, parents, authorName, createdAt, subject, proposalIds });
+    }
+
+    const findPrevProposalParent = (node: ParsedLogNode): string | null => {
+      // Iterate right-to-left so on 2-parent rebases `[nextBaseOid, prevProposalOid]`,
+      // the second parent (previous proposal commit) is matched first.
+      for (let i = node.parents.length - 1; i >= 0; i--) {
+        const parentOid = node.parents[i];
+        const parentNode = byOid.get(parentOid);
+        if (parentNode && parentNode.proposalIds.includes(proposalId)) {
+          return parentOid;
+        }
+      }
+      return null;
+    };
+
+    interface ChainStep {
+      node: ParsedLogNode;
+      prevProposalParent: string | null;
+      nonProposalParent: string | null;
+    }
+
+    const chainDesc: ChainStep[] = [];
+    const visited = new Set<string>();
+    let curOid: string | null = safeHead;
+
+    while (curOid && !visited.has(curOid) && chainDesc.length < clampedMax + 1) {
+      const node = byOid.get(curOid);
+      if (!node) break;
+      visited.add(curOid);
+      const prevProposalParent = findPrevProposalParent(node);
+      const nonProposalParent = prevProposalParent
+        ? (node.parents.find((p) => p !== prevProposalParent) ?? null)
+        : (node.parents[0] ?? null);
+      chainDesc.push({ node, prevProposalParent, nonProposalParent });
+      curOid = prevProposalParent;
+    }
+
+    if (chainDesc.length === 0) {
+      return { revisions: [], truncated: false };
+    }
+
+    const truncated = chainDesc.length > clampedMax;
+    const keptDesc = truncated ? chainDesc.slice(0, clampedMax) : chainDesc;
+    const keptAsc = keptDesc.reverse();
+
+    // Determine initial base_commit_oid for keptAsc[0].
+    let initialBaseOid = keptAsc[0].nonProposalParent;
+    if (!initialBaseOid && truncated) {
+      // Walk further back in already-loaded log nodes to find the base commit active at keptAsc[0].
+      const tailVisited = new Set<string>(keptAsc.map((s) => s.node.oid));
+      let tailOid = keptAsc[0].prevProposalParent;
+      while (tailOid && !tailVisited.has(tailOid)) {
+        const tailNode = byOid.get(tailOid);
+        if (!tailNode) break;
+        tailVisited.add(tailOid);
+        const tailPrev = findPrevProposalParent(tailNode);
+        const tailBase = tailPrev
+          ? (tailNode.parents.find((p) => p !== tailPrev) ?? null)
+          : (tailNode.parents[0] ?? null);
+        if (tailBase) {
+          initialBaseOid = tailBase;
+          break;
+        }
+        tailOid = tailPrev;
+      }
+    }
+    let activeBaseOid = initialBaseOid ?? safeFallbackBase;
+
+    const topRevNum = Math.max(keptAsc.length, Math.floor(currentRevisionNumber || 1));
+    const revisions: ProposalRevisionSummary[] = [];
+
+    for (let idx = 0; idx < keptAsc.length; idx++) {
+      const step = keptAsc[idx];
+      const prevBaseOid = activeBaseOid;
+      if (idx > 0 && step.nonProposalParent) {
+        activeBaseOid = step.nonProposalParent;
+      }
+      const revisionNumber = topRevNum - (keptAsc.length - 1 - idx);
+      revisions.push({
+        revision_number: revisionNumber,
+        commit_oid: step.node.oid,
+        base_commit_oid: activeBaseOid,
+        author_name: step.node.authorName,
+        created_at: step.node.createdAt,
+        subject: step.node.subject,
+        rebased: idx > 0 && activeBaseOid !== prevBaseOid,
+      });
+    }
+
+    return { revisions, truncated };
   }
 }

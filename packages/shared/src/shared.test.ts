@@ -25,6 +25,11 @@ import {
   ProjectPolicySchema,
   ProposalAssetSchema,
   ProposalEditHunkInputSchema,
+  ProposalRevisionBinaryChangeSchema,
+  ProposalRevisionCompareModeSchema,
+  ProposalRevisionDiffResponseSchema,
+  ProposalRevisionListResponseSchema,
+  ProposalRevisionSummarySchema,
   ProposalSchema,
   PublishCompileReportRequestSchema,
   RegisterHumanRequestSchema,
@@ -566,5 +571,80 @@ describe('@colatex/shared schemas & permissions', () => {
         replacement_text: 'b',
       }).success,
     ).toBe(false);
+  });
+
+  it('validates in-place proposal revision history & interdiff schemas', () => {
+    expect(ProposalRevisionCompareModeSchema.parse('base')).toBe('base');
+    expect(ProposalRevisionCompareModeSchema.parse('prev')).toBe('prev');
+    expect(ProposalRevisionCompareModeSchema.safeParse('head').success).toBe(false);
+
+    const now = new Date().toISOString();
+    const rev1 = ProposalRevisionSummarySchema.parse({
+      revision_number: 1,
+      commit_oid: 'a'.repeat(40),
+      base_commit_oid: 'b'.repeat(40),
+      author_name: 'Writer Agent',
+      created_at: now,
+      subject: 'Initial draft of Section 3',
+      rebased: false,
+    });
+    const rev2 = ProposalRevisionSummarySchema.parse({
+      revision_number: 2,
+      commit_oid: 'c'.repeat(40),
+      base_commit_oid: 'd'.repeat(40),
+      author_name: 'Writer Agent',
+      created_at: now,
+      subject: 'Address reviewer feedback & rebase',
+      rebased: true,
+    });
+
+    const listRes = ProposalRevisionListResponseSchema.parse({
+      proposal_id: 'prp_001',
+      current_revision: 2,
+      truncated: false,
+      revisions: [rev1, rev2],
+    });
+    expect(listRes.revisions).toHaveLength(2);
+    expect(listRes.revisions[1].rebased).toBe(true);
+
+    const binChange = ProposalRevisionBinaryChangeSchema.parse({
+      path: 'figures/ablation.pdf',
+      change_kind: 'modified',
+      before_size: 12000,
+      after_size: 15340,
+    });
+    expect(binChange.after_size).toBe(15340);
+
+    const diffRes = ProposalRevisionDiffResponseSchema.parse({
+      proposal_id: 'prp_001',
+      revision_number: 2,
+      current_revision: 2,
+      compare_to: 'prev',
+      compared_from_revision: 1,
+      from_commit_oid: 'a'.repeat(40),
+      to_commit_oid: 'c'.repeat(40),
+      rebased: true,
+      subject: 'Address reviewer feedback & rebase',
+      created_at: now,
+      files: {
+        'sections/method.tex': {
+          before: 'Old equation.',
+          after: 'Improved equation.',
+          change_kind: 'modified',
+        },
+      },
+      binary_changes: [binChange],
+    });
+    expect(diffRes.compared_from_revision).toBe(1);
+    expect(diffRes.files['sections/method.tex'].change_kind).toBe('modified');
+    expect(diffRes.binary_changes).toHaveLength(1);
+
+    // Base comparison allows compared_from_revision: null
+    const baseDiffRes = ProposalRevisionDiffResponseSchema.parse({
+      ...diffRes,
+      compare_to: 'base',
+      compared_from_revision: null,
+    });
+    expect(baseDiffRes.compared_from_revision).toBeNull();
   });
 });

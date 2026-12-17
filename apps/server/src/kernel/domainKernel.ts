@@ -45,6 +45,11 @@ import {
   type ProposalAsset,
   type ProposalFileEditInput,
   type ProposalHunk,
+  type ProposalRevisionBinaryChange,
+  type ProposalRevisionCompareMode,
+  type ProposalRevisionDiffResponse,
+  type ProposalRevisionListResponse,
+  type ProposalRevisionTextFileDiff,
   type ProposalVisibility,
   type PublishCompileReportRequest,
   type RegisterAgentRequest,
@@ -64,7 +69,7 @@ import {
 } from '@colatex/shared';
 import type { BlobStore } from '../adapters/blobs.js';
 import type { RealtimeEventBus } from '../adapters/eventBus.js';
-import type { BareGitStore } from '../adapters/git.js';
+import { isBinaryCommitPath, type BareGitStore, type GitTreeBlobEntry } from '../adapters/git.js';
 import {
   buildZipBuffer,
   classifyImportedFile,
@@ -2699,6 +2704,190 @@ export class DomainKernel {
     }
     this.assertProposalVisibleTo(ctx, proposal);
     return proposal;
+  }
+
+  async listProposalRevisions(
+    ctx: AuthContext,
+    projectId: string,
+    proposalId: string,
+  ): Promise<ProposalRevisionListResponse> {
+    const proposal = this.getVisibleProposal(ctx, projectId, proposalId);
+    const { revisions, truncated } = await this.git.readProposalCommitChain(
+      projectId,
+      proposal.id,
+      proposal.head_commit_oid,
+      proposal.base_commit_oid,
+      proposal.revision_number,
+    );
+    return {
+      proposal_id: proposal.id,
+      current_revision: proposal.revision_number,
+      truncated,
+      revisions,
+    };
+  }
+
+  async getProposalRevisionDiff(
+    ctx: AuthContext,
+    projectId: string,
+    proposalId: string,
+    revisionNumber: number,
+    compareTo: ProposalRevisionCompareMode = 'base',
+  ): Promise<ProposalRevisionDiffResponse> {
+    const proposal = this.getVisibleProposal(ctx, projectId, proposalId);
+    const { revisions } = await this.git.readProposalCommitChain(
+      projectId,
+      proposal.id,
+      proposal.head_commit_oid,
+      proposal.base_commit_oid,
+      proposal.revision_number,
+    );
+    const targetIdx = revisions.findIndex((r) => r.revision_number === revisionNumber);
+    if (targetIdx === -1) {
+      throw new AppError(
+        404,
+        'proposal_revision_not_found',
+        `Revision v${revisionNumber} not found for proposal ${proposalId}`,
+      );
+    }
+
+    const target = revisions[targetIdx];
+    const prev = targetIdx > 0 ? revisions[targetIdx - 1] : null;
+    const effectiveCompareTo: ProposalRevisionCompareMode =
+      compareTo === 'prev' && prev !== null ? 'prev' : 'base';
+    const comparedFromRevision =
+      effectiveCompareTo === 'prev' && prev !== null ? prev.revision_number : null;
+    const fromCommitOid =
+      effectiveCompareTo === 'prev' && prev !== null ? prev.commit_oid : target.base_commit_oid;
+    const toCommitOid = target.commit_oid;
+    const needRebaseFilter = effectiveCompareTo === 'prev' && target.rebased && prev !== null;
+
+    const [
+      fromText,
+      toText,
+      fromTreeEntries,
+      toTreeEntries,
+      prevBaseText,
+      currBaseText,
+      prevBaseEntries,
+      currBaseEntries,
+    ] = await Promise.all([
+      this.git.readAllTextFilesAtCommit(projectId, fromCommitOid),
+      this.git.readAllTextFilesAtCommit(projectId, toCommitOid),
+      this.git.listTreeEntriesWithMeta(projectId, fromCommitOid),
+      this.git.listTreeEntriesWithMeta(projectId, toCommitOid),
+      needRebaseFilter
+        ? this.git.readAllTextFilesAtCommit(projectId, prev.base_commit_oid)
+        : Promise.resolve(null),
+      needRebaseFilter
+        ? this.git.readAllTextFilesAtCommit(projectId, target.base_commit_oid)
+        : Promise.resolve(null),
+      needRebaseFilter
+        ? this.git.listTreeEntriesWithMeta(projectId, prev.base_commit_oid)
+        : Promise.resolve(null),
+      needRebaseFilter
+        ? this.git.listTreeEntriesWithMeta(projectId, target.base_commit_oid)
+        : Promise.resolve(null),
+    ]);
+
+    const toEntryMap = (entries: GitTreeBlobEntry[] | null): Map<string, GitTreeBlobEntry> => {
+      const map = new Map<string, GitTreeBlobEntry>();
+      if (!entries) return map;
+      for (const entry of entries) {
+        map.set(entry.path, entry);
+      }
+      return map;
+    };
+
+    const fromEntryMap = toEntryMap(fromTreeEntries);
+    const toEntryMapObj = toEntryMap(toTreeEntries);
+    const prevBaseEntryMap = toEntryMap(prevBaseEntries);
+    const currBaseEntryMap = toEntryMap(currBaseEntries);
+
+    const knownBinaryPaths = new Set<string>();
+    for (const f of this.sqlite.listDocumentFiles(projectId, true)) {
+      if (f.kind === 'binary') {
+        knownBinaryPaths.add(f.path);
+      }
+    }
+    for (const a of proposal.proposed_assets ?? []) {
+      knownBinaryPaths.add(a.path);
+    }
+
+    const candidatePaths = new Set<string>();
+    for (const p of fromEntryMap.keys()) candidatePaths.add(p);
+    for (const p of toEntryMapObj.keys()) candidatePaths.add(p);
+    for (const p of Object.keys(fromText)) candidatePaths.add(p);
+    for (const p of Object.keys(toText)) candidatePaths.add(p);
+
+    const sortedPaths = Array.from(candidatePaths).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+    const files: Record<string, ProposalRevisionTextFileDiff> = Object.create(null);
+    const binaryChanges: ProposalRevisionBinaryChange[] = [];
+
+    for (const filePath of sortedPaths) {
+      const hasFromText = Object.prototype.hasOwnProperty.call(fromText, filePath);
+      const hasToText = Object.prototype.hasOwnProperty.call(toText, filePath);
+      const fromEntry = fromEntryMap.get(filePath);
+      const toEntry = toEntryMapObj.get(filePath);
+      const treatAsBinary =
+        knownBinaryPaths.has(filePath) ||
+        isBinaryCommitPath(filePath) ||
+        ((fromEntry !== undefined || toEntry !== undefined) && !hasFromText && !hasToText);
+
+      if (treatAsBinary) {
+        const fromOid = fromEntry?.oid ?? null;
+        const toOid = toEntry?.oid ?? null;
+        if (fromOid === toOid) continue;
+        if (needRebaseFilter) {
+          const prevBaseOid = prevBaseEntryMap.get(filePath)?.oid ?? null;
+          const currBaseOid = currBaseEntryMap.get(filePath)?.oid ?? null;
+          if (fromOid === prevBaseOid && toOid === currBaseOid) continue;
+        }
+        const changeKind = !fromEntry ? 'added' : !toEntry ? 'deleted' : 'modified';
+        binaryChanges.push({
+          path: filePath,
+          change_kind: changeKind,
+          before_size: fromEntry ? fromEntry.size : null,
+          after_size: toEntry ? toEntry.size : null,
+        });
+        continue;
+      }
+
+      const before = hasFromText ? fromText[filePath] : '';
+      const after = hasToText ? toText[filePath] : '';
+      if (before === after) continue;
+      if (needRebaseFilter && prevBaseText && currBaseText) {
+        const prevBaseVal = Object.prototype.hasOwnProperty.call(prevBaseText, filePath)
+          ? prevBaseText[filePath]
+          : '';
+        const currBaseVal = Object.prototype.hasOwnProperty.call(currBaseText, filePath)
+          ? currBaseText[filePath]
+          : '';
+        if (before === prevBaseVal && after === currBaseVal) continue;
+      }
+      const changeKind = !hasFromText ? 'added' : !hasToText ? 'deleted' : 'modified';
+      files[filePath] = {
+        before,
+        after,
+        change_kind: changeKind,
+      };
+    }
+
+    return {
+      proposal_id: proposal.id,
+      revision_number: target.revision_number,
+      current_revision: proposal.revision_number,
+      compare_to: effectiveCompareTo,
+      compared_from_revision: comparedFromRevision,
+      from_commit_oid: fromCommitOid,
+      to_commit_oid: toCommitOid,
+      rebased: target.rebased,
+      subject: target.subject,
+      created_at: target.created_at,
+      files,
+      binary_changes: binaryChanges,
+    };
   }
 
   listProposals(

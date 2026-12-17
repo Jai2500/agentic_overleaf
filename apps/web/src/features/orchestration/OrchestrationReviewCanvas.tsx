@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Check,
@@ -53,6 +53,8 @@ import {
   useMergeProposal,
   usePostDiscussionMessage,
   useProposalDetail,
+  useProposalRevisionDiff,
+  useProposalRevisions,
   useRejectProposal,
   useUpdateDiscussionStage,
   useUpdateProposalVisibility,
@@ -81,6 +83,15 @@ import {
   type ProposalDiffLens,
 } from '../lineDiff';
 import { resolveSupersededProposal } from '../ProposalsPanel';
+import {
+  buildRevisionOptions,
+  createDefaultRevisionSelection,
+  formatBinaryChangeBadge,
+  isHistoricalRevisionSelection,
+  normalizeRevisionSelection,
+  shouldFetchProposalRevisionDiff,
+  type ProposalRevisionSelection,
+} from '../proposalRevisionState';
 import {
   buildDiscussionAgentPrompt,
   countSynthesisPoints,
@@ -863,6 +874,56 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
   const detailQuery = useProposalDetail(project.id, selectedProposal?.id ?? null);
   const detail = detailQuery.data;
 
+  // In-place proposal revision history & interdiff switcher (strictly lazy when revision_number > 1)
+  const [revSelection, setRevSelection] = useState<ProposalRevisionSelection>(() =>
+    createDefaultRevisionSelection(selectedProposal?.revision_number ?? 1, 'base'),
+  );
+  const hasMultipleRevisions = Boolean(selectedProposal && selectedProposal.revision_number > 1);
+  const normalizedRevSelection = useMemo(
+    () =>
+      selectedProposal
+        ? normalizeRevisionSelection(revSelection, selectedProposal.revision_number)
+        : { revNum: 1, compareTo: 'base' as const },
+    [revSelection, selectedProposal],
+  );
+  const usesRevisionDiffApi = Boolean(
+    selectedProposal &&
+      shouldFetchProposalRevisionDiff(normalizedRevSelection, selectedProposal.revision_number),
+  );
+  const isHistoricalRevisionView = Boolean(
+    selectedProposal &&
+      isHistoricalRevisionSelection(normalizedRevSelection, selectedProposal.revision_number),
+  );
+  const proposalRevisionsQuery = useProposalRevisions(
+    project.id,
+    selectedProposal?.id ?? null,
+    hasMultipleRevisions,
+  );
+  const proposalRevDiffQuery = useProposalRevisionDiff(
+    project.id,
+    selectedProposal?.id ?? null,
+    normalizedRevSelection.revNum,
+    normalizedRevSelection.compareTo,
+    usesRevisionDiffApi,
+  );
+  const revisionOptions = useMemo(
+    () =>
+      selectedProposal
+        ? buildRevisionOptions(
+            selectedProposal.revision_number,
+            proposalRevisionsQuery.data?.revisions,
+          )
+        : [],
+    [selectedProposal, proposalRevisionsQuery.data?.revisions],
+  );
+  const selectedRevOption = useMemo(
+    () =>
+      revisionOptions.find((o) => o.revisionNumber === normalizedRevSelection.revNum) ??
+      revisionOptions[0] ??
+      null,
+    [revisionOptions, normalizedRevSelection.revNum],
+  );
+
   // Optional predecessor comparison ("Changes since v1")
   const [comparePrevVersion, setComparePrevVersion] = useState(false);
   const predecessorProposal = useMemo(() => {
@@ -898,7 +959,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
   } | null>(null);
   const [inlineCommentBody, setInlineCommentBody] = useState('');
 
-  // Reset transient per-item UI state when selection changes
+  // Reset transient per-item UI state ONLY when switching to a different triage item
   useEffect(() => {
     setActionError(null);
     setActionNotice(null);
@@ -912,6 +973,31 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
     setCommentLineTarget(null);
     setInlineCommentBody('');
   }, [selectedItem?.id]);
+
+  // Sync revision switcher independently: reset on proposal switch, or advance to new latest
+  // ONLY when already viewing the previous latest (never interrupting historical review or form drafts)
+  const prevSelectedProposalRef = useRef<{ id: string | null; rev: number }>({
+    id: selectedProposal?.id ?? null,
+    rev: selectedProposal?.revision_number ?? 1,
+  });
+  useEffect(() => {
+    const nextId = selectedProposal?.id ?? null;
+    const nextRev = selectedProposal?.revision_number ?? 1;
+    const prev = prevSelectedProposalRef.current;
+    prevSelectedProposalRef.current = { id: nextId, rev: nextRev };
+
+    if (prev.id !== nextId) {
+      setRevSelection(createDefaultRevisionSelection(nextRev, 'base'));
+      return;
+    }
+    if (prev.rev !== nextRev) {
+      setRevSelection((cur) =>
+        cur.revNum >= prev.rev
+          ? normalizeRevisionSelection({ revNum: nextRev, compareTo: cur.compareTo }, nextRev)
+          : normalizeRevisionSelection(cur, nextRev),
+      );
+    }
+  }, [selectedProposal?.id, selectedProposal?.revision_number]);
 
   const existingFilePaths = useMemo(
     () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
@@ -933,6 +1019,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
         clampedFileIdx: 0,
         activeFilePath: null as string | null,
         activeFileChange: null,
+        activeBinaryChange: null,
         activeFileDetail: null,
         resolvedDiffView: null,
         prevFileDetail: null,
@@ -941,6 +1028,40 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
         sideBySideRows: [],
       };
     }
+
+    if (usesRevisionDiffApi) {
+      const revData = proposalRevDiffQuery.data;
+      const textPaths = revData ? Object.keys(revData.files) : [];
+      const binaryChanges = revData?.binary_changes ?? [];
+      const allTouchedPaths = Array.from(
+        new Set([...textPaths, ...binaryChanges.map((b) => b.path)]),
+      );
+      const clampedFileIdx = Math.max(
+        0,
+        Math.min(activeFileIndex, Math.max(0, allTouchedPaths.length - 1)),
+      );
+      const activeFilePath = allTouchedPaths[clampedFileIdx] ?? null;
+      const activeBinaryChange =
+        binaryChanges.find((b) => b.path === activeFilePath) ?? null;
+      const textDiff = activeFilePath && revData ? revData.files[activeFilePath] ?? null : null;
+      const rawDiffLines = textDiff ? computeLineDiff(textDiff.before, textDiff.after, 1) : [];
+      const displayRows = showFullContext ? rawDiffLines : collapseDiffContext(rawDiffLines, 3);
+      const sideBySideRows = diffLayout === 'side-by-side' ? buildSideBySideRows(displayRows) : [];
+      return {
+        allTouchedPaths,
+        clampedFileIdx,
+        activeFilePath,
+        activeFileChange: null,
+        activeBinaryChange,
+        activeFileDetail: null,
+        resolvedDiffView: null,
+        prevFileDetail: null,
+        rawDiffLines,
+        displayRows,
+        sideBySideRows,
+      };
+    }
+
     const isConflicted = selectedProposal.mergeability === 'conflicted';
     const detailFilePaths = detail?.files ? Object.keys(detail.files) : [];
     const allTouchedPaths =
@@ -991,6 +1112,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
       clampedFileIdx,
       activeFilePath,
       activeFileChange,
+      activeBinaryChange: null,
       activeFileDetail,
       resolvedDiffView,
       prevFileDetail,
@@ -1001,6 +1123,8 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
   }, [
     selectedProposal,
     selectedProposalFileChanges,
+    usesRevisionDiffApi,
+    proposalRevDiffQuery.data,
     detail,
     activeFileIndex,
     lensOverride,
@@ -1492,6 +1616,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
     clampedFileIdx,
     activeFilePath,
     activeFileChange,
+    activeBinaryChange,
     activeFileDetail,
     resolvedDiffView,
     rawDiffLines,
@@ -1529,9 +1654,93 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
               <h2 className="text-sm font-semibold text-gray-900 leading-snug">
                 {proposal.title}
               </h2>
-              <span className="font-mono text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
-                v{proposal.revision_number}
-              </span>
+              {hasMultipleRevisions ? (
+                <div className="inline-flex flex-wrap items-center gap-1">
+                  <select
+                    aria-label="Proposal revision"
+                    value={normalizedRevSelection.revNum}
+                    title={selectedRevOption?.title ?? `v${normalizedRevSelection.revNum}`}
+                    onChange={(e) => {
+                      const nextRev = Number(e.target.value);
+                      onChangeActiveFileIndex(0);
+                      setComparePrevVersion(false);
+                      setRevSelection((prev) =>
+                        normalizeRevisionSelection(
+                          { revNum: nextRev, compareTo: prev.compareTo },
+                          proposal.revision_number,
+                        ),
+                      );
+                    }}
+                    style={{
+                      backgroundColor: 'var(--cx-surface)',
+                      borderColor: 'var(--cx-border-strong)',
+                      color: 'var(--cx-text)',
+                    }}
+                    className="rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  >
+                    {revisionOptions.map((opt) => (
+                      <option key={opt.revisionNumber} value={opt.revisionNumber} title={opt.title}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  {normalizedRevSelection.revNum > 1 && (
+                    <div
+                      style={{
+                        backgroundColor: 'var(--cx-surface-subtle)',
+                        borderColor: 'var(--cx-border)',
+                      }}
+                      className="inline-flex rounded-md border p-0.5 text-[10px]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onChangeActiveFileIndex(0);
+                          setComparePrevVersion(false);
+                          setRevSelection((prev) => ({ ...prev, compareTo: 'base' }));
+                        }}
+                        className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
+                          normalizedRevSelection.compareTo === 'base'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-gray-600 hover:text-gray-900'
+                        }`}
+                      >
+                        vs Base
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onChangeActiveFileIndex(0);
+                          setComparePrevVersion(false);
+                          setRevSelection((prev) => ({ ...prev, compareTo: 'prev' }));
+                        }}
+                        className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
+                          normalizedRevSelection.compareTo === 'prev'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-gray-600 hover:text-gray-900'
+                        }`}
+                      >
+                        Since v{normalizedRevSelection.revNum - 1}
+                      </button>
+                    </div>
+                  )}
+                  {usesRevisionDiffApi &&
+                    normalizedRevSelection.compareTo === 'prev' &&
+                    proposalRevDiffQuery.data?.rebased && (
+                      <span
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[9.5px] font-medium"
+                        title="This revision was rebased onto a newer canonical base; unrelated main edits are filtered out"
+                      >
+                        <GitMerge className="w-2.5 h-2.5" />
+                        Rebased
+                      </span>
+                    )}
+                </div>
+              ) : (
+                <span className="font-mono text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                  v{proposal.revision_number}
+                </span>
+              )}
               {isStaged && (
                 <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700 text-[10px] font-medium">
                   <Lock className="w-2.5 h-2.5" />
@@ -1577,7 +1786,17 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
               {predecessorProposal && (
                 <button
                   type="button"
-                  onClick={() => setComparePrevVersion((v) => !v)}
+                  onClick={() => {
+                    setComparePrevVersion((v) => {
+                      const next = !v;
+                      if (next) {
+                        setRevSelection(
+                          createDefaultRevisionSelection(proposal.revision_number, 'base'),
+                        );
+                      }
+                      return next;
+                    });
+                  }}
                   className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors ${
                     comparePrevVersion
                       ? 'bg-indigo-600 text-white border-indigo-600'
@@ -1800,6 +2019,26 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
           </div>
         )}
 
+        {isHistoricalRevisionView && (
+          <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-1.5 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Viewing <strong className="font-mono">v{normalizedRevSelection.revNum}</strong>{' '}
+              (read-only snapshot — Accept always applies{' '}
+              <strong className="font-mono">v{proposal.revision_number}</strong>)
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                onChangeActiveFileIndex(0);
+                setRevSelection(createDefaultRevisionSelection(proposal.revision_number, 'base'));
+              }}
+              className="font-medium text-indigo-700 hover:underline cursor-pointer shrink-0"
+            >
+              Back to v{proposal.revision_number}
+            </button>
+          </div>
+        )}
+
         {actionError && (
           <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-1.5 text-xs text-red-700 flex items-center justify-between gap-2">
             <span>{actionError}</span>
@@ -1995,7 +2234,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
                   <FileText className="w-3 h-3 text-gray-400 shrink-0" />
                 )}
                 <span>{fp}</span>
-                {fc && (fc.addedLines > 0 || fc.deletedLines > 0) && (
+                {!usesRevisionDiffApi && fc && (fc.addedLines > 0 || fc.deletedLines > 0) && (
                   <span className="text-[10px] opacity-75">
                     +{fc.addedLines}/-{fc.deletedLines}
                   </span>
@@ -2006,7 +2245,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {activeFilePath && (
+          {activeFilePath && !isHistoricalRevisionView && (
             <button
               type="button"
               onClick={() => toggleReviewedProposalFile(reviewedKey)}
@@ -2026,7 +2265,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
             </button>
           )}
 
-          {resolvedDiffView?.canToggleLens && !comparePrevVersion && (
+          {resolvedDiffView?.canToggleLens && !comparePrevVersion && !usesRevisionDiffApi && (
             <div className="inline-flex rounded-md border border-gray-200 bg-gray-100 p-0.5 text-[10.5px]">
               <button
                 type="button"
@@ -2088,7 +2327,46 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
 
       {/* 4. Wide Diff Canvas with Word-Level Prose Highlighting & Click-to-Comment */}
       <div className="flex-1 overflow-auto p-4 space-y-3">
-        {detailQuery.isLoading ? (
+        {usesRevisionDiffApi && proposalRevDiffQuery.isLoading ? (
+          <div className="text-center py-12 text-xs text-gray-400">
+            Loading revision diff...
+          </div>
+        ) : usesRevisionDiffApi && proposalRevDiffQuery.isError ? (
+          <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-700">
+            {proposalRevDiffQuery.error instanceof Error
+              ? proposalRevDiffQuery.error.message
+              : 'Unable to load revision diff.'}
+          </div>
+        ) : usesRevisionDiffApi && allTouchedPaths.length === 0 ? (
+          <div className="rounded-xl border border-gray-200 bg-white p-6 text-center text-xs text-gray-500">
+            {normalizedRevSelection.compareTo === 'prev' && normalizedRevSelection.revNum > 1
+              ? `No changes between v${normalizedRevSelection.revNum - 1} and v${normalizedRevSelection.revNum}.`
+              : `No changes recorded in v${normalizedRevSelection.revNum}.`}
+          </div>
+        ) : activeBinaryChange ? (
+          (() => {
+            const meta = formatBinaryChangeBadge(activeBinaryChange);
+            return (
+              <div className="rounded-xl border border-gray-200 bg-white p-6 text-center space-y-2">
+                <FileText className="w-8 h-8 text-indigo-400 mx-auto" />
+                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-gray-800">
+                  <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${meta.badgeCls}`}>
+                    {meta.tag}
+                  </span>
+                  <span className="font-mono">{activeBinaryChange.path}</span>
+                  {meta.sizeText && (
+                    <span className="font-mono text-[11px] font-normal text-gray-500">
+                      ({meta.sizeText})
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-gray-500">
+                  Binary asset {activeBinaryChange.change_kind} in v{normalizedRevSelection.revNum}.
+                </p>
+              </div>
+            );
+          })()
+        ) : !usesRevisionDiffApi && detailQuery.isLoading ? (
           <div className="text-center py-12 text-xs text-gray-400">
             Loading proposal diff preview...
           </div>
@@ -2118,7 +2396,14 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
                 )}
               </div>
               <div className="flex items-center gap-2 shrink-0 text-[10.5px] text-gray-500">
-                {comparePrevVersion && predecessorProposal ? (
+                {usesRevisionDiffApi ? (
+                  <span className="font-mono text-indigo-700 font-medium">
+                    {proposalRevDiffQuery.data?.compare_to === 'prev' &&
+                    proposalRevDiffQuery.data.compared_from_revision !== null
+                      ? `v${proposalRevDiffQuery.data.compared_from_revision} → v${proposalRevDiffQuery.data.revision_number}`
+                      : `Base → v${proposalRevDiffQuery.data?.revision_number ?? normalizedRevSelection.revNum}`}
+                  </span>
+                ) : comparePrevVersion && predecessorProposal ? (
                   <span className="font-mono text-indigo-700 font-medium">
                     v{predecessorProposal.revision_number} → v{proposal.revision_number}
                   </span>

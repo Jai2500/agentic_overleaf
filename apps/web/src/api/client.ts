@@ -29,6 +29,9 @@ import {
   type PromoteCommentRequest,
   type Proposal,
   type ProposalHunk,
+  type ProposalRevisionCompareMode,
+  type ProposalRevisionDiffResponse,
+  type ProposalRevisionListResponse,
   type RegisterAgentRequest,
   type RegisterAgentResponse,
   type RegisterHumanRequest,
@@ -782,6 +785,31 @@ export const apiClient = {
       buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}`),
     );
     return unwrapObject<ProposalDetail>(res, 'proposal');
+  },
+
+  async listProposalRevisions(
+    projectId: string,
+    proposalId: string,
+  ): Promise<ProposalRevisionListResponse> {
+    return apiRequest<ProposalRevisionListResponse>(
+      buildProjectUrl(projectId, `/proposals/${encodeURIComponent(proposalId)}/revisions`),
+    );
+  },
+
+  async getProposalRevisionDiff(
+    projectId: string,
+    proposalId: string,
+    revNum: number,
+    compareTo: ProposalRevisionCompareMode = 'base',
+  ): Promise<ProposalRevisionDiffResponse> {
+    const safeRev = Math.max(1, Math.floor(revNum));
+    const params = new URLSearchParams({ compare_to: compareTo });
+    return apiRequest<ProposalRevisionDiffResponse>(
+      buildProjectUrl(
+        projectId,
+        `/proposals/${encodeURIComponent(proposalId)}/revisions/${safeRev}?${params.toString()}`,
+      ),
+    );
   },
 
   async createProposal(projectId: string, input: CreateProposalRequest): Promise<Proposal> {

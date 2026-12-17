@@ -15,6 +15,7 @@ import {
   ListProposalsQuerySchema,
   PostDiscussionMessageRequestSchema,
   PromoteCommentRequestSchema,
+  ProposalRevisionCompareModeSchema,
   PublishCompileReportRequestSchema,
   RegisterAgentRequestSchema,
   RegisterHumanRequestSchema,
@@ -60,6 +61,10 @@ const CompareProposalsBodySchema = z.object({
 
 const RestoreRevisionBodySchema = z.object({
   mode: z.enum(['direct', 'proposal']).default('direct'),
+});
+
+const ProposalRevisionDiffQuerySchema = z.object({
+  compare_to: ProposalRevisionCompareModeSchema.default('base'),
 });
 
 const CompileTriggerBodySchema = z
@@ -901,6 +906,50 @@ export function registerApiRoutes(
         req.params.proposalId,
       );
       return { proposal };
+    },
+  );
+
+  app.get<{ Params: { projectId: string; proposalId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId/revisions`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      reply.header('Cache-Control', 'private, no-cache');
+      return kernel.listProposalRevisions(ctx, req.params.projectId, req.params.proposalId);
+    },
+  );
+
+  app.get<{
+    Params: { projectId: string; proposalId: string; revNum: string };
+    Querystring: Record<string, string | undefined>;
+  }>(
+    `${API_BASE_PATH}/projects/:projectId/proposals/:proposalId/revisions/:revNum`,
+    async (req, reply) => {
+      const ctx = authenticate(req);
+      const rawRev = req.params.revNum;
+      if (!/^\d+$/.test(rawRev)) {
+        throw new AppError(
+          400,
+          'invalid_revision_number',
+          `Invalid proposal revision number '${rawRev}': must be an integer between 1 and 10000`,
+        );
+      }
+      const revNum = Number.parseInt(rawRev, 10);
+      if (!Number.isSafeInteger(revNum) || revNum < 1 || revNum > 10000) {
+        throw new AppError(
+          400,
+          'invalid_revision_number',
+          `Invalid proposal revision number '${rawRev}': must be an integer between 1 and 10000`,
+        );
+      }
+      const query = parseBody(ProposalRevisionDiffQuerySchema, req.query);
+      reply.header('Cache-Control', 'private, no-cache');
+      return kernel.getProposalRevisionDiff(
+        ctx,
+        req.params.projectId,
+        req.params.proposalId,
+        revNum,
+        query.compare_to,
+      );
     },
   );
 

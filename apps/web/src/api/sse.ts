@@ -133,6 +133,13 @@ export function handleProjectEvent(
     invalidate(queryKeys.proposals(projectId));
     invalidate(queryKeys.clashGroups(projectId));
     invalidate(queryKeys.audit(projectId));
+    const proposalId =
+      typeof event.payload.proposal_id === 'string' ? event.payload.proposal_id : null;
+    if (proposalId) {
+      invalidate(queryKeys.proposal(projectId, proposalId));
+      invalidate(queryKeys.proposalRevisions(projectId, proposalId));
+      invalidate(['project', projectId, 'proposal-revision-diff', proposalId]);
+    }
     if (type === 'proposal.merged') {
       invalidate(queryKeys.revisions(projectId));
       invalidate(queryKeys.manifest(projectId));
@@ -322,6 +329,13 @@ export function useProjectEventsSse(
         if (hasConnectedOnce) {
           // Resync collaboration queries immediately after a dropped SSE stream reconnects
           void queryClient.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+          void queryClient.invalidateQueries({ queryKey: ['project', projectId, 'proposal'] });
+          void queryClient.invalidateQueries({
+            queryKey: ['project', projectId, 'proposal-revisions'],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: ['project', projectId, 'proposal-revision-diff'],
+          });
           void queryClient.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });

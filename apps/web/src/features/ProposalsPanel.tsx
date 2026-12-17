@@ -34,6 +34,7 @@ import type {
   Principal,
   ProjectMemberRole,
   Proposal,
+  ProposalRevisionCompareMode,
   TrackChangeOverlap,
   VerificationBadges,
 } from '@colatex/shared';
@@ -52,6 +53,8 @@ import {
   useLinkProposalToDiscussion,
   useMergeProposal,
   useProposalDetail,
+  useProposalRevisionDiff,
+  useProposalRevisions,
   useRejectProposal,
   useUpdateProposalVisibility,
 } from '../api/queries';
@@ -77,6 +80,15 @@ import {
   type ProposalDiffLens,
   type ProposalFileChangeSummary,
 } from './lineDiff';
+import {
+  buildRevisionOptions,
+  createDefaultRevisionSelection,
+  formatBinaryChangeBadge,
+  isHistoricalRevisionSelection,
+  normalizeRevisionSelection,
+  shouldFetchProposalRevisionDiff,
+  type ProposalRevisionSelection,
+} from './proposalRevisionState';
 
 /**
  * Resolves the discussion thread linked to a proposal across all 3 linkage paths:
@@ -394,6 +406,8 @@ const ProposalExpandedDiff: React.FC<{
   onOpenFileTab: (filePath: string) => void;
   isInspecting?: boolean;
   onToggleOverlay?: () => void;
+  initialCompareTo?: ProposalRevisionCompareMode;
+  initialCompareNonce?: number;
 }> = React.memo(({
   projectId,
   proposal,
@@ -402,14 +416,83 @@ const ProposalExpandedDiff: React.FC<{
   onOpenFileTab,
   isInspecting = false,
   onToggleOverlay,
+  initialCompareTo = 'base',
+  initialCompareNonce = 0,
 }) => {
   const detailQuery = useProposalDetail(projectId, proposal.id);
   const [preferredLens, setPreferredLens] = useState<ProposalDiffLens | undefined>(undefined);
   const [allDiffFilesExpanded, setAllDiffFilesExpanded] = useState(false);
+  const [revSelection, setRevSelection] = useState<ProposalRevisionSelection>(() =>
+    createDefaultRevisionSelection(proposal.revision_number, initialCompareTo),
+  );
+  const prevProposalMetaRef = useRef<{ id: string; rev: number; nonce: number }>({
+    id: proposal.id,
+    rev: proposal.revision_number,
+    nonce: initialCompareNonce,
+  });
 
   useEffect(() => {
-    setAllDiffFilesExpanded(false);
-  }, [proposal.id]);
+    const prevMeta = prevProposalMetaRef.current;
+    const switchedProposalOrExplicitClick =
+      prevMeta.id !== proposal.id || prevMeta.nonce !== initialCompareNonce;
+    prevProposalMetaRef.current = {
+      id: proposal.id,
+      rev: proposal.revision_number,
+      nonce: initialCompareNonce,
+    };
+
+    if (switchedProposalOrExplicitClick) {
+      setAllDiffFilesExpanded(false);
+      setRevSelection(createDefaultRevisionSelection(proposal.revision_number, initialCompareTo));
+      return;
+    }
+
+    if (prevMeta.rev !== proposal.revision_number) {
+      // Advance to the new latest revision ONLY if already viewing the previous latest
+      setRevSelection((cur) =>
+        cur.revNum >= prevMeta.rev
+          ? normalizeRevisionSelection(
+              { revNum: proposal.revision_number, compareTo: cur.compareTo },
+              proposal.revision_number,
+            )
+          : normalizeRevisionSelection(cur, proposal.revision_number),
+      );
+    }
+  }, [proposal.id, initialCompareTo, initialCompareNonce, proposal.revision_number]);
+
+  const normalizedSelection = useMemo(
+    () => normalizeRevisionSelection(revSelection, proposal.revision_number),
+    [revSelection, proposal.revision_number],
+  );
+  const hasMultipleRevisions = proposal.revision_number > 1;
+  const usesRevisionDiffApi = shouldFetchProposalRevisionDiff(
+    normalizedSelection,
+    proposal.revision_number,
+  );
+  const isHistoricalView = isHistoricalRevisionSelection(
+    normalizedSelection,
+    proposal.revision_number,
+  );
+
+  const revisionsQuery = useProposalRevisions(projectId, proposal.id, hasMultipleRevisions);
+  const revDiffQuery = useProposalRevisionDiff(
+    projectId,
+    proposal.id,
+    normalizedSelection.revNum,
+    normalizedSelection.compareTo,
+    usesRevisionDiffApi,
+  );
+  const revisionOptions = useMemo(
+    () => buildRevisionOptions(proposal.revision_number, revisionsQuery.data?.revisions),
+    [proposal.revision_number, revisionsQuery.data?.revisions],
+  );
+  const selectedRevOption = useMemo(
+    () =>
+      revisionOptions.find((o) => o.revisionNumber === normalizedSelection.revNum) ??
+      revisionOptions[0] ??
+      null,
+    [revisionOptions, normalizedSelection.revNum],
+  );
 
   const isConflicted =
     proposal.mergeability === 'conflicted' ||
@@ -417,42 +500,63 @@ const ProposalExpandedDiff: React.FC<{
     (detailQuery.data?.conflicts?.length ?? 0) > 0;
 
   const fileEntries = useMemo(() => {
+    if (usesRevisionDiffApi) return null;
     const files = detailQuery.data?.files;
     if (!files) return null;
     return Object.entries(files).map(([filePath, fileDetail]) => ({
       filePath,
       view: resolveProposalFileDiffView(fileDetail, preferredLens, isConflicted),
     }));
-  }, [detailQuery.data, preferredLens, isConflicted]);
+  }, [usesRevisionDiffApi, detailQuery.data, preferredLens, isConflicted]);
 
-  const anyCanToggleLens = Boolean(fileEntries?.some((e) => e.view.canToggleLens));
+  const anyCanToggleLens =
+    !usesRevisionDiffApi && Boolean(fileEntries?.some((e) => e.view.canToggleLens));
   const defaultLens: ProposalDiffLens = isConflicted ? 'author_diff' : 'merge_preview';
   const activeLens: ProposalDiffLens =
     anyCanToggleLens ? (preferredLens ?? defaultLens) : 'author_diff';
 
-  const rawDiffItems = useMemo(
-    () =>
-      fileEntries && fileEntries.length > 0
-        ? fileEntries.map(({ filePath, view }) => ({
-            key: filePath,
-            filePath,
-            oldText: view.oldText,
-            newText: view.newText,
-            startLine: 1,
-            statusLabel: view.lens === 'merge_preview' ? 'live → merged' : 'base → proposed',
-            noOpBadge: view.noOpMerge,
-          }))
-        : (proposal.hunks ?? []).map((hunk) => ({
-            key: hunk.id,
-            filePath: hunk.file_path,
-            oldText: hunk.base_text,
-            newText: hunk.proposed_text,
-            startLine: hunk.start_line ?? 1,
-            statusLabel: hunk.status,
-            noOpBadge: false,
-          })),
-    [fileEntries, proposal.hunks],
-  );
+  const rawDiffItems = useMemo(() => {
+    if (usesRevisionDiffApi) {
+      const revData = revDiffQuery.data;
+      if (!revData) return [];
+      const statusLabel =
+        revData.compare_to === 'prev' && revData.compared_from_revision !== null
+          ? `v${revData.compared_from_revision} → v${revData.revision_number}`
+          : `base → v${revData.revision_number}`;
+      return Object.entries(revData.files).map(([filePath, fileDiff]) => ({
+        key: `${revData.revision_number}:${revData.compare_to}:${filePath}`,
+        filePath,
+        oldText: fileDiff.before,
+        newText: fileDiff.after,
+        startLine: 1,
+        statusLabel,
+        noOpBadge: false,
+        changeKindOverride: fileDiff.change_kind,
+      }));
+    }
+
+    return fileEntries && fileEntries.length > 0
+      ? fileEntries.map(({ filePath, view }) => ({
+          key: filePath,
+          filePath,
+          oldText: view.oldText,
+          newText: view.newText,
+          startLine: 1,
+          statusLabel: view.lens === 'merge_preview' ? 'live → merged' : 'base → proposed',
+          noOpBadge: view.noOpMerge,
+          changeKindOverride: undefined as 'added' | 'modified' | 'deleted' | undefined,
+        }))
+      : (proposal.hunks ?? []).map((hunk) => ({
+          key: hunk.id,
+          filePath: hunk.file_path,
+          oldText: hunk.base_text,
+          newText: hunk.proposed_text,
+          startLine: hunk.start_line ?? 1,
+          statusLabel: hunk.status,
+          noOpBadge: false,
+          changeKindOverride: undefined as 'added' | 'modified' | 'deleted' | undefined,
+        }));
+  }, [usesRevisionDiffApi, revDiffQuery.data, fileEntries, proposal.hunks]);
 
   const diffSlice = useMemo(
     () => sliceCollapsibleList(rawDiffItems, allDiffFilesExpanded, DEFAULT_VISIBLE_DIFF_FILES),
@@ -483,9 +587,133 @@ const ProposalExpandedDiff: React.FC<{
     });
   }, [diffSlice.visible, diffLayout]);
 
+  const binaryChanges = usesRevisionDiffApi ? revDiffQuery.data?.binary_changes ?? [] : [];
+  const showRebasedChip =
+    usesRevisionDiffApi &&
+    normalizedSelection.compareTo === 'prev' &&
+    Boolean(revDiffQuery.data?.rebased);
+
   return (
     <div className="mt-2 space-y-2">
-      {(anyCanToggleLens || onToggleOverlay) && (
+      {/* Compact Revision Switcher & Interdiff Toolbar (only when proposal has > 1 revision) */}
+      {hasMultipleRevisions && (
+        <div
+          style={{
+            backgroundColor: 'var(--cx-surface-subtle)',
+            borderColor: 'var(--cx-border)',
+          }}
+          className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-[10.5px]"
+        >
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <select
+              aria-label="Proposal revision"
+              value={normalizedSelection.revNum}
+              title={selectedRevOption?.title ?? `v${normalizedSelection.revNum}`}
+              onChange={(e) => {
+                const nextRev = Number(e.target.value);
+                setAllDiffFilesExpanded(false);
+                setRevSelection((prev) =>
+                  normalizeRevisionSelection(
+                    { revNum: nextRev, compareTo: prev.compareTo },
+                    proposal.revision_number,
+                  ),
+                );
+              }}
+              style={{
+                backgroundColor: 'var(--cx-surface)',
+                borderColor: 'var(--cx-border-strong)',
+                color: 'var(--cx-text)',
+              }}
+              className="rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium focus:outline-none focus:ring-1 focus:ring-indigo-500"
+            >
+              {revisionOptions.map((opt) => (
+                <option key={opt.revisionNumber} value={opt.revisionNumber} title={opt.title}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
+            {normalizedSelection.revNum > 1 && (
+              <div
+                style={{
+                  backgroundColor: 'var(--cx-surface)',
+                  borderColor: 'var(--cx-border)',
+                }}
+                className="inline-flex rounded-md border p-0.5 text-[10px]"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAllDiffFilesExpanded(false);
+                    setRevSelection((prev) => ({ ...prev, compareTo: 'base' }));
+                  }}
+                  className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
+                    normalizedSelection.compareTo === 'base'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  vs Base
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAllDiffFilesExpanded(false);
+                    setRevSelection((prev) => ({ ...prev, compareTo: 'prev' }));
+                  }}
+                  className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
+                    normalizedSelection.compareTo === 'prev'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  Since v{normalizedSelection.revNum - 1}
+                </button>
+              </div>
+            )}
+
+            {showRebasedChip && (
+              <span
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[9.5px] font-medium"
+                title="This revision was rebased onto a newer canonical base; unrelated main edits are filtered out"
+              >
+                <GitMerge className="w-2.5 h-2.5 shrink-0" />
+                Rebased
+              </span>
+            )}
+          </div>
+          {selectedRevOption?.summary?.subject && (
+            <span
+              className="text-[10px] text-gray-500 truncate max-w-[180px]"
+              title={selectedRevOption.title}
+            >
+              {selectedRevOption.summary.subject}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Read-only Historical Snapshot Banner */}
+      {isHistoricalView && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[10.5px] text-amber-900">
+          <span>
+            Viewing <strong className="font-mono">v{normalizedSelection.revNum}</strong>{' '}
+            (historical snapshot)
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setAllDiffFilesExpanded(false);
+              setRevSelection(createDefaultRevisionSelection(proposal.revision_number, 'base'));
+            }}
+            className="font-medium text-indigo-700 hover:underline cursor-pointer shrink-0"
+          >
+            Back to v{proposal.revision_number}
+          </button>
+        </div>
+      )}
+
+      {(anyCanToggleLens || (onToggleOverlay && !usesRevisionDiffApi)) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-indigo-50/50 border border-indigo-200 px-2 py-1 text-[10.5px]">
           <span className="text-indigo-900 font-medium">
             {anyCanToggleLens
@@ -521,7 +749,7 @@ const ProposalExpandedDiff: React.FC<{
                 </button>
               </div>
             )}
-            {onToggleOverlay && (
+            {onToggleOverlay && !usesRevisionDiffApi && (
               <button
                 type="button"
                 onClick={onToggleOverlay}
@@ -540,168 +768,211 @@ const ProposalExpandedDiff: React.FC<{
         </div>
       )}
 
-      {computedBlocks.map((block) => {
-        const fileInfo = fileChangeByPath.get(block.filePath);
-        const isNewFile = fileInfo?.changeKind === 'added';
-        const isDeletedFile = fileInfo?.changeKind === 'deleted';
-
-        return (
-          <div
-            key={block.key}
-            className="rounded-lg border border-gray-200 overflow-hidden text-[11px] font-mono"
-          >
-            <div className="px-2 py-1 bg-gray-50 border-b border-gray-200 text-[10px] text-gray-600 flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 min-w-0 truncate">
-                <span className="font-semibold text-gray-800 truncate">
-                  {block.filePath}
-                  {!isNewFile && !isDeletedFile && block.startLine > 1 ? `:${block.startLine}` : ''}
+      {/* Binary asset changes for historical/interdiff view */}
+      {binaryChanges.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+          {binaryChanges.map((bc) => {
+            const meta = formatBinaryChangeBadge(bc);
+            return (
+              <span
+                key={`bin:${bc.path}`}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono ${meta.badgeCls}`}
+                title={`${meta.tag}: ${bc.path}${meta.sizeText ? ` (${meta.sizeText})` : ''}`}
+              >
+                <span className="font-sans text-[9px] font-bold tracking-wide shrink-0">
+                  {meta.tag}
                 </span>
-                {block.noOpBadge && (
-                  <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 shrink-0">
-                    ALREADY ON MAIN
-                  </span>
-                )}
-                {isNewFile && (
-                  <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 shrink-0">
-                    NEW FILE · +{block.addCount} line{block.addCount === 1 ? '' : 's'}
-                  </span>
-                )}
-                {isDeletedFile && (
-                  <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-red-100 text-red-700 shrink-0">
-                    DELETED FILE · -{block.delCount} line{block.delCount === 1 ? '' : 's'}
-                  </span>
-                )}
-                {!isNewFile && !isDeletedFile && !block.noOpBadge && (
-                  <span className="text-[10px] text-gray-400 shrink-0">
-                    +{block.addCount}/-{block.delCount}
-                  </span>
-                )}
+                <span className="truncate max-w-[180px]">{bc.path}</span>
+                {meta.sizeText && <span className="opacity-75 shrink-0">{meta.sizeText}</span>}
               </span>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => onOpenFileTab(block.filePath)}
-                  className="font-sans text-[10px] font-medium text-indigo-700 hover:underline inline-flex items-center gap-0.5"
-                >
-                  <ExternalLink className="w-2.5 h-2.5" />
-                  Open Full Tab
-                </button>
-                <span>{block.statusLabel}</span>
-              </div>
-            </div>
-            {!block.hasDiffChanges ? (
-              <div className="px-2.5 py-2 text-[11px] text-gray-500 bg-white font-sans">
-                {block.noOpBadge
-                  ? 'No remaining changes — this file already matches main.'
-                  : 'No textual line changes (line endings normalized).'}
-              </div>
-            ) : diffLayout === 'side-by-side' && block.sideBySideRows ? (
-              <div className="max-h-72 overflow-y-auto divide-y divide-gray-100 bg-white">
-                {block.sideBySideRows.map((row, idx) => {
-                  if (row.kind === 'collapsed') {
-                    return (
-                      <div
-                        key={`col-${idx}`}
-                        className="px-2 py-0.5 bg-gray-50 text-[10px] text-gray-400 text-center select-none"
-                      >
-                        ⋯ {row.hiddenCount} unchanged line{row.hiddenCount === 1 ? '' : 's'} ⋯
-                      </div>
-                    );
-                  }
-                  if (row.kind === 'context') {
-                    return (
-                      <div
-                        key={`ctx-${idx}`}
-                        className="grid grid-cols-2 divide-x divide-gray-200 text-gray-600"
-                      >
-                        <div className="flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words">
-                          <span className="w-6 text-right text-gray-400 select-none shrink-0">
-                            {row.oldLine ?? ''}
-                          </span>
-                          <span className="min-w-0 flex-1">{row.text || ' '}</span>
-                        </div>
-                        <div className="flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words">
-                          <span className="w-6 text-right text-gray-400 select-none shrink-0">
-                            {row.newLine ?? ''}
-                          </span>
-                          <span className="min-w-0 flex-1">{row.text || ' '}</span>
-                        </div>
-                      </div>
-                    );
-                  }
-                  return (
-                    <div key={`chg-${idx}`} className="grid grid-cols-2 divide-x divide-gray-200">
-                      <div
-                        className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
-                          row.left ? 'bg-red-50/80 text-red-900' : 'bg-gray-50/40 text-gray-300'
-                        }`}
-                      >
-                        <span className="w-6 text-right text-red-400 select-none shrink-0">
-                          {row.left?.line ?? ''}
-                        </span>
-                        <span className="min-w-0 flex-1">{row.left ? row.left.text || ' ' : ''}</span>
-                      </div>
-                      <div
-                        className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
-                          row.right
-                            ? 'bg-emerald-50/80 text-emerald-900'
-                            : 'bg-gray-50/40 text-gray-300'
-                        }`}
-                      >
-                        <span className="w-6 text-right text-emerald-500 select-none shrink-0">
-                          {row.right?.line ?? ''}
-                        </span>
-                        <span className="min-w-0 flex-1">{row.right ? row.right.text || ' ' : ''}</span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="max-h-72 overflow-y-auto bg-white divide-y divide-gray-100/60">
-                {block.displayRows.map((row, idx) => {
-                  if (row.kind === 'collapsed') {
-                    return (
-                      <div
-                        key={`ucol-${idx}`}
-                        className="px-2 py-0.5 bg-gray-50 text-[10px] text-gray-400 text-center select-none"
-                      >
-                        ⋯ {row.hiddenCount} unchanged line{row.hiddenCount === 1 ? '' : 's'} ⋯
-                      </div>
-                    );
-                  }
-                  const isDel = row.kind === 'del';
-                  const isAdd = row.kind === 'add';
-                  return (
-                    <div
-                      key={`uln-${idx}`}
-                      className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
-                        isDel
-                          ? 'bg-red-50/80 text-red-900'
-                          : isAdd
-                            ? 'bg-emerald-50/80 text-emerald-900'
-                            : 'text-gray-600'
-                      }`}
+            );
+          })}
+        </div>
+      )}
+
+      {usesRevisionDiffApi && revDiffQuery.isLoading ? (
+        <div className="rounded-lg border border-gray-200 bg-white px-3 py-3 text-[11px] text-gray-500 text-center">
+          Loading revision diff...
+        </div>
+      ) : usesRevisionDiffApi && revDiffQuery.isError ? (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-700">
+          {revDiffQuery.error instanceof Error
+            ? revDiffQuery.error.message
+            : 'Unable to load revision diff.'}
+        </div>
+      ) : usesRevisionDiffApi && computedBlocks.length === 0 && binaryChanges.length === 0 ? (
+        <div className="rounded-lg border border-gray-200 bg-white px-3 py-3 text-[11px] text-gray-500 text-center">
+          {normalizedSelection.compareTo === 'prev' && normalizedSelection.revNum > 1
+            ? `No changes between v${normalizedSelection.revNum - 1} and v${normalizedSelection.revNum}.`
+            : `No changes recorded in v${normalizedSelection.revNum}.`}
+        </div>
+      ) : (
+        computedBlocks.map((block) => {
+          const fileInfo = fileChangeByPath.get(block.filePath);
+          const effectiveKind = block.changeKindOverride ?? fileInfo?.changeKind;
+          const isNewFile = effectiveKind === 'added';
+          const isDeletedFile = effectiveKind === 'deleted';
+
+          return (
+            <div
+              key={block.key}
+              className="rounded-lg border border-gray-200 overflow-hidden text-[11px] font-mono"
+            >
+              <div className="px-2 py-1 bg-gray-50 border-b border-gray-200 text-[10px] text-gray-600 flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 min-w-0 truncate">
+                  <span className="font-semibold text-gray-800 truncate">
+                    {block.filePath}
+                    {!isNewFile && !isDeletedFile && block.startLine > 1 ? `:${block.startLine}` : ''}
+                  </span>
+                  {block.noOpBadge && (
+                    <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 shrink-0">
+                      ALREADY ON MAIN
+                    </span>
+                  )}
+                  {isNewFile && (
+                    <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 shrink-0">
+                      NEW FILE · +{block.addCount} line{block.addCount === 1 ? '' : 's'}
+                    </span>
+                  )}
+                  {isDeletedFile && (
+                    <span className="font-sans text-[9px] font-bold px-1.5 py-0.2 rounded bg-red-100 text-red-700 shrink-0">
+                      DELETED FILE · -{block.delCount} line{block.delCount === 1 ? '' : 's'}
+                    </span>
+                  )}
+                  {!isNewFile && !isDeletedFile && !block.noOpBadge && (
+                    <span className="text-[10px] text-gray-400 shrink-0">
+                      +{block.addCount}/-{block.delCount}
+                    </span>
+                  )}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {!usesRevisionDiffApi && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenFileTab(block.filePath)}
+                      className="font-sans text-[10px] font-medium text-indigo-700 hover:underline inline-flex items-center gap-0.5"
                     >
-                      <span className="w-6 text-right text-gray-400 select-none shrink-0">
-                        {isAdd ? row.newLine ?? '' : row.oldLine ?? ''}
-                      </span>
-                      <span
-                        className={`w-3 select-none shrink-0 font-semibold ${
-                          isDel ? 'text-red-600' : isAdd ? 'text-emerald-600' : 'text-gray-300'
+                      <ExternalLink className="w-2.5 h-2.5" />
+                      Open Full Tab
+                    </button>
+                  )}
+                  <span>{block.statusLabel}</span>
+                </div>
+              </div>
+              {!block.hasDiffChanges ? (
+                <div className="px-2.5 py-2 text-[11px] text-gray-500 bg-white font-sans">
+                  {block.noOpBadge
+                    ? 'No remaining changes — this file already matches main.'
+                    : 'No textual line changes (line endings normalized).'}
+                </div>
+              ) : diffLayout === 'side-by-side' && block.sideBySideRows ? (
+                <div className="max-h-72 overflow-y-auto divide-y divide-gray-100 bg-white">
+                  {block.sideBySideRows.map((row, idx) => {
+                    if (row.kind === 'collapsed') {
+                      return (
+                        <div
+                          key={`col-${idx}`}
+                          className="px-2 py-0.5 bg-gray-50 text-[10px] text-gray-400 text-center select-none"
+                        >
+                          ⋯ {row.hiddenCount} unchanged line{row.hiddenCount === 1 ? '' : 's'} ⋯
+                        </div>
+                      );
+                    }
+                    if (row.kind === 'context') {
+                      return (
+                        <div
+                          key={`ctx-${idx}`}
+                          className="grid grid-cols-2 divide-x divide-gray-200 text-gray-600"
+                        >
+                          <div className="flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words">
+                            <span className="w-6 text-right text-gray-400 select-none shrink-0">
+                              {row.oldLine ?? ''}
+                            </span>
+                            <span className="min-w-0 flex-1">{row.text || ' '}</span>
+                          </div>
+                          <div className="flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words">
+                            <span className="w-6 text-right text-gray-400 select-none shrink-0">
+                              {row.newLine ?? ''}
+                            </span>
+                            <span className="min-w-0 flex-1">{row.text || ' '}</span>
+                          </div>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div key={`chg-${idx}`} className="grid grid-cols-2 divide-x divide-gray-200">
+                        <div
+                          className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
+                            row.left ? 'bg-red-50/80 text-red-900' : 'bg-gray-50/40 text-gray-300'
+                          }`}
+                        >
+                          <span className="w-6 text-right text-red-400 select-none shrink-0">
+                            {row.left?.line ?? ''}
+                          </span>
+                          <span className="min-w-0 flex-1">{row.left ? row.left.text || ' ' : ''}</span>
+                        </div>
+                        <div
+                          className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
+                            row.right
+                              ? 'bg-emerald-50/80 text-emerald-900'
+                              : 'bg-gray-50/40 text-gray-300'
+                          }`}
+                        >
+                          <span className="w-6 text-right text-emerald-500 select-none shrink-0">
+                            {row.right?.line ?? ''}
+                          </span>
+                          <span className="min-w-0 flex-1">{row.right ? row.right.text || ' ' : ''}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="max-h-72 overflow-y-auto bg-white divide-y divide-gray-100/60">
+                  {block.displayRows.map((row, idx) => {
+                    if (row.kind === 'collapsed') {
+                      return (
+                        <div
+                          key={`ucol-${idx}`}
+                          className="px-2 py-0.5 bg-gray-50 text-[10px] text-gray-400 text-center select-none"
+                        >
+                          ⋯ {row.hiddenCount} unchanged line{row.hiddenCount === 1 ? '' : 's'} ⋯
+                        </div>
+                      );
+                    }
+                    const isDel = row.kind === 'del';
+                    const isAdd = row.kind === 'add';
+                    return (
+                      <div
+                        key={`uln-${idx}`}
+                        className={`flex gap-1.5 px-2 py-0.5 whitespace-pre-wrap break-words ${
+                          isDel
+                            ? 'bg-red-50/80 text-red-900'
+                            : isAdd
+                              ? 'bg-emerald-50/80 text-emerald-900'
+                              : 'text-gray-600'
                         }`}
                       >
-                        {isDel ? '-' : isAdd ? '+' : ' '}
-                      </span>
-                      <span className="min-w-0 flex-1">{row.text || ' '}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        );
-      })}
+                        <span className="w-6 text-right text-gray-400 select-none shrink-0">
+                          {isAdd ? row.newLine ?? '' : row.oldLine ?? ''}
+                        </span>
+                        <span
+                          className={`w-3 select-none shrink-0 font-semibold ${
+                            isDel ? 'text-red-600' : isAdd ? 'text-emerald-600' : 'text-gray-300'
+                          }`}
+                        >
+                          {isDel ? '-' : isAdd ? '+' : ' '}
+                        </span>
+                        <span className="min-w-0 flex-1">{row.text || ' '}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })
+      )}
 
       {diffSlice.hasOverflow && (
         <button
@@ -768,6 +1039,11 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
 
   const [filter, setFilter] = useState<'open' | 'staged' | 'history'>('open');
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
+  const [expandedDiffCompareInit, setExpandedDiffCompareInit] = useState<{
+    proposalId: string;
+    compareTo: ProposalRevisionCompareMode;
+    nonce: number;
+  } | null>(null);
   const [expandedSupersedesId, setExpandedSupersedesId] = useState<string | null>(null);
   const [expandedNestedDiffId, setExpandedNestedDiffId] = useState<string | null>(null);
   const [expandedRationaleIds, setExpandedRationaleIds] = useState<Record<string, boolean>>({});
@@ -1446,9 +1722,21 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
           </h3>
           <div className="flex items-center gap-1 shrink-0">
             {proposal.revision_number > 1 && (
-              <span className="font-mono text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+              <button
+                type="button"
+                onClick={() => {
+                  setExpandedDiffId(proposal.id);
+                  setExpandedDiffCompareInit((prev) => ({
+                    proposalId: proposal.id,
+                    compareTo: 'prev',
+                    nonce: (prev?.nonce ?? 0) + 1,
+                  }));
+                }}
+                title={`Inspect revision history (v1–v${proposal.revision_number})`}
+                className="font-mono text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 hover:bg-indigo-100 hover:text-indigo-800 transition-colors cursor-pointer"
+              >
                 v{proposal.revision_number}
-              </span>
+              </button>
             )}
             {isStaged && (
               <span
@@ -1818,13 +2106,23 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
         />
 
         {/* Expanded Inline Diff */}
-        {hasHunks && isDiffExpanded && (
+        {(hasHunks || proposal.revision_number > 1) && isDiffExpanded && (
           <ProposalExpandedDiff
             projectId={projectId}
             proposal={proposal}
             diffLayout={diffLayout}
             fileChangeByPath={fileChangeByPath}
             isInspecting={isInspecting}
+            initialCompareTo={
+              expandedDiffCompareInit?.proposalId === proposal.id
+                ? expandedDiffCompareInit.compareTo
+                : 'base'
+            }
+            initialCompareNonce={
+              expandedDiffCompareInit?.proposalId === proposal.id
+                ? expandedDiffCompareInit.nonce
+                : 0
+            }
             onToggleOverlay={
               isOpen ? () => setInspectedProposalId(isInspecting ? null : proposal.id) : undefined
             }
@@ -1869,10 +2167,21 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
                   </button>
                 ))}
 
-              {hasHunks && (
+              {(hasHunks || proposal.revision_number > 1) && (
                 <button
                   type="button"
-                  onClick={() => setExpandedDiffId(isDiffExpanded ? null : proposal.id)}
+                  onClick={() => {
+                    if (isDiffExpanded) {
+                      setExpandedDiffId(null);
+                    } else {
+                      setExpandedDiffId(proposal.id);
+                      setExpandedDiffCompareInit((prev) => ({
+                        proposalId: proposal.id,
+                        compareTo: 'base',
+                        nonce: (prev?.nonce ?? 0) + 1,
+                      }));
+                    }
+                  }}
                   className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
                     isDiffExpanded
                       ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
@@ -2092,10 +2401,21 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
         {!isOpen && (
           <div className="pt-1.5 border-t border-gray-100 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
-              {hasHunks && (
+              {(hasHunks || proposal.revision_number > 1) && (
                 <button
                   type="button"
-                  onClick={() => setExpandedDiffId(isDiffExpanded ? null : proposal.id)}
+                  onClick={() => {
+                    if (isDiffExpanded) {
+                      setExpandedDiffId(null);
+                    } else {
+                      setExpandedDiffId(proposal.id);
+                      setExpandedDiffCompareInit((prev) => ({
+                        proposalId: proposal.id,
+                        compareTo: 'base',
+                        nonce: (prev?.nonce ?? 0) + 1,
+                      }));
+                    }
+                  }}
                   className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
                     isDiffExpanded
                       ? 'bg-indigo-50 text-indigo-800 border-indigo-200'

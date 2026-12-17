@@ -216,3 +216,65 @@ export const ProposalSchema = z.object({
   updated_at: z.string().datetime(),
 });
 export type Proposal = z.infer<typeof ProposalSchema>;
+
+// ---- In-Place Proposal Revision History & Interdiffs ----
+
+export const ProposalRevisionCompareModeSchema = z.enum(['base', 'prev']);
+export type ProposalRevisionCompareMode = z.infer<typeof ProposalRevisionCompareModeSchema>;
+
+export const ProposalRevisionChangeKindSchema = z.enum(['added', 'modified', 'deleted']);
+export type ProposalRevisionChangeKind = z.infer<typeof ProposalRevisionChangeKindSchema>;
+
+export const ProposalRevisionSummarySchema = z.object({
+  revision_number: z.number().int().min(1),
+  commit_oid: z.string().min(7).max(64),
+  base_commit_oid: z.string().min(7).max(64),
+  author_name: z.string().max(200),
+  created_at: z.string(),
+  subject: z.string().max(400),
+  /** True when `base_commit_oid` differs from the prior revision's `base_commit_oid`. */
+  rebased: z.boolean(),
+});
+export type ProposalRevisionSummary = z.infer<typeof ProposalRevisionSummarySchema>;
+
+export const ProposalRevisionListResponseSchema = z.object({
+  proposal_id: z.string().min(1),
+  current_revision: z.number().int().min(1),
+  /** True if the revision chain exceeded the server cap (e.g. 50 revisions). */
+  truncated: z.boolean(),
+  /** Proposal revisions ordered ascending (`v1..vN`). */
+  revisions: z.array(ProposalRevisionSummarySchema),
+});
+export type ProposalRevisionListResponse = z.infer<typeof ProposalRevisionListResponseSchema>;
+
+export const ProposalRevisionBinaryChangeSchema = z.object({
+  path: z.string().min(1).max(500),
+  change_kind: ProposalRevisionChangeKindSchema,
+  before_size: z.number().int().nonnegative().nullable(),
+  after_size: z.number().int().nonnegative().nullable(),
+});
+export type ProposalRevisionBinaryChange = z.infer<typeof ProposalRevisionBinaryChangeSchema>;
+
+export const ProposalRevisionTextFileDiffSchema = z.object({
+  before: z.string(),
+  after: z.string(),
+  change_kind: ProposalRevisionChangeKindSchema,
+});
+export type ProposalRevisionTextFileDiff = z.infer<typeof ProposalRevisionTextFileDiffSchema>;
+
+export const ProposalRevisionDiffResponseSchema = z.object({
+  proposal_id: z.string().min(1),
+  revision_number: z.number().int().min(1),
+  current_revision: z.number().int().min(1),
+  compare_to: ProposalRevisionCompareModeSchema,
+  /** `null` when comparing against `base`; `N - 1` when comparing against `prev`. */
+  compared_from_revision: z.number().int().min(1).nullable(),
+  from_commit_oid: z.string().min(7).max(64),
+  to_commit_oid: z.string().min(7).max(64),
+  rebased: z.boolean(),
+  subject: z.string().max(400),
+  created_at: z.string(),
+  files: z.record(z.string(), ProposalRevisionTextFileDiffSchema),
+  binary_changes: z.array(ProposalRevisionBinaryChangeSchema),
+});
+export type ProposalRevisionDiffResponse = z.infer<typeof ProposalRevisionDiffResponseSchema>;

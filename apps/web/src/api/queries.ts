@@ -12,6 +12,7 @@ import type {
   ProjectInviteRole,
   ProjectMemberRole,
   PromoteCommentRequest,
+  ProposalRevisionCompareMode,
   RegisterAgentRequest,
   RejectProposalRequest,
   RenameFileRequest,
@@ -31,6 +32,14 @@ export const queryKeys = {
   proposals: (projectId: string) => ['project', projectId, 'proposals'] as const,
   proposal: (projectId: string, proposalId: string) =>
     ['project', projectId, 'proposal', proposalId] as const,
+  proposalRevisions: (projectId: string, proposalId: string) =>
+    ['project', projectId, 'proposal-revisions', proposalId] as const,
+  proposalRevisionDiff: (
+    projectId: string,
+    proposalId: string,
+    revNum: number,
+    compareTo: ProposalRevisionCompareMode,
+  ) => ['project', projectId, 'proposal-revision-diff', proposalId, revNum, compareTo] as const,
   proposalConflicts: (projectId: string, proposalId: string) =>
     ['project', projectId, 'proposal-conflicts', proposalId] as const,
   clashGroups: (projectId: string) => ['project', projectId, 'clash-groups'] as const,
@@ -96,6 +105,42 @@ export function useProposalDetail(projectId: string | null, proposalId: string |
     queryFn: () => apiClient.getProposal(projectId!, proposalId!),
     enabled: Boolean(projectId && proposalId),
     staleTime: 30_000,
+  });
+}
+
+export function useProposalRevisions(
+  projectId: string | null,
+  proposalId: string | null,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey:
+      projectId && proposalId
+        ? queryKeys.proposalRevisions(projectId, proposalId)
+        : ['project', 'none', 'proposal-revisions'],
+    queryFn: () => apiClient.listProposalRevisions(projectId!, proposalId!),
+    enabled: Boolean(projectId && proposalId && enabled),
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useProposalRevisionDiff(
+  projectId: string | null,
+  proposalId: string | null,
+  revNum: number | null,
+  compareTo: ProposalRevisionCompareMode,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey:
+      projectId && proposalId && revNum !== null
+        ? queryKeys.proposalRevisionDiff(projectId, proposalId, revNum, compareTo)
+        : ['project', 'none', 'proposal-revision-diff'],
+    queryFn: () => apiClient.getProposalRevisionDiff(projectId!, proposalId!, revNum!, compareTo),
+    enabled: Boolean(projectId && proposalId && revNum !== null && revNum >= 1 && enabled),
+    staleTime: 60_000,
+    retry: false,
   });
 }
 
