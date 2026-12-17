@@ -733,7 +733,60 @@ describe('Read-Only Git Smart HTTP, Signed Canonical PDF Links & MCP Search/PDF 
     );
     const proposerToken = propAgent.data.agent_token;
 
-    // 2. MCP get_compiled_pdf_link returns both signed_git_url (read-only) and signed_git_push_url (gitpush_)
+    // 2a. Dedicated MCP get_git_remote returns both signed_git_url (read-only) and signed_git_push_url (gitpush_) for proposers,
+    //     while omitting signed_git_push_url for observers.
+    const observerAgent = await apiJson<{ agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { handle: 'git-observer', display_name: 'Git Observer', capability: 'observer' },
+      },
+    );
+    const observerRemoteCall = await mcpCall(
+      harness.baseUrl,
+      pid,
+      observerAgent.data.agent_token,
+      'tools/call',
+      {
+        name: 'get_git_remote',
+        arguments: {},
+      },
+    );
+    expect(observerRemoteCall.body.result?.isError).toBeFalsy();
+    const observerRemote = parseToolJson<{
+      signed_git_url: string;
+      can_push_proposals: boolean;
+      signed_git_push_url: string | null;
+      git_push_proposal_command: string | null;
+    }>(observerRemoteCall.body);
+    expect(observerRemote.signed_git_url).toContain('colatex:gitsig_');
+    expect(observerRemote.can_push_proposals).toBe(false);
+    expect(observerRemote.signed_git_push_url).toBeNull();
+    expect(observerRemote.git_push_proposal_command).toBeNull();
+
+    const proposerRemoteCall = await mcpCall(harness.baseUrl, pid, proposerToken, 'tools/call', {
+      name: 'get_git_remote',
+      arguments: {},
+    });
+    expect(proposerRemoteCall.body.result?.isError).toBeFalsy();
+    const proposerRemote = parseToolJson<{
+      signed_git_url: string;
+      can_push_proposals: boolean;
+      signed_git_push_url: string;
+      git_push_proposal_command: string;
+      git_update_proposal_command: string;
+      proposal_ref: string;
+    }>(proposerRemoteCall.body);
+    expect(proposerRemote.signed_git_url).toContain('colatex:gitsig_');
+    expect(proposerRemote.can_push_proposals).toBe(true);
+    expect(proposerRemote.signed_git_push_url).toContain('colatex:gitpush_');
+    expect(proposerRemote.git_push_proposal_command).toContain('HEAD:refs/for/proposal');
+    expect(proposerRemote.git_update_proposal_command).toContain('HEAD:refs/for/proposal/<PROPOSAL_ID>');
+    expect(proposerRemote.proposal_ref).toBe('HEAD:refs/for/proposal');
+
+    // 2b. MCP get_compiled_pdf_link also continues returning signed_git_url & signed_git_push_url for backwards compatibility
     const linkCall = await mcpCall(harness.baseUrl, pid, proposerToken, 'tools/call', {
       name: 'get_compiled_pdf_link',
       arguments: {},

@@ -127,6 +127,7 @@ describe('MCP Streamable HTTP Gateway (/mcp)', () => {
         'endorse_message',
         'get_compiled_pdf_link',
         'get_compiler_info',
+        'get_git_remote',
         'get_project_instructions',
         'list_comments',
         'list_discussions',

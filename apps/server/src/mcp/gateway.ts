@@ -488,7 +488,7 @@ export function createBoundMcpServer(
         resources: {},
       },
       instructions:
-        'You are connected to CoLaTeX Hub, a collaborative LaTeX authoring workspace where agent edits are submitted as isolated Proposals for human review. Before proposing edits, call `get_project_instructions` (or read `colatex://project/AGENTS.md`) to load the project canonical `AGENTS.md` notation, citation, and collaboration rules. Always read files via `read_document` and pass its `rev_id` as `base_rev_id` when proposing changes to existing files. For multi-file or binary-figure proposals, you can also call `get_compiled_pdf_link` to obtain a short-lived signed Git push URL (`gitpush_...`) and push directly to `HEAD:refs/for/proposal` (or `HEAD:refs/for/proposal/<PROPOSAL_ID>`).' +
+        'You are connected to CoLaTeX Hub, a collaborative LaTeX authoring workspace where agent edits are submitted as isolated Proposals for human review. Before proposing edits, call `get_project_instructions` (or read `colatex://project/AGENTS.md`) to load the project canonical `AGENTS.md` notation, citation, and collaboration rules. Always read files via `read_document` and pass its `rev_id` as `base_rev_id` when proposing changes to existing files. For Git clone/pull or multi-file and binary-figure proposals, call `get_git_remote` to obtain short-lived signed Git URLs (`gitsig_...` for read, `gitpush_...` for pushing directly to `HEAD:refs/for/proposal` or `HEAD:refs/for/proposal/<PROPOSAL_ID>`).' +
         compilerHandshakeSuffix,
     },
   );
@@ -1449,10 +1449,100 @@ export function createBoundMcpServer(
     },
   );
 
-  // 21. get_compiled_pdf_link
+  const buildSignedGitSyncInfo = (pid: string) => {
+    const gitClonePath = `/git/${encodeURIComponent(pid)}.git`;
+    const signedGit = signedTokens
+      ? signedTokens.signGitRead(pid, ctx.principal.id, 900, ctx.tokenId)
+      : null;
+    const signedGitUrl = signedGit
+      ? buildSignedGitUrl(requestOrigin, pid, signedGit.token)
+      : null;
+    const gitCloneCommand = signedGitUrl ? `git clone "${signedGitUrl}" paper` : null;
+    const gitPullCommand = signedGitUrl ? `git pull "${signedGitUrl}" main` : null;
+
+    let canPropose = false;
+    try {
+      kernel.middleware.authorize(ctx, pid, {
+        requiredCapability: 'proposer',
+        isWrite: false,
+        action: 'git.check_push_capability',
+      });
+      canPropose = true;
+    } catch {
+      canPropose = false;
+    }
+
+    const signedGitPush =
+      canPropose && signedTokens
+        ? signedTokens.signGitPush(pid, ctx.principal.id, 900, ctx.tokenId)
+        : null;
+    const signedGitPushUrl = signedGitPush
+      ? buildSignedGitUrl(requestOrigin, pid, signedGitPush.token)
+      : null;
+    const gitPushProposalCommand = signedGitPushUrl
+      ? `git push "${signedGitPushUrl}" HEAD:refs/for/proposal`
+      : null;
+    const gitUpdateProposalCommand = signedGitPushUrl
+      ? `git push "${signedGitPushUrl}" HEAD:refs/for/proposal/<PROPOSAL_ID>`
+      : null;
+
+    return {
+      gitClonePath,
+      signedGit,
+      signedGitUrl,
+      gitCloneCommand,
+      gitPullCommand,
+      canPropose,
+      signedGitPush,
+      signedGitPushUrl,
+      gitPushProposalCommand,
+      gitUpdateProposalCommand,
+    };
+  };
+
+  // 21. get_git_remote
+  server.tool(
+    'get_git_remote',
+    'Get short-lived signed Git Smart HTTP URLs and ready-to-run commands for `git clone` / `git pull` (`gitsig_...`, read-only) and, for proposer-capable callers, pushing local commits (both text files and binary figures/assets, up to 200 files / 50 MB) directly as isolated CoLaTeX Proposals (`gitpush_...` -> `HEAD:refs/for/proposal` or `HEAD:refs/for/proposal/<PROPOSAL_ID>`).',
+    {
+      project_id: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        const pid = resolveProjectId(defaultProjectId, args.project_id);
+        kernel.middleware.authorize(ctx, pid, {
+          requiredCapability: 'observer',
+          action: 'git.get_remote',
+        });
+
+        const gitInfo = buildSignedGitSyncInfo(pid);
+        return jsonToolResult({
+          project_id: pid,
+          git_clone_path: gitInfo.gitClonePath,
+          signed_git_url: gitInfo.signedGitUrl,
+          git_clone_command: gitInfo.gitCloneCommand,
+          git_pull_command: gitInfo.gitPullCommand,
+          can_push_proposals: gitInfo.canPropose,
+          signed_git_push_url: gitInfo.signedGitPushUrl,
+          git_push_proposal_command: gitInfo.gitPushProposalCommand,
+          git_update_proposal_command: gitInfo.gitUpdateProposalCommand,
+          proposal_ref: 'HEAD:refs/for/proposal',
+          update_proposal_ref_template: 'HEAD:refs/for/proposal/<PROPOSAL_ID>',
+          notes: gitInfo.canPropose
+            ? 'Direct pushes to refs/heads/main are blocked. Commit text files and binary figures locally, pull latest main first if needed, and push to HEAD:refs/for/proposal (new Proposal) or HEAD:refs/for/proposal/<PROPOSAL_ID> (update existing Proposal).'
+            : 'Push URL omitted because this caller does not currently have proposer capability (or agents are paused/read-only).',
+          expires_at: gitInfo.signedGitPush?.expiresAt ?? gitInfo.signedGit?.expiresAt ?? null,
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  // 22. get_compiled_pdf_link
   server.tool(
     'get_compiled_pdf_link',
-    'Get short-lived signed download URLs for the latest compiled canonical PDF, a read-only signed Git URL (`gitsig_...`) for `git clone` / `git pull`, and (for proposer-capable callers) a writable signed Git proposal-push URL (`gitpush_...`) + ready-to-run `git push ... HEAD:refs/for/proposal` and `HEAD:refs/for/proposal/<PROPOSAL_ID>` commands supporting both text files and binary figures/assets.',
+    'Get short-lived signed download URLs for the latest compiled canonical PDF (and also includes signed Git clone/pull and proposal-push URLs; prefer `get_git_remote` when you only need Git sync/push URLs).',
     {
       project_id: z.string().optional(),
       compile_if_missing: z.boolean().default(false),
@@ -1482,47 +1572,13 @@ export function createBoundMcpServer(
           }
         }
 
-        const gitClonePath = `/git/${encodeURIComponent(pid)}.git`;
-        const signedGit = signedTokens
-          ? signedTokens.signGitRead(pid, ctx.principal.id, 900, ctx.tokenId)
-          : null;
-        const signedGitUrl = signedGit
-          ? buildSignedGitUrl(requestOrigin, pid, signedGit.token)
-          : null;
-        const gitCloneCommand = signedGitUrl ? `git clone "${signedGitUrl}" paper` : null;
-        const gitPullCommand = signedGitUrl ? `git pull "${signedGitUrl}" main` : null;
-
-        let canPropose = false;
-        try {
-          kernel.middleware.authorize(ctx, pid, {
-            requiredCapability: 'proposer',
-            isWrite: false,
-            action: 'git.check_push_capability',
-          });
-          canPropose = true;
-        } catch {
-          canPropose = false;
-        }
-
-        const signedGitPush =
-          canPropose && signedTokens
-            ? signedTokens.signGitPush(pid, ctx.principal.id, 900, ctx.tokenId)
-            : null;
-        const signedGitPushUrl = signedGitPush
-          ? buildSignedGitUrl(requestOrigin, pid, signedGitPush.token)
-          : null;
-        const gitPushProposalCommand = signedGitPushUrl
-          ? `git push "${signedGitPushUrl}" HEAD:refs/for/proposal`
-          : null;
-        const gitUpdateProposalCommand = signedGitPushUrl
-          ? `git push "${signedGitPushUrl}" HEAD:refs/for/proposal/<PROPOSAL_ID>`
-          : null;
+        const gitInfo = buildSignedGitSyncInfo(pid);
 
         let pdfPath: string | null = null;
         let signedDownloadPath: string | null = null;
         let signedDownloadUrl: string | null = null;
         let pdfCurlCommand: string | null = null;
-        let expiresAt: string | null = signedGit?.expiresAt ?? null;
+        let expiresAt: string | null = gitInfo.signedGit?.expiresAt ?? null;
 
         if (buildId && serverCompiler) {
           const signed = serverCompiler.createSignedPdfToken(
@@ -1543,13 +1599,13 @@ export function createBoundMcpServer(
 
         return jsonToolResult({
           project_id: pid,
-          git_clone_path: gitClonePath,
-          signed_git_url: signedGitUrl,
-          git_clone_command: gitCloneCommand,
-          git_pull_command: gitPullCommand,
-          signed_git_push_url: signedGitPushUrl,
-          git_push_proposal_command: gitPushProposalCommand,
-          git_update_proposal_command: gitUpdateProposalCommand,
+          git_clone_path: gitInfo.gitClonePath,
+          signed_git_url: gitInfo.signedGitUrl,
+          git_clone_command: gitInfo.gitCloneCommand,
+          git_pull_command: gitInfo.gitPullCommand,
+          signed_git_push_url: gitInfo.signedGitPushUrl,
+          git_push_proposal_command: gitInfo.gitPushProposalCommand,
+          git_update_proposal_command: gitInfo.gitUpdateProposalCommand,
           build_id: buildId,
           status: report?.status ?? null,
           engine: report?.engine ?? null,
