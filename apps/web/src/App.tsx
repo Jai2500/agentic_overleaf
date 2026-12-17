@@ -534,12 +534,43 @@ const ProjectWorkspace: React.FC<{
 
   const handleSelectProposalById = (proposalId: string) => {
     const id = `prp:${proposalId}`;
+    const clearFilters = () => {
+      const store = useWorkspaceStore.getState();
+      store.setOrchestrationSectionFilter(null);
+      store.setOrchestrationAgentFilter(null);
+    };
+
     const inClosed = triageQueue.historyItems.some((i) => i.id === id);
     if (inClosed) {
       setOrchestrationQueueMode('history');
-    } else {
-      setOrchestrationQueueMode('open');
+      clearFilters();
+      setSelectedOrchestrationItemId(id);
+      return;
     }
+
+    const inOpenDirect = triageQueue.activeItems.find((i) => i.id === id);
+    if (inOpenDirect) {
+      setOrchestrationQueueMode('open');
+      if (!visibleOrchestrationItems.some((i) => i.id === id)) {
+        clearFilters();
+      }
+      setSelectedOrchestrationItemId(id);
+      return;
+    }
+
+    const inOpenClash = triageQueue.activeItems.find(
+      (i) => i.kind === 'clash_group' && i.proposals.some((p) => p.id === proposalId),
+    );
+    if (inOpenClash) {
+      setOrchestrationQueueMode('open');
+      if (!visibleOrchestrationItems.some((i) => i.id === inOpenClash.id)) {
+        clearFilters();
+      }
+      setSelectedOrchestrationItemId(inOpenClash.id);
+      return;
+    }
+
+    setOrchestrationQueueMode('open');
     setSelectedOrchestrationItemId(id);
   };
 

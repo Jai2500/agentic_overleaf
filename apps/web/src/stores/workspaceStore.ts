@@ -258,6 +258,7 @@ export interface WorkspaceStoreState {
 
   // Inspection & modal states
   inspectedProposalId: string | null;
+  proposalJumpNonce: number;
   clashResolverProposalId: string | null;
   activeCommentThreadId: string | null;
   selectedDiscussionId: string | null;
@@ -458,6 +459,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       collapseAgentChatter: false,
 
       inspectedProposalId: null,
+      proposalJumpNonce: 0,
       clashResolverProposalId: null,
       activeCommentThreadId: null,
       selectedDiscussionId: null,
@@ -499,6 +501,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           openProposalTabs: [],
           activeProposalTabId: null,
           inspectedProposalId: null,
+      proposalJumpNonce: 0,
           clashResolverProposalId: null,
           activeCommentThreadId: null,
           selectedDiscussionId: null,
@@ -675,11 +678,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           drawerOpen: true,
         }),
       openProposalInDrawer: (proposalId) =>
-        set({
+        set((state) => ({
           inspectedProposalId: proposalId,
+          proposalJumpNonce: state.proposalJumpNonce + 1,
           activeDrawerTab: 'proposals',
           drawerOpen: true,
-        }),
+        })),
       setConnectAgentModalOpen: (open) => set({ connectAgentModalOpen: open }),
       setProvenanceModalOpen: (open) => set({ provenanceModalOpen: open }),
 

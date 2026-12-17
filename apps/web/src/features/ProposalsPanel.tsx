@@ -682,6 +682,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
   const qc = useQueryClient();
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const inspectedProposalId = useWorkspaceStore((s) => s.inspectedProposalId);
+  const proposalJumpNonce = useWorkspaceStore((s) => s.proposalJumpNonce);
   const setInspectedProposalId = useWorkspaceStore((s) => s.setInspectedProposalId);
   const setClashResolverProposalId = useWorkspaceStore((s) => s.setClashResolverProposalId);
   const setProposalPreview = useWorkspaceStore((s) => s.setProposalPreview);
@@ -718,6 +719,8 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
   const [openActionMenuId, setOpenActionMenuId] = useState<string | null>(null);
   const [linkingMenuProposalId, setLinkingMenuProposalId] = useState<string | null>(null);
   const [diffLayout, setDiffLayout] = useState<'inline' | 'side-by-side'>('inline');
+  const panelListRef = useRef<HTMLDivElement | null>(null);
+  const lastHandledJumpNonceRef = useRef<number>(0);
 
   useEffect(() => {
     if (!openActionMenuId) {
@@ -785,6 +788,83 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
     () => (activeFileId ? files.find((f) => f.id === activeFileId) ?? null : null),
     [files, activeFileId],
   );
+
+  useEffect(() => {
+    if (!isVisible || !inspectedProposalId || proposalJumpNonce <= lastHandledJumpNonceRef.current) {
+      return;
+    }
+    const target = proposals.find((p) => p.id === inspectedProposalId);
+    if (!target) return;
+    lastHandledJumpNonceRef.current = proposalJumpNonce;
+
+    const isClosed =
+      target.status === 'merged' ||
+      target.status === 'rejected' ||
+      target.status === 'superseded' ||
+      target.status === 'withdrawn';
+
+    if (isClosed) {
+      setFilter('history');
+      setExpandedDiffId(target.id);
+      if (reviewAlignmentMode === 'aligned') {
+        setReviewAlignmentMode('list_all');
+      }
+    } else {
+      const isPrivateOwn =
+        target.visibility === 'owner_staged' && target.owner_user_id === currentPrincipal.id;
+      if (filter === 'history' || (filter === 'staged' && !isPrivateOwn)) {
+        setFilter('open');
+      }
+      // If target is hidden as a superseded older version under another open proposal, auto-expand that parent.
+      const rawOpen = proposals.filter((p) => p.status === 'open' || p.status === 'draft');
+      const { supersededIds } = filterTopLevelActiveProposals(rawOpen);
+      if (supersededIds.has(target.id)) {
+        const parent = rawOpen.find(
+          (p) =>
+            !supersededIds.has(p.id) &&
+            (p.supersedes_proposal_ids ?? []).some(
+              (sid) => sid === target.id || (sid.length >= 6 && target.id.startsWith(sid)),
+            ),
+        );
+        if (parent) {
+          setExpandedSupersedesId(parent.id);
+          setExpandedNestedDiffId(target.id);
+        }
+      }
+      // If aligned mode would hide a proposal touching a different file, switch to list_all so it's visible.
+      if (reviewAlignmentMode === 'aligned') {
+        const touchesActiveFile = Boolean(
+          activeFile &&
+            (target.files_touched.includes(activeFile.path) ||
+              (target.hunks ?? []).some((h) => h.file_path === activeFile.path)),
+        );
+        if (!touchesActiveFile) {
+          setReviewAlignmentMode('list_all');
+        }
+      }
+    }
+
+    const rafId = window.requestAnimationFrame(() => {
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(target.id)
+          : target.id.replace(/["\\]/g, '\\$&');
+      const container = panelListRef.current ?? document;
+      const el = container.querySelector<HTMLElement>(`[data-proposal-card-id="${escaped}"]`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    isVisible,
+    inspectedProposalId,
+    proposalJumpNonce,
+    proposals,
+    currentPrincipal.id,
+    filter,
+    reviewAlignmentMode,
+    setReviewAlignmentMode,
+    activeFile,
+  ]);
 
   const filtered = useMemo(() => {
     if (filter === 'history') {
@@ -1277,6 +1357,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
     return (
       <article
         key={proposal.id}
+        data-proposal-card-id={proposal.id}
         className={`relative rounded-xl border p-3 space-y-2 transition-colors bg-white ${
           isConflicted
             ? 'border-red-300 ring-1 ring-red-100'
@@ -1528,7 +1609,12 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
                 return (
                   <div
                     key={supId}
-                    className="rounded-md bg-white border border-gray-200 px-2.5 py-2 space-y-1"
+                    data-proposal-card-id={resolvedId}
+                    className={`rounded-md bg-white border px-2.5 py-2 space-y-1 ${
+                      inspectedProposalId === resolvedId
+                        ? 'border-indigo-400 ring-1 ring-indigo-100'
+                        : 'border-gray-200'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
@@ -1972,7 +2058,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
   };
 
   return (
-    <div className="flex flex-col h-full">
+    <div ref={panelListRef} className="flex flex-col h-full">
       {/* Filter Header */}
       <div className="px-3 py-2 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="inline-flex rounded-lg bg-gray-100 p-0.5 text-[11px]">

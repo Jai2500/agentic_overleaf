@@ -68,6 +68,7 @@ import {
 } from '../../editor/trackChanges';
 import { PrincipalBadge } from '../../components/PrincipalBadge';
 import { MentionTextarea } from '../../components/MentionTextarea';
+import { LinkedMessageText } from '../../components/LinkedMessageText';
 import {
   buildSideBySideRows,
   classifyProposalFileChanges,
@@ -356,7 +357,13 @@ const WideDiscussionView: React.FC<{
                   </div>
                   <ul className="list-disc pl-4 space-y-0.5">
                     {thread.synthesis_card.consensus.map((c, i) => (
-                      <li key={i}>{c}</li>
+                      <li key={i}>
+                        <LinkedMessageText
+                          text={c}
+                          proposals={proposals}
+                          onOpenProposal={onSelectProposalById}
+                        />
+                      </li>
                     ))}
                   </ul>
                 </div>
@@ -368,7 +375,13 @@ const WideDiscussionView: React.FC<{
                   </div>
                   <ul className="list-disc pl-4 space-y-0.5">
                     {thread.synthesis_card.unresolved_tradeoffs.map((t, i) => (
-                      <li key={i}>{t}</li>
+                      <li key={i}>
+                        <LinkedMessageText
+                          text={t}
+                          proposals={proposals}
+                          onOpenProposal={onSelectProposalById}
+                        />
+                      </li>
                     ))}
                   </ul>
                 </div>
@@ -381,7 +394,13 @@ const WideDiscussionView: React.FC<{
                     </div>
                     <ul className="list-disc pl-4 space-y-0.5">
                       {thread.synthesis_card.open_human_questions.map((q, i) => (
-                        <li key={i}>{q}</li>
+                        <li key={i}>
+                          <LinkedMessageText
+                            text={q}
+                            proposals={proposals}
+                            onOpenProposal={onSelectProposalById}
+                          />
+                        </li>
                       ))}
                     </ul>
                   </div>
@@ -422,7 +441,11 @@ const WideDiscussionView: React.FC<{
                 </div>
               </div>
               <p className="text-xs text-gray-800 whitespace-pre-wrap break-words leading-relaxed">
-                {msg.body_md}
+                <LinkedMessageText
+                  text={msg.body_md}
+                  proposals={proposals}
+                  onOpenProposal={onSelectProposalById}
+                />
               </p>
               {canComment && (
                 <div className="flex justify-end">

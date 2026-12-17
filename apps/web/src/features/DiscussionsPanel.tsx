@@ -54,6 +54,7 @@ import {
 } from '../utils/security';
 import { PrincipalBadge } from '../components/PrincipalBadge';
 import { MentionTextarea } from '../components/MentionTextarea';
+import { LinkedMessageText } from '../components/LinkedMessageText';
 
 interface DiscussionsPanelProps {
   project: Project;
@@ -671,7 +672,11 @@ const ThreadDetailView: React.FC<{
                       <ul className="list-disc pl-4 space-y-1 text-[11px] text-indigo-950">
                         {card.consensus.map((c, i) => (
                           <li key={i} className="whitespace-pre-wrap break-words leading-relaxed">
-                            {c}
+                            <LinkedMessageText
+                              text={c}
+                              proposals={proposalsById}
+                              onOpenProposal={openProposalInDrawer}
+                            />
                           </li>
                         ))}
                       </ul>
@@ -686,7 +691,11 @@ const ThreadDetailView: React.FC<{
                       <ul className="list-disc pl-4 space-y-1 text-[11px] text-gray-800">
                         {card.unresolved_tradeoffs.map((t, i) => (
                           <li key={i} className="whitespace-pre-wrap break-words leading-relaxed">
-                            {t}
+                            <LinkedMessageText
+                              text={t}
+                              proposals={proposalsById}
+                              onOpenProposal={openProposalInDrawer}
+                            />
                           </li>
                         ))}
                       </ul>
@@ -703,7 +712,12 @@ const ThreadDetailView: React.FC<{
                           key={i}
                           className="rounded-lg bg-[var(--cx-surface)] border border-indigo-100 px-2.5 py-1.5 text-[11px] text-gray-800 whitespace-pre-wrap break-words leading-relaxed"
                         >
-                          <strong className="text-gray-900">{opt.label}:</strong> {opt.summary}
+                          <strong className="text-gray-900">{opt.label}:</strong>{' '}
+                          <LinkedMessageText
+                            text={opt.summary}
+                            proposals={proposalsById}
+                            onOpenProposal={openProposalInDrawer}
+                          />
                         </div>
                       ))}
                     </div>
@@ -717,7 +731,11 @@ const ThreadDetailView: React.FC<{
                       <ul className="list-disc pl-4 space-y-1 text-[11px] text-gray-800">
                         {card.open_human_questions.map((q, i) => (
                           <li key={i} className="whitespace-pre-wrap break-words leading-relaxed">
-                            {q}
+                            <LinkedMessageText
+                              text={q}
+                              proposals={proposalsById}
+                              onOpenProposal={openProposalInDrawer}
+                            />
                           </li>
                         ))}
                       </ul>
@@ -778,7 +796,11 @@ const ThreadDetailView: React.FC<{
               </div>
 
               <p className="text-xs text-gray-800 whitespace-pre-wrap break-words leading-relaxed">
-                {msg.body_md}
+                <LinkedMessageText
+                  text={msg.body_md}
+                  proposals={proposalsById}
+                  onOpenProposal={openProposalInDrawer}
+                />
               </p>
 
               {/* Non-turn +1 Endorsement & Spawn Proposal */}
