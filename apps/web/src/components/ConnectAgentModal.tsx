@@ -923,7 +923,8 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
                   >
                     Run <code className="font-mono font-semibold" style={{ color: 'var(--cx-text)' }}>git pull</code> anytime to fetch the
                     latest live canonical edits &amp; figures. Direct <code className="font-mono" style={{ color: 'var(--cx-text)' }}>git push</code>{' '}
-                    is disabled — edits go back safely as isolated Proposals via MCP.
+                    to <code className="font-mono" style={{ color: 'var(--cx-text)' }}>main</code> is disabled — push to{' '}
+                    <code className="font-mono font-semibold" style={{ color: 'var(--cx-text)' }}>HEAD:refs/for/proposal</code> (or submit via MCP) to send edits &amp; figures back safely as isolated Proposals.
                   </p>
                 </div>
 

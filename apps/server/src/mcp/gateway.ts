@@ -488,7 +488,7 @@ export function createBoundMcpServer(
         resources: {},
       },
       instructions:
-        'You are connected to CoLaTeX Hub, a collaborative LaTeX authoring workspace where agent edits are submitted as isolated Proposals for human review. Before proposing edits, call `get_project_instructions` (or read `colatex://project/AGENTS.md`) to load the project canonical `AGENTS.md` notation, citation, and collaboration rules. Always read files via `read_document` and pass its `rev_id` as `base_rev_id` when proposing changes to existing files.' +
+        'You are connected to CoLaTeX Hub, a collaborative LaTeX authoring workspace where agent edits are submitted as isolated Proposals for human review. Before proposing edits, call `get_project_instructions` (or read `colatex://project/AGENTS.md`) to load the project canonical `AGENTS.md` notation, citation, and collaboration rules. Always read files via `read_document` and pass its `rev_id` as `base_rev_id` when proposing changes to existing files. For multi-file or binary-figure proposals, you can also call `get_compiled_pdf_link` to obtain a short-lived signed Git push URL (`gitpush_...`) and push directly to `HEAD:refs/for/proposal` (or `HEAD:refs/for/proposal/<PROPOSAL_ID>`).' +
         compilerHandshakeSuffix,
     },
   );
@@ -1452,7 +1452,7 @@ export function createBoundMcpServer(
   // 21. get_compiled_pdf_link
   server.tool(
     'get_compiled_pdf_link',
-    'Get short-lived signed download URLs for the latest compiled canonical PDF and a short-lived read-only signed Git URL (`gitsig_...`) for syncing live files & figures via git clone / git pull.',
+    'Get short-lived signed download URLs for the latest compiled canonical PDF, a read-only signed Git URL (`gitsig_...`) for `git clone` / `git pull`, and (for proposer-capable callers) a writable signed Git proposal-push URL (`gitpush_...`) + ready-to-run `git push ... HEAD:refs/for/proposal` and `HEAD:refs/for/proposal/<PROPOSAL_ID>` commands supporting both text files and binary figures/assets.',
     {
       project_id: z.string().optional(),
       compile_if_missing: z.boolean().default(false),
