@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Compartment, EditorState, Prec, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { indentWithTab } from '@codemirror/commands';
@@ -26,13 +26,14 @@ import {
   FileDiff,
   Check,
 } from 'lucide-react';
-import type {
-  CommentThread,
-  CompileDiagnostic,
-  DocumentFile,
-  Principal,
-  ProjectMemberRole,
-  Proposal,
+import {
+  ACTIVE_TYPING_SHIELD_MS,
+  type CommentThread,
+  type CompileDiagnostic,
+  type DocumentFile,
+  type Principal,
+  type ProjectMemberRole,
+  type Proposal,
 } from '@colatex/shared';
 import {
   captureSelectionAnchor,
@@ -40,26 +41,32 @@ import {
   type ProjectYjsManager,
 } from '../stores/yjsManager';
 import { useWorkspaceStore, type AutocompleteAcceptKey } from '../stores/workspaceStore';
+import { useOutlineTextStore } from '../stores/outlineTextStore';
 import { useResolvedTheme } from '../stores/useResolvedTheme';
-import { getCalmnessCapabilities, isTypingShieldActive } from '../stores/calmness';
+import { getCalmnessCapabilities } from '../stores/calmness';
 import { getRoleCapabilities } from '../stores/permissions';
 import { apiClient } from '../api/client';
 import { useCreateComment, useCreateProposal, useProposalDetail } from '../api/queries';
 import { synctexForward, triggerLocalCompileFromStore } from '../api/daemon';
 import {
+  computeFastTextVersion,
   createLatexCompletionSource,
   createLatexMathPairExtension,
   createLatexThemeExtensions,
   latexLanguageSupport,
+  type VersionedSourceText,
 } from './latexLanguage';
 import { buildMarkdownLivePreviewExtension } from './markdownLivePreview';
 import {
   buildAnchoredOverlayHunks,
   classifyProposalFileChanges,
 } from '../features/lineDiff';
-import { BinaryAssetViewer } from '../components/BinaryAssetViewer';
 import { MentionTextarea } from '../components/MentionTextarea';
 import { ProposalFilePreview } from '../components/ProposalFilePreview';
+
+const BinaryAssetViewer = React.lazy(() =>
+  import('../components/BinaryAssetViewer').then((m) => ({ default: m.BinaryAssetViewer })),
+);
 import {
   buildCalmnessExtensions,
   calmnessCompartment,
@@ -103,7 +110,7 @@ interface LatexEditorProps {
   proposals: Proposal[];
   comments: CommentThread[];
   diagnostics: CompileDiagnostic[];
-  onActiveTextChange: (text: string) => void;
+  onActiveTextChange?: (text: string) => void;
 }
 
 interface SelectionDraft {
@@ -209,7 +216,7 @@ export function buildAutocompleteExtensions(
   ];
 }
 
-export const LatexEditor: React.FC<LatexEditorProps> = ({
+export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
   projectId,
   currentUserRole,
   files,
@@ -223,6 +230,8 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const { role, canEdit, canComment } = getRoleCapabilities(currentUserRole);
   const canEditRef = useRef(canEdit);
   canEditRef.current = canEdit;
+  const onActiveTextChangeRef = useRef(onActiveTextChange);
+  onActiveTextChangeRef.current = onActiveTextChange;
   const emptyPrincipalsMap = useMemo(() => new Map<string, Principal>(), []);
   const effectivePrincipalsById = principalsById ?? emptyPrincipalsMap;
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
@@ -234,7 +243,6 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const openProposalFileTab = useWorkspaceStore((s) => s.openProposalFileTab);
   const closeProposalFileTab = useWorkspaceStore((s) => s.closeProposalFileTab);
   const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
-  const lastKeystrokeAt = useWorkspaceStore((s) => s.lastKeystrokeAt);
   const recordKeystroke = useWorkspaceStore((s) => s.recordKeystroke);
   const inspectedProposalId = useWorkspaceStore((s) => s.inspectedProposalId);
   const setInspectedProposalId = useWorkspaceStore((s) => s.setInspectedProposalId);
@@ -252,10 +260,13 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   const activeFileTrackedChanges = useWorkspaceStore((s) => s.activeFileTrackedChanges);
   const setActiveFileTrackedChanges = useWorkspaceStore((s) => s.setActiveFileTrackedChanges);
   const setEditorLineMetrics = useWorkspaceStore((s) => s.setEditorLineMetrics);
+  const alignedMetricsNeeded = useWorkspaceStore(
+    (s) => s.drawerOpen && s.reviewAlignmentMode === 'aligned',
+  );
   const pendingEditorJump = useWorkspaceStore((s) => s.pendingEditorJump);
   const clearEditorJump = useWorkspaceStore((s) => s.clearEditorJump);
   const setSyncTeXPdfHighlight = useWorkspaceStore((s) => s.setSyncTeXPdfHighlight);
-  const daemon = useWorkspaceStore((s) => s.daemon);
+  const hasActiveBuild = useWorkspaceStore((s) => Boolean(s.daemon.activeBuildId));
   const autocompleteAcceptKey = useWorkspaceStore((s) => s.autocompleteAcceptKey);
   const { activeTheme, config: themeConfig } = useResolvedTheme();
 
@@ -273,6 +284,31 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     new Map(),
   );
   const cacheProjectIdRef = useRef<string>(projectId);
+  const shieldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasSelectionDraftRef = useRef(false);
+  const [shieldActive, setShieldActive] = useState(false);
+
+  const handleTypingKeystroke = useCallback(() => {
+    recordKeystroke();
+    setShieldActive((prev) => (prev ? prev : true));
+    if (shieldTimerRef.current !== null) {
+      clearTimeout(shieldTimerRef.current);
+    }
+    shieldTimerRef.current = setTimeout(() => {
+      shieldTimerRef.current = null;
+      setShieldActive(false);
+    }, ACTIVE_TYPING_SHIELD_MS);
+  }, [recordKeystroke]);
+
+  useEffect(() => {
+    return () => {
+      if (shieldTimerRef.current !== null) {
+        clearTimeout(shieldTimerRef.current);
+        shieldTimerRef.current = null;
+      }
+      projectFileTextCacheRef.current.clear();
+    };
+  }, []);
 
   const [selectionDraft, setSelectionDraft] = useState<SelectionDraft | null>(null);
   const [commentComposerOpen, setCommentComposerOpen] = useState(false);
@@ -399,23 +435,39 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     const ordered = [...bibFiles, ...texFiles];
 
     const loadMissing = async () => {
-      for (const file of ordered) {
-        if (cancelled) return;
-        if (yjsManager?.getFileText(file.id)) continue;
+      const toFetch = ordered.filter((file) => {
+        if (yjsManager?.getFileText(file.id)) return false;
         const cached = projectFileTextCacheRef.current.get(file.id);
-        if (cached && cached.updatedAt === file.updated_at) continue;
-        try {
-          const res = await apiClient.readFile(projectId, file.path);
-          if (!cancelled && typeof res.content === 'string') {
-            projectFileTextCacheRef.current.set(file.id, {
-              updatedAt: file.updated_at,
-              content: res.content,
-            });
+        return !(cached && cached.updatedAt === file.updated_at);
+      });
+      if (toFetch.length === 0) return;
+
+      const CONCURRENCY = 5;
+      let cursor = 0;
+      const runWorker = async () => {
+        while (!cancelled) {
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= toFetch.length) return;
+          const file = toFetch[idx];
+          if (yjsManager?.getFileText(file.id)) continue;
+          try {
+            const res = await apiClient.readFile(projectId, file.path);
+            if (!cancelled && typeof res.content === 'string') {
+              projectFileTextCacheRef.current.set(file.id, {
+                updatedAt: file.updated_at,
+                content: res.content,
+              });
+            }
+          } catch {
+            // Ignore individual read failures; completion degrades gracefully
           }
-        } catch {
-          // Ignore individual read failures; completion degrades gracefully
         }
-      }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, toFetch.length) }, () => runWorker()),
+      );
     };
 
     void loadMissing();
@@ -457,6 +509,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       managedDocRef.current = null;
       setActiveFileTrackedChanges([]);
       setEditorLineMetrics({}, 600);
+      useOutlineTextStore.getState().setOutlineText(null, '');
       return;
     }
 
@@ -465,12 +518,36 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
     yjsManager.updateLocalAwareness({ activeFileId: activeFile.id });
 
     const activeFilePath = activeFile.path;
+    const activeFileIsTex = activeFilePath.toLowerCase().endsWith('.tex');
     let metricsRafId: number | null = null;
+    let outlineTimerId: ReturnType<typeof setTimeout> | null = null;
+
+    const emitOutlineText = (text: string) => {
+      useOutlineTextStore.getState().setOutlineText(activeFile.id, text);
+      onActiveTextChangeRef.current?.(text);
+    };
+
+    const scheduleOutlineText = (editorView: EditorView) => {
+      if (!activeFileIsTex && !onActiveTextChangeRef.current) return;
+      if (outlineTimerId !== null) {
+        clearTimeout(outlineTimerId);
+      }
+      outlineTimerId = setTimeout(() => {
+        outlineTimerId = null;
+        if (viewRef.current !== editorView) return;
+        emitOutlineText(editorView.state.doc.toString());
+      }, 150);
+    };
+
     const publishLineMetrics = (editorView: EditorView) => {
+      const store = useWorkspaceStore.getState();
+      if (!store.drawerOpen || store.reviewAlignmentMode !== 'aligned') return;
       if (metricsRafId !== null) return;
       metricsRafId = requestAnimationFrame(() => {
         metricsRafId = null;
         if (viewRef.current !== editorView) return;
+        const latestStore = useWorkspaceStore.getState();
+        if (!latestStore.drawerOpen || latestStore.reviewAlignmentMode !== 'aligned') return;
         const scrollTop = editorView.scrollDOM.scrollTop;
         const viewportHeight = editorView.scrollDOM.clientHeight || 600;
         const offsets: Record<number, number> = {};
@@ -499,27 +576,40 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       });
     };
 
+    const activeFileIdLocal = activeFile.id;
+    const activeFileIsBib = activeFilePath.toLowerCase().endsWith('.bib');
+    const buildVersionedEntries = (
+      ext: '.bib' | '.tex',
+      excludeActive: boolean,
+    ): VersionedSourceText[] => {
+      const result: VersionedSourceText[] = [];
+      for (const f of filesRef.current) {
+        if (f.deleted_at || !f.path.toLowerCase().endsWith(ext)) continue;
+        if (excludeActive && f.id === activeFileIdLocal) continue;
+        const liveText = yjsManager.getFileText(f.id);
+        if (liveText) {
+          result.push({
+            id: f.id,
+            version: `yjs:${computeFastTextVersion(liveText)}`,
+            text: liveText,
+          });
+          continue;
+        }
+        const cached = projectFileTextCacheRef.current.get(f.id);
+        if (cached && cached.content) {
+          result.push({
+            id: f.id,
+            version: `srv:${cached.updatedAt}:${cached.content.length}`,
+            text: cached.content,
+          });
+        }
+      }
+      return result;
+    };
+
     const completionSource = createLatexCompletionSource({
-      getBibTexts: () =>
-        filesRef.current
-          .filter((f) => !f.deleted_at && f.path.toLowerCase().endsWith('.bib'))
-          .map(
-            (f) =>
-              yjsManager.getFileText(f.id) ||
-              projectFileTextCacheRef.current.get(f.id)?.content ||
-              '',
-          )
-          .filter(Boolean),
-      getTexTexts: () =>
-        filesRef.current
-          .filter((f) => !f.deleted_at && f.path.toLowerCase().endsWith('.tex'))
-          .map(
-            (f) =>
-              yjsManager.getFileText(f.id) ||
-              projectFileTextCacheRef.current.get(f.id)?.content ||
-              '',
-          )
-          .filter(Boolean),
+      getBibEntries: () => buildVersionedEntries('.bib', activeFileIsBib),
+      getTexEntries: () => buildVersionedEntries('.tex', true),
       getProjectFiles: () => filesRef.current,
     });
     completionSourceRef.current = completionSource;
@@ -567,7 +657,8 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         activeFileIsMarkdown
           ? []
           : createLatexMathPairExtension(
-              () => useWorkspaceStore.getState().editingMode === 'suggesting',
+              () =>
+                !canEditRef.current || useWorkspaceStore.getState().editingMode === 'suggesting',
             ),
         markdownPreviewCompartment.of(
           activeFileIsMarkdown && markdownPreviewModeRef.current === 'live'
@@ -617,12 +708,12 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
           ),
         ),
         createCompileDiagnosticsLinter(() => activeFileDiagnosticsRef.current),
-        createActiveTypingShieldExtension(() => recordKeystroke()),
+        createActiveTypingShieldExtension(() => handleTypingKeystroke()),
         editorKeymap,
         EditorView.lineWrapping,
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
-            onActiveTextChange(update.state.doc.toString());
+            scheduleOutlineText(update.view);
           }
           if (update.docChanged || update.viewportChanged || update.geometryChanged) {
             publishLineMetrics(update.view);
@@ -635,6 +726,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
             if (!main.empty && main.to - main.from >= 2) {
               const startLine = update.state.doc.lineAt(main.from).number;
               const endLine = update.state.doc.lineAt(main.to).number;
+              hasSelectionDraftRef.current = true;
               setSelectionDraft({
                 from: main.from,
                 to: main.to,
@@ -642,7 +734,8 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
                 endLine,
                 exact: update.state.sliceDoc(main.from, main.to),
               });
-            } else {
+            } else if (hasSelectionDraftRef.current) {
+              hasSelectionDraftRef.current = false;
               setSelectionDraft(null);
             }
           }
@@ -684,7 +777,11 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
         computeCompileErrorLineMarkers(activeFileDiagnosticsRef.current, view.state.doc.lines),
       ),
     });
-    onActiveTextChange(managed.ytext.toString());
+    if (activeFileIsTex || onActiveTextChangeRef.current) {
+      emitOutlineText(managed.ytext.toString());
+    } else {
+      useOutlineTextStore.getState().setOutlineText(activeFile.id, '');
+    }
     publishLineMetrics(view);
 
     // Live CRDT Track Changes observer (`Y.Map('trackChanges')` + `Y.Text('content')`)
@@ -717,11 +814,44 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       managed.ytext.unobserve(syncTrackedChanges);
       if (tcRafId !== null) cancelAnimationFrame(tcRafId);
       if (metricsRafId !== null) cancelAnimationFrame(metricsRafId);
+      if (outlineTimerId !== null) clearTimeout(outlineTimerId);
       view.destroy();
       viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFile?.id, yjsManager]);
+
+  // Publish line metrics once when aligned review drawer opens
+  useEffect(() => {
+    const editorView = viewRef.current;
+    if (!alignedMetricsNeeded || !editorView) return;
+    const rafId = requestAnimationFrame(() => {
+      if (viewRef.current !== editorView) return;
+      const scrollTop = editorView.scrollDOM.scrollTop;
+      const viewportHeight = editorView.scrollDOM.clientHeight || 600;
+      const offsets: Record<number, number> = {};
+      const doc = editorView.state.doc;
+      for (const range of editorView.visibleRanges) {
+        let lineNum = doc.lineAt(range.from).number;
+        const endLine = doc.lineAt(range.to).number;
+        while (lineNum <= endLine) {
+          const lineObj = doc.line(lineNum);
+          offsets[lineNum] = Math.round(editorView.lineBlockAt(lineObj.from).top - scrollTop);
+          lineNum += 1;
+        }
+      }
+      if (doc.lines >= 1 && offsets[1] === undefined) {
+        offsets[1] = Math.round(editorView.lineBlockAt(doc.line(1).from).top - scrollTop);
+      }
+      if (doc.lines >= 1 && offsets[doc.lines] === undefined) {
+        offsets[doc.lines] = Math.round(
+          editorView.lineBlockAt(doc.line(doc.lines).from).top - scrollTop,
+        );
+      }
+      setEditorLineMetrics(offsets, viewportHeight);
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [alignedMetricsNeeded, setEditorLineMetrics]);
 
   // Keep active tracked change highlight in sync with Review Margin clicks
   useEffect(() => {
@@ -993,24 +1123,23 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
   };
 
   const handleForwardSync = async () => {
-    if (!daemon.activeBuildId || !activeFile || !viewRef.current) return;
+    const stateDaemon = useWorkspaceStore.getState().daemon;
+    if (!stateDaemon.activeBuildId || !activeFile || !viewRef.current) return;
     const head = viewRef.current.state.selection.main.head;
     const line = viewRef.current.state.doc.lineAt(head);
     const res = await synctexForward(
-      daemon.daemonUrl,
-      daemon.activeBuildId,
+      stateDaemon.daemonUrl,
+      stateDaemon.activeBuildId,
       activeFile.path,
       line.number,
       head - line.from + 1,
-      daemon.pairingToken,
+      stateDaemon.pairingToken,
       projectId,
     );
     if (res) {
       setSyncTeXPdfHighlight(res);
     }
   };
-
-  const shieldActive = isTypingShieldActive(lastKeystrokeAt);
 
   return (
     <div className="flex flex-col h-full min-w-0 bg-white">
@@ -1266,7 +1395,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
               Typing Shield
             </span>
           )}
-          {daemon.activeBuildId && activeFile && (
+          {hasActiveBuild && activeFile && (
             <button
               type="button"
               onClick={() => void handleForwardSync()}
@@ -1679,7 +1808,15 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       {/* CodeMirror 6 Mount Area (kept mounted via `hidden` while viewing a virtual proposal tab) or Binary Asset Previewer */}
       {activeFile && activeFile.kind === 'binary' ? (
         <div className={activeProposalTab ? 'hidden' : 'flex-1 flex flex-col min-h-0'}>
-          <BinaryAssetViewer projectId={projectId} file={activeFile} />
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-xs text-gray-500">
+                Loading asset preview...
+              </div>
+            }
+          >
+            <BinaryAssetViewer projectId={projectId} file={activeFile} />
+          </Suspense>
         </div>
       ) : activeFile ? (
         <div
@@ -1693,4 +1830,4 @@ export const LatexEditor: React.FC<LatexEditorProps> = ({
       ) : null}
     </div>
   );
-};
+});

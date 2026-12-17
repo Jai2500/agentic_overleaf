@@ -360,7 +360,7 @@ export function computeMathDollarBackspace(
  */
 export function createLatexMathPairExtension(isDisabled?: () => boolean): Extension {
   const inputHandler = EditorView.inputHandler.of((view, from, to, text) => {
-    if (text !== '$' || isDisabled?.()) return false;
+    if (text !== '$' || view.state.readOnly || isDisabled?.()) return false;
     const docLen = view.state.doc.length;
     const windowStart = Math.max(0, from - 32);
     const windowEnd = Math.min(docLen, to + 8);
@@ -390,7 +390,7 @@ export function createLatexMathPairExtension(isDisabled?: () => boolean): Extens
       {
         key: 'Backspace',
         run: (view) => {
-          if (isDisabled?.()) return false;
+          if (view.state.readOnly || isDisabled?.()) return false;
           const main = view.state.selection.main;
           if (main.from !== main.to) return false;
           const docLen = view.state.doc.length;
@@ -500,6 +500,7 @@ function applyBracedCommand(
   triggerNextCompletion = false,
 ): (view: EditorView, completion: Completion, from: number, to: number) => void {
   return (view, _completion, from, to) => {
+    if (view.state.readOnly) return;
     const hasTrailingBrace =
       afterCursor.endsWith('}') && view.state.sliceDoc(to, to + 1) === '}';
     const replaceTo = hasTrailingBrace ? to + 1 : to;
@@ -520,6 +521,7 @@ function applyTabSnippet(
 ): (view: EditorView, completion: Completion, from: number, to: number) => void {
   const runSnippet = snippet(template);
   return (view, completion, from, to) => {
+    if (view.state.readOnly) return;
     const hasTrailingBrace =
       template.endsWith('}') && view.state.sliceDoc(to, to + 1) === '}';
     const replaceTo = hasTrailingBrace ? to + 1 : to;
@@ -535,6 +537,7 @@ function applySnippet(
   afterCursor: string,
 ): (view: EditorView, completion: Completion, from: number, to: number) => void {
   return (view, _completion, from, to) => {
+    if (view.state.readOnly) return;
     const insert = `${beforeCursor}${afterCursor}`;
     view.dispatch({
       changes: { from, to, insert },
@@ -547,6 +550,7 @@ export function applyBeginEnvironment(
   env: string,
 ): (view: EditorView, completion: Completion, from: number, to: number) => void {
   return (view, _completion, applyFrom, applyTo) => {
+    if (view.state.readOnly) return;
     const hasClosingBrace = view.state.sliceDoc(applyTo, applyTo + 1) === '}';
     const replaceTo = hasClosingBrace ? applyTo + 1 : applyTo;
     const bodyPrefix =
@@ -1167,15 +1171,214 @@ export function extractCustomMacros(texTexts: readonly string[]): ExtractedCusto
   return Array.from(seen.values());
 }
 
+export interface VersionedSourceText {
+  id: string;
+  version: string;
+  text: string;
+}
+
 export interface LatexCompletionSources {
-  getBibTexts: () => string[];
-  getTexTexts: () => string[];
+  getBibTexts?: () => string[];
+  getTexTexts?: () => string[];
+  getBibEntries?: () => VersionedSourceText[];
+  getTexEntries?: () => VersionedSourceText[];
   getProjectFiles?: () => ReadonlyArray<Pick<DocumentFile, 'path' | 'kind' | 'deleted_at'>>;
 }
 
 const FIGURE_EXT_RE = /\.(?:png|jpe?g|pdf|eps|svg|webp)$/i;
+const MAX_COMPLETION_FILE_CACHE_ENTRIES = 64;
+
+/**
+ * Lightweight non-cryptographic 64-bit fingerprint (two FNV-1a 32-bit lanes) + length
+ * so completion caches never retain multi-MB raw file strings as Map keys in heap.
+ */
+export function computeFastTextVersion(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const len = text.length;
+  for (let i = 0; i < len; i += 1) {
+    const c = text.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
+function setBoundedFileCache<V>(cache: Map<string, V>, fileId: string, value: V): void {
+  if (!cache.has(fileId) && cache.size >= MAX_COMPLETION_FILE_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(fileId, value);
+}
+
+function pruneFileCache<V>(cache: Map<string, V>, activeIds: Set<string>): void {
+  if (cache.size <= activeIds.size) return;
+  for (const key of Array.from(cache.keys())) {
+    if (!activeIds.has(key)) {
+      cache.delete(key);
+    }
+  }
+}
+
+function buildCustomMacroCompletions(macros: readonly ExtractedCustomMacro[]): Completion[] {
+  return macros
+    .filter((m) => !BUILTIN_COMMAND_LABELS.has(m.command))
+    .map<Completion>((m) => {
+      if (m.argCount === 0) {
+        return {
+          label: m.command,
+          type: 'function',
+          detail: 'Project macro',
+        };
+      }
+      if (m.argCount === 1) {
+        return {
+          label: m.command,
+          type: 'function',
+          detail: 'Project macro (1 arg)',
+          apply: applyBracedCommand(`${m.command}{`),
+        };
+      }
+      const placeholders = Array.from(
+        { length: m.argCount },
+        (_, idx) => `{\${${idx + 1}}}`,
+      ).join('');
+      return {
+        label: m.command,
+        type: 'function',
+        detail: `Project macro (${m.argCount} args)`,
+        apply: applyTabSnippet(`${m.command}${placeholders}`),
+      };
+    });
+}
 
 export function createLatexCompletionSource(sources: LatexCompletionSources) {
+  // Per-editor-instance caches keyed strictly by fileId -> { version, parsed }
+  // (never retaining raw multi-MB file strings in Map keys, never shared across projects/principals)
+  const bibByFile = new Map<string, { version: string; parsed: ExtractedBibEntry[] }>();
+  let lastBibVersionSig: string | null = null;
+  let lastBibMerged: ExtractedBibEntry[] = [];
+
+  const labelsByFile = new Map<string, { version: string; parsed: string[] }>();
+  const macrosByFile = new Map<string, { version: string; parsed: ExtractedCustomMacro[] }>();
+  let lastTexVersionSig: string | null = null;
+  let lastTexLabels: string[] = [];
+  let lastTexMacros: ExtractedCustomMacro[] = [];
+
+  let lastDocObj: unknown = null;
+  let lastDocText = '';
+  let lastDocLabels: string[] | null = null;
+  let lastDocMacros: ExtractedCustomMacro[] | null = null;
+
+  const getCurrentDocText = (doc: { toString(): string }): string => {
+    if (doc !== lastDocObj) {
+      lastDocObj = doc;
+      lastDocText = doc.toString();
+      lastDocLabels = null;
+      lastDocMacros = null;
+    }
+    return lastDocText;
+  };
+
+  const resolveBibEntries = (): VersionedSourceText[] => {
+    if (sources.getBibEntries) return sources.getBibEntries();
+    const texts = sources.getBibTexts ? sources.getBibTexts() : [];
+    return texts.map((text, idx) => ({
+      id: `bib:${idx}`,
+      version: computeFastTextVersion(text),
+      text,
+    }));
+  };
+
+  const resolveTexEntries = (): VersionedSourceText[] => {
+    if (sources.getTexEntries) return sources.getTexEntries();
+    const texts = sources.getTexTexts ? sources.getTexTexts() : [];
+    return texts.map((text, idx) => ({
+      id: `tex:${idx}`,
+      version: computeFastTextVersion(text),
+      text,
+    }));
+  };
+
+  const getCachedBibEntries = (): ExtractedBibEntry[] => {
+    const entries = resolveBibEntries();
+    const versionSig = entries.map((e) => `${e.id}@${e.version}`).join('|');
+    if (lastBibVersionSig === versionSig) {
+      return lastBibMerged;
+    }
+    const activeIds = new Set<string>();
+    const merged = new Map<string, ExtractedBibEntry>();
+    for (const entry of entries) {
+      activeIds.add(entry.id);
+      const cached = bibByFile.get(entry.id);
+      let parsed: ExtractedBibEntry[];
+      if (cached && cached.version === entry.version) {
+        parsed = cached.parsed;
+      } else {
+        parsed = extractBibKeys([entry.text]);
+        setBoundedFileCache(bibByFile, entry.id, { version: entry.version, parsed });
+      }
+      for (const item of parsed) {
+        merged.set(item.key, item);
+      }
+    }
+    pruneFileCache(bibByFile, activeIds);
+    lastBibVersionSig = versionSig;
+    lastBibMerged = Array.from(merged.values());
+    return lastBibMerged;
+  };
+
+  const getCachedProjectTexSymbols = (): {
+    labels: string[];
+    macros: ExtractedCustomMacro[];
+  } => {
+    const entries = resolveTexEntries();
+    const versionSig = entries.map((e) => `${e.id}@${e.version}`).join('|');
+    if (lastTexVersionSig === versionSig) {
+      return { labels: lastTexLabels, macros: lastTexMacros };
+    }
+    const activeIds = new Set<string>();
+    const labelSet = new Set<string>();
+    const macroMap = new Map<string, ExtractedCustomMacro>();
+    for (const entry of entries) {
+      activeIds.add(entry.id);
+      const cachedLabels = labelsByFile.get(entry.id);
+      let parsedLabels: string[];
+      if (cachedLabels && cachedLabels.version === entry.version) {
+        parsedLabels = cachedLabels.parsed;
+      } else {
+        parsedLabels = extractLabels([entry.text]);
+        setBoundedFileCache(labelsByFile, entry.id, {
+          version: entry.version,
+          parsed: parsedLabels,
+        });
+      }
+      for (const lbl of parsedLabels) labelSet.add(lbl);
+
+      const cachedMacros = macrosByFile.get(entry.id);
+      let parsedMacros: ExtractedCustomMacro[];
+      if (cachedMacros && cachedMacros.version === entry.version) {
+        parsedMacros = cachedMacros.parsed;
+      } else {
+        parsedMacros = extractCustomMacros([entry.text]);
+        setBoundedFileCache(macrosByFile, entry.id, {
+          version: entry.version,
+          parsed: parsedMacros,
+        });
+      }
+      for (const macro of parsedMacros) macroMap.set(macro.command, macro);
+    }
+    pruneFileCache(labelsByFile, activeIds);
+    pruneFileCache(macrosByFile, activeIds);
+    lastTexVersionSig = versionSig;
+    lastTexLabels = Array.from(labelSet);
+    lastTexMacros = Array.from(macroMap.values());
+    return { labels: lastTexLabels, macros: lastTexMacros };
+  };
+
   return (context: CompletionContext): CompletionResult | null => {
     // 1. Inside \textcolor{...}, \color{...}, \colorbox{...} (first argument: color name)
     const colorMatch = context.matchBefore(/\\(?:textcolor|color|colorbox)\{[A-Za-z]*/);
@@ -1268,7 +1471,7 @@ export function createLatexCompletionSource(sources: LatexCompletionSources) {
       const query = rawToken.trim().toLowerCase();
       const terms = query ? query.split(/\s+/).filter(Boolean) : [];
 
-      const entries = extractBibKeys(sources.getBibTexts());
+      const entries = getCachedBibEntries();
       const matched = entries
         .filter((e) => {
           if (terms.length === 0) return true;
@@ -1294,11 +1497,15 @@ export function createLatexCompletionSource(sources: LatexCompletionSources) {
     if (refMatch) {
       const braceIdx = refMatch.text.lastIndexOf('{');
       const from = refMatch.from + braceIdx + 1;
-      const currentDoc = context.state.doc.toString();
-      const labels = extractLabels([currentDoc, ...sources.getTexTexts()]);
+      const currentDoc = getCurrentDocText(context.state.doc);
+      if (lastDocLabels === null) {
+        lastDocLabels = extractLabels([currentDoc]);
+      }
+      const { labels: projectLabels } = getCachedProjectTexSymbols();
+      const mergedLabels = Array.from(new Set([...lastDocLabels, ...projectLabels]));
       return {
         from,
-        options: labels.map((lbl) => ({
+        options: mergedLabels.map((lbl) => ({
           label: lbl,
           type: 'variable',
           detail: 'LaTeX label',
@@ -1325,33 +1532,15 @@ export function createLatexCompletionSource(sources: LatexCompletionSources) {
     // 8. General \command completion + deduplicated project custom macros
     const cmdMatch = context.matchBefore(/\\[A-Za-z]+/);
     if (cmdMatch) {
-      const currentDoc = context.state.doc.toString();
-      const customMacros = extractCustomMacros([currentDoc, ...sources.getTexTexts()])
-        .filter((m) => !BUILTIN_COMMAND_LABELS.has(m.command))
-        .map<Completion>((m) => {
-          if (m.argCount === 0) {
-            return {
-              label: m.command,
-              type: 'function',
-              detail: 'Project macro',
-            };
-          }
-          if (m.argCount === 1) {
-            return {
-              label: m.command,
-              type: 'function',
-              detail: 'Project macro (1 arg)',
-              apply: applyBracedCommand(`${m.command}{`),
-            };
-          }
-          const placeholders = Array.from({ length: m.argCount }, (_, idx) => `{\${${idx + 1}}}`).join('');
-          return {
-            label: m.command,
-            type: 'function',
-            detail: `Project macro (${m.argCount} args)`,
-            apply: applyTabSnippet(`${m.command}${placeholders}`),
-          };
-        });
+      const currentDoc = getCurrentDocText(context.state.doc);
+      if (lastDocMacros === null) {
+        lastDocMacros = extractCustomMacros([currentDoc]);
+      }
+      const { macros: projectMacros } = getCachedProjectTexSymbols();
+      const mergedMacros = new Map<string, ExtractedCustomMacro>();
+      for (const m of lastDocMacros) mergedMacros.set(m.command, m);
+      for (const m of projectMacros) mergedMacros.set(m.command, m);
+      const customMacros = buildCustomMacroCompletions(Array.from(mergedMacros.values()));
 
       return {
         from: cmdMatch.from,

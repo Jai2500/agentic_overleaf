@@ -151,7 +151,7 @@ function findEocdOffset(buf: Buffer): number {
 
 function isJunkEntry(normalizedPath: string): boolean {
   const segments = normalizedPath.split('/');
-  if (segments.some((seg) => seg === '__MACOSX' || seg === '.git')) {
+  if (segments.some((seg) => seg === '__MACOSX' || seg.toLowerCase() === '.git')) {
     return true;
   }
   const base = segments[segments.length - 1] ?? '';
@@ -161,6 +161,14 @@ function isJunkEntry(normalizedPath: string): boolean {
   return false;
 }
 
+const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
+const BLOCKED_RESERVED_DIR_SEGMENTS = new Set([
+  '.colatex',
+  '.claude',
+  '.cursor',
+  '.codex',
+  '.vscode',
+]);
 const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
   '.latexmkrc',
   'latexmkrc',
@@ -168,14 +176,18 @@ const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
   '.colatex-manifest.json',
   '.colatex-materialized.json',
   '_colatex_draft_entry.tex',
+  '.mcp.json',
+  'claude.md',
+  '.envrc',
+  '.aider.conf.yml',
 ]);
 
 function validateAndNormalizeZipPath(rawName: string): {
   cleanPath: string;
   isDirectoryPath: boolean;
 } {
-  if (rawName.includes('\0')) {
-    throw new AppError(400, 'unsafe_zip_path', 'ZIP archive contains a path with null bytes');
+  if (ASCII_CONTROL_RE.test(rawName)) {
+    throw new AppError(400, 'unsafe_zip_path', 'ZIP archive contains a path with control characters');
   }
   const slashNormalized = rawName.replace(/\\/g, '/');
   if (slashNormalized.startsWith('/') || /^[a-zA-Z]:/.test(slashNormalized)) {
@@ -202,6 +214,20 @@ function validateAndNormalizeZipPath(rawName: string): {
         `ZIP archive contains unsafe leading-hyphen path segment '${rawName}'`,
       );
     }
+    if (/[. ]$/.test(seg)) {
+      throw new AppError(
+        400,
+        'unsafe_zip_path',
+        `ZIP archive contains unsafe trailing dot/space path segment '${rawName}'`,
+      );
+    }
+    if (BLOCKED_RESERVED_DIR_SEGMENTS.has(seg.toLowerCase())) {
+      throw new AppError(
+        400,
+        'unsafe_zip_path',
+        `ZIP archive contains blocked reserved directory '${rawName}'`,
+      );
+    }
     cleanSegments.push(seg);
   }
 
@@ -212,7 +238,7 @@ function validateAndNormalizeZipPath(rawName: string): {
       throw new AppError(
         400,
         'unsafe_zip_path',
-        `ZIP archive contains blocked TeX configuration file '${rawName}'`,
+        `ZIP archive contains blocked configuration file '${rawName}'`,
       );
     }
   }

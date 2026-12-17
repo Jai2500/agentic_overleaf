@@ -86,7 +86,7 @@ interface TopWorkspaceBarProps {
   onJumpToUser?: (user: AwarenessPresenceUser) => void;
 }
 
-export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
+export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = React.memo(({
   project,
   currentPrincipalId,
   currentUserRole,
@@ -117,7 +117,17 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
   const setDiagnosticsDrawerOpen = useWorkspaceStore((s) => s.setDiagnosticsDrawerOpen);
   const terminalDrawerOpen = useWorkspaceStore((s) => s.terminalDrawerOpen);
   const setTerminalDrawerOpen = useWorkspaceStore((s) => s.setTerminalDrawerOpen);
-  const daemon = useWorkspaceStore((s) => s.daemon);
+  const daemonStatus = useWorkspaceStore((s) => s.daemon.status);
+  const daemonCompileBackend = useWorkspaceStore((s) => s.daemon.compileBackend);
+  const daemonEngineName = useWorkspaceStore((s) => s.daemon.engineName);
+  const daemonStageLabel = useWorkspaceStore((s) => s.daemon.stageLabel);
+  const daemonLastCompileCached = useWorkspaceStore((s) => s.daemon.lastCompileCached);
+  const daemonLastCompileMs = useWorkspaceStore((s) => s.daemon.lastCompileMs);
+  const daemonPageCount = useWorkspaceStore((s) => s.daemon.pageCount);
+  const daemonTerminalEnabled = useWorkspaceStore((s) => s.daemon.terminalEnabled);
+  const errorCount = useWorkspaceStore((s) =>
+    s.daemon.diagnostics.reduce((acc, d) => (d.severity === 'error' ? acc + 1 : acc), 0),
+  );
 
   const [projectActionsOpen, setProjectActionsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -275,29 +285,27 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
     }
   };
 
-  const errorCount = daemon.diagnostics.filter((d) => d.severity === 'error').length;
-
   const compilerTooltip = (() => {
-    if (daemon.status === 'disconnected') {
+    if (daemonStatus === 'disconnected') {
       return 'Compiler offline — start local colatex daemon or enable Hub compiler';
     }
-    if (daemon.status === 'pna_blocked') {
+    if (daemonStatus === 'pna_blocked') {
       return 'Local daemon blocked by browser Private Network Access (PNA)';
     }
     const backendLabel =
-      daemon.compileBackend === 'hub_server'
+      daemonCompileBackend === 'hub_server'
         ? 'Hub server compiler (zero local install)'
         : 'Local daemon compiler (127.0.0.1:47821)';
-    const parts: string[] = [backendLabel, daemon.engineName];
-    if (daemon.status === 'compiling') {
-      parts.push(daemon.stageLabel ?? 'Compiling…');
-    } else if (daemon.lastCompileCached) {
-      parts.push(`Cached (${daemon.lastCompileMs ?? 0}ms)`);
-    } else if (daemon.lastCompileMs !== null) {
-      parts.push(`${(daemon.lastCompileMs / 1000).toFixed(1)}s`);
+    const parts: string[] = [backendLabel, daemonEngineName];
+    if (daemonStatus === 'compiling') {
+      parts.push(daemonStageLabel ?? 'Compiling…');
+    } else if (daemonLastCompileCached) {
+      parts.push(`Cached (${daemonLastCompileMs ?? 0}ms)`);
+    } else if (daemonLastCompileMs !== null) {
+      parts.push(`${(daemonLastCompileMs / 1000).toFixed(1)}s`);
     }
-    if (daemon.pageCount) {
-      parts.push(`${daemon.pageCount}p`);
+    if (daemonPageCount) {
+      parts.push(`${daemonPageCount}p`);
     }
     if (errorCount > 0) {
       parts.push(`${errorCount} error${errorCount === 1 ? '' : 's'}`);
@@ -987,11 +995,11 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
           type="button"
           onClick={() => setDiagnosticsDrawerOpen(true)}
           className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-            daemon.status === 'disconnected' || daemon.status === 'pna_blocked'
+            daemonStatus === 'disconnected' || daemonStatus === 'pna_blocked'
               ? 'border-gray-200 bg-gray-50 text-gray-600 hover:bg-gray-100'
               : errorCount > 0
                 ? 'border-red-200 bg-red-50 text-red-700'
-                : daemon.status === 'compiling'
+                : daemonStatus === 'compiling'
                   ? 'border-amber-200 bg-amber-50 text-amber-800'
                   : 'border-emerald-200 bg-emerald-50 text-emerald-800'
           }`}
@@ -999,27 +1007,27 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
         >
           <Circle
             className={`w-2 h-2 fill-current shrink-0 ${
-              daemon.status === 'disconnected'
+              daemonStatus === 'disconnected'
                 ? 'text-gray-400'
                 : errorCount > 0
                   ? 'text-red-500'
-                  : daemon.status === 'compiling'
+                  : daemonStatus === 'compiling'
                     ? 'text-amber-500 animate-pulse'
-                    : daemon.compileBackend === 'hub_server'
+                    : daemonCompileBackend === 'hub_server'
                       ? 'text-indigo-500'
                       : 'text-emerald-500'
             }`}
           />
           <span className="hidden md:inline">
-            {daemon.status === 'disconnected'
+            {daemonStatus === 'disconnected'
               ? 'Offline'
-              : daemon.status === 'pna_blocked'
+              : daemonStatus === 'pna_blocked'
                 ? 'Blocked'
-                : daemon.status === 'compiling'
+                : daemonStatus === 'compiling'
                   ? 'Compiling…'
                   : errorCount > 0
                     ? `${errorCount} Error${errorCount === 1 ? '' : 's'}`
-                    : daemon.compileBackend === 'hub_server'
+                    : daemonCompileBackend === 'hub_server'
                       ? 'Hub'
                       : 'Local'}
           </span>
@@ -1089,14 +1097,14 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
               : 'text-gray-500 hover:bg-gray-100 hover:text-gray-900'
           }`}
           title={
-            daemon.terminalEnabled
+            daemonTerminalEnabled
               ? 'Local Agent Terminal (Ctrl+`) — live PTY ready'
               : 'Local Agent Terminal (Ctrl+`) — opt-in via --enable-terminal'
           }
           aria-label="Toggle local agent terminal"
         >
           <TerminalIcon className="w-4 h-4" />
-          {daemon.terminalEnabled && (
+          {daemonTerminalEnabled && (
             <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-500" />
           )}
         </button>
@@ -1117,4 +1125,4 @@ export const TopWorkspaceBar: React.FC<TopWorkspaceBarProps> = ({
       </div>
     </header>
   );
-};
+});

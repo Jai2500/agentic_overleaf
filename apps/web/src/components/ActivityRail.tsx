@@ -50,7 +50,7 @@ interface ActivityRailProps {
   activeCollaboratorCount: number;
 }
 
-export const ActivityRail: React.FC<ActivityRailProps> = ({
+export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
   project,
   currentPrincipal,
   currentUserRole,
@@ -176,6 +176,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                   fetching={proposalsFetching}
                   loadError={proposalsError}
                   onRefresh={onRefreshProposals}
+                  isVisible={drawerOpen && activeDrawerTab === 'proposals'}
                 />
               </div>
             )}
@@ -188,6 +189,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                   yjsManager={yjsManager}
                   principalsById={principalsById}
                   comments={comments}
+                  isVisible={drawerOpen && activeDrawerTab === 'comments'}
                 />
               </div>
             )}
@@ -208,6 +210,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
               <div className={activeDrawerTab === 'history' ? 'h-full' : 'hidden'}>
                 <HistoryPanel
                   projectId={project.id}
+                  currentUserRole={currentUserRole}
                   principalsById={principalsById}
                   revisions={revisions}
                   activeCollaboratorCount={activeCollaboratorCount}
@@ -218,6 +221,8 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
               <div className={activeDrawerTab === 'agents' ? 'h-full' : 'hidden'}>
                 <AgentsPanel
                   project={project}
+                  currentPrincipal={currentPrincipal}
+                  currentUserRole={currentUserRole}
                   principals={principals}
                   principalsById={principalsById}
                 />
@@ -261,4 +266,4 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
       </nav>
     </div>
   );
-};
+});

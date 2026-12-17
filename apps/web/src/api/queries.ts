@@ -22,6 +22,7 @@ import type {
   UpdateProposalVisibilityRequest,
 } from '@colatex/shared';
 import { apiClient } from './client';
+import { isProjectSseConnected } from './sse';
 
 export const queryKeys = {
   me: ['auth', 'me'] as const,
@@ -81,7 +82,7 @@ export function useProposals(projectId: string | null) {
     enabled: Boolean(projectId),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
-    refetchInterval: 60_000,
+    refetchInterval: () => (isProjectSseConnected(projectId) ? 300_000 : 60_000),
     refetchIntervalInBackground: false,
   });
 }
@@ -162,7 +163,7 @@ export function useComments(projectId: string | null) {
     queryFn: () => apiClient.listComments(projectId!),
     enabled: Boolean(projectId),
     refetchOnWindowFocus: false,
-    refetchInterval: 60_000,
+    refetchInterval: () => (isProjectSseConnected(projectId) ? 300_000 : 60_000),
     refetchIntervalInBackground: false,
   });
 }
@@ -174,7 +175,7 @@ export function useDiscussions(projectId: string | null) {
     enabled: Boolean(projectId),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
-    refetchInterval: 60_000,
+    refetchInterval: () => (isProjectSseConnected(projectId) ? 300_000 : 60_000),
     refetchIntervalInBackground: false,
   });
 }
@@ -191,11 +192,11 @@ export function useDiscussionMessages(projectId: string | null, threadId: string
   });
 }
 
-export function useRevisions(projectId: string | null) {
+export function useRevisions(projectId: string | null, enabled = true) {
   return useQuery({
     queryKey: projectId ? queryKeys.revisions(projectId) : ['project', 'none', 'revisions'],
     queryFn: () => apiClient.listRevisions(projectId!),
-    enabled: Boolean(projectId),
+    enabled: Boolean(projectId && enabled),
   });
 }
 

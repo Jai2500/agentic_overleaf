@@ -100,6 +100,7 @@ export {
   DEFAULT_MAX_CONCURRENT_COMPILES,
   DEFAULT_MAX_CONCURRENT_COMPILES_PER_PROJECT,
   KeyedBuildQueue,
+  MAX_QUEUED_WAITERS,
   ServerCompiler,
   buildBwrapTectonicArgs,
   buildSecureTexArgs,
@@ -145,7 +146,7 @@ function parseServerCompileMode(raw: string | undefined): ServerCompileMode | un
 function parseTrustProxy(
   raw: string | undefined,
 ): boolean | string | string[] {
-  if (!raw || !raw.trim()) return 'loopback';
+  if (!raw || !raw.trim()) return false;
   const trimmed = raw.trim();
   const lower = trimmed.toLowerCase();
   if (lower === 'true' || lower === '1') return true;
@@ -214,6 +215,7 @@ export interface ParsedCliArgs {
   accessSecret?: string;
   inviteOnly: boolean;
   trustProxy: boolean | string | string[];
+  allowUnsandboxedTectonic: boolean;
 }
 
 export function parseCliArgs(
@@ -243,6 +245,7 @@ export function parseCliArgs(
   let accessSecret = env.COLATEX_ACCESS_SECRET?.trim() || undefined;
   let inviteOnly = parseBoolEnv(env.COLATEX_INVITE_ONLY);
   let trustProxy = parseTrustProxy(env.COLATEX_TRUST_PROXY);
+  let allowUnsandboxedTectonic = parseBoolEnv(env.COLATEX_ALLOW_UNSANDBOXED_TECTONIC);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -303,6 +306,10 @@ export function parseCliArgs(
       inviteOnly = true;
     } else if (arg === '--trust-proxy' && argv[i + 1]) {
       trustProxy = parseTrustProxy(argv[++i]);
+    } else if (arg.startsWith('--trust-proxy=')) {
+      trustProxy = parseTrustProxy(arg.slice('--trust-proxy='.length));
+    } else if (arg === '--allow-unsandboxed-tectonic') {
+      allowUnsandboxedTectonic = true;
     }
   }
 
@@ -322,6 +329,7 @@ export function parseCliArgs(
     accessSecret,
     inviteOnly,
     trustProxy,
+    allowUnsandboxedTectonic,
   };
 }
 
@@ -363,6 +371,7 @@ if (isMainModule) {
     accessSecret: opts.accessSecret,
     inviteOnly: opts.inviteOnly,
     trustProxy: opts.trustProxy,
+    allowUnsandboxedTectonic: opts.allowUnsandboxedTectonic,
     logger: false,
   });
 

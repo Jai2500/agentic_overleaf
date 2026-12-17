@@ -1,6 +1,7 @@
 import { createReadStream } from 'node:fs';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { formatProjectEventSseFrame } from '../adapters/eventBus.js';
 import {
   API_BASE_PATH,
   AcquireSoftLeaseRequestSchema,
@@ -28,6 +29,7 @@ import {
   UpdateProposalRequestSchema,
   UpdateProposalVisibilityRequestSchema,
   WS_KEEPALIVE_INTERVAL_MS,
+  safeRecordSchema,
 } from '@colatex/shared';
 import type { ServerCompiler } from '../compiler/serverCompiler.js';
 import { AppError } from '../errors.js';
@@ -53,7 +55,7 @@ const JoinProjectSchema = z.object({
 });
 
 const CompareProposalsBodySchema = z.object({
-  proposal_ids: z.array(z.string().min(1)).min(1),
+  proposal_ids: z.array(z.string().min(1).max(128)).min(1).max(20),
 });
 
 const RestoreRevisionBodySchema = z.object({
@@ -78,26 +80,28 @@ const FlexibleResolutionSchema = z.object({
     'request_synthesis',
   ]),
   order: z.enum(['canonical_first', 'incoming_first']).optional(),
-  separator: z.string().optional(),
-  resolved_text: z.string().optional(),
-  resolvedText: z.string().optional(),
-  target_agent_id: z.string().optional(),
-  targetAgentId: z.string().optional(),
-  instruction: z.string().optional(),
+  separator: z.string().max(64).optional(),
+  resolved_text: z.string().max(512_000).optional(),
+  resolvedText: z.string().max(512_000).optional(),
+  target_agent_id: z.string().max(128).optional(),
+  targetAgentId: z.string().max(128).optional(),
+  instruction: z.string().max(4000).optional(),
 });
 
 const FlexibleMergeProposalSchema = z.object({
-  expected_live_head_vector: z.record(z.string(), z.string()).optional(),
-  expected_merged_hashes: z.record(z.string(), z.string()).optional(),
+  expected_live_head_vector: safeRecordSchema(z.string().max(1024), 500).optional(),
+  expected_merged_hashes: safeRecordSchema(z.string().max(1024), 500).optional(),
+  expected_proposal_revision: z.number().int().min(1).max(1_000_000).optional(),
+  expected_head_commit_oid: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(),
   acknowledge_warnings: z.boolean().optional(),
   track_change_policy: z.enum(['block_on_overlap', 'mark_stale']).optional(),
-  hunk_resolutions: z.record(z.string(), FlexibleResolutionSchema).default({}),
+  hunk_resolutions: safeRecordSchema(FlexibleResolutionSchema, 500).default({}),
   commit_message: z.string().max(1000).optional(),
   idempotency_key: z.string().min(1).max(128).optional(),
 });
 
 const CreateDiscussionExtendedSchema = CreateDiscussionRequestSchema.extend({
-  invited_handles: z.array(z.string()).default([]),
+  invited_handles: z.array(z.string().max(80)).max(50).default([]),
 });
 
 const RegisterAgentExtendedSchema = RegisterAgentRequestSchema.extend({
@@ -147,11 +151,26 @@ function getRequestOrigin(req: FastifyRequest, publicOrigin?: string): string {
   return `${proto}://${host}`;
 }
 
+function ifNoneMatchMatches(rawHeader: string | string[] | undefined, etag: string): boolean {
+  if (!rawHeader) return false;
+  const header = Array.isArray(rawHeader) ? rawHeader.join(',') : rawHeader;
+  const trimmed = header.trim();
+  if (!trimmed) return false;
+  if (trimmed === '*') return true;
+  const normalizeTag = (t: string): string => {
+    const s = t.trim();
+    return s.startsWith('W/') || s.startsWith('w/') ? s.slice(2).trim() : s;
+  };
+  const target = normalizeTag(etag);
+  return trimmed.split(',').some((candidate) => normalizeTag(candidate) === target);
+}
+
 const MAX_STREAM_CONNECTIONS_PER_PRINCIPAL = 16;
 const MAX_STREAM_CONNECTIONS_GLOBAL = 256;
 
 export interface PrincipalStreamHandle {
   projectId: string;
+  tokenId?: string;
   close: () => void;
 }
 
@@ -160,6 +179,7 @@ export interface ApiRoutesSecurityOptions {
   isOriginAllowed?: OriginValidator;
   publicOrigin?: string;
   principalStreamCleanups?: Map<string, Set<PrincipalStreamHandle>>;
+  onSessionRevoked?: (tokenId: string) => void;
 }
 
 export function registerApiRoutes(
@@ -174,11 +194,13 @@ export function registerApiRoutes(
   const isOriginAllowed = securityOpts?.isOriginAllowed;
   const publicOrigin = securityOpts?.publicOrigin;
   const principalStreamCleanups = securityOpts?.principalStreamCleanups;
+  const onSessionRevoked = securityOpts?.onSessionRevoked;
 
   const trackPrincipalStream = (
     principalId: string,
     projectId: string,
     closeFn: () => void,
+    tokenId?: string,
   ): (() => void) => {
     if (!principalStreamCleanups) return () => {};
     let set = principalStreamCleanups.get(principalId);
@@ -186,7 +208,7 @@ export function registerApiRoutes(
       set = new Set<PrincipalStreamHandle>();
       principalStreamCleanups.set(principalId, set);
     }
-    const handle: PrincipalStreamHandle = { projectId, close: closeFn };
+    const handle: PrincipalStreamHandle = { projectId, tokenId, close: closeFn };
     set.add(handle);
     return () => {
       const s = principalStreamCleanups.get(principalId);
@@ -258,9 +280,12 @@ export function registerApiRoutes(
       typeof req.headers['x-colatex-access-secret'] === 'string'
         ? req.headers['x-colatex-access-secret']
         : undefined;
-    const { principal, token, joinedProjectId } = kernel.auth.createOrSignInHumanSession(body, {
-      accessSecretHeader,
-    });
+    const { principal, token, joinedProjectId } = await kernel.auth.createOrSignInHumanSession(
+      body,
+      {
+        accessSecretHeader,
+      },
+    );
 
     const isSecure = req.protocol === 'https';
 
@@ -290,16 +315,28 @@ export function registerApiRoutes(
       authHeader && authHeader.toLowerCase().startsWith('bearer ')
         ? authHeader.slice(7).trim()
         : null;
-    const cookieToken = kernel.auth.extractTokenFromRequest(
-      { cookie: typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined },
-      req.cookies,
-    );
+    const cookieToken = (() => {
+      try {
+        return kernel.auth.extractTokenFromRequest(
+          { cookie: typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined },
+          req.cookies,
+        );
+      } catch {
+        return null;
+      }
+    })();
 
+    const revokedTokenIds = new Set<string>();
     if (bearerToken) {
-      kernel.auth.revokeSessionToken(bearerToken);
+      const revokedId = kernel.auth.revokeSessionTokenAndReturnId(bearerToken);
+      if (revokedId) revokedTokenIds.add(revokedId);
     }
     if (cookieToken && cookieToken !== bearerToken) {
-      kernel.auth.revokeSessionToken(cookieToken);
+      const revokedId = kernel.auth.revokeSessionTokenAndReturnId(cookieToken);
+      if (revokedId) revokedTokenIds.add(revokedId);
+    }
+    for (const tokenId of revokedTokenIds) {
+      onSessionRevoked?.(tokenId);
     }
 
     const isSecure = req.protocol === 'https';
@@ -556,7 +593,12 @@ export function registerApiRoutes(
     Querystring: { rev?: string; proposal_id?: string; start_line?: string; end_line?: string };
   }>(`${API_BASE_PATH}/projects/:projectId/files/*`, async (req, reply) => {
     const ctx = authenticate(req);
-    const wildcardPath = decodeURIComponent(req.params['*']);
+    let wildcardPath: string;
+    try {
+      wildcardPath = decodeURIComponent(req.params['*']);
+    } catch {
+      throw new AppError(400, 'invalid_file_path', 'Malformed percent-encoded file path');
+    }
     const startLine = req.query.start_line ? Number.parseInt(req.query.start_line, 10) : undefined;
     const endLine = req.query.end_line ? Number.parseInt(req.query.end_line, 10) : undefined;
     const res = await kernel.readFileContent(ctx, req.params.projectId, wildcardPath, {
@@ -565,8 +607,13 @@ export function registerApiRoutes(
       startLine: Number.isFinite(startLine) ? startLine : undefined,
       endLine: Number.isFinite(endLine) ? endLine : undefined,
     });
+    const hasLineRange = Number.isFinite(startLine) || Number.isFinite(endLine);
+    reply.header('Cache-Control', 'private, no-cache');
     reply.header('ETag', res.etag);
     reply.header('X-Rev-Id', res.rev_id);
+    if (!hasLineRange && ifNoneMatchMatches(req.headers['if-none-match'], res.etag)) {
+      return reply.code(304).send();
+    }
     return res;
   });
 
@@ -665,9 +712,22 @@ export function registerApiRoutes(
     `${API_BASE_PATH}/projects/:projectId/blobs/:sha256`,
     async (req, reply) => {
       const ctx = authenticate(req);
-      const data = await kernel.downloadBlob(ctx, req.params.projectId, req.params.sha256);
+      // Strictly run auth + project-scoped blob existence check BEFORE honoring If-None-Match (no existence oracle)
+      const normalizedSha = kernel.assertProjectBlobAccess(
+        ctx,
+        req.params.projectId,
+        req.params.sha256,
+      );
+      const etag = `"${normalizedSha}"`;
       reply.header('Cache-Control', 'private, max-age=31536000, immutable');
-      reply.header('ETag', `"${req.params.sha256.toLowerCase()}"`);
+      reply.header('ETag', etag);
+      if (ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
+        return reply.code(304).send();
+      }
+      const data = await kernel.blobs.get(normalizedSha);
+      if (!data) {
+        throw new AppError(404, 'blob_not_found', `Blob ${req.params.sha256} not found`);
+      }
       reply.type('application/octet-stream');
       return reply.send(data);
     },
@@ -892,6 +952,8 @@ export function registerApiRoutes(
       return kernel.mergeProposal(ctx, req.params.projectId, req.params.proposalId, {
         expected_live_head_vector: body.expected_live_head_vector,
         expected_merged_hashes: body.expected_merged_hashes,
+        expected_proposal_revision: body.expected_proposal_revision,
+        expected_head_commit_oid: body.expected_head_commit_oid,
         acknowledge_warnings: body.acknowledge_warnings,
         track_change_policy: body.track_change_policy,
         hunk_resolutions: body.hunk_resolutions as Record<string, FlexibleHunkResolutionAction>,
@@ -1389,7 +1451,7 @@ export function registerApiRoutes(
     };
 
     activeSseCleanups?.add(cleanup);
-    untrackPrincipalStream = trackPrincipalStream(ctx.principal.id, projectId, cleanup);
+    untrackPrincipalStream = trackPrincipalStream(ctx.principal.id, projectId, cleanup, ctx.tokenId);
     res.on('close', cleanup);
     res.on('error', cleanup);
     req.socket?.on('close', cleanup);
@@ -1406,14 +1468,6 @@ export function registerApiRoutes(
       return true;
     };
 
-    const sanitizeEventForClient = <T extends { payload?: Record<string, unknown> }>(ev: T): T => {
-      if (!ev.payload || !Object.prototype.hasOwnProperty.call(ev.payload, 'visible_to_principal_ids')) {
-        return ev;
-      }
-      const { visible_to_principal_ids: _ignored, ...restPayload } = ev.payload;
-      return { ...ev, payload: restPayload };
-    };
-
     const shouldSend = (ev: { mentions: string[]; payload?: Record<string, unknown> }) => {
       if (!isEventVisibleToPrincipal(ev, ctx.principal.id)) return false;
       if (!mentionsOnly) return true;
@@ -1425,9 +1479,9 @@ export function registerApiRoutes(
       );
     };
 
-    const writeEvent = (ev: { seq: number; mentions: string[]; payload?: Record<string, unknown> }) => {
+    const writeEvent = (ev: Parameters<typeof formatProjectEventSseFrame>[0]) => {
       if (!shouldSend(ev)) return;
-      safeWrite(`id: ${ev.seq}\ndata: ${JSON.stringify(sanitizeEventForClient(ev))}\n\n`);
+      safeWrite(formatProjectEventSseFrame(ev));
     };
 
     // Replay missed events unless client explicitly asked for `after_seq=latest`
@@ -1534,13 +1588,22 @@ export function registerApiRoutes(
             socket.ping();
           }
         }, WS_KEEPALIVE_INTERVAL_MS);
-        const untrackWs = trackPrincipalStream(ctx.principal.id, projectId, () => {
-          try {
-            socket.close(4001, 'Principal revoked');
-          } catch {
-            // Ignore close errors
-          }
-        });
+        const untrackWs = trackPrincipalStream(
+          ctx.principal.id,
+          projectId,
+          () => {
+            try {
+              socket.close(4001, 'Principal revoked');
+            } catch {
+              // Ignore close errors
+            }
+          },
+          ctx.tokenId,
+        );
+
+        const WS_SUBSCRIBE_WINDOW_MS = 10_000;
+        const WS_SUBSCRIBE_MAX_PER_WINDOW = 10;
+        const subscribeTimestamps: number[] = [];
 
         socket.on('message', (raw: Buffer) => {
           try {
@@ -1550,6 +1613,18 @@ export function registerApiRoutes(
               filter?: { mentions_only?: boolean };
             };
             if (msg.op === 'subscribe') {
+              const nowMs = Date.now();
+              while (
+                subscribeTimestamps.length > 0 &&
+                nowMs - subscribeTimestamps[0] >= WS_SUBSCRIBE_WINDOW_MS
+              ) {
+                subscribeTimestamps.shift();
+              }
+              if (subscribeTimestamps.length >= WS_SUBSCRIBE_MAX_PER_WINDOW) {
+                socket.close(4029, 'Too many subscribe requests');
+                return;
+              }
+              subscribeTimestamps.push(nowMs);
               if (typeof msg.filter?.mentions_only === 'boolean') {
                 mentionsOnly = msg.filter.mentions_only;
               }

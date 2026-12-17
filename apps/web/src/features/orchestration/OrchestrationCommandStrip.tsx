@@ -39,8 +39,9 @@ export const OrchestrationCommandStrip: React.FC<OrchestrationCommandStripProps>
   onOpenAgentsMd,
   onOpenShortcutsHelp,
 }) => {
-  const { canEdit, canManageAgents } = getRoleCapabilities(currentUserRole);
-  const daemon = useWorkspaceStore((s) => s.daemon);
+  const { canEdit, canManagePolicy } = getRoleCapabilities(currentUserRole);
+  const daemonPageBudgetLimit = useWorkspaceStore((s) => s.daemon.pageBudgetLimit);
+  const daemonPageCount = useWorkspaceStore((s) => s.daemon.pageCount);
   const orchestrationCompanionOpen = useWorkspaceStore((s) => s.orchestrationCompanionOpen);
   const orchestrationCompanionTab = useWorkspaceStore((s) => s.orchestrationCompanionTab);
   const setOrchestrationCompanionOpen = useWorkspaceStore((s) => s.setOrchestrationCompanionOpen);
@@ -57,8 +58,8 @@ export const OrchestrationCommandStrip: React.FC<OrchestrationCommandStripProps>
   const agentsPaused = Boolean(project.policy?.agents_paused);
   const pdfCompanionActive =
     orchestrationCompanionOpen && orchestrationCompanionTab === 'pdf';
-  const pageLimit = project.policy?.page_budget_limit ?? daemon.pageBudgetLimit;
-  const pageCount = daemon.pageCount;
+  const pageLimit = project.policy?.page_budget_limit ?? daemonPageBudgetLimit;
+  const pageCount = daemonPageCount;
   const overPageBudget = Boolean(pageLimit && pageCount && pageCount > pageLimit);
 
   const toggleFilter = (target: TriageQuickFilter) => {
@@ -229,12 +230,14 @@ export const OrchestrationCommandStrip: React.FC<OrchestrationCommandStripProps>
               </span>
             </button>
 
-            {canManageAgents && (
+            {canManagePolicy && (
               <button
                 type="button"
                 disabled={updatePolicy.isPending}
                 onClick={() =>
-                  void updatePolicy.mutateAsync({ agents_paused: !agentsPaused })
+                  void updatePolicy.mutateAsync({ agents_paused: !agentsPaused }).catch(() => {
+                    // Server 403/network errors handled gracefully without unhandled rejection
+                  })
                 }
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap disabled:opacity-50 transition-colors ${
                   agentsPaused

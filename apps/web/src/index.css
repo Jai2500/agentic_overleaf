@@ -637,6 +637,9 @@ body,
   color: transparent;
 }
 
+.synctex-mod-held [data-pdf-page],
+.synctex-mod-held .colatex-pdf-text-layer,
+.synctex-mod-held .colatex-pdf-text-layer :is(span, br),
 .colatex-pdf-text-layer.synctex-mod-held,
 .colatex-pdf-text-layer.synctex-mod-held :is(span, br) {
   cursor: pointer;

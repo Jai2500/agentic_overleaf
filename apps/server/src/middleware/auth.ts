@@ -1,4 +1,5 @@
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import {
   TOKEN_PREFIXES,
   createPrefixedId,
@@ -108,20 +109,61 @@ const AVATAR_PALETTE = [
   '#db2777',
 ];
 
+const DUMMY_SCRYPT_HASH = `scrypt:00112233445566778899aabbccddeeff:${'00'.repeat(32)}`;
+const scryptAsync = promisify(scrypt);
+const SCRYPT_MAX_CONCURRENT = 4;
+const SCRYPT_MAX_WAITERS = 64;
+let activeScryptOps = 0;
+let peakActiveScryptOps = 0;
+const scryptWaiters: Array<() => void> = [];
+
+export function getPeakActiveScryptOpsForTest(): number {
+  return peakActiveScryptOps;
+}
+
+export function resetPeakActiveScryptOpsForTest(): void {
+  peakActiveScryptOps = activeScryptOps;
+}
+
+async function runBoundedScrypt(passphrase: string, salt: Buffer, keylen: number): Promise<Buffer> {
+  if (activeScryptOps >= SCRYPT_MAX_CONCURRENT) {
+    if (scryptWaiters.length >= SCRYPT_MAX_WAITERS) {
+      throw new AppError(503, 'auth_busy', 'Authentication service busy; retry shortly');
+    }
+    await new Promise<void>((resolve) => scryptWaiters.push(resolve));
+  } else {
+    activeScryptOps += 1;
+    if (activeScryptOps > peakActiveScryptOps) {
+      peakActiveScryptOps = activeScryptOps;
+    }
+  }
+  try {
+    return (await scryptAsync(passphrase, salt, keylen)) as Buffer;
+  } finally {
+    const next = scryptWaiters.shift();
+    if (next) {
+      // Direct slot handoff: activeScryptOps stays constant so new arrivals cannot exceed SCRYPT_MAX_CONCURRENT
+      next();
+    } else {
+      activeScryptOps -= 1;
+    }
+  }
+}
+
 export function hashSecret(secret: string): string {
   return createHash('sha256').update(secret).digest('hex');
 }
 
-export function hashPassphrase(passphrase: string): string {
+export async function hashPassphrase(passphrase: string): Promise<string> {
   const salt = randomBytes(16);
-  const derived = scryptSync(passphrase, salt, 32);
+  const derived = await runBoundedScrypt(passphrase, salt, 32);
   return `scrypt:${salt.toString('hex')}:${derived.toString('hex')}`;
 }
 
-export function verifyPassphrase(
+export async function verifyPassphrase(
   passphrase: string,
   storedHash: string,
-): { valid: boolean; needsUpgrade: boolean } {
+): Promise<{ valid: boolean; needsUpgrade: boolean }> {
   if (storedHash.startsWith('scrypt:')) {
     const parts = storedHash.split(':');
     if (parts.length !== 3) return { valid: false, needsUpgrade: false };
@@ -132,10 +174,11 @@ export function verifyPassphrase(
     try {
       const salt = Buffer.from(saltHex, 'hex');
       const expected = Buffer.from(derivedHex, 'hex');
-      const actual = scryptSync(passphrase, salt, expected.length);
+      const actual = await runBoundedScrypt(passphrase, salt, expected.length);
       const valid = expected.length === actual.length && timingSafeEqual(expected, actual);
       return { valid, needsUpgrade: false };
-    } catch {
+    } catch (err) {
+      if (err instanceof AppError) throw err;
       return { valid: false, needsUpgrade: false };
     }
   }
@@ -191,10 +234,10 @@ export class AuthService {
    * takeover with `403 passphrase_required`); otherwise creates a new HumanPrincipal (enforcing
    * optional `accessSecret` / `inviteOnly` gate). If `invite_code` matches a project, auto-joins as `editor`.
    */
-  createOrSignInHumanSession(
+  async createOrSignInHumanSession(
     req: RegisterHumanRequest & { access_secret?: string },
     opts?: { accessSecretHeader?: string },
-  ): { principal: Principal; token: string; joinedProjectId: string | null } {
+  ): Promise<{ principal: Principal; token: string; joinedProjectId: string | null }> {
     const now = new Date().toISOString();
 
     // Pre-resolve optional invite code & access secret BEFORE revealing handle existence
@@ -237,12 +280,12 @@ export class AuthService {
       if (!req.passphrase) {
         throw new AppError(401, 'invalid_credentials', 'Passphrase required for existing account');
       }
-      const verified = verifyPassphrase(req.passphrase, existing.passphrase_hash);
+      const verified = await verifyPassphrase(req.passphrase, existing.passphrase_hash);
       if (!verified.valid) {
-        throw new AppError(401, 'invalid_credentials', 'Invalid passphrase for handle');
+        throw new AppError(401, 'invalid_credentials', 'Invalid handle or passphrase');
       }
       if (verified.needsUpgrade) {
-        this.sqlite.updatePrincipalPassphraseHash(existing.id, hashPassphrase(req.passphrase));
+        this.sqlite.updatePrincipalPassphraseHash(existing.id, await hashPassphrase(req.passphrase));
       }
       if (req.display_name && req.display_name !== existing.display_name) {
         this.sqlite.updatePrincipal(existing.id, { display_name: req.display_name });
@@ -250,6 +293,11 @@ export class AuthService {
       principal = this.sqlite.getPrincipalById(existing.id) ?? existing;
     } else {
       if ((this.accessSecret || this.inviteOnly) && !hasValidSecret && !hasValidInvite) {
+        if (req.passphrase) {
+          // Equalize timing & error response with existing-account wrong-passphrase path to prevent handle enumeration
+          await verifyPassphrase(req.passphrase, DUMMY_SCRYPT_HASH);
+          throw new AppError(401, 'invalid_credentials', 'Invalid handle or passphrase');
+        }
         throw new AppError(
           403,
           'access_secret_required',
@@ -274,7 +322,7 @@ export class AuthService {
         created_at: now,
       };
       this.sqlite.insertPrincipal(principal, {
-        passphraseHash: req.passphrase ? hashPassphrase(req.passphrase) : null,
+        passphraseHash: req.passphrase ? await hashPassphrase(req.passphrase) : null,
       });
     }
 
@@ -407,6 +455,17 @@ export class AuthService {
   }
 
   /**
+   * Revoke a single session/bearer token in SQLite and return its session ID if found.
+   */
+  revokeSessionTokenAndReturnId(rawToken: string | null | undefined): string | null {
+    if (!rawToken || !rawToken.trim()) return null;
+    const tokenHash = hashSecret(rawToken.trim());
+    const session = this.sqlite.getSessionByTokenHash(tokenHash);
+    const revoked = this.sqlite.revokeSessionByHash(tokenHash);
+    return revoked && session ? session.id : session?.revoked_at ? session.id : null;
+  }
+
+  /**
    * Revoke a single session/bearer token in SQLite so it can never be reused after logout.
    */
   revokeSessionToken(rawToken: string | null | undefined): boolean {
@@ -470,7 +529,11 @@ export class AuthService {
         if (idx === -1) continue;
         const k = pair.slice(0, idx).trim();
         if (k === SESSION_COOKIE_NAME) {
-          return decodeURIComponent(pair.slice(idx + 1).trim());
+          try {
+            return decodeURIComponent(pair.slice(idx + 1).trim());
+          } catch {
+            throw new AppError(401, 'invalid_token', 'Malformed session cookie');
+          }
         }
       }
     }

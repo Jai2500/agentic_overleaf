@@ -565,9 +565,15 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
         allowedHostnames: ['node04.uni.edu'],
       }),
     ).toBe(true);
+    // When explicit allowedOrigins are configured, arbitrary loopback ports are NOT wildcard-allowed
     expect(
       isAllowedOrigin('http://localhost:8443', {
         allowedOrigins: ['http://cluster-login.lab.org:8443'],
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedOrigin('http://localhost:8443', {
+        allowedOrigins: ['http://cluster-login.lab.org:8443', 'http://localhost:8443'],
       }),
     ).toBe(true);
   });
@@ -1607,5 +1613,108 @@ describe('DaemonServer loopback, PNA CORS, PDF/SyncTeX serving, WS events & Proj
     });
     await lastSchedule;
     expect(await fs.readFile(dest, 'utf8')).toBe('version-5-recovers');
+  });
+
+  it('ProjectMirror.syncFromHub and refreshManifestAssets bound concurrent Hub HTTP fetches to <=6 (#681)', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-mirror-conc-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    let stage: 1 | 2 = 1;
+    let inFlight = 0;
+    let maxInFlightStage1 = 0;
+    let maxInFlightStage2 = 0;
+
+    const stage1Files = Array.from({ length: 14 }, (_, i) => ({
+      id: `fil_${i}`,
+      project_id: 'prj_mconc',
+      path: i === 0 ? 'main.tex' : `sections/s${i}.tex`,
+      kind: 'text' as const,
+      mime_type: 'text/x-tex',
+      yjs_doc_key: `prj_mconc:file:fil_${i}`,
+      blob_sha256: null,
+      size_bytes: 20,
+      deleted_at: null,
+      updated_at: '2026-12-17T00:00:00.000Z',
+    }));
+    const extraStage2Files = Array.from({ length: 12 }, (_, i) => ({
+      id: `fil_new_${i}`,
+      project_id: 'prj_mconc',
+      path: `appendix/a${i}.tex`,
+      kind: 'text' as const,
+      mime_type: 'text/x-tex',
+      yjs_doc_key: `prj_mconc:file:fil_new_${i}`,
+      blob_sha256: null,
+      size_bytes: 20,
+      deleted_at: null,
+      updated_at: '2026-12-17T00:01:00.000Z',
+    }));
+
+    const mockHub = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects/prj_mconc/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: {
+              id: 'prj_mconc',
+              name: 'Mirror Concurrency Paper',
+              root_tex_file_id: 'fil_0',
+              default_engine: 'pdflatex',
+              git_repo_path: 'repos/prj_mconc.git',
+              head_revision_id: stage === 1 ? 'rev_1' : 'rev_2',
+              policy: {},
+              created_at: '2026-12-17T00:00:00.000Z',
+              updated_at: '2026-12-17T00:00:00.000Z',
+            },
+            files: stage === 1 ? stage1Files : [...stage1Files, ...extraStage2Files],
+            principals: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname.startsWith('/api/v1/projects/prj_mconc/files/')) {
+        inFlight += 1;
+        if (stage === 1 && inFlight > maxInFlightStage1) maxInFlightStage1 = inFlight;
+        if (stage === 2 && inFlight > maxInFlightStage2) maxInFlightStage2 = inFlight;
+        try {
+          await new Promise((r) => setTimeout(r, 8));
+          const relPath = decodeURIComponent(
+            url.pathname.slice('/api/v1/projects/prj_mconc/files/'.length),
+          );
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ path: relPath, content: `% ${relPath}\n` }));
+        } finally {
+          inFlight -= 1;
+        }
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => mockHub.close(() => resolve())));
+    const hubUrl = `http://127.0.0.1:${(mockHub.address() as AddressInfo).port}`;
+
+    const hub = new HubClient({ hubUrl, projectId: 'prj_mconc' });
+    const mirror = new ProjectMirror({ hub, cacheRoot: tmp, connectYjs: false });
+    cleanups.push(async () => mirror.stop());
+
+    await mirror.syncFromHub();
+    expect(maxInFlightStage1).toBeGreaterThan(1);
+    expect(maxInFlightStage1).toBeLessThanOrEqual(6);
+    expect(await fs.readFile(path.join(mirror.paths.workDir, 'sections/s13.tex'), 'utf8')).toBe(
+      '% sections/s13.tex\n',
+    );
+
+    stage = 2;
+    await mirror.refreshManifestAssets();
+    expect(maxInFlightStage2).toBeGreaterThan(1);
+    expect(maxInFlightStage2).toBeLessThanOrEqual(6);
+    expect(await fs.readFile(path.join(mirror.paths.workDir, 'appendix/a11.tex'), 'utf8')).toBe(
+      '% appendix/a11.tex\n',
+    );
   });
 });

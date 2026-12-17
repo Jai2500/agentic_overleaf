@@ -11,6 +11,7 @@ export interface BlobPutResult {
 export interface BlobStore {
   put(data: Buffer): Promise<BlobPutResult>;
   get(sha256: string): Promise<Buffer | null>;
+  statSize(sha256: string): Promise<number | null>;
   has(sha256: string): Promise<boolean>;
   getPath(sha256: string): string;
 }
@@ -80,6 +81,16 @@ export class LocalBlobStore implements BlobStore {
     }
 
     return { sha256, sizeBytes: data.length, existed: false };
+  }
+
+  async statSize(sha256: string): Promise<number | null> {
+    try {
+      const p = this.getPath(sha256);
+      const st = await fs.stat(p);
+      return st.isFile() ? st.size : null;
+    } catch {
+      return null;
+    }
   }
 
   async get(sha256: string): Promise<Buffer | null> {

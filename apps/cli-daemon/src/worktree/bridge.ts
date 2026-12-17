@@ -26,6 +26,7 @@ import {
   assertSafeEntityId,
   atomicWriteFile,
   isForbiddenProjectFilePath,
+  mapWithConcurrency,
   resolveSafeProjectPath,
 } from '../daemon/sync.js';
 
@@ -35,7 +36,9 @@ const LAST_PROPOSED_DIR_NAME = '.last-proposed';
 const WORKSPACE_META_FILE = 'workspace.json';
 const WORKSPACE_TOKEN_FILE = 'token';
 const BASE_BLOBS_FILE = '.base-blobs.json';
+const BASE_ETAGS_FILE = '.base-etags.json';
 const LAST_PROPOSED_BLOBS_FILE = '.last-proposed-blobs.json';
+const WORKSPACE_SYNC_CONCURRENCY = 6;
 
 const TERMINAL_PROPOSAL_STATUSES = new Set<Proposal['status']>([
   'merged',
@@ -342,6 +345,17 @@ async function writeLastProposedBlobsMap(
   await writeBlobsMapFile(path.join(sidecarDir, LAST_PROPOSED_BLOBS_FILE), map);
 }
 
+async function readBaseEtagsMap(sidecarDir: string): Promise<Record<string, string>> {
+  return readBlobsMapFile(path.join(sidecarDir, BASE_ETAGS_FILE));
+}
+
+async function writeBaseEtagsMap(
+  sidecarDir: string,
+  map: Record<string, string>,
+): Promise<void> {
+  await writeBlobsMapFile(path.join(sidecarDir, BASE_ETAGS_FILE), map);
+}
+
 /**
  * Write a sensitive file (`.colatex/token`, `.mcp.json`) atomically with `0o600` permissions
  * from initial file creation (eliminating any `0o644 -> 0o600` TOCTOU window).
@@ -439,6 +453,28 @@ export function formatProposalsSidecar(proposals: Proposal[]): WorkspaceProposal
   });
 }
 
+const MAX_HARNESS_PROJECT_NAME_LENGTH = 120;
+
+/**
+ * Sanitize untrusted project names before interpolating into generated `CLAUDE.md` and
+ * `.colatex/HARNESS.md` files (auto-loaded by coding agents) to prevent newline, control-char,
+ * or Markdown heading/code-fence prompt injection.
+ */
+export function sanitizeHarnessProjectName(rawName: string): string {
+  const cleaned = String(rawName ?? '')
+    .replace(/[\r\n\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/`+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[#>`@\s]+/, '')
+    .trim();
+
+  if (!cleaned) return 'CoLaTeX Project';
+  return cleaned.length > MAX_HARNESS_PROJECT_NAME_LENGTH
+    ? cleaned.slice(0, MAX_HARNESS_PROJECT_NAME_LENGTH).trimEnd()
+    : cleaned;
+}
+
 function formatHarnessMarkdown(params: {
   projectName: string;
   projectId: string;
@@ -448,14 +484,15 @@ function formatHarnessMarkdown(params: {
   cliCommand: string;
   hasMcpConfig: boolean;
 }): string {
+  const safeProjectName = sanitizeHarnessProjectName(params.projectName);
   const lines = [
-    `# CoLaTeX Agent Workspace — ${params.projectName}`,
+    `# CoLaTeX Agent Workspace — ${safeProjectName}`,
     '',
     'You are working inside an **isolated CoLaTeX LaTeX workspace**. Editing files here **never** overwrites canonical `main` directly—submit your changes as a reviewable **Proposal** so human authors can inspect diffs, preview compiled PDFs, and merge safely.',
     '',
     '## Project Metadata',
     '',
-    `- **Project Name:** ${params.projectName}`,
+    `- **Project Name:** ${safeProjectName}`,
     `- **Project ID:** \`${params.projectId}\``,
     `- **Hub URL:** \`${params.hubUrl}\``,
     `- **Root TeX Entrypoint:** \`${params.rootTex}\``,
@@ -533,11 +570,12 @@ function formatClaudeMarkdown(params: {
   hasMcpConfig: boolean;
   hasProjectAgentsMd: boolean;
 }): string {
+  const safeProjectName = sanitizeHarnessProjectName(params.projectName);
   return [
     '@.colatex/HARNESS.md',
     ...(params.hasProjectAgentsMd ? ['@AGENTS.md'] : []),
     '',
-    `# Claude Code Quick Reference — ${params.projectName}`,
+    `# Claude Code Quick Reference — ${safeProjectName}`,
     '',
     `Full project metadata, sidecar documentation, and collaboration rules are imported from \`.colatex/HARNESS.md\`${params.hasProjectAgentsMd ? ' and project-specific rules from `AGENTS.md`' : ''} above.`,
     '',
@@ -606,16 +644,14 @@ async function fetchMessagesForThreads(
 ): Promise<Record<string, DiscussionMessage[]>> {
   const messagesByThreadId: Record<string, DiscussionMessage[]> = {};
   const targets = threads.filter((t) => t.status === 'open').slice(0, 50);
-  await Promise.all(
-    targets.map(async (thread) => {
-      try {
-        const msgs = await hub.getDiscussionMessages(thread.id);
-        messagesByThreadId[thread.id] = msgs;
-      } catch {
-        // Best-effort: skip threads whose messages endpoint is unavailable
-      }
-    }),
-  );
+  await mapWithConcurrency(targets, WORKSPACE_SYNC_CONCURRENCY, async (thread) => {
+    try {
+      const msgs = await hub.getDiscussionMessages(thread.id);
+      messagesByThreadId[thread.id] = msgs;
+    } catch {
+      // Best-effort: skip threads whose messages endpoint is unavailable
+    }
+  });
   return messagesByThreadId;
 }
 
@@ -1361,27 +1397,39 @@ export async function openWorkspace(
   );
 
   let rootTex = 'main.tex';
-  const syncedFiles: string[] = [];
-
   for (const file of activeTextFiles) {
     if (manifest.project.root_tex_file_id && file.id === manifest.project.root_tex_file_id) {
       rootTex = file.path;
     }
-    const fetched = await hub.getFile(
-      file.path,
-      baseRevisionId ? { rev: baseRevisionId } : undefined,
-    );
-    const workPath = resolveSafeProjectPath(workspaceDir, file.path);
-    const basePath = resolveSafeProjectPath(baseDir, file.path);
-    await atomicWriteFile(workPath, fetched.content);
-    await atomicWriteFile(basePath, fetched.content);
-    syncedFiles.push(file.path);
+  }
+
+  const baseEtags: Record<string, string> = {};
+  const syncedFiles = await mapWithConcurrency(
+    activeTextFiles,
+    WORKSPACE_SYNC_CONCURRENCY,
+    async (file) => {
+      const fetched = await hub.getFile(
+        file.path,
+        baseRevisionId ? { rev: baseRevisionId } : undefined,
+      );
+      const workPath = resolveSafeProjectPath(workspaceDir, file.path);
+      const basePath = resolveSafeProjectPath(baseDir, file.path);
+      await atomicWriteFile(workPath, fetched.content);
+      await atomicWriteFile(basePath, fetched.content);
+      if (fetched.etag) {
+        baseEtags[file.path] = fetched.etag;
+      }
+      return file.path;
+    },
+  );
+  if (Object.keys(baseEtags).length > 0) {
+    await writeBaseEtagsMap(sidecarDir, baseEtags);
   }
 
   // Also fetch binary blobs into the working directory & record SHA-256 base map in `.colatex/.base-blobs.json`
   const baseBlobs: Record<string, string> = {};
-  for (const binFile of activeBinaryFiles) {
-    if (!binFile.blob_sha256) continue;
+  await mapWithConcurrency(activeBinaryFiles, WORKSPACE_SYNC_CONCURRENCY, async (binFile) => {
+    if (!binFile.blob_sha256) return;
     try {
       const bytes = await hub.getBlob(binFile.blob_sha256);
       const workPath = resolveSafeProjectPath(workspaceDir, binFile.path);
@@ -1390,7 +1438,7 @@ export async function openWorkspace(
     } catch {
       // Non-fatal if a figure blob is unavailable
     }
-  }
+  });
   await writeBaseBlobsMap(sidecarDir, baseBlobs);
 
   // Fetch read-only sidecar data (best-effort so missing/optional Hub endpoints never break open)
@@ -1640,136 +1688,156 @@ export async function syncWorkspace(
         rootTex = file.path;
       }
       syncedTextPaths.add(file.path);
+    }
 
-      let newMainText: string;
-      try {
-        const fetched = await hub.getFile(
-          file.path,
-          latestRevId ? { rev: latestRevId } : undefined,
-        );
-        newMainText = normalizeLineEndings(fetched.content);
-      } catch {
-        failedFiles.push(file.path);
-        continue;
-      }
+    const baseEtags = await readBaseEtagsMap(sidecarDir);
+    let baseEtagsChanged = false;
 
-      const workPath = resolveSafeProjectPath(resolvedDir, file.path);
-      const basePath = resolveSafeProjectPath(baseDir, file.path);
-      const lastPropPath = resolveSafeProjectPath(lastProposedDir, file.path);
+    interface TextSyncOutcome {
+      updated?: string;
+      conflicted?: string;
+      failed?: string;
+      conflicts?: RebaseConflictChunk[];
+      nextEtag?: string;
+    }
 
-      let oldBaseText: string | null = null;
-      try {
-        oldBaseText = normalizeLineEndings(await fs.readFile(basePath, 'utf8'));
-      } catch {
-        oldBaseText = null;
-      }
+    const textOutcomes = await mapWithConcurrency(
+      activeTextFiles,
+      WORKSPACE_SYNC_CONCURRENCY,
+      async (file): Promise<TextSyncOutcome> => {
+        const workPath = resolveSafeProjectPath(resolvedDir, file.path);
+        const basePath = resolveSafeProjectPath(baseDir, file.path);
+        const lastPropPath = resolveSafeProjectPath(lastProposedDir, file.path);
 
-      let localText: string | null = null;
-      try {
-        localText = normalizeLineEndings(await fs.readFile(workPath, 'utf8'));
-      } catch {
-        localText = null;
-      }
-
-      // If the active proposal was just merged, use its last-proposed content as effective base
-      // so round-2 edits made on top of the merged proposal rebase cleanly onto the new main!
-      let effectiveBaseText: string | null = oldBaseText;
-      if (mergedProposalDetail) {
-        let proposedText: string | null = null;
+        let oldBaseText: string | null = null;
         try {
-          proposedText = normalizeLineEndings(await fs.readFile(lastPropPath, 'utf8'));
+          oldBaseText = normalizeLineEndings(await fs.readFile(basePath, 'utf8'));
         } catch {
-          const entry = mergedProposalDetail.files?.[file.path];
-          if (typeof entry === 'string') {
-            proposedText = normalizeLineEndings(entry);
-          } else if (entry && typeof entry === 'object') {
-            const preferred = typeof entry.merged === 'string' ? entry.merged : entry.proposed;
-            if (typeof preferred === 'string') {
-              proposedText = normalizeLineEndings(preferred);
-            }
-          }
+          oldBaseText = null;
         }
-        if (proposedText !== null) {
-          effectiveBaseText = proposedText;
-        }
-      }
 
-      // Case 1: Brand-new canonical file on main not present locally
-      if (localText === null) {
-        await atomicWriteFile(workPath, newMainText);
-        await atomicWriteFile(basePath, newMainText);
-        updatedFiles.push(file.path);
-        continue;
-      }
-
-      // Case 2: Fast-forward (no local edits relative to effectiveBase OR local already matches main)
-      if (
-        (effectiveBaseText !== null && localText === effectiveBaseText) ||
-        localText === newMainText
-      ) {
-        if (oldBaseText !== newMainText) {
-          await atomicWriteFile(basePath, newMainText);
-        }
-        if (localText !== newMainText) {
-          await atomicWriteFile(workPath, newMainText);
-          updatedFiles.push(file.path);
-        }
-        continue;
-      }
-
-      // Case 3: Main unchanged relative to effectiveBase -> keep local edits intact, advance .base if needed
-      if (effectiveBaseText !== null && newMainText === effectiveBaseText) {
-        if (oldBaseText !== newMainText) {
-          await atomicWriteFile(basePath, newMainText);
-        }
-        continue;
-      }
-
-      // Case 4: Both local and main modified -> semantic 3-way merge via @colatex/latex-merge for
-      // LaTeX/BibTeX files, falling back to line-level 3-way merge for other plain-text files.
-      if (isLatexOrBibFile(file.path)) {
-        const semanticMerge = threeWayTextMerge(
-          effectiveBaseText ?? '',
-          newMainText,
-          localText,
-          { filePath: file.path, mode: 'auto' },
-        );
-        const introducedSyntaxError =
-          semanticMerge.clean &&
-          !semanticMerge.syntaxCheck.valid &&
-          checkLatexSyntax(newMainText).valid &&
-          checkLatexSyntax(localText).valid;
-
-        if (semanticMerge.clean && semanticMerge.conflicts.length === 0 && !introducedSyntaxError) {
-          await atomicWriteFile(workPath, semanticMerge.mergedText);
-          await atomicWriteFile(basePath, newMainText);
-          updatedFiles.push(file.path);
-        } else {
-          // NEVER overwrite local working file on conflict; keep .base untouched for this file
-          conflictedFiles.push(file.path);
-          if (semanticMerge.conflicts.length > 0) {
-            for (const c of semanticMerge.conflicts) {
-              rebaseConflicts.push({
-                filePath: c.file_path || file.path,
-                startLine: c.start_line,
-                endLine: c.end_line,
-                baseText: c.base_text,
-                mainText: c.ours_text,
-                localText: c.theirs_text,
-              });
-            }
+        const cachedEtag = oldBaseText !== null ? baseEtags[file.path] : undefined;
+        let newMainText: string;
+        let fetchedEtag: string | undefined;
+        try {
+          const fetched = await hub.getFile(file.path, {
+            ...(latestRevId ? { rev: latestRevId } : {}),
+            ...(cachedEtag ? { ifNoneMatch: cachedEtag } : {}),
+          });
+          fetchedEtag = fetched.etag;
+          if (fetched.notModified && oldBaseText !== null) {
+            newMainText = oldBaseText;
           } else {
-            rebaseConflicts.push({
-              filePath: file.path,
-              startLine: 1,
-              endLine: Math.max(1, newMainText.split('\n').length),
-              baseText: effectiveBaseText ?? '',
-              mainText: newMainText,
-              localText,
-            });
+            newMainText = normalizeLineEndings(fetched.content);
+          }
+        } catch {
+          return { failed: file.path };
+        }
+
+        let localText: string | null = null;
+        try {
+          localText = normalizeLineEndings(await fs.readFile(workPath, 'utf8'));
+        } catch {
+          localText = null;
+        }
+
+        // If the active proposal was just merged, use its last-proposed content as effective base
+        // so round-2 edits made on top of the merged proposal rebase cleanly onto the new main!
+        let effectiveBaseText: string | null = oldBaseText;
+        if (mergedProposalDetail) {
+          let proposedText: string | null = null;
+          try {
+            proposedText = normalizeLineEndings(await fs.readFile(lastPropPath, 'utf8'));
+          } catch {
+            const entry = mergedProposalDetail.files?.[file.path];
+            if (typeof entry === 'string') {
+              proposedText = normalizeLineEndings(entry);
+            } else if (entry && typeof entry === 'object') {
+              const preferred = typeof entry.merged === 'string' ? entry.merged : entry.proposed;
+              if (typeof preferred === 'string') {
+                proposedText = normalizeLineEndings(preferred);
+              }
+            }
+          }
+          if (proposedText !== null) {
+            effectiveBaseText = proposedText;
           }
         }
-      } else {
+
+        // Case 1: Brand-new canonical file on main not present locally
+        if (localText === null) {
+          await atomicWriteFile(workPath, newMainText);
+          await atomicWriteFile(basePath, newMainText);
+          return { updated: file.path, nextEtag: fetchedEtag };
+        }
+
+        // Case 2: Fast-forward (no local edits relative to effectiveBase OR local already matches main)
+        if (
+          (effectiveBaseText !== null && localText === effectiveBaseText) ||
+          localText === newMainText
+        ) {
+          if (oldBaseText !== newMainText) {
+            await atomicWriteFile(basePath, newMainText);
+          }
+          if (localText !== newMainText) {
+            await atomicWriteFile(workPath, newMainText);
+            return { updated: file.path, nextEtag: fetchedEtag };
+          }
+          return { nextEtag: fetchedEtag };
+        }
+
+        // Case 3: Main unchanged relative to effectiveBase -> keep local edits intact, advance .base if needed
+        if (effectiveBaseText !== null && newMainText === effectiveBaseText) {
+          if (oldBaseText !== newMainText) {
+            await atomicWriteFile(basePath, newMainText);
+          }
+          return { nextEtag: fetchedEtag };
+        }
+
+        // Case 4: Both local and main modified -> semantic 3-way merge via @colatex/latex-merge for
+        // LaTeX/BibTeX files, falling back to line-level 3-way merge for other plain-text files.
+        if (isLatexOrBibFile(file.path)) {
+          const semanticMerge = threeWayTextMerge(
+            effectiveBaseText ?? '',
+            newMainText,
+            localText,
+            { filePath: file.path, mode: 'auto' },
+          );
+          const introducedSyntaxError =
+            semanticMerge.clean &&
+            !semanticMerge.syntaxCheck.valid &&
+            checkLatexSyntax(newMainText).valid &&
+            checkLatexSyntax(localText).valid;
+
+          if (semanticMerge.clean && semanticMerge.conflicts.length === 0 && !introducedSyntaxError) {
+            await atomicWriteFile(workPath, semanticMerge.mergedText);
+            await atomicWriteFile(basePath, newMainText);
+            return { updated: file.path, nextEtag: fetchedEtag };
+          }
+          // NEVER overwrite local working file on conflict; keep .base untouched for this file
+          const fileConflicts: RebaseConflictChunk[] =
+            semanticMerge.conflicts.length > 0
+              ? semanticMerge.conflicts.map((c) => ({
+                  filePath: c.file_path || file.path,
+                  startLine: c.start_line,
+                  endLine: c.end_line,
+                  baseText: c.base_text,
+                  mainText: c.ours_text,
+                  localText: c.theirs_text,
+                }))
+              : [
+                  {
+                    filePath: file.path,
+                    startLine: 1,
+                    endLine: Math.max(1, newMainText.split('\n').length),
+                    baseText: effectiveBaseText ?? '',
+                    mainText: newMainText,
+                    localText,
+                  },
+                ];
+          return { conflicted: file.path, conflicts: fileConflicts };
+        }
+
         const mergeResult = threeWayMergeLines(
           file.path,
           effectiveBaseText ?? '',
@@ -1779,51 +1847,80 @@ export async function syncWorkspace(
         if (mergeResult.clean) {
           await atomicWriteFile(workPath, mergeResult.merged);
           await atomicWriteFile(basePath, newMainText);
-          updatedFiles.push(file.path);
-        } else {
-          // NEVER overwrite local working file on conflict; keep .base untouched for this file
-          conflictedFiles.push(file.path);
-          rebaseConflicts.push(...mergeResult.conflicts);
+          return { updated: file.path, nextEtag: fetchedEtag };
         }
+        // NEVER overwrite local working file on conflict; keep .base untouched for this file
+        return { conflicted: file.path, conflicts: mergeResult.conflicts };
+      },
+    );
+
+    for (let i = 0; i < activeTextFiles.length; i++) {
+      const file = activeTextFiles[i];
+      const outcome = textOutcomes[i];
+      if (outcome.failed) {
+        failedFiles.push(outcome.failed);
+        continue;
       }
+      if (outcome.updated) updatedFiles.push(outcome.updated);
+      if (outcome.conflicted) conflictedFiles.push(outcome.conflicted);
+      if (outcome.conflicts && outcome.conflicts.length > 0) {
+        rebaseConflicts.push(...outcome.conflicts);
+      }
+      if (outcome.nextEtag && baseEtags[file.path] !== outcome.nextEtag) {
+        baseEtags[file.path] = outcome.nextEtag;
+        baseEtagsChanged = true;
+      }
+    }
+    if (baseEtagsChanged) {
+      await writeBaseEtagsMap(sidecarDir, baseEtags);
     }
 
     // Sync newly added or updated canonical binary figures (when not locally modified)
     const baseBlobs = await readBaseBlobsMap(sidecarDir);
     let baseBlobsChanged = false;
-    for (const binFile of activeBinaryFiles) {
-      if (!binFile.blob_sha256) continue;
-      const remoteSha = binFile.blob_sha256.toLowerCase();
-      const baseSha = baseBlobs[binFile.path]?.toLowerCase();
-      const workPath = resolveSafeProjectPath(resolvedDir, binFile.path);
+    const binOutcomes = await mapWithConcurrency(
+      activeBinaryFiles,
+      WORKSPACE_SYNC_CONCURRENCY,
+      async (binFile): Promise<{ updated?: string; nextBaseSha?: string }> => {
+        if (!binFile.blob_sha256) return {};
+        const remoteSha = binFile.blob_sha256.toLowerCase();
+        const baseSha = baseBlobs[binFile.path]?.toLowerCase();
+        const workPath = resolveSafeProjectPath(resolvedDir, binFile.path);
 
-      let localSha: string | null = null;
-      try {
-        const localBytes = await fs.readFile(workPath);
-        localSha = crypto.createHash('sha256').update(localBytes).digest('hex');
-      } catch {
-        localSha = null;
-      }
-
-      if (localSha === remoteSha) {
-        if (baseSha !== remoteSha) {
-          baseBlobs[binFile.path] = remoteSha;
-          baseBlobsChanged = true;
-        }
-        continue;
-      }
-
-      // Only pull remote binary if missing locally or unmodified relative to baseSha
-      if (localSha === null || (baseSha && localSha === baseSha)) {
+        let localSha: string | null = null;
         try {
-          const bytes = await hub.getBlob(remoteSha);
-          await atomicWriteFile(workPath, bytes);
-          baseBlobs[binFile.path] = remoteSha;
-          baseBlobsChanged = true;
-          updatedFiles.push(binFile.path);
+          const localBytes = await fs.readFile(workPath);
+          localSha = crypto.createHash('sha256').update(localBytes).digest('hex');
         } catch {
-          // non-fatal
+          localSha = null;
         }
+
+        if (localSha === remoteSha) {
+          return baseSha !== remoteSha ? { nextBaseSha: remoteSha } : {};
+        }
+
+        // Only pull remote binary if missing locally or unmodified relative to baseSha
+        if (localSha === null || (baseSha && localSha === baseSha)) {
+          try {
+            const bytes = await hub.getBlob(remoteSha);
+            await atomicWriteFile(workPath, bytes);
+            return { updated: binFile.path, nextBaseSha: remoteSha };
+          } catch {
+            // non-fatal
+          }
+        }
+        return {};
+      },
+    );
+    for (let i = 0; i < activeBinaryFiles.length; i++) {
+      const binFile = activeBinaryFiles[i];
+      const outcome = binOutcomes[i];
+      if (outcome.nextBaseSha) {
+        baseBlobs[binFile.path] = outcome.nextBaseSha;
+        baseBlobsChanged = true;
+      }
+      if (outcome.updated) {
+        updatedFiles.push(outcome.updated);
       }
     }
     if (baseBlobsChanged) {

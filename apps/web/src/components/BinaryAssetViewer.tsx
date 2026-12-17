@@ -10,9 +10,46 @@ import {
   ZoomOut,
   Maximize2,
   AlertCircle,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import type { DocumentFile } from '@colatex/shared';
 import { buildBlobUrl, getAuthToken } from '../api/client';
+
+export const MAX_ASSET_FETCH_BYTES = 50 * 1024 * 1024;
+export const MAX_ASSET_CANVAS_DIM = 4_096;
+export const MAX_ASSET_CANVAS_PIXELS = 16_777_216;
+const MAX_ASSET_DPR = 2;
+
+export function clampPdfCanvasRenderScale(
+  pageWidthPt: number,
+  pageHeightPt: number,
+  desiredCssScale: number,
+  dpr: number,
+): {
+  renderScale: number;
+  cssWidth: number;
+  cssHeight: number;
+  pixelWidth: number;
+  pixelHeight: number;
+} {
+  const safeW = Math.max(1, Number.isFinite(pageWidthPt) ? pageWidthPt : 1);
+  const safeH = Math.max(1, Number.isFinite(pageHeightPt) ? pageHeightPt : 1);
+  const safeDpr = Math.max(1, Math.min(Number.isFinite(dpr) ? dpr : 1, MAX_ASSET_DPR));
+  const targetScale = Math.max(0.1, desiredCssScale) * safeDpr;
+
+  const maxByWidth = MAX_ASSET_CANVAS_DIM / safeW;
+  const maxByHeight = MAX_ASSET_CANVAS_DIM / safeH;
+  const maxByPixels = Math.sqrt(MAX_ASSET_CANVAS_PIXELS / (safeW * safeH));
+  const renderScale = Math.min(targetScale, maxByWidth, maxByHeight, maxByPixels);
+
+  const pixelWidth = Math.max(1, Math.min(MAX_ASSET_CANVAS_DIM, Math.floor(safeW * renderScale)));
+  const pixelHeight = Math.max(1, Math.min(MAX_ASSET_CANVAS_DIM, Math.floor(safeH * renderScale)));
+  const cssWidth = Math.max(1, Math.floor(pixelWidth / safeDpr));
+  const cssHeight = Math.max(1, Math.floor(pixelHeight / safeDpr));
+
+  return { renderScale, cssWidth, cssHeight, pixelWidth, pixelHeight };
+}
 
 export type BinaryAssetKind = 'image' | 'pdf' | 'other';
 
@@ -104,13 +141,16 @@ const InlinePdfCanvasPage: React.FC<{
     (async () => {
       const page = await doc.getPage(pageNumber);
       if (cancelled || !canvasRef.current) return;
-      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-      const viewport = page.getViewport({ scale: scale * dpr });
+      const dpr =
+        typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, MAX_ASSET_DPR) : 1;
+      const baseVp = page.getViewport({ scale: 1 });
+      const clamped = clampPdfCanvasRenderScale(baseVp.width, baseVp.height, scale, dpr);
+      const viewport = page.getViewport({ scale: clamped.renderScale });
       const canvas = canvasRef.current;
-      canvas.width = Math.floor(viewport.width);
-      canvas.height = Math.floor(viewport.height);
-      canvas.style.width = `${Math.floor(viewport.width / dpr)}px`;
-      canvas.style.height = `${Math.floor(viewport.height / dpr)}px`;
+      canvas.width = clamped.pixelWidth;
+      canvas.height = clamped.pixelHeight;
+      canvas.style.width = `${clamped.cssWidth}px`;
+      canvas.style.height = `${clamped.cssHeight}px`;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       renderTask = page.render({ canvasContext: ctx, viewport });
@@ -125,6 +165,10 @@ const InlinePdfCanvasPage: React.FC<{
         renderTask?.cancel();
       } catch {
         // ignore
+      }
+      if (canvasRef.current) {
+        canvasRef.current.width = 0;
+        canvasRef.current.height = 0;
       }
     };
   }, [doc, pageNumber, scale]);
@@ -148,6 +192,7 @@ export const BinaryAssetViewer: React.FC<BinaryAssetViewerProps> = ({ projectId,
   const [error, setError] = useState<string | null>(null);
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [pdfPage, setPdfPage] = useState(1);
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
   const [zoomMode, setZoomMode] = useState<'fit' | 'scale'>('fit');
   const [scale, setScale] = useState(1);
@@ -164,12 +209,14 @@ export const BinaryAssetViewer: React.FC<BinaryAssetViewerProps> = ({ projectId,
     const controller = new AbortController();
     let createdUrl: string | null = null;
     let loadedPdf: pdfjsLib.PDFDocumentProxy | null = null;
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
 
     setLoading(true);
     setError(null);
     setNaturalSize(null);
     setObjectUrl(null);
     setPdfDoc(null);
+    setPdfPage(1);
 
     const url = buildBlobUrl(projectId, file.blob_sha256);
     const headers: Record<string, string> = {};
@@ -188,7 +235,17 @@ export const BinaryAssetViewer: React.FC<BinaryAssetViewerProps> = ({ projectId,
         if (!res.ok) {
           throw new Error(`Failed to fetch asset (HTTP ${res.status})`);
         }
+        const contentLengthRaw = res.headers.get('content-length');
+        if (contentLengthRaw !== null) {
+          const contentLength = Number(contentLengthRaw);
+          if (Number.isFinite(contentLength) && contentLength > MAX_ASSET_FETCH_BYTES) {
+            throw new Error('Asset exceeds the 50 MB inline preview limit.');
+          }
+        }
         const buffer = await res.arrayBuffer();
+        if (buffer.byteLength > MAX_ASSET_FETCH_BYTES) {
+          throw new Error('Asset exceeds the 50 MB inline preview limit.');
+        }
         if (cancelled) return;
 
         const blobType = resolveSafeBlobMimeType(assetKind, file.path, file.mime_type);
@@ -199,9 +256,12 @@ export const BinaryAssetViewer: React.FC<BinaryAssetViewerProps> = ({ projectId,
         if (assetKind === 'pdf') {
           const bytes = new Uint8Array(buffer);
           const task = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
+          loadingTask = task;
           loadedPdf = await task.promise;
+          loadingTask = null;
           if (cancelled) {
             void loadedPdf.destroy();
+            loadedPdf = null;
             return;
           }
           setPdfDoc(loadedPdf);
@@ -217,8 +277,15 @@ export const BinaryAssetViewer: React.FC<BinaryAssetViewerProps> = ({ projectId,
     return () => {
       cancelled = true;
       controller.abort();
+      if (loadingTask) {
+        void loadingTask.destroy();
+        loadingTask = null;
+      }
       if (createdUrl) URL.revokeObjectURL(createdUrl);
-      if (loadedPdf) void loadedPdf.destroy();
+      if (loadedPdf) {
+        void loadedPdf.destroy();
+        loadedPdf = null;
+      }
     };
   }, [projectId, file.blob_sha256, file.mime_type, assetKind]);
 
@@ -269,6 +336,31 @@ export const BinaryAssetViewer: React.FC<BinaryAssetViewerProps> = ({ projectId,
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {assetKind === 'pdf' && pdfDoc && pdfDoc.numPages > 1 && (
+            <div className="inline-flex items-center gap-0.5 pr-2 mr-1 border-r border-gray-200">
+              <button
+                type="button"
+                disabled={pdfPage <= 1}
+                onClick={() => setPdfPage((p) => Math.max(1, p - 1))}
+                className="p-1 rounded hover:bg-gray-100 text-gray-600 disabled:opacity-40"
+                aria-label="Previous PDF asset page"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="px-1.5 font-mono text-[11px] text-gray-700 tabular-nums">
+                {pdfPage} / {pdfDoc.numPages}
+              </span>
+              <button
+                type="button"
+                disabled={pdfPage >= pdfDoc.numPages}
+                onClick={() => setPdfPage((p) => Math.min(pdfDoc.numPages, p + 1))}
+                className="p-1 rounded hover:bg-gray-100 text-gray-600 disabled:opacity-40"
+                aria-label="Next PDF asset page"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           {(assetKind === 'image' || assetKind === 'pdf') && (
             <div className="inline-flex items-center gap-0.5 pr-2 mr-1 border-r border-gray-200">
               {assetKind === 'image' && (
@@ -392,9 +484,12 @@ export const BinaryAssetViewer: React.FC<BinaryAssetViewerProps> = ({ projectId,
           </div>
         ) : assetKind === 'pdf' && pdfDoc ? (
           <div className="flex flex-col items-center gap-4">
-            {Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1).map((pageNum) => (
-              <InlinePdfCanvasPage key={pageNum} doc={pdfDoc} pageNumber={pageNum} scale={scale} />
-            ))}
+            <InlinePdfCanvasPage
+              key={pdfPage}
+              doc={pdfDoc}
+              pageNumber={Math.min(Math.max(1, pdfPage), pdfDoc.numPages)}
+              scale={scale}
+            />
           </div>
         ) : (
           <div className="mt-16 text-center space-y-2 text-gray-600">

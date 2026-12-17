@@ -22,7 +22,8 @@ import {
   Lock,
   Zap,
 } from 'lucide-react';
-import type { CompileDiagnostic, Principal, SyncTeXRect } from '@colatex/shared';
+import type { CompileDiagnostic, Principal, ProjectMemberRole, SyncTeXRect } from '@colatex/shared';
+import { getRoleCapabilities } from '../stores/permissions';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { useResolvedTheme } from '../stores/useResolvedTheme';
 import {
@@ -56,6 +57,13 @@ export const PDF_DEFAULT_PAGE_WIDTH = 612;
 export const PDF_DEFAULT_PAGE_HEIGHT = 792;
 export const PDF_ZOOM_DEBOUNCE_MS = 140;
 export const PDF_MAX_DPR = 2;
+export const MAX_PDF_FETCH_BYTES = 50 * 1024 * 1024;
+
+function releaseCanvasBuffer(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
 
 const EMPTY_HIGHLIGHT_RECTS: SyncTeXRect[] = [];
 
@@ -150,7 +158,6 @@ interface PdfPageCardProps {
   defaultHeight: number;
   isVisible: boolean;
   shouldInvertPdf: boolean;
-  modKeyHeld: boolean;
   highlightRects: SyncTeXRect[];
   registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
   onInverseSync: (pageNumber: number, xPt: number, yPt: number) => void | Promise<void>;
@@ -172,7 +179,6 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     defaultHeight,
     isVisible,
     shouldInvertPdf,
-    modKeyHeld,
     highlightRects,
     registerPageEl,
     onInverseSync,
@@ -287,6 +293,8 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         if (visCtx) {
           visCtx.drawImage(buffer, 0, 0);
         }
+        // Release temporary offscreen GPU backing buffer immediately after atomic swap
+        releaseCanvasBuffer(buffer);
 
         lastRenderedRef.current = { doc, docVersion, renderScale };
 
@@ -340,8 +348,18 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         } catch {
           // ignore
         }
+        if (!isVisible) {
+          releaseCanvasBuffer(offscreenCanvasRef.current);
+        }
       };
     }, [doc, docVersion, pageNumber, renderScale, isVisible]);
+
+    useEffect(() => {
+      return () => {
+        releaseCanvasBuffer(offscreenCanvasRef.current);
+        offscreenCanvasRef.current = null;
+      };
+    }, []);
 
     // Smoothly scroll first forward-SyncTeX highlight rect into view when active on this page
     useEffect(() => {
@@ -385,9 +403,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         }}
         onDoubleClick={(e) => dispatchInverse(e)}
         style={{ width: `${cssWidth}px`, height: `${cssHeight}px` }}
-        className={`group/page relative inline-block shadow-md bg-white border border-gray-200 rounded-xs shrink-0 mx-auto ${
-          modKeyHeld ? 'cursor-pointer' : 'cursor-default'
-        }`}
+        className="group/page relative inline-block shadow-md bg-white border border-gray-200 rounded-xs shrink-0 mx-auto cursor-default"
       >
         <canvas
           ref={visibleCanvasRef}
@@ -397,7 +413,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         <div
           ref={textLayerRef}
           style={textLayerStyle}
-          className={`colatex-pdf-text-layer ${modKeyHeld ? 'synctex-mod-held' : ''}`}
+          className="colatex-pdf-text-layer"
         />
         {highlightRects.map((rect, idx) => (
           <div
@@ -450,6 +466,7 @@ async function renderPdfPageToOffscreen(
   doc: pdfjsLib.PDFDocumentProxy,
   pageNumber: number,
   renderScale: number,
+  activeTasks?: Set<pdfjsLib.RenderTask>,
 ): Promise<HTMLCanvasElement> {
   const page = await doc.getPage(pageNumber);
   const viewport = page.getViewport({ scale: renderScale });
@@ -460,7 +477,16 @@ async function renderPdfPageToOffscreen(
   if (ctx) {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    await page.render({ canvasContext: ctx, viewport }).promise;
+    const task = page.render({ canvasContext: ctx, viewport });
+    activeTasks?.add(task);
+    try {
+      await task.promise;
+    } catch (err) {
+      releaseCanvasBuffer(canvas);
+      throw err;
+    } finally {
+      activeTasks?.delete(task);
+    }
   }
   return canvas;
 }
@@ -557,6 +583,7 @@ const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = React.memo(
       }
 
       let cancelled = false;
+      const activeTasks = new Set<pdfjsLib.RenderTask>();
       const dpr =
         typeof window !== 'undefined'
           ? Math.min(window.devicePixelRatio || 1, PDF_MAX_DPR)
@@ -567,13 +594,17 @@ const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = React.memo(
       (async () => {
         const [baseOff, propOff] = await Promise.all([
           hasBase && baseDoc
-            ? renderPdfPageToOffscreen(baseDoc, pageNumber, hiResScale)
+            ? renderPdfPageToOffscreen(baseDoc, pageNumber, hiResScale, activeTasks)
             : Promise.resolve(null),
           hasProp
-            ? renderPdfPageToOffscreen(propDoc, pageNumber, hiResScale)
+            ? renderPdfPageToOffscreen(propDoc, pageNumber, hiResScale, activeTasks)
             : Promise.resolve(null),
         ]);
-        if (cancelled) return;
+        if (cancelled) {
+          releaseCanvasBuffer(baseOff);
+          releaseCanvasBuffer(propOff);
+          return;
+        }
 
         const hiWidth = Math.max(baseOff?.width ?? 0, propOff?.width ?? 0, 1);
         const hiHeight = Math.max(baseOff?.height ?? 0, propOff?.height ?? 0, 1);
@@ -593,7 +624,11 @@ const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = React.memo(
                 changedBandCount: 1,
               };
 
-        if (cancelled) return;
+        if (cancelled) {
+          releaseCanvasBuffer(baseOff);
+          releaseCanvasBuffer(propOff);
+          return;
+        }
 
         const drawCrispCanvas = (
           target: HTMLCanvasElement | null,
@@ -613,6 +648,8 @@ const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = React.memo(
 
         drawCrispCanvas(baseCanvasRef.current, baseOff);
         drawCrispCanvas(propCanvasRef.current, propOff);
+        releaseCanvasBuffer(baseOff);
+        releaseCanvasBuffer(propOff);
 
         lastRenderedRef.current = { baseDoc, propDoc, docVersion, renderScale, layout };
 
@@ -636,6 +673,14 @@ const VisualDiffPageCard: React.FC<VisualDiffPageCardProps> = React.memo(
 
       return () => {
         cancelled = true;
+        for (const task of activeTasks) {
+          try {
+            task.cancel();
+          } catch {
+            // ignore
+          }
+        }
+        activeTasks.clear();
       };
     }, [
       baseDoc,
@@ -823,15 +868,18 @@ VisualDiffPageCard.displayName = 'VisualDiffPageCard';
 
 interface PdfViewerProps {
   projectId: string;
+  currentUserRole?: ProjectMemberRole;
   agents: Principal[];
   serverDiagnostics: CompileDiagnostic[];
 }
 
-export const PdfViewer: React.FC<PdfViewerProps> = ({
+export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
   projectId,
+  currentUserRole,
   agents,
   serverDiagnostics,
 }) => {
+  const { canEdit } = getRoleCapabilities(currentUserRole);
   const daemon = useWorkspaceStore((s) => s.daemon);
   const updateDaemon = useWorkspaceStore((s) => s.updateDaemon);
   const setPdfViewMode = useWorkspaceStore((s) => s.setPdfViewMode);
@@ -848,6 +896,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const observerRef = useRef<IntersectionObserver | null>(null);
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
   const baseDiffDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
+  const destroyTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const pendingScrollZoomRef = useRef<{ prevScale: number; nextScale: number } | null>(null);
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -864,6 +913,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     height: PDF_DEFAULT_PAGE_HEIGHT,
   });
   const [visiblePages, setVisiblePages] = useState<Set<number>>(() => new Set([1, 2, 3]));
+  const visiblePagesRef = useRef<Set<number>>(visiblePages);
+  visiblePagesRef.current = visiblePages;
+  const scrollRafRef = useRef<number | null>(null);
   const [loadingPdf, setLoadingPdf] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [diffLayout, setDiffLayout] = useState<VisualDiffLayout>('side_by_side');
@@ -873,7 +925,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [askingAgentId, setAskingAgentId] = useState<string | null>(null);
-  const [modKeyHeld, setModKeyHeld] = useState(false);
 
   const daemonOffline = daemon.status === 'disconnected' || daemon.status === 'pna_blocked';
   const isVisualDiff = daemon.pdfViewMode === 'visual_diff' && Boolean(daemon.previewingProposalId);
@@ -1049,7 +1100,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     if (!activePdfUrl || daemonOffline) return;
     let cancelled = false;
     const controller = new AbortController();
-    const loadingTasks: pdfjsLib.PDFDocumentLoadingTask[] = [];
 
     setLoadingPdf(true);
     setPdfError(null);
@@ -1072,6 +1122,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         controller.signal.addEventListener('abort', onAbort, { once: true });
       });
 
+    const inFlightTasks = new Set<pdfjsLib.PDFDocumentLoadingTask>();
+    const scheduleDocDestroy = (doc: pdfjsLib.PDFDocumentProxy | null) => {
+      if (!doc) return;
+      const timer = setTimeout(() => {
+        destroyTimersRef.current.delete(timer);
+        void doc.destroy();
+      }, 250);
+      destroyTimersRef.current.add(timer);
+    };
+
     const fetchPdfDoc = async (req: {
       url: string;
       headers: Record<string, string>;
@@ -1093,10 +1153,36 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             httpErr.status = res.status;
             throw httpErr;
           }
-          const bytes = new Uint8Array(await res.arrayBuffer());
+          const contentLengthRaw = res.headers.get('content-length');
+          if (contentLengthRaw !== null) {
+            const contentLength = Number(contentLengthRaw);
+            if (Number.isFinite(contentLength) && contentLength > MAX_PDF_FETCH_BYTES) {
+              const sizeErr = new Error(
+                'Compiled PDF exceeds the 50 MB viewer safety limit',
+              ) as Error & { status?: number };
+              sizeErr.status = 413;
+              throw sizeErr;
+            }
+          }
+          const arrayBuf = await res.arrayBuffer();
+          if (arrayBuf.byteLength > MAX_PDF_FETCH_BYTES) {
+            const sizeErr = new Error(
+              'Compiled PDF exceeds the 50 MB viewer safety limit',
+            ) as Error & { status?: number };
+            sizeErr.status = 413;
+            throw sizeErr;
+          }
+          const bytes = new Uint8Array(arrayBuf);
           const task = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
-          loadingTasks.push(task);
-          return await task.promise;
+          inFlightTasks.add(task);
+          try {
+            const doc = await task.promise;
+            inFlightTasks.delete(task);
+            return doc;
+          } catch (err) {
+            inFlightTasks.delete(task);
+            throw err;
+          }
         } catch (err) {
           if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
             throw err;
@@ -1186,10 +1272,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         setLoadingPdf(false);
 
         if (prevPrimary && prevPrimary !== primaryDoc) {
-          setTimeout(() => void prevPrimary.destroy(), 250);
+          scheduleDocDestroy(prevPrimary);
         }
         if (prevBase && prevBase !== maybeBaseDoc) {
-          setTimeout(() => void prevBase.destroy(), 250);
+          scheduleDocDestroy(prevBase);
         }
       } catch (err) {
         if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
@@ -1203,9 +1289,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     return () => {
       cancelled = true;
       controller.abort();
-      for (const t of loadingTasks) {
+      // Destroy only uncommitted in-flight loading tasks; active docs remain live until swapped or unmounted
+      for (const t of inFlightTasks) {
         void t.destroy();
       }
+      inFlightTasks.clear();
     };
   }, [
     activePdfUrl,
@@ -1218,6 +1306,24 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     updateDaemon,
   ]);
 
+  // Destroy active PDF.js documents and clear pending destroy timers on unmount
+  useEffect(() => {
+    return () => {
+      for (const timer of destroyTimersRef.current) {
+        clearTimeout(timer);
+      }
+      destroyTimersRef.current.clear();
+      if (pdfDocRef.current) {
+        void pdfDocRef.current.destroy();
+        pdfDocRef.current = null;
+      }
+      if (baseDiffDocRef.current) {
+        void baseDiffDocRef.current.destroy();
+        baseDiffDocRef.current = null;
+      }
+    };
+  }, []);
+
   const changedDiffPages = useMemo(() => {
     return Object.entries(diffMetricsByPage)
       .map(([p, m]) => ({ page: Number(p), ...m }))
@@ -1225,26 +1331,48 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       .sort((a, b) => a.page - b.page);
   }, [diffMetricsByPage]);
 
-  // Track visible currentPage smoothly as the user scrolls through the multi-page stack
+  // Track visible currentPage smoothly via rAF while measuring only visible pages
   const handleViewportScroll = useCallback(() => {
-    const viewport = viewportRef.current;
-    if (!viewport || numPages <= 1) return;
-    const viewportRect = viewport.getBoundingClientRect();
-    const targetY = viewportRect.top + viewportRect.height * 0.35;
+    if (numPages <= 1 || scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const viewport = viewportRef.current;
+      if (!viewport) return;
+      const viewportRect = viewport.getBoundingClientRect();
+      const targetY = viewportRect.top + viewportRect.height * 0.35;
 
-    let closestPage = 1;
-    let closestDist = Number.POSITIVE_INFINITY;
-    for (const [pageNum, el] of pageElsRef.current.entries()) {
-      const rect = el.getBoundingClientRect();
-      const center = (rect.top + rect.bottom) / 2;
-      const dist = Math.abs(center - targetY);
-      if (dist < closestDist) {
-        closestDist = dist;
-        closestPage = pageNum;
+      const candidates =
+        visiblePagesRef.current.size > 0
+          ? visiblePagesRef.current
+          : pageElsRef.current.keys();
+
+      let closestPage = -1;
+      let closestDist = Number.POSITIVE_INFINITY;
+      for (const pageNum of candidates) {
+        const el = pageElsRef.current.get(pageNum);
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        const center = (rect.top + rect.bottom) / 2;
+        const dist = Math.abs(center - targetY);
+        if (dist < closestDist) {
+          closestDist = dist;
+          closestPage = pageNum;
+        }
       }
-    }
-    setCurrentPage(closestPage);
+      if (closestPage >= 1) {
+        setCurrentPage((prev) => (prev === closestPage ? prev : closestPage));
+      }
+    });
   }, [numPages]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
 
   const scrollToPage = useCallback(
     (targetPage: number) => {
@@ -1263,15 +1391,21 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     [numPages],
   );
 
-  // Track Ctrl/Meta key state so the PDF shows pointer cursor only when Ctrl/Cmd+Click jump is armed
+  // Toggle DOM class directly on viewportRef when Ctrl/Meta is held (zero React re-renders!)
   useEffect(() => {
+    let held = false;
+    const applyHeld = (next: boolean) => {
+      if (next === held) return;
+      held = next;
+      viewportRef.current?.classList.toggle('synctex-mod-held', held);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey) setModKeyHeld(true);
+      if (e.ctrlKey || e.metaKey) applyHeld(true);
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (!e.ctrlKey && !e.metaKey) setModKeyHeld(false);
+      if (!e.ctrlKey && !e.metaKey) applyHeld(false);
     };
-    const onBlur = () => setModKeyHeld(false);
+    const onBlur = () => applyHeld(false);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
@@ -1279,6 +1413,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
+      viewportRef.current?.classList.remove('synctex-mod-held');
     };
   }, []);
 
@@ -1324,7 +1459,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   );
 
   const handleRecompile = async (e?: React.MouseEvent) => {
-    await triggerLocalCompileFromStore({ force: Boolean(e?.shiftKey) });
+    await triggerLocalCompileFromStore({ force: canEdit && Boolean(e?.shiftKey) });
   };
 
   const handleToggleFastDraft = () => {
@@ -1392,11 +1527,14 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   };
 
   const handleAskAgentFix = async (diag: CompileDiagnostic) => {
+    if (!canEdit) return;
     const agent = proposerAgents[0];
     if (!agent) return;
     setAskingAgentId(diag.id);
     try {
       await apiClient.askAgentToFixDiagnostic(projectId, diag, agent.handle);
+    } catch {
+      // Gracefully ignore 403/network errors without unhandled rejection
     } finally {
       setAskingAgentId(null);
     }
@@ -1797,7 +1935,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                     defaultHeight={defaultPageSize.height}
                     isVisible={visiblePages.has(pageNum)}
                     shouldInvertPdf={shouldInvertPdf}
-                    modKeyHeld={modKeyHeld}
                     highlightRects={
                       synctexPdfHighlight && synctexPdfHighlight.page === pageNum
                         ? synctexPdfHighlight.rects
@@ -1910,7 +2047,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                     >
                       Jump
                     </button>
-                    {proposerAgents.length > 0 && diag.severity === 'error' && (
+                    {canEdit && proposerAgents.length > 0 && diag.severity === 'error' && (
                       <button
                         type="button"
                         disabled={askingAgentId === diag.id}
@@ -1930,4 +2067,4 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       </div>
     </div>
   );
-};
+});

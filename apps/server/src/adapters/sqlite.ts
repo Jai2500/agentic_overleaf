@@ -182,6 +182,7 @@ CREATE TABLE IF NOT EXISTS revisions (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_revisions_project ON revisions(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_revisions_project_commit ON revisions(project_id, git_commit_oid);
 
 CREATE TABLE IF NOT EXISTS proposals (
   id TEXT PRIMARY KEY,
@@ -214,6 +215,8 @@ CREATE TABLE IF NOT EXISTS proposals (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_project_status ON proposals(project_id, status, visibility);
+CREATE INDEX IF NOT EXISTS idx_proposals_project_author_status ON proposals(project_id, author_principal_id, status);
+CREATE INDEX IF NOT EXISTS idx_proposals_project_status_hash ON proposals(project_id, status, content_hash);
 
 CREATE TABLE IF NOT EXISTS proposal_hunks (
   id TEXT PRIMARY KEY,
@@ -255,6 +258,7 @@ CREATE TABLE IF NOT EXISTS comment_threads (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_comment_threads_project ON comment_threads(project_id, file_id, status);
+CREATE INDEX IF NOT EXISTS idx_comment_threads_project_created ON comment_threads(project_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS anchored_comments (
   id TEXT PRIMARY KEY,
@@ -303,6 +307,7 @@ CREATE TABLE IF NOT EXISTS discussion_threads (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_discussion_threads_project ON discussion_threads(project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_discussion_threads_scope ON discussion_threads(project_id, scope_type, scope_ref);
 
 CREATE TABLE IF NOT EXISTS discussion_messages (
   id TEXT PRIMARY KEY,
@@ -339,6 +344,7 @@ CREATE TABLE IF NOT EXISTS compile_reports (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_compile_reports_project ON compile_reports(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_compile_reports_target_lookup ON compile_reports(project_id, target_kind, target_ref, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS audit_events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -355,6 +361,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_events_project ON audit_events(project_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_project_actor_time ON audit_events(project_id, actor_principal_id, created_at);
 
 CREATE TABLE IF NOT EXISTS project_events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -396,6 +403,7 @@ CREATE TABLE IF NOT EXISTS project_blobs (
   PRIMARY KEY (project_id, sha256)
 );
 CREATE INDEX IF NOT EXISTS idx_project_blobs_sha ON project_blobs(sha256);
+CREATE INDEX IF NOT EXISTS idx_project_members_principal_project ON project_members(principal_id, project_id);
 `;
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -416,6 +424,9 @@ export class SqliteStore {
     this.dbPath = path.join(dataDir, 'state.sqlite');
     this.db = new Database(this.dbPath);
     this.db.pragma('journal_mode = WAL');
+    this.db.pragma('synchronous = NORMAL');
+    this.db.pragma('temp_store = MEMORY');
+    this.db.pragma('cache_size = -16000');
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.db.exec(SCHEMA_SQL);
@@ -439,32 +450,36 @@ export class SqliteStore {
       this.db.exec(`ALTER TABLE principals ADD COLUMN avatar_url TEXT`);
     }
 
-    // Backfill project_blobs idempotently from existing document_files & proposals.proposed_assets_json
-    const now = new Date().toISOString();
-    const insertBlobStmt = this.db.prepare(
-      `INSERT OR IGNORE INTO project_blobs (project_id, sha256, created_at) VALUES (?, ?, ?)`,
-    );
-    const docBlobRows = this.db
-      .prepare(
-        `SELECT project_id, blob_sha256, updated_at FROM document_files WHERE blob_sha256 IS NOT NULL AND blob_sha256 != ''`,
-      )
-      .all() as Array<{ project_id: string; blob_sha256: string; updated_at: string | null }>;
-    for (const row of docBlobRows) {
-      insertBlobStmt.run(row.project_id, row.blob_sha256.toLowerCase(), row.updated_at ?? now);
-    }
+    // Gate one-time project_blobs backfill behind PRAGMA user_version so restarts skip full-table scans
+    const userVersion = Number(this.db.pragma('user_version', { simple: true }) ?? 0);
+    if (userVersion < 1) {
+      const now = new Date().toISOString();
+      const insertBlobStmt = this.db.prepare(
+        `INSERT OR IGNORE INTO project_blobs (project_id, sha256, created_at) VALUES (?, ?, ?)`,
+      );
+      const docBlobRows = this.db
+        .prepare(
+          `SELECT project_id, blob_sha256, updated_at FROM document_files WHERE blob_sha256 IS NOT NULL AND blob_sha256 != ''`,
+        )
+        .all() as Array<{ project_id: string; blob_sha256: string; updated_at: string | null }>;
+      for (const row of docBlobRows) {
+        insertBlobStmt.run(row.project_id, row.blob_sha256.toLowerCase(), row.updated_at ?? now);
+      }
 
-    const propAssetRows = this.db
-      .prepare(
-        `SELECT project_id, proposed_assets_json, updated_at FROM proposals WHERE proposed_assets_json IS NOT NULL AND proposed_assets_json != '[]'`,
-      )
-      .all() as Array<{ project_id: string; proposed_assets_json: string; updated_at: string | null }>;
-    for (const row of propAssetRows) {
-      const assets = safeParseJson<ProposalAsset[]>(row.proposed_assets_json, []);
-      for (const asset of assets) {
-        if (asset && typeof asset.blob_sha256 === 'string' && asset.blob_sha256) {
-          insertBlobStmt.run(row.project_id, asset.blob_sha256.toLowerCase(), row.updated_at ?? now);
+      const propAssetRows = this.db
+        .prepare(
+          `SELECT project_id, proposed_assets_json, updated_at FROM proposals WHERE proposed_assets_json IS NOT NULL AND proposed_assets_json != '[]'`,
+        )
+        .all() as Array<{ project_id: string; proposed_assets_json: string; updated_at: string | null }>;
+      for (const row of propAssetRows) {
+        const assets = safeParseJson<ProposalAsset[]>(row.proposed_assets_json, []);
+        for (const asset of assets) {
+          if (asset && typeof asset.blob_sha256 === 'string' && asset.blob_sha256) {
+            insertBlobStmt.run(row.project_id, asset.blob_sha256.toLowerCase(), row.updated_at ?? now);
+          }
         }
       }
+      this.db.pragma('user_version = 1');
     }
   }
 
@@ -805,15 +820,27 @@ export class SqliteStore {
 
   listProjectMembers(projectId: string): ProjectMember[] {
     const rows = this.db
-      .prepare(`SELECT * FROM project_members WHERE project_id = ? ORDER BY joined_at ASC`)
+      .prepare(
+        `SELECT pm.project_id AS member_project_id,
+                pm.principal_id AS member_principal_id,
+                pm.role AS member_role,
+                pm.joined_at AS member_joined_at,
+                p.id, p.kind, p.handle, p.display_name, p.owner_user_id, p.role_tag,
+                p.capability, p.harness_hint, p.model_hint, p.avatar_color, p.avatar_url,
+                p.status, p.scope_json, p.created_at
+         FROM project_members pm
+         LEFT JOIN principals p ON p.id = pm.principal_id
+         WHERE pm.project_id = ?
+         ORDER BY pm.joined_at ASC`,
+      )
       .all(projectId) as Array<Record<string, unknown>>;
     return rows.map((row) => {
-      const principal = this.getPrincipalById(row.principal_id as string) ?? undefined;
+      const principal = row.id ? this.mapPrincipal(row) : undefined;
       return {
-        project_id: row.project_id as string,
-        principal_id: row.principal_id as string,
-        role: row.role as HumanProjectRole,
-        joined_at: row.joined_at as string,
+        project_id: row.member_project_id as string,
+        principal_id: row.member_principal_id as string,
+        role: row.member_role as HumanProjectRole,
+        joined_at: row.member_joined_at as string,
         ...(principal ? { principal } : {}),
       };
     });
@@ -1081,6 +1108,105 @@ export class SqliteStore {
       state_vector: new Uint8Array(row.state_vector),
       updated_at: row.updated_at,
     };
+  }
+
+  getYjsStateVectorsBatch(docKeys: string[]): Map<string, Uint8Array> {
+    const result = new Map<string, Uint8Array>();
+    if (docKeys.length === 0) return result;
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < docKeys.length; i += CHUNK_SIZE) {
+      const chunk = docKeys.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT doc_key, state_vector FROM yjs_documents WHERE doc_key IN (${placeholders})`,
+        )
+        .all(...chunk) as Array<{ doc_key: string; state_vector: Buffer }>;
+      for (const row of rows) {
+        if (row.state_vector && row.state_vector.byteLength > 0) {
+          result.set(row.doc_key, new Uint8Array(row.state_vector));
+        }
+      }
+    }
+    return result;
+  }
+
+  listProposalVisibilityMeta(
+    projectId: string,
+  ): Map<
+    string,
+    {
+      id: string;
+      visibility: Proposal['visibility'];
+      owner_user_id: string;
+      author_principal_id: string;
+    }
+  > {
+    const rows = this.db
+      .prepare(
+        `SELECT id, visibility, owner_user_id, author_principal_id FROM proposals WHERE project_id = ?`,
+      )
+      .all(projectId) as Array<{
+      id: string;
+      visibility: Proposal['visibility'];
+      owner_user_id: string;
+      author_principal_id: string;
+    }>;
+    const map = new Map<
+      string,
+      {
+        id: string;
+        visibility: Proposal['visibility'];
+        owner_user_id: string;
+        author_principal_id: string;
+      }
+    >();
+    for (const r of rows) {
+      map.set(r.id, r);
+    }
+    return map;
+  }
+
+  listOpenProposalsTouchingPath(
+    projectId: string,
+    filePath: string,
+  ): Array<{
+    id: string;
+    visibility: Proposal['visibility'];
+    owner_user_id: string;
+    author_principal_id: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, visibility, owner_user_id, author_principal_id, files_touched_json
+         FROM proposals
+         WHERE project_id = ? AND status = 'open'`,
+      )
+      .all(projectId) as Array<{
+      id: string;
+      visibility: Proposal['visibility'];
+      owner_user_id: string;
+      author_principal_id: string;
+      files_touched_json: string;
+    }>;
+    const matched: Array<{
+      id: string;
+      visibility: Proposal['visibility'];
+      owner_user_id: string;
+      author_principal_id: string;
+    }> = [];
+    for (const r of rows) {
+      const touched = safeParseJson<string[]>(r.files_touched_json, []);
+      if (touched.includes(filePath)) {
+        matched.push({
+          id: r.id,
+          visibility: r.visibility,
+          owner_user_id: r.owner_user_id,
+          author_principal_id: r.author_principal_id,
+        });
+      }
+    }
+    return matched;
   }
 
   saveYjsDocument(docKey: string, stateBlob: Uint8Array, stateVector: Uint8Array): void {
@@ -1619,14 +1745,77 @@ export class SqliteStore {
       conditions.push('proposal_id = ?');
       params.push(filters.proposal_id);
     }
-    const rows = this.db
+    const threadRows = this.db
       .prepare(
-        `SELECT thread_id FROM comment_threads WHERE ${conditions.join(' AND ')} ORDER BY created_at DESC`,
+        `SELECT * FROM comment_threads WHERE ${conditions.join(' AND ')} ORDER BY created_at DESC`,
       )
-      .all(...params) as Array<{ thread_id: string }>;
-    return rows
-      .map((r) => this.getCommentThreadById(projectId, r.thread_id))
-      .filter((t): t is CommentThreadInternal => t !== null);
+      .all(...params) as Array<Record<string, unknown>>;
+    if (threadRows.length === 0) return [];
+
+    // Batch-load file paths in ONE query (scoped to project_id)
+    const filePathById = new Map<string, string>();
+    const fileRows = this.db
+      .prepare(`SELECT id, path FROM document_files WHERE project_id = ?`)
+      .all(projectId) as Array<{ id: string; path: string }>;
+    for (const f of fileRows) {
+      filePathById.set(f.id, f.path);
+    }
+
+    // Batch-load all anchored_comments for returned thread IDs in chunked (<= 500) IN queries
+    const threadIds = threadRows.map((r) => r.thread_id as string);
+    const commentsByThread = new Map<string, Array<Record<string, unknown>>>();
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < threadIds.length; i += CHUNK_SIZE) {
+      const chunk = threadIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const commentRows = this.db
+        .prepare(
+          `SELECT * FROM anchored_comments WHERE project_id = ? AND thread_id IN (${placeholders}) ORDER BY created_at ASC`,
+        )
+        .all(projectId, ...chunk) as Array<Record<string, unknown>>;
+      for (const c of commentRows) {
+        const tid = c.thread_id as string;
+        let list = commentsByThread.get(tid);
+        if (!list) {
+          list = [];
+          commentsByThread.set(tid, list);
+        }
+        list.push(c);
+      }
+    }
+
+    return threadRows.map((row) => {
+      const threadId = row.thread_id as string;
+      const fileId = row.file_id as string;
+      const filePath = filePathById.get(fileId);
+      const commentRows = commentsByThread.get(threadId) ?? [];
+      return {
+        thread_id: threadId,
+        project_id: row.project_id as string,
+        file_id: fileId,
+        ...(filePath ? { file_path: filePath } : {}),
+        proposal_id: (row.proposal_id as string | null) ?? null,
+        anchor_start_relpos: row.anchor_start_relpos as string,
+        anchor_end_relpos: row.anchor_end_relpos as string,
+        quote_selector: {
+          exact: row.quote_exact as string,
+          prefix: row.quote_prefix as string,
+          suffix: row.quote_suffix as string,
+        },
+        ...(row.fallback_start_line != null
+          ? { fallback_start_line: Number(row.fallback_start_line) }
+          : {}),
+        ...(row.fallback_end_line != null ? { fallback_end_line: Number(row.fallback_end_line) } : {}),
+        base_revision_id: row.base_revision_id as string,
+        status: row.status as CommentThread['status'],
+        promoted_to_discussion_id: (row.promoted_to_discussion_id as string | null) ?? null,
+        linked_proposal_id: (row.linked_proposal_id as string | null) ?? null,
+        agent_turns_since_human: Number(row.agent_turns_since_human ?? 0),
+        comments: commentRows.map((c) => this.mapComment(c, filePath)),
+        created_at: row.created_at as string,
+        updated_at: row.updated_at as string,
+      };
+    });
   }
 
   updateCommentThread(

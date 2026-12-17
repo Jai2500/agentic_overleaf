@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { Suspense, useRef, useState } from 'react';
 import {
   BookOpen,
   Plus,
@@ -26,7 +26,10 @@ import {
 import { useCreateProject, useImportProjectZip, useProjects } from '../api/queries';
 import { PrincipalAvatar } from './PrincipalBadge';
 import { ThemePicker } from './ThemePicker';
-import { HelpGuideModal } from './HelpGuideModal';
+
+const HelpGuideModal = React.lazy(() =>
+  import('./HelpGuideModal').then((m) => ({ default: m.HelpGuideModal })),
+);
 
 interface AuthOnboardingProps {
   principal: Principal | null;
@@ -364,7 +367,11 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
             </button>
           </form>
         </div>
-        <HelpGuideModal open={helpOpen} onClose={() => setHelpOpen(false)} />
+        {helpOpen && (
+          <Suspense fallback={null}>
+            <HelpGuideModal open onClose={() => setHelpOpen(false)} />
+          </Suspense>
+        )}
       </div>
     );
   }
@@ -734,7 +741,11 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
           )}
         </aside>
       </main>
-      <HelpGuideModal open={helpOpen} onClose={() => setHelpOpen(false)} />
+      {helpOpen && (
+        <Suspense fallback={null}>
+          <HelpGuideModal open onClose={() => setHelpOpen(false)} />
+        </Suspense>
+      )}
     </div>
   );
 };

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   History,
   BookmarkPlus,
@@ -6,172 +6,35 @@ import {
   FileCheck2,
   GitCommit,
   X,
-  Download,
-  Copy,
-  Check,
   Diff,
 } from 'lucide-react';
-import type { Principal, Revision } from '@colatex/shared';
+import type { Principal, ProjectMemberRole, Revision } from '@colatex/shared';
 import {
   useCreateRevision,
-  useProvenanceReport,
   useRestoreRevision,
 } from '../api/queries';
 import { apiClient, type RevisionDiffResponse } from '../api/client';
+import { getRoleCapabilities } from '../stores/permissions';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { PrincipalBadge } from '../components/PrincipalBadge';
+export { ProvenanceReportModal } from './ProvenanceReportModal';
 
 interface HistoryPanelProps {
   projectId: string;
+  currentUserRole?: ProjectMemberRole;
   principalsById: Map<string, Principal>;
   revisions: Revision[];
   activeCollaboratorCount: number;
 }
 
-export const ProvenanceReportModal: React.FC<{
-  projectId: string;
-  open: boolean;
-  onClose: () => void;
-}> = ({ projectId, open, onClose }) => {
-  const query = useProvenanceReport(projectId, open);
-  const [format, setFormat] = useState<'markdown' | 'latex' | 'json'>('markdown');
-  const [copied, setCopied] = useState(false);
-
-  if (!open) return null;
-
-  const report = query.data;
-
-  const renderedText = (() => {
-    if (!report) return '';
-    if (format === 'json') return JSON.stringify(report, null, 2);
-    if (format === 'latex') {
-      if (report.disclosure_latex) return report.disclosure_latex;
-      const agentNames =
-        report.summary.agents_involved.map((a) => `${a.display_name} (${a.harness_hint ?? 'external'})`).join(', ') ||
-        'none';
-      return `\\paragraph{AI Assistance Disclosure.} This manuscript (${report.project_name}) was authored collaboratively in CoLaTeX across ${report.summary.total_revisions} recorded revisions (${report.summary.agent_assisted_merges} agent-assisted proposals reviewed and merged by human co-authors). Connected assistants: ${agentNames}. Every merged edit was explicitly approved by a human co-author.`;
-    }
-    if (report.disclosure_markdown) return report.disclosure_markdown;
-    const lines = [
-      `# Provenance & AI Assistance Disclosure — ${report.project_name}`,
-      '',
-      `- Generated: ${report.generated_at}`,
-      `- Total Revisions: ${report.summary.total_revisions}`,
-      `- Agent-Assisted Merges: ${report.summary.agent_assisted_merges}`,
-      `- Human Approvers: ${report.summary.human_approvers.join(', ') || 'N/A'}`,
-      '',
-      '## Revision Ledger',
-      ...report.entries.map(
-        (e) =>
-          `- \`${e.git_commit_oid.slice(0, 8)}\` (${e.created_at}): ${e.proposal_title ?? 'Checkpoint'} — Proposed by: ${e.proposed_by ?? 'Human'}, Approved by: ${e.approved_by ?? 'Human'}`,
-      ),
-    ];
-    return lines.join('\n');
-  })();
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(renderedText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleDownload = () => {
-    const ext = format === 'json' ? 'json' : format === 'latex' ? 'tex' : 'md';
-    const blob = new Blob([renderedText], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `provenance-disclosure.${ext}`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  return (
-    <div className="fixed inset-0 z-50 bg-gray-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl border border-gray-200 shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-gray-200 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <FileCheck2 className="w-4 h-4 text-indigo-600" />
-            <h2 className="text-sm font-semibold text-gray-900">
-              Provenance &amp; Disclosure Report (Venue Compliance)
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1 rounded-md text-gray-400 hover:text-gray-700 hover:bg-gray-100"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <div className="px-5 py-2.5 border-b border-gray-100 flex items-center justify-between bg-gray-50">
-          <div className="inline-flex rounded-lg bg-white border border-gray-200 p-0.5 text-xs">
-            {(['markdown', 'latex', 'json'] as const).map((fmt) => (
-              <button
-                key={fmt}
-                type="button"
-                onClick={() => setFormat(fmt)}
-                className={`px-2.5 py-1 rounded-md font-medium capitalize ${
-                  format === fmt ? 'bg-indigo-600 text-white' : 'text-gray-600 hover:text-gray-900'
-                }`}
-              >
-                {fmt}
-              </button>
-            ))}
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCopy()}
-              disabled={!report}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-gray-200 bg-white text-xs text-gray-700 hover:bg-gray-50"
-            >
-              {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-              {copied ? 'Copied' : 'Copy'}
-            </button>
-            <button
-              type="button"
-              onClick={handleDownload}
-              disabled={!report}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-gray-900 text-white text-xs font-medium hover:bg-gray-800"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Export
-            </button>
-          </div>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-5">
-          {query.isLoading ? (
-            <div className="py-10 text-center text-xs text-gray-500">
-              Generating Git attribution &amp; disclosure ledger...
-            </div>
-          ) : query.isError ? (
-            <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-xs text-red-700">
-              Unable to load provenance report.
-            </div>
-          ) : (
-            <pre className="p-3.5 rounded-xl bg-slate-900 text-slate-100 font-mono text-xs whitespace-pre-wrap leading-relaxed">
-              {renderedText}
-            </pre>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-};
-
-export const HistoryPanel: React.FC<HistoryPanelProps> = ({
+export const HistoryPanel: React.FC<HistoryPanelProps> = React.memo(({
   projectId,
+  currentUserRole,
   principalsById,
   revisions,
   activeCollaboratorCount,
 }) => {
+  const { canEdit } = getRoleCapabilities(currentUserRole);
   const setProvenanceModalOpen = useWorkspaceStore((s) => s.setProvenanceModalOpen);
   const createRevision = useCreateRevision(projectId);
   const restoreRevision = useRestoreRevision(projectId);
@@ -181,21 +44,41 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   const [namedOnly, setNamedOnly] = useState(false);
   const [diffResult, setDiffResult] = useState<RevisionDiffResponse | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  const visibleRevisions = namedOnly
-    ? revisions.filter((r) => Boolean(r.label))
-    : revisions;
+  const visibleRevisions = useMemo(
+    () => (namedOnly ? revisions.filter((r) => Boolean(r.label)) : revisions),
+    [namedOnly, revisions],
+  );
 
   const handleSaveCheckpoint = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!label.trim()) return;
-    await createRevision.mutateAsync({
-      kind: 'manual',
-      label: label.trim(),
-      summary: `Named checkpoint: ${label.trim()}`,
-    });
-    setLabel('');
-    setCreating(false);
+    if (!canEdit || !label.trim()) return;
+    setActionError(null);
+    try {
+      await createRevision.mutateAsync({
+        kind: 'manual',
+        label: label.trim(),
+        summary: `Named checkpoint: ${label.trim()}`,
+      });
+      setLabel('');
+      setCreating(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to save checkpoint');
+    }
+  };
+
+  const handleRestore = async (revisionId: string) => {
+    if (!canEdit) return;
+    setActionError(null);
+    try {
+      await restoreRevision.mutateAsync({
+        revisionId,
+        mode: preferProposalRestore ? 'proposal' : 'direct',
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to restore revision');
+    }
   };
 
   const handleInspectDiff = async (rev: Revision, idx: number) => {
@@ -217,14 +100,18 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       {/* Header */}
       <div className="px-3 py-2 border-b border-gray-200 space-y-2 shrink-0">
         <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => setCreating((v) => !v)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700"
-          >
-            <BookmarkPlus className="w-3.5 h-3.5" />
-            Save Checkpoint
-          </button>
+          {canEdit ? (
+            <button
+              type="button"
+              onClick={() => setCreating((v) => !v)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              Save Checkpoint
+            </button>
+          ) : (
+            <span className="text-[11px] text-gray-500">Read-only history</span>
+          )}
 
           <button
             type="button"
@@ -248,7 +135,21 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
         </label>
       </div>
 
-      {creating && (
+      {actionError && (
+        <div className="mx-3 mt-2 rounded-lg bg-red-50 border border-red-200 px-2.5 py-1.5 text-[11px] text-red-700 flex items-center justify-between gap-2 shrink-0">
+          <span className="truncate">{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-red-500 hover:text-red-700 shrink-0"
+            aria-label="Dismiss error"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {canEdit && creating && (
         <form
           onSubmit={(e) => void handleSaveCheckpoint(e)}
           className="p-3 border-b border-gray-200 bg-indigo-50/40 space-y-2 shrink-0"
@@ -381,25 +282,22 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                       Diff
                     </button>
                   )}
-                  <button
-                    type="button"
-                    disabled={restoreRevision.isPending}
-                    onClick={() =>
-                      void restoreRevision.mutateAsync({
-                        revisionId: rev.id,
-                        mode: preferProposalRestore ? 'proposal' : 'direct',
-                      })
-                    }
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-gray-200 text-[11px] text-gray-700 hover:bg-gray-50"
-                    title={
-                      preferProposalRestore
-                        ? 'Other co-authors are editing — restores safely as a new Proposal'
-                        : 'Creates a forward rollback commit'
-                    }
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    {preferProposalRestore ? 'Restore as Proposal' : 'Restore'}
-                  </button>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      disabled={restoreRevision.isPending}
+                      onClick={() => void handleRestore(rev.id)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-gray-200 text-[11px] text-gray-700 hover:bg-gray-50"
+                      title={
+                        preferProposalRestore
+                          ? 'Other co-authors are editing — restores safely as a new Proposal'
+                          : 'Creates a forward rollback commit'
+                      }
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      {preferProposalRestore ? 'Restore as Proposal' : 'Restore'}
+                    </button>
+                  )}
                 </div>
               </div>
             );
@@ -408,4 +306,4 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       </div>
     </div>
   );
-};
+});

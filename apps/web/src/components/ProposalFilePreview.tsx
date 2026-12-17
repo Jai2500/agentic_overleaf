@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { Suspense, useMemo, useState } from 'react';
 import {
   FilePlus2,
   FileCode2,
@@ -37,7 +37,9 @@ import {
   resolveProposalFileDiffView,
   type ProposalDiffLens,
 } from '../features/lineDiff';
-import { BinaryAssetViewer } from './BinaryAssetViewer';
+const BinaryAssetViewer = React.lazy(() =>
+  import('./BinaryAssetViewer').then((m) => ({ default: m.BinaryAssetViewer })),
+);
 
 interface ProposalFilePreviewProps {
   projectId: string;
@@ -54,7 +56,6 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
 }) => {
   const { canEdit } = getRoleCapabilities(currentUserRole);
   const qc = useQueryClient();
-  const daemon = useWorkspaceStore((s) => s.daemon);
   const setProposalPreview = useWorkspaceStore((s) => s.setProposalPreview);
   const closeProposalFileTab = useWorkspaceStore((s) => s.closeProposalFileTab);
   const closeProposalTabsForProposal = useWorkspaceStore((s) => s.closeProposalTabsForProposal);
@@ -170,16 +171,17 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
 
   const handleBuildPdf = async (mode: 'proposal_preview' | 'visual_diff') => {
     setActionError(null);
-    if (daemon.status === 'disconnected') {
+    const stateDaemon = useWorkspaceStore.getState().daemon;
+    if (stateDaemon.status === 'disconnected') {
       setActionError('Start local colatex daemon to build Proposal PDF previews.');
       return;
     }
     setPreviewBusy(true);
     try {
       const report = await buildProposalPreview(
-        daemon.daemonUrl,
+        stateDaemon.daemonUrl,
         tab.proposalId,
-        daemon.pairingToken,
+        stateDaemon.pairingToken,
         projectId,
       );
       setProposalPreview(tab.proposalId, report.page_count_delta ?? null, report.build_id, mode);
@@ -211,13 +213,15 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
         setClashResolverProposalId(tab.proposalId);
         return;
       }
-      const expectedMergedHashes = extractExpectedMergedHashes(detail);
+      const expectedMergedHashes = extractExpectedMergedHashes(detail) ?? {};
       await mergeProposal.mutateAsync({
         proposalId: tab.proposalId,
         input: {
           hunk_resolutions: {},
           ...(detail.live_head_vector ? { expected_live_head_vector: detail.live_head_vector } : {}),
-          ...(expectedMergedHashes ? { expected_merged_hashes: expectedMergedHashes } : {}),
+          expected_merged_hashes: expectedMergedHashes,
+          expected_proposal_revision: detail.revision_number,
+          ...(detail.head_commit_oid ? { expected_head_commit_oid: detail.head_commit_oid } : {}),
           ...(trackChangePolicy ? { track_change_policy: trackChangePolicy } : {}),
         },
       });
@@ -515,7 +519,15 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
             </p>
           </div>
         ) : virtualAssetFile ? (
-          <BinaryAssetViewer projectId={projectId} file={virtualAssetFile} />
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-xs text-gray-500">
+                Loading asset preview...
+              </div>
+            }
+          >
+            <BinaryAssetViewer projectId={projectId} file={virtualAssetFile} />
+          </Suspense>
         ) : (
           <div className="flex-1 flex items-center justify-center text-xs text-gray-500">
             Asset metadata unavailable.

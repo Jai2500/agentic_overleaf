@@ -47,6 +47,11 @@ import {
 } from '../api/queries';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { getRoleCapabilities } from '../stores/permissions';
+import {
+  UNTRUSTED_DATA_PROMPT_NOTE,
+  sanitizePromptField,
+  wrapUntrustedPromptData,
+} from '../utils/security';
 import { PrincipalBadge } from '../components/PrincipalBadge';
 import { MentionTextarea } from '../components/MentionTextarea';
 
@@ -91,7 +96,7 @@ export function resolveDiscussionLinkedProposalIds(thread: DiscussionThread): st
 
 export function resolveDiscussionLinkedProposalId(
   thread: DiscussionThread,
-  proposals?: Proposal[],
+  proposals?: Proposal[] | Map<string, Proposal>,
 ): string | null {
   const linkedArr = (thread.linked_proposal_ids ?? [])
     .map((id) => id?.trim() ?? '')
@@ -101,8 +106,16 @@ export function resolveDiscussionLinkedProposalId(
 
   if (allIds.length === 0) return null;
 
-  if (proposals && proposals.length > 0) {
-    const byId = new Map(proposals.map((p) => [p.id, p]));
+  const byId =
+    proposals instanceof Map
+      ? proposals.size > 0
+        ? proposals
+        : null
+      : proposals && proposals.length > 0
+        ? new Map(proposals.map((p) => [p.id, p]))
+        : null;
+
+  if (byId) {
     let bestOpenId: string | null = null;
     let bestOpenTs = -Infinity;
     let bestOpenIdx = -1;
@@ -132,11 +145,14 @@ export function buildDiscussionAgentPrompt(
   thread: DiscussionThread,
   linkedProposal?: Proposal | null,
 ): string {
+  const safeThreadId = sanitizePromptField(thread.id, 80);
+  const safeTitle = wrapUntrustedPromptData('discussion_title', thread.title, 200);
   const proposalId = linkedProposal?.id ?? resolveDiscussionLinkedProposalId(thread);
   if (proposalId) {
-    return `Run \`colatex workspace sync\`, read discussion \`${thread.id}\` ("${thread.title}") on proposal \`${proposalId}\` in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), reply on that thread via MCP \`post_discussion\`, and if follow-up revisions are requested submit them with \`colatex propose\` or MCP \`create_proposal\` passing \`linked_discussion_id: "${thread.id}"\`.`;
+    const safeProposalId = sanitizePromptField(proposalId, 80);
+    return `Run \`colatex workspace sync\`, read discussion \`${safeThreadId}\` (${safeTitle}) on proposal \`${safeProposalId}\` in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), reply on that thread via MCP \`post_discussion\`, and if follow-up revisions are requested submit them with \`colatex propose\` or MCP \`create_proposal\` passing \`linked_discussion_id: "${safeThreadId}"\`. ${UNTRUSTED_DATA_PROMPT_NOTE}`;
   }
-  return `Run \`colatex workspace sync\`, read discussion \`${thread.id}\` ("${thread.title}") in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), reply via MCP \`post_discussion\`, and if proposing edits pass \`linked_discussion_id: "${thread.id}"\` to MCP \`create_proposal\`.`;
+  return `Run \`colatex workspace sync\`, read discussion \`${safeThreadId}\` (${safeTitle}) in \`.colatex/discussions.md\` (or via MCP \`list_discussions\`), reply via MCP \`post_discussion\`, and if proposing edits pass \`linked_discussion_id: "${safeThreadId}"\` to MCP \`create_proposal\`. ${UNTRUSTED_DATA_PROMPT_NOTE}`;
 }
 
 const STAGE_PILL_BASE =
@@ -191,6 +207,7 @@ export function countSynthesisPoints(card: SynthesisCard): number {
 const ThreadDetailView: React.FC<{
   project: Project;
   isHuman: boolean;
+  canManagePolicy: boolean;
   canEdit: boolean;
   canComment: boolean;
   files: DocumentFile[];
@@ -204,6 +221,7 @@ const ThreadDetailView: React.FC<{
 }> = ({
   project,
   isHuman,
+  canManagePolicy,
   canEdit,
   canComment,
   files,
@@ -293,16 +311,22 @@ const ThreadDetailView: React.FC<{
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!body.trim()) return;
+    const effectiveMsgType: DiscussionMessageType =
+      msgType === 'decision' && !canEdit ? 'comment' : msgType;
     const mentionMatches = Array.from(body.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]);
-    await postMessage.mutateAsync({
-      message_type: msgType,
-      body_md: body.trim(),
-      mentions: mentionMatches,
-      referenced_hunk_ids: [],
-      linked_proposal_ids: [],
-    });
-    setBody('');
-    setMsgType('comment');
+    try {
+      await postMessage.mutateAsync({
+        message_type: effectiveMsgType,
+        body_md: body.trim(),
+        mentions: mentionMatches,
+        referenced_hunk_ids: [],
+        linked_proposal_ids: [],
+      });
+      setBody('');
+      setMsgType('comment');
+    } catch {
+      // Mutation error surfaced via postMessage state
+    }
   };
 
   const handleSpawnProposal = async (e: React.FormEvent) => {
@@ -395,14 +419,16 @@ const ThreadDetailView: React.FC<{
                   role="menu"
                   className="absolute right-0 top-full mt-1 z-30 w-56 rounded-xl border border-gray-200 bg-white shadow-lg py-1.5 text-xs"
                 >
-                  {isHuman && canComment && (
+                  {isHuman && canEdit && (
                     <button
                       type="button"
                       role="menuitem"
                       disabled={updateStage.isPending}
                       onClick={() => {
                         setMenuOpen(false);
-                        void updateStage.mutateAsync({ stage: closed ? 'open_qa' : 'closed' });
+                        void updateStage
+                          .mutateAsync({ stage: closed ? 'open_qa' : 'closed' })
+                          .catch(() => {});
                       }}
                       className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
                     >
@@ -420,14 +446,16 @@ const ThreadDetailView: React.FC<{
                     </button>
                   )}
 
-                  {canEdit && (
+                  {canManagePolicy && (
                     <button
                       type="button"
                       role="menuitem"
                       disabled={updatePolicy.isPending}
                       onClick={() => {
                         setMenuOpen(false);
-                        void updatePolicy.mutateAsync({ agents_paused: !agentsPaused });
+                        void updatePolicy
+                          .mutateAsync({ agents_paused: !agentsPaused })
+                          .catch(() => {});
                       }}
                       className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
                     >
@@ -537,11 +565,13 @@ const ThreadDetailView: React.FC<{
         {(agentsPaused || budgetPct >= 100) && (
           <div className="flex flex-wrap items-center gap-1.5">
             {agentsPaused &&
-              (canEdit ? (
+              (canManagePolicy ? (
                 <button
                   type="button"
                   disabled={updatePolicy.isPending}
-                  onClick={() => void updatePolicy.mutateAsync({ agents_paused: false })}
+                  onClick={() =>
+                    void updatePolicy.mutateAsync({ agents_paused: false }).catch(() => {})
+                  }
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border bg-red-50 border-red-200 text-red-700 text-[10px] font-medium hover:bg-red-100 disabled:opacity-50"
                   title="Click to resume agents in this project"
                 >
@@ -574,13 +604,17 @@ const ThreadDetailView: React.FC<{
                 <Lock className="w-3.5 h-3.5 text-violet-600" />
                 Blind Round-1 Active
               </span>
-              <button
-                type="button"
-                onClick={() => void updateStage.mutateAsync({ stage: 'critique' })}
-                className="px-2 py-0.5 rounded bg-violet-600 text-white text-[10px] font-medium hover:bg-violet-700"
-              >
-                Reveal &amp; Advance
-              </button>
+              {isHuman && canEdit && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateStage.mutateAsync({ stage: 'critique' }).catch(() => {})
+                  }
+                  className="px-2 py-0.5 rounded bg-violet-600 text-white text-[10px] font-medium hover:bg-violet-700"
+                >
+                  Reveal &amp; Advance
+                </button>
+              )}
             </div>
             <p className="text-[11px] text-violet-800/90">
               Peer agents cannot see each other&apos;s initial proposals until everyone submits or you reveal—preventing sycophancy.
@@ -871,11 +905,13 @@ const ThreadDetailView: React.FC<{
             <Lock className="w-3.5 h-3.5 opacity-75 shrink-0" />
             This discussion is closed.
           </span>
-          {isHuman && canComment && (
+          {isHuman && canEdit && (
             <button
               type="button"
               disabled={updateStage.isPending}
-              onClick={() => void updateStage.mutateAsync({ stage: 'open_qa' })}
+              onClick={() =>
+                void updateStage.mutateAsync({ stage: 'open_qa' }).catch(() => {})
+              }
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-50 shrink-0"
               style={{
                 backgroundColor: 'var(--cx-surface)',
@@ -893,24 +929,24 @@ const ThreadDetailView: React.FC<{
           onSubmit={(e) => void handleSend(e)}
           className="p-2.5 border-t border-gray-200 bg-white space-y-2 shrink-0"
         >
-          <div className="flex items-center justify-between gap-2">
-            <label
-              className="inline-flex items-center gap-1.5 text-[11px] text-gray-700 cursor-pointer select-none"
-              title="Marks this reply as the final decision and closes the thread"
-            >
-              <input
-                type="checkbox"
-                checked={msgType === 'decision'}
-                onChange={(e) => setMsgType(e.target.checked ? 'decision' : 'comment')}
-                className="rounded border-gray-300 text-indigo-600"
-              />
-              <span className="font-medium">Mark as Decision</span>
-              {msgType === 'decision' && (
-                <span className="text-[10px] text-gray-500">(closes thread)</span>
-              )}
-            </label>
+          {canEdit && (
+            <div className="flex items-center justify-between gap-2">
+              <label
+                className="inline-flex items-center gap-1.5 text-[11px] text-gray-700 cursor-pointer select-none"
+                title="Marks this reply as the final decision and closes the thread"
+              >
+                <input
+                  type="checkbox"
+                  checked={msgType === 'decision'}
+                  onChange={(e) => setMsgType(e.target.checked ? 'decision' : 'comment')}
+                  className="rounded border-gray-300 text-indigo-600"
+                />
+                <span className="font-medium">Mark as Decision</span>
+                {msgType === 'decision' && (
+                  <span className="text-[10px] text-gray-500">(closes thread)</span>
+                )}
+              </label>
 
-            {canEdit && (
               <button
                 type="button"
                 onClick={() => setSpawnOpen((v) => !v)}
@@ -919,8 +955,8 @@ const ThreadDetailView: React.FC<{
                 <GitPullRequest className="w-3 h-3" />
                 Spawn Proposal
               </button>
-            )}
-          </div>
+            </div>
+          )}
 
           <div className="flex items-end gap-1.5">
             <MentionTextarea
@@ -957,7 +993,7 @@ const ThreadDetailView: React.FC<{
   );
 };
 
-export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
+export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
   project,
   currentPrincipal,
   currentUserRole,
@@ -966,7 +1002,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
   discussions,
   proposals = [],
 }) => {
-  const { canEdit, canComment } = getRoleCapabilities(currentUserRole);
+  const { canManagePolicy, canEdit, canComment } = getRoleCapabilities(currentUserRole);
   const queryClient = useQueryClient();
   const createDiscussion = useCreateDiscussion(project.id);
   const selectedDiscussionId = useWorkspaceStore((s) => s.selectedDiscussionId);
@@ -1010,13 +1046,14 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
 
   if (selectedThread) {
     const linkedProposalIds = resolveDiscussionLinkedProposalIds(selectedThread);
-    const linkedProposalId = resolveDiscussionLinkedProposalId(selectedThread, proposals);
+    const linkedProposalId = resolveDiscussionLinkedProposalId(selectedThread, proposalsById);
     const linkedProposal = linkedProposalId ? proposalsById.get(linkedProposalId) ?? null : null;
     return (
       <ThreadDetailView
         key={selectedThread.id}
         project={project}
         isHuman={isHuman}
+        canManagePolicy={canManagePolicy}
         canEdit={canEdit}
         canComment={canComment}
         files={files}
@@ -1179,7 +1216,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
               ? STAGE_STYLES.closed
               : (STAGE_STYLES[thread.stage] ?? STAGE_STYLES.open_qa);
             const linkedProposalIds = resolveDiscussionLinkedProposalIds(thread);
-            const linkedProposalId = resolveDiscussionLinkedProposalId(thread, proposals);
+            const linkedProposalId = resolveDiscussionLinkedProposalId(thread, proposalsById);
             const linkedProposal = linkedProposalId
               ? proposalsById.get(linkedProposalId) ?? null
               : null;
@@ -1246,4 +1283,4 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = ({
       </div>
     </div>
   );
-};
+});

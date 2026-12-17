@@ -1,8 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Columns2, RefreshCw } from 'lucide-react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { Principal } from '@colatex/shared';
-import { apiClient, extractInviteCode } from './api/client';
+import type {
+  AuditEvent,
+  ClashGroup,
+  DocumentFile,
+  Principal,
+  SoftLease,
+} from '@colatex/shared';
+import { apiClient, extractInviteCode, type ProjectSectionsResponse } from './api/client';
 import {
   queryKeys,
   useClashGroups,
@@ -22,8 +28,7 @@ import { useProjectEventsSse } from './api/sse';
 import { triggerLocalCompileFromStore, useLocalDaemonConnection } from './api/daemon';
 import {
   ProjectYjsManager,
-  clearTrackedIndexedDbNames,
-  getTrackedIndexedDbNames,
+  purgeColatexIndexedDbs,
   resolvePresenceJumpTarget,
   type AwarenessPresenceUser,
   type SyncConnectionState,
@@ -34,22 +39,20 @@ import {
   PDF_SPLIT_DEFAULT,
   useWorkspaceStore,
 } from './stores/workspaceStore';
+import { useOutlineTextStore } from './stores/outlineTextStore';
 import { useResolvedTheme } from './stores/useResolvedTheme';
 import { getCalmnessCapabilities, nextCalmnessMode } from './stores/calmness';
 import { getRoleCapabilities } from './stores/permissions';
+import { clearSavedDefaultAgentsMd } from './utils/agentsMdStorage';
+import { isTerminalToggleShortcut } from './utils/shortcuts';
 import { AuthOnboarding } from './components/AuthOnboarding';
 import { TopWorkspaceBar } from './components/TopWorkspaceBar';
 import { LeftNavPane } from './components/LeftNavPane';
 import { ActivityRail } from './components/ActivityRail';
-import { ConnectAgentModal } from './components/ConnectAgentModal';
-import { AgentsMdModal } from './components/AgentsMdModal';
-import { HelpGuideModal } from './components/HelpGuideModal';
 import { ResizeHandle } from './components/ResizeHandle';
-import { LocalTerminalDrawer, isTerminalToggleShortcut } from './components/LocalTerminalDrawer';
 import { LatexEditor } from './editor/LatexEditor';
+import { clearKatexRenderCache } from './editor/markdownLivePreview';
 import { PdfViewer } from './pdf/PdfViewer';
-import { ClashResolverModal } from './features/ClashResolverModal';
-import { ProvenanceReportModal } from './features/HistoryPanel';
 import type { ProposalDiffLens } from './features/lineDiff';
 import {
   buildSectionActivityList,
@@ -63,14 +66,92 @@ import {
   type TriageQuickFilter,
 } from './features/orchestration/triageQueue';
 import { useOrchestrationShortcuts } from './features/orchestration/useOrchestrationShortcuts';
-import { OrchestrationCommandStrip } from './features/orchestration/OrchestrationCommandStrip';
-import { OrchestrationNavPane } from './features/orchestration/OrchestrationNavPane';
-import { OrchestrationReviewCanvas } from './features/orchestration/OrchestrationReviewCanvas';
-import { OrchestrationDiscussionCompanion } from './features/orchestration/OrchestrationDiscussionCompanion';
-import {
-  OrchestrationCompanionHeader,
-  OrchestrationShortcutsModal,
-} from './features/orchestration/OrchestrationOverlays';
+
+const LocalTerminalDrawer = React.lazy(() =>
+  import('./components/LocalTerminalDrawer').then((m) => ({ default: m.LocalTerminalDrawer })),
+);
+const ConnectAgentModal = React.lazy(() =>
+  import('./components/ConnectAgentModal').then((m) => ({ default: m.ConnectAgentModal })),
+);
+const AgentsMdModal = React.lazy(() =>
+  import('./components/AgentsMdModal').then((m) => ({ default: m.AgentsMdModal })),
+);
+const HelpGuideModal = React.lazy(() =>
+  import('./components/HelpGuideModal').then((m) => ({ default: m.HelpGuideModal })),
+);
+const ClashResolverModal = React.lazy(() =>
+  import('./features/ClashResolverModal').then((m) => ({ default: m.ClashResolverModal })),
+);
+const ProvenanceReportModal = React.lazy(() =>
+  import('./features/ProvenanceReportModal').then((m) => ({ default: m.ProvenanceReportModal })),
+);
+const OrchestrationCommandStrip = React.lazy(() =>
+  import('./features/orchestration/OrchestrationCommandStrip').then((m) => ({
+    default: m.OrchestrationCommandStrip,
+  })),
+);
+const OrchestrationNavPane = React.lazy(() =>
+  import('./features/orchestration/OrchestrationNavPane').then((m) => ({
+    default: m.OrchestrationNavPane,
+  })),
+);
+const OrchestrationReviewCanvas = React.lazy(() =>
+  import('./features/orchestration/OrchestrationReviewCanvas').then((m) => ({
+    default: m.OrchestrationReviewCanvas,
+  })),
+);
+const OrchestrationDiscussionCompanion = React.lazy(() =>
+  import('./features/orchestration/OrchestrationDiscussionCompanion').then((m) => ({
+    default: m.OrchestrationDiscussionCompanion,
+  })),
+);
+const OrchestrationCompanionHeader = React.lazy(() =>
+  import('./features/orchestration/OrchestrationOverlays').then((m) => ({
+    default: m.OrchestrationCompanionHeader,
+  })),
+);
+const OrchestrationShortcutsModal = React.lazy(() =>
+  import('./features/orchestration/OrchestrationOverlays').then((m) => ({
+    default: m.OrchestrationShortcutsModal,
+  })),
+);
+
+/**
+ * Isolated leaf subscriber for cursor position + Yjs cursor-awareness sync so typing
+ * in CodeMirror never triggers re-renders of ProjectWorkspace or sibling panes.
+ */
+const FooterCursorStatus: React.FC<{
+  yjsManager: ProjectYjsManager | null;
+  activeFileId: string | null;
+  showLabel: boolean;
+}> = React.memo(({ yjsManager, activeFileId, showLabel }) => {
+  const cursorLine = useWorkspaceStore((s) => s.cursorLine);
+  const cursorCol = useWorkspaceStore((s) => s.cursorCol);
+
+  useEffect(() => {
+    if (!yjsManager || !activeFileId) return;
+    const timer = window.setTimeout(() => {
+      yjsManager.updateLocalAwareness({
+        cursorLine,
+        cursorCol,
+      });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [yjsManager, activeFileId, cursorLine, cursorCol]);
+
+  if (!showLabel) return null;
+  return (
+    <span>
+      Ln {cursorLine}, Col {cursorCol}
+    </span>
+  );
+});
+
+const EMPTY_FILES: DocumentFile[] = [];
+const EMPTY_CLASH_GROUPS: ClashGroup[] = [];
+const EMPTY_SECTIONS: ProjectSectionsResponse['sections'] = [];
+const EMPTY_AUDIT_EVENTS: AuditEvent[] = [];
+const EMPTY_LEASES: SoftLease[] = [];
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -109,8 +190,6 @@ const ProjectWorkspace: React.FC<{
   const mainRef = useRef<HTMLElement | null>(null);
   const openFile = useWorkspaceStore((s) => s.openFile);
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
-  const cursorLine = useWorkspaceStore((s) => s.cursorLine);
-  const cursorCol = useWorkspaceStore((s) => s.cursorCol);
   const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
   const setCalmnessMode = useWorkspaceStore((s) => s.setCalmnessMode);
   const connectAgentModalOpen = useWorkspaceStore((s) => s.connectAgentModalOpen);
@@ -119,6 +198,11 @@ const ProjectWorkspace: React.FC<{
   const setClashResolverProposalId = useWorkspaceStore((s) => s.setClashResolverProposalId);
   const provenanceModalOpen = useWorkspaceStore((s) => s.provenanceModalOpen);
   const setProvenanceModalOpen = useWorkspaceStore((s) => s.setProvenanceModalOpen);
+  const historyTabOpen = useWorkspaceStore(
+    (s) => s.drawerOpen && s.activeDrawerTab === 'history',
+  );
+  const terminalDrawerOpen = useWorkspaceStore((s) => s.terminalDrawerOpen);
+  const [hasOpenedTerminal, setHasOpenedTerminal] = useState(terminalDrawerOpen);
   const [agentsMdModalOpen, setAgentsMdModalOpen] = useState(false);
   const [helpGuideOpen, setHelpGuideOpen] = useState(false);
   const [orchestrationShortcutsOpen, setOrchestrationShortcutsOpen] = useState(false);
@@ -155,7 +239,14 @@ const ProjectWorkspace: React.FC<{
   const setInspectedProposalId = useWorkspaceStore((s) => s.setInspectedProposalId);
   const activeFileTrackedChanges = useWorkspaceStore((s) => s.activeFileTrackedChanges);
   const terminalDock = useWorkspaceStore((s) => s.terminalDock);
-  const daemon = useWorkspaceStore((s) => s.daemon);
+  const daemonStatus = useWorkspaceStore((s) => s.daemon.status);
+  const daemonDiagnostics = useWorkspaceStore((s) => s.daemon.diagnostics);
+
+  useEffect(() => {
+    if (terminalDrawerOpen && !hasOpenedTerminal) {
+      setHasOpenedTerminal(true);
+    }
+  }, [terminalDrawerOpen, hasOpenedTerminal]);
 
   const calmnessCaps = getCalmnessCapabilities(calmnessMode);
   const isOrchestration = calmnessCaps.workspaceLayout === 'workbench';
@@ -165,7 +256,10 @@ const ProjectWorkspace: React.FC<{
   const proposalsQuery = useProposals(projectId);
   const commentsQuery = useComments(projectId);
   const discussionsQuery = useDiscussions(projectId);
-  const revisionsQuery = useRevisions(projectId);
+  const revisionsQuery = useRevisions(
+    projectId,
+    historyTabOpen || isOrchestration || provenanceModalOpen,
+  );
   const diagnosticsQuery = useLatestDiagnostics(projectId);
   // Orchestration-only queries (0 extra network calls in Focus or Co-Writing!)
   const clashGroupsQuery = useClashGroups(projectId, isOrchestration);
@@ -181,7 +275,6 @@ const ProjectWorkspace: React.FC<{
   const [yjsManager, setYjsManager] = useState<ProjectYjsManager | null>(null);
   const [syncState, setSyncState] = useState<SyncConnectionState>('connecting');
   const [presenceUsers, setPresenceUsers] = useState<AwarenessPresenceUser[]>([]);
-  const [activeText, setActiveText] = useState('');
   const [fallbackInvite, setFallbackInvite] = useState('');
   const [fallbackJoinError, setFallbackJoinError] = useState<string | null>(null);
   const [fallbackJoining, setFallbackJoining] = useState(false);
@@ -196,6 +289,7 @@ const ProjectWorkspace: React.FC<{
       unsubPres();
       manager.destroy();
       setYjsManager(null);
+      useOutlineTextStore.getState().setOutlineText(null, '');
     };
   }, [projectId, currentPrincipal]);
 
@@ -225,7 +319,7 @@ const ProjectWorkspace: React.FC<{
   }, [setCalmnessMode]);
 
   const manifest = manifestQuery.data;
-  const files = manifest?.files ?? [];
+  const files = manifest?.files ?? EMPTY_FILES;
   const activeFile = useMemo(
     () => files.find((f) => f.id === activeFileId) ?? null,
     [files, activeFileId],
@@ -244,46 +338,48 @@ const ProjectWorkspace: React.FC<{
     });
   }, [yjsManager, activeFileId, activeFilePath]);
 
-  // Lightly debounce cursor position awareness updates while moving/typing
-  useEffect(() => {
-    if (!yjsManager || !activeFileId) return;
-    const timer = window.setTimeout(() => {
-      yjsManager.updateLocalAwareness({
-        cursorLine,
-        cursorCol,
-      });
-    }, 150);
-    return () => window.clearTimeout(timer);
-  }, [yjsManager, activeFileId, cursorLine, cursorCol]);
-
-  const handleJumpToUser = (user: AwarenessPresenceUser) => {
-    const target = resolvePresenceJumpTarget(user, files);
-    if (!target) return;
-    openFile(target.fileId);
-    jumpToEditorLine(target.filePath, target.line, target.col);
-    if (useWorkspaceStore.getState().viewMode === 'pdf_only') {
-      setViewMode('split');
-    }
-  };
-  const currentUserRole = manifest?.current_user_role ?? 'owner';
+  const handleJumpToUser = useCallback(
+    (user: AwarenessPresenceUser) => {
+      const target = resolvePresenceJumpTarget(user, files);
+      if (!target) return;
+      openFile(target.fileId);
+      jumpToEditorLine(target.filePath, target.line, target.col);
+      if (useWorkspaceStore.getState().viewMode === 'pdf_only') {
+        setViewMode('split');
+      }
+    },
+    [files, openFile, jumpToEditorLine, setViewMode],
+  );
+  const currentUserRole = manifest?.current_user_role ?? 'viewer';
   const roleCaps = getRoleCapabilities(currentUserRole);
-  const principals = manifest?.principals ?? [];
+  const principals = useMemo(() => manifest?.principals ?? [], [manifest?.principals]);
   const principalsById = useMemo(
     () => new Map(principals.map((p) => [p.id, p])),
     [principals],
   );
   const agents = useMemo(() => principals.filter((p) => p.kind === 'agent'), [principals]);
-  const proposals = proposalsQuery.data ?? [];
-  const comments = commentsQuery.data ?? [];
-  const discussions = discussionsQuery.data ?? [];
-  const revisions = revisionsQuery.data ?? [];
-  const serverDiagnostics = diagnosticsQuery.data?.diagnostics ?? [];
+  const proposals = useMemo(() => proposalsQuery.data ?? [], [proposalsQuery.data]);
+  const comments = useMemo(() => commentsQuery.data ?? [], [commentsQuery.data]);
+  const discussions = useMemo(() => discussionsQuery.data ?? [], [discussionsQuery.data]);
+  const revisions = useMemo(() => revisionsQuery.data ?? [], [revisionsQuery.data]);
+  const serverDiagnostics = useMemo(
+    () => diagnosticsQuery.data?.diagnostics ?? [],
+    [diagnosticsQuery.data?.diagnostics],
+  );
   const activeDiagnostics =
-    daemon.diagnostics.length > 0 ? daemon.diagnostics : serverDiagnostics;
-  const clashGroups = clashGroupsQuery.data ?? [];
-  const projectSections = sectionsQuery.data?.sections ?? [];
-  const auditEvents = auditQuery.data ?? [];
-  const activeLeases = leasesQuery.data ?? [];
+    daemonDiagnostics.length > 0 ? daemonDiagnostics : serverDiagnostics;
+  const activeCollaboratorCount = useMemo(
+    () => presenceUsers.filter((u) => u.kind === 'human').length,
+    [presenceUsers],
+  );
+  const activeAgentCount = useMemo(
+    () => agents.filter((a) => a.status === 'active').length,
+    [agents],
+  );
+  const clashGroups = clashGroupsQuery.data ?? EMPTY_CLASH_GROUPS;
+  const projectSections = sectionsQuery.data?.sections ?? EMPTY_SECTIONS;
+  const auditEvents = auditQuery.data ?? EMPTY_AUDIT_EVENTS;
+  const activeLeases = leasesQuery.data ?? EMPTY_LEASES;
 
   // Orchestration Workbench derived state (memoized; lightweight when inactive)
   const sectionActivities = useMemo(
@@ -422,13 +518,13 @@ const ProjectWorkspace: React.FC<{
         pinned: orchestrationCompanionTabPinned,
         currentTab: orchestrationCompanionTab,
         selectedItem: selectedOrchestrationItem,
-        daemonStatus: daemon.status,
+        daemonStatus,
       }),
     [
       orchestrationCompanionTabPinned,
       orchestrationCompanionTab,
       selectedOrchestrationItem,
-      daemon.status,
+      daemonStatus,
     ],
   );
 
@@ -607,15 +703,39 @@ const ProjectWorkspace: React.FC<{
     [clashResolverProposalId, proposals],
   );
 
-  const handleQuickCheckpoint = async () => {
+  const { mutateAsync: createRevisionAsync } = createRevision;
+  const { refetch: refetchProposals } = proposalsQuery;
+
+  const handleQuickCheckpoint = useCallback(async () => {
     const label = window.prompt('Name this checkpoint (e.g. "Draft v2"):');
     if (!label?.trim()) return;
-    await createRevision.mutateAsync({
+    await createRevisionAsync({
       kind: 'manual',
       label: label.trim(),
       summary: `Pinned checkpoint: ${label.trim()}`,
     });
-  };
+  }, [createRevisionAsync]);
+
+  const handleOpenAgentsMd = useCallback(() => {
+    if (roleCaps.canEdit) setAgentsMdModalOpen(true);
+  }, [roleCaps.canEdit]);
+
+  const handleOpenHelp = useCallback(() => setHelpGuideOpen(true), []);
+
+  const handleRefreshProposals = useCallback(() => {
+    void refetchProposals();
+  }, [refetchProposals]);
+
+  const membersList = useMemo(() => manifest?.members ?? [], [manifest?.members]);
+  const proposalsErrorMsg = useMemo(
+    () =>
+      proposalsQuery.isError
+        ? proposalsQuery.error instanceof Error
+          ? proposalsQuery.error.message
+          : 'Failed to load proposals'
+        : null,
+    [proposalsQuery.isError, proposalsQuery.error],
+  );
 
   const handleFallbackJoin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -713,37 +833,35 @@ const ProjectWorkspace: React.FC<{
         project={manifest.project}
         currentPrincipalId={currentPrincipal.id}
         currentUserRole={currentUserRole}
-        members={manifest.members ?? []}
+        members={membersList}
         roleInvites={manifest.role_invites ?? null}
         principals={principals}
         presenceUsers={presenceUsers}
         syncState={syncState}
         onBackToProjects={onBackToProjects}
-        onQuickCheckpoint={() => void handleQuickCheckpoint()}
-        onOpenAgentsMd={() => {
-          if (roleCaps.canEdit) setAgentsMdModalOpen(true);
-        }}
-        onOpenHelp={() => setHelpGuideOpen(true)}
+        onQuickCheckpoint={handleQuickCheckpoint}
+        onOpenAgentsMd={handleOpenAgentsMd}
+        onOpenHelp={handleOpenHelp}
         onJumpToUser={handleJumpToUser}
       />
 
       {/* Orchestration Command Strip (40px — only in Editorial Control Room) */}
       {isOrchestration && (
-        <OrchestrationCommandStrip
-          project={manifest.project}
-          currentUserRole={currentUserRole}
-          agents={nonRevokedAgents}
-          counts={triageQueue.counts}
-          quickFilter={orchestrationQuickFilter}
-          onChangeQuickFilter={(next) => {
-            setOrchestrationQueueMode('open');
-            setOrchestrationQuickFilter(next);
-          }}
-          onOpenAgentsMd={() => {
-            if (roleCaps.canEdit) setAgentsMdModalOpen(true);
-          }}
-          onOpenShortcutsHelp={() => setOrchestrationShortcutsOpen(true)}
-        />
+        <Suspense fallback={null}>
+          <OrchestrationCommandStrip
+            project={manifest.project}
+            currentUserRole={currentUserRole}
+            agents={nonRevokedAgents}
+            counts={triageQueue.counts}
+            quickFilter={orchestrationQuickFilter}
+            onChangeQuickFilter={(next) => {
+              setOrchestrationQueueMode('open');
+              setOrchestrationQuickFilter(next);
+            }}
+            onOpenAgentsMd={handleOpenAgentsMd}
+            onOpenShortcutsHelp={() => setOrchestrationShortcutsOpen(true)}
+          />
+        </Suspense>
       )}
 
       {/* Workspace + Single-Instance Dockable / Floating Local Terminal Container */}
@@ -759,13 +877,10 @@ const ProjectWorkspace: React.FC<{
               <LeftNavPane
                 projectId={projectId}
                 files={files}
-                activeText={activeText}
                 proposals={proposals}
                 width={leftPaneWidth}
                 currentUserRole={currentUserRole}
-                onOpenAgentsMd={() => {
-                  if (roleCaps.canEdit) setAgentsMdModalOpen(true);
-                }}
+                onOpenAgentsMd={handleOpenAgentsMd}
               />
               <ResizeHandle
                 ariaLabel="Resize files and outline sidebar"
@@ -779,33 +894,36 @@ const ProjectWorkspace: React.FC<{
 
           {leftPaneOpen && isOrchestration && (
             <>
-              <OrchestrationNavPane
-                project={manifest.project}
-                currentUserRole={currentUserRole}
-                width={Math.max(270, leftPaneWidth)}
-                principalsById={principalsById}
-                agents={nonRevokedAgents}
-                proposals={proposals}
-                discussions={discussions}
-                sections={sectionActivities}
-                activeItems={filteredOpenItems}
-                historyItems={filteredHistoryItems}
-                selectedItemId={selectedOrchestrationItem?.id ?? null}
-                quickFilter={orchestrationQuickFilter}
-                queueMode={orchestrationQueueMode}
-                search={orchestrationSearch}
-                auditEvents={auditEvents}
-                leases={activeLeases}
-                onSelectItem={handleSelectOrchestrationItem}
-                onChangeQuickFilter={setOrchestrationQuickFilter}
-                onChangeQueueMode={setOrchestrationQueueMode}
-                onChangeSearch={setOrchestrationSearch}
-                onJumpToSection={handleOrchestrationJumpToSection}
-                onOpenDiscussionThread={(threadId) => {
-                  setOrchestrationQueueMode('open');
-                  setSelectedOrchestrationItemId(`dsc:${threadId}`);
-                }}
-              />
+              <Suspense fallback={null}>
+                <OrchestrationNavPane
+                  project={manifest.project}
+                  currentPrincipalId={currentPrincipal.id}
+                  currentUserRole={currentUserRole}
+                  width={Math.max(270, leftPaneWidth)}
+                  principalsById={principalsById}
+                  agents={nonRevokedAgents}
+                  proposals={proposals}
+                  discussions={discussions}
+                  sections={sectionActivities}
+                  activeItems={filteredOpenItems}
+                  historyItems={filteredHistoryItems}
+                  selectedItemId={selectedOrchestrationItem?.id ?? null}
+                  quickFilter={orchestrationQuickFilter}
+                  queueMode={orchestrationQueueMode}
+                  search={orchestrationSearch}
+                  auditEvents={auditEvents}
+                  leases={activeLeases}
+                  onSelectItem={handleSelectOrchestrationItem}
+                  onChangeQuickFilter={setOrchestrationQuickFilter}
+                  onChangeQueueMode={setOrchestrationQueueMode}
+                  onChangeSearch={setOrchestrationSearch}
+                  onJumpToSection={handleOrchestrationJumpToSection}
+                  onOpenDiscussionThread={(threadId) => {
+                    setOrchestrationQueueMode('open');
+                    setSelectedOrchestrationItemId(`dsc:${threadId}`);
+                  }}
+                />
+              </Suspense>
               <ResizeHandle
                 ariaLabel="Resize orchestration navigator"
                 onDragDelta={(dx) =>
@@ -837,11 +955,13 @@ const ProjectWorkspace: React.FC<{
               }
             >
               {isOrchestration && (
-                <OrchestrationCompanionHeader
-                  activeTab={effectiveCompanionTab}
-                  onSelectTab={(tab) => setOrchestrationCompanionTab(tab, true)}
-                  onClose={() => setOrchestrationCompanionOpen(false)}
-                />
+                <Suspense fallback={null}>
+                  <OrchestrationCompanionHeader
+                    activeTab={effectiveCompanionTab}
+                    onSelectTab={(tab) => setOrchestrationCompanionTab(tab, true)}
+                    onClose={() => setOrchestrationCompanionOpen(false)}
+                  />
+                </Suspense>
               )}
               <div className="flex-1 min-h-0 overflow-hidden">
                 <LatexEditor
@@ -853,7 +973,6 @@ const ProjectWorkspace: React.FC<{
                   proposals={proposals}
                   comments={comments}
                   diagnostics={activeDiagnostics}
-                  onActiveTextChange={setActiveText}
                 />
               </div>
             </div>
@@ -861,36 +980,38 @@ const ProjectWorkspace: React.FC<{
             {/* Slot 1: Orchestration Review Canvas (Center Editorial Workbench) */}
             {isOrchestration && (
               <div className="order-1 flex-1 min-w-[460px] h-full overflow-hidden">
-                <OrchestrationReviewCanvas
-                  project={manifest.project}
-                  currentPrincipal={currentPrincipal}
-                  currentUserRole={currentUserRole}
-                  principalsById={principalsById}
-                  agents={nonRevokedAgents}
-                  files={files}
-                  yjsManager={yjsManager}
-                  proposals={proposals as ProposalWithWarningCounts[]}
-                  sections={sectionActivities}
-                  selectedItem={selectedOrchestrationItem}
-                  activeFileIndex={orchestrationFileIdx}
-                  lensOverride={orchestrationLensOverride}
-                  acceptTriggerNonce={acceptTriggerNonce}
-                  rejectTriggerNonce={rejectTriggerNonce}
-                  onChangeActiveFileIndex={setOrchestrationFileIdx}
-                  onChangeLensOverride={setOrchestrationLensOverride}
-                  onSelectProposalById={handleSelectProposalById}
-                  onFocusDiscussionComposer={() => {
-                    setOrchestrationCompanionTab('discussion', true);
-                    setOrchestrationCompanionOpen(true);
-                    setFocusDiscussionNonce((n) => n + 1);
-                  }}
-                  onAdvanceQueue={handleAdvanceOrchestrationQueue}
-                  onJumpToEditor={handleOrchestrationJumpToEditor}
-                  onSwitchCompanionTab={(tab) => {
-                    setOrchestrationCompanionTab(tab, true);
-                    setOrchestrationCompanionOpen(true);
-                  }}
-                />
+                <Suspense fallback={null}>
+                  <OrchestrationReviewCanvas
+                    project={manifest.project}
+                    currentPrincipal={currentPrincipal}
+                    currentUserRole={currentUserRole}
+                    principalsById={principalsById}
+                    agents={nonRevokedAgents}
+                    files={files}
+                    yjsManager={yjsManager}
+                    proposals={proposals as ProposalWithWarningCounts[]}
+                    sections={sectionActivities}
+                    selectedItem={selectedOrchestrationItem}
+                    activeFileIndex={orchestrationFileIdx}
+                    lensOverride={orchestrationLensOverride}
+                    acceptTriggerNonce={acceptTriggerNonce}
+                    rejectTriggerNonce={rejectTriggerNonce}
+                    onChangeActiveFileIndex={setOrchestrationFileIdx}
+                    onChangeLensOverride={setOrchestrationLensOverride}
+                    onSelectProposalById={handleSelectProposalById}
+                    onFocusDiscussionComposer={() => {
+                      setOrchestrationCompanionTab('discussion', true);
+                      setOrchestrationCompanionOpen(true);
+                      setFocusDiscussionNonce((n) => n + 1);
+                    }}
+                    onAdvanceQueue={handleAdvanceOrchestrationQueue}
+                    onJumpToEditor={handleOrchestrationJumpToEditor}
+                    onSwitchCompanionTab={(tab) => {
+                      setOrchestrationCompanionTab(tab, true);
+                      setOrchestrationCompanionOpen(true);
+                    }}
+                  />
+                </Suspense>
               </div>
             )}
 
@@ -951,11 +1072,13 @@ const ProjectWorkspace: React.FC<{
               }
             >
               {isOrchestration && (
-                <OrchestrationCompanionHeader
-                  activeTab={effectiveCompanionTab}
-                  onSelectTab={(tab) => setOrchestrationCompanionTab(tab, true)}
-                  onClose={() => setOrchestrationCompanionOpen(false)}
-                />
+                <Suspense fallback={null}>
+                  <OrchestrationCompanionHeader
+                    activeTab={effectiveCompanionTab}
+                    onSelectTab={(tab) => setOrchestrationCompanionTab(tab, true)}
+                    onClose={() => setOrchestrationCompanionOpen(false)}
+                  />
+                </Suspense>
               )}
               <div className="flex-1 min-h-0 overflow-hidden relative">
                 {!isOrchestration && viewMode === 'pdf_only' && (
@@ -976,6 +1099,7 @@ const ProjectWorkspace: React.FC<{
                 )}
                 <PdfViewer
                   projectId={projectId}
+                  currentUserRole={currentUserRole}
                   agents={agents}
                   serverDiagnostics={serverDiagnostics}
                 />
@@ -990,24 +1114,26 @@ const ProjectWorkspace: React.FC<{
                   style={{ width: `${orchestrationCompanionWidth}px` }}
                   className="order-3 shrink-0 h-full overflow-hidden flex flex-col border-l border-gray-200 bg-[#FBFBFC] max-xl:absolute max-xl:right-0 max-xl:top-0 max-xl:bottom-0 max-xl:z-30 max-xl:shadow-xl max-w-[90vw]"
                 >
-                  <OrchestrationCompanionHeader
-                    activeTab={effectiveCompanionTab}
-                    onSelectTab={(tab) => setOrchestrationCompanionTab(tab, true)}
-                    onClose={() => setOrchestrationCompanionOpen(false)}
-                  />
-                  <OrchestrationDiscussionCompanion
-                    project={manifest.project}
-                    currentUserRole={currentUserRole}
-                    principalsById={principalsById}
-                    proposals={proposals}
-                    selectedItem={selectedOrchestrationItem}
-                    focusComposerNonce={focusDiscussionNonce}
-                    onSelectProposalById={handleSelectProposalById}
-                    onSwitchCompanionTab={(tab) => {
-                      setOrchestrationCompanionTab(tab, true);
-                      setOrchestrationCompanionOpen(true);
-                    }}
-                  />
+                  <Suspense fallback={null}>
+                    <OrchestrationCompanionHeader
+                      activeTab={effectiveCompanionTab}
+                      onSelectTab={(tab) => setOrchestrationCompanionTab(tab, true)}
+                      onClose={() => setOrchestrationCompanionOpen(false)}
+                    />
+                    <OrchestrationDiscussionCompanion
+                      project={manifest.project}
+                      currentUserRole={currentUserRole}
+                      principalsById={principalsById}
+                      proposals={proposals}
+                      selectedItem={selectedOrchestrationItem}
+                      focusComposerNonce={focusDiscussionNonce}
+                      onSelectProposalById={handleSelectProposalById}
+                      onSwitchCompanionTab={(tab) => {
+                        setOrchestrationCompanionTab(tab, true);
+                        setOrchestrationCompanionOpen(true);
+                      }}
+                    />
+                  </Suspense>
                 </div>
               )}
           </main>
@@ -1023,30 +1149,28 @@ const ProjectWorkspace: React.FC<{
             proposals={proposals}
             proposalsLoading={proposalsQuery.isLoading}
             proposalsFetching={proposalsQuery.isFetching}
-            proposalsError={
-              proposalsQuery.isError
-                ? proposalsQuery.error instanceof Error
-                  ? proposalsQuery.error.message
-                  : 'Failed to load proposals'
-                : null
-            }
-            onRefreshProposals={() => void proposalsQuery.refetch()}
+            proposalsError={proposalsErrorMsg}
+            onRefreshProposals={handleRefreshProposals}
             comments={comments}
             discussions={discussions}
             revisions={revisions}
-            activeCollaboratorCount={presenceUsers.filter((u) => u.kind === 'human').length}
+            activeCollaboratorCount={activeCollaboratorCount}
           />
         </div>
 
-        {/* Single-Instance Dockable / Floating Local Agent Terminal (never unmounts on dock switch) */}
-        <LocalTerminalDrawer projectId={projectId} />
+        {/* Single-Instance Dockable / Floating Local Agent Terminal (lazy-loaded on first open, then stays mounted) */}
+        {hasOpenedTerminal && (
+          <Suspense fallback={null}>
+            <LocalTerminalDrawer projectId={projectId} />
+          </Suspense>
+        )}
       </div>
 
       {/* Calm Status Footer */}
       <footer className="h-6 bg-white border-t border-gray-200 px-3 flex items-center justify-between text-[11px] text-gray-500 shrink-0 select-none">
         <div className="flex items-center gap-3 font-mono">
           <span>UTF-8 · LaTeX</span>
-          {isOrchestration ? (
+          {isOrchestration && (
             <span>
               Queue{' '}
               {selectedOrchestrationItem
@@ -1060,11 +1184,12 @@ const ProjectWorkspace: React.FC<{
                   }/${visibleOrchestrationItems.length}`
                 : `0/${visibleOrchestrationItems.length}`}
             </span>
-          ) : (
-            <span>
-              Ln {cursorLine}, Col {cursorCol}
-            </span>
           )}
+          <FooterCursorStatus
+            yjsManager={yjsManager}
+            activeFileId={activeFileId}
+            showLabel={!isOrchestration}
+          />
         </div>
         {isOrchestration && (
           <div className="hidden lg:flex items-center gap-2 text-[10.5px] text-gray-400">
@@ -1099,54 +1224,71 @@ const ProjectWorkspace: React.FC<{
           </span>
           <span>Mode: {calmnessMode.replace('_', ' ')}</span>
           <span className="hidden sm:inline">
-            {presenceUsers.filter((u) => u.kind === 'human').length} human
-            {presenceUsers.filter((u) => u.kind === 'human').length === 1 ? '' : 's'}
-            {agents.filter((a) => a.status === 'active').length > 0 &&
-              ` · ${agents.filter((a) => a.status === 'active').length} agent${agents.filter((a) => a.status === 'active').length === 1 ? '' : 's'}`}
+            {activeCollaboratorCount} human
+            {activeCollaboratorCount === 1 ? '' : 's'}
+            {activeAgentCount > 0 &&
+              ` · ${activeAgentCount} agent${activeAgentCount === 1 ? '' : 's'}`}
           </span>
         </div>
       </footer>
 
-      {/* Modals */}
-      <ConnectAgentModal
-        projectId={projectId}
-        projectName={manifest.project.name}
-        open={roleCaps.canEdit && connectAgentModalOpen}
-        onClose={() => setConnectAgentModalOpen(false)}
-      />
+      {/* Lazy-mounted Modals (preserving roleCaps.canEdit gates before mount) */}
+      <Suspense fallback={null}>
+        {roleCaps.canEdit && connectAgentModalOpen && (
+          <ConnectAgentModal
+            projectId={projectId}
+            projectName={manifest.project.name}
+            open
+            onClose={() => setConnectAgentModalOpen(false)}
+          />
+        )}
 
-      <ClashResolverModal
-        projectId={projectId}
-        proposal={roleCaps.canEdit ? clashProposal : null}
-        agents={agents}
-        onClose={() => setClashResolverProposalId(null)}
-      />
+        {roleCaps.canEdit && clashProposal && (
+          <ClashResolverModal
+            projectId={projectId}
+            proposal={clashProposal}
+            agents={agents}
+            onClose={() => setClashResolverProposalId(null)}
+          />
+        )}
 
-      <ProvenanceReportModal
-        projectId={projectId}
-        open={provenanceModalOpen}
-        onClose={() => setProvenanceModalOpen(false)}
-      />
+        {provenanceModalOpen && (
+          <ProvenanceReportModal
+            projectId={projectId}
+            open
+            onClose={() => setProvenanceModalOpen(false)}
+          />
+        )}
 
-      <AgentsMdModal
-        projectId={projectId}
-        projectName={manifest.project.name}
-        files={files}
-        yjsManager={yjsManager}
-        open={roleCaps.canEdit && agentsMdModalOpen}
-        onClose={() => setAgentsMdModalOpen(false)}
-      />
+        {roleCaps.canEdit && agentsMdModalOpen && (
+          <AgentsMdModal
+            projectId={projectId}
+            projectName={manifest.project.name}
+            files={files}
+            yjsManager={yjsManager}
+            canEdit={roleCaps.canEdit}
+            open
+            onClose={() => setAgentsMdModalOpen(false)}
+          />
+        )}
 
-      <HelpGuideModal open={helpGuideOpen} onClose={() => setHelpGuideOpen(false)} />
+        {helpGuideOpen && (
+          <HelpGuideModal open onClose={() => setHelpGuideOpen(false)} />
+        )}
 
-      <OrchestrationShortcutsModal
-        open={orchestrationShortcutsOpen}
-        canEdit={roleCaps.canEdit}
-        onClose={() => setOrchestrationShortcutsOpen(false)}
-      />
+        {orchestrationShortcutsOpen && (
+          <OrchestrationShortcutsModal
+            open
+            canEdit={roleCaps.canEdit}
+            onClose={() => setOrchestrationShortcutsOpen(false)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 };
+
+const LAST_PRINCIPAL_STORAGE_KEY = 'colatex_last_principal_id_v1';
 
 const AppRoot: React.FC = () => {
   useResolvedTheme();
@@ -1167,12 +1309,31 @@ const AppRoot: React.FC = () => {
     ? null
     : (sessionPrincipal ?? meQuery.data?.principal ?? null);
 
+  // Isolate offline IndexedDB Yjs caches & saved default AGENTS.md across account switches
+  useEffect(() => {
+    if (!principal || typeof window === 'undefined') return;
+    try {
+      const prevPrincipalId = window.localStorage.getItem(LAST_PRINCIPAL_STORAGE_KEY);
+      if (prevPrincipalId !== principal.id) {
+        if (prevPrincipalId) {
+          clearSavedDefaultAgentsMd();
+          clearKatexRenderCache();
+        }
+        void purgeColatexIndexedDbs({ keepPrincipalId: principal.id });
+        window.localStorage.setItem(LAST_PRINCIPAL_STORAGE_KEY, principal.id);
+      }
+    } catch {
+      // Ignore private-mode storage errors
+    }
+  }, [principal]);
+
   // Support deep link `/?project=<id>&invite=<inv_...>` — confirm before joining to prevent link-click forced joins!
   useEffect(() => {
     if (!principal || typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     const urlInvite = params.get('invite')?.trim();
-    const urlProject = params.get('project')?.trim();
+    const rawUrlProject = params.get('project')?.trim() ?? '';
+    const urlProject = /^[a-zA-Z0-9_-]{1,80}$/.test(rawUrlProject) ? rawUrlProject : '';
     if (!urlInvite && (!urlProject || activeProjectId)) return;
 
     if (urlInvite) {
@@ -1208,39 +1369,29 @@ const AppRoot: React.FC = () => {
   };
 
   const handleSignOut = async () => {
-    await apiClient.signOut();
-    useWorkspaceStore.getState().updateDaemon({ pairingToken: '' });
-    if (typeof indexedDB !== 'undefined') {
-      const dbNames = new Set<string>(getTrackedIndexedDbNames());
-      if (typeof indexedDB.databases === 'function') {
-        try {
-          const dbs = await indexedDB.databases();
-          for (const db of dbs) {
-            if (db.name && db.name.startsWith('colatex:')) {
-              dbNames.add(db.name);
-            }
-          }
-        } catch {
-          // Ignore browsers restricting indexedDB.databases()
-        }
-      }
-      for (const name of dbNames) {
-        try {
-          indexedDB.deleteDatabase(name);
-        } catch {
-          // Ignore individual IndexedDB deletion errors
-        }
-      }
-      clearTrackedIndexedDbNames();
-    }
     setPendingInvite(null);
     setPendingInviteError(null);
     setSignedOutOverride(true);
     setSessionPrincipal(null);
     setActiveProjectId(null);
+    useOutlineTextStore.getState().setOutlineText(null, '');
+    useWorkspaceStore.getState().updateDaemon({ pairingToken: '', lastError: null });
     queryClient.setQueryData(queryKeys.me, null);
     queryClient.clear();
     stripProjectInviteParams();
+
+    // Close active Yjs IndexedDB handles BEFORE deleting databases so deletion is never blocked
+    clearSavedDefaultAgentsMd();
+    clearKatexRenderCache();
+    await purgeColatexIndexedDbs();
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.removeItem(LAST_PRINCIPAL_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    await apiClient.signOut();
   };
 
   const inviteConfirmationModal =
@@ -1323,13 +1474,35 @@ const AppRoot: React.FC = () => {
         <AuthOnboarding
           principal={principal}
           onAuthenticated={(p, joinedProjectId) => {
-            setSignedOutOverride(false);
-            setSessionPrincipal(p);
-            void queryClient.invalidateQueries();
-            if (joinedProjectId) {
-              stripProjectInviteParams();
-              setActiveProjectId(joinedProjectId);
-            }
+            void (async () => {
+              let needsPurge = false;
+              try {
+                const prevId =
+                  typeof window !== 'undefined'
+                    ? window.localStorage.getItem(LAST_PRINCIPAL_STORAGE_KEY)
+                    : null;
+                if (prevId !== p.id) {
+                  needsPurge = true;
+                  clearSavedDefaultAgentsMd();
+                  clearKatexRenderCache();
+                }
+                if (typeof window !== 'undefined') {
+                  window.localStorage.setItem(LAST_PRINCIPAL_STORAGE_KEY, p.id);
+                }
+              } catch {
+                // Ignore storage errors
+              }
+              if (needsPurge) {
+                await purgeColatexIndexedDbs({ keepPrincipalId: p.id });
+              }
+              setSignedOutOverride(false);
+              setSessionPrincipal(p);
+              void queryClient.invalidateQueries();
+              if (joinedProjectId) {
+                stripProjectInviteParams();
+                setActiveProjectId(joinedProjectId);
+              }
+            })();
           }}
           onSelectProject={(id) => setActiveProjectId(id)}
           onSignOut={handleSignOut}
@@ -1356,6 +1529,13 @@ const AppRoot: React.FC = () => {
   );
 };
 
+export function scrubSensitiveErrorMessage(raw: string): string {
+  return raw
+    .replace(/\bcolatex_(?:ses|agt|inv)_[A-Za-z0-9_-]+/g, '[redacted-token]')
+    .replace(/([?&]pairing=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/(\bpairing=)[^&\s]+/gi, '$1[redacted]');
+}
+
 interface AppErrorBoundaryState {
   error: Error | null;
 }
@@ -1380,7 +1560,9 @@ export class AppErrorBoundary extends React.Component<
       return this.props.children;
     }
 
-    const message = this.state.error.message || 'An unexpected rendering error occurred.';
+    const message = scrubSensitiveErrorMessage(
+      this.state.error.message || 'An unexpected rendering error occurred.',
+    );
 
     return (
       <div

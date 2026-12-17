@@ -62,6 +62,9 @@ export type ParsedAvatar =
   | { kind: 'emoji'; emoji: string }
   | { kind: 'glyph' };
 
+export const MAX_AVATAR_HTTPS_URL_LENGTH = 2_048;
+export const MAX_AVATAR_DATA_URI_LENGTH = 65_536;
+
 const RASTER_DATA_URI_RE =
   /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i;
 
@@ -70,6 +73,7 @@ export function parseAvatarUrl(avatarUrl?: string | null): ParsedAvatar {
   if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return { kind: 'glyph' };
 
   if (/^https:\/\//i.test(trimmed)) {
+    if (trimmed.length > MAX_AVATAR_HTTPS_URL_LENGTH) return { kind: 'glyph' };
     try {
       const parsed = new URL(trimmed);
       if (parsed.protocol === 'https:' && parsed.hostname && !parsed.username && !parsed.password) {
@@ -81,14 +85,16 @@ export function parseAvatarUrl(avatarUrl?: string | null): ParsedAvatar {
     return { kind: 'glyph' };
   }
 
-  const dataMatch = RASTER_DATA_URI_RE.exec(trimmed);
-  if (dataMatch && dataMatch[1].replace(/\s+/g, '').length > 0) {
-    return { kind: 'image', src: trimmed };
+  if (trimmed.length <= MAX_AVATAR_DATA_URI_LENGTH) {
+    const dataMatch = RASTER_DATA_URI_RE.exec(trimmed);
+    if (dataMatch && dataMatch[1].replace(/\s+/g, '').length > 0) {
+      return { kind: 'image', src: trimmed };
+    }
   }
 
   if (trimmed.startsWith('emoji:')) {
     const emoji = trimmed.slice('emoji:'.length).trim();
-    if (emoji) return { kind: 'emoji', emoji };
+    if (emoji && emoji.length <= 32) return { kind: 'emoji', emoji };
   }
   return { kind: 'glyph' };
 }

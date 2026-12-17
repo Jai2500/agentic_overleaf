@@ -1,11 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import type {
   SyncTeXForwardResult,
   SyncTeXInverseResult,
   SyncTeXRect,
 } from '@colatex/shared';
+import { AppError } from '../errors.js';
 
 type SyncTeXRecordKind =
   | 'vbox'
@@ -643,6 +645,7 @@ export function parseSyncTeXText(
 }
 
 const MAX_SYNCTEX_INFLATE_BYTES = 32 * 1024 * 1024;
+const gunzipAsync = promisify(zlib.gunzip);
 
 export function parseSyncTeXBuffer(
   data: Uint8Array | Buffer,
@@ -650,8 +653,36 @@ export function parseSyncTeXBuffer(
 ): ServerSyncTeXIndex {
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
   const isGzip = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+  if (!isGzip && buf.byteLength > MAX_SYNCTEX_INFLATE_BYTES) {
+    throw new AppError(
+      413,
+      'synctex_too_large',
+      `SyncTeX payload exceeds maximum allowed size (${MAX_SYNCTEX_INFLATE_BYTES} bytes)`,
+    );
+  }
   const text = isGzip
     ? zlib.gunzipSync(buf, { maxOutputLength: MAX_SYNCTEX_INFLATE_BYTES }).toString('utf8')
+    : buf.toString('utf8');
+  return parseSyncTeXText(text, options);
+}
+
+export async function parseSyncTeXBufferAsync(
+  data: Uint8Array | Buffer,
+  options: SyncTeXParseOptions = {},
+): Promise<ServerSyncTeXIndex> {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  const isGzip = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+  if (!isGzip && buf.byteLength > MAX_SYNCTEX_INFLATE_BYTES) {
+    throw new AppError(
+      413,
+      'synctex_too_large',
+      `SyncTeX payload exceeds maximum allowed size (${MAX_SYNCTEX_INFLATE_BYTES} bytes)`,
+    );
+  }
+  const text = isGzip
+    ? ((await gunzipAsync(buf, { maxOutputLength: MAX_SYNCTEX_INFLATE_BYTES })) as Buffer).toString(
+        'utf8',
+      )
     : buf.toString('utf8');
   return parseSyncTeXText(text, options);
 }
@@ -660,6 +691,14 @@ export async function loadSyncTeXFile(
   filePath: string,
   options: SyncTeXParseOptions = {},
 ): Promise<ServerSyncTeXIndex> {
+  const st = await fs.stat(filePath);
+  if (st.size > MAX_SYNCTEX_INFLATE_BYTES) {
+    throw new AppError(
+      413,
+      'synctex_too_large',
+      `SyncTeX file exceeds maximum allowed size (${MAX_SYNCTEX_INFLATE_BYTES} bytes)`,
+    );
+  }
   const buf = await fs.readFile(filePath);
-  return parseSyncTeXBuffer(buf, options);
+  return parseSyncTeXBufferAsync(buf, options);
 }

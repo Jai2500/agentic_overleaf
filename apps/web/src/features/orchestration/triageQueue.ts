@@ -7,6 +7,11 @@ import type {
   SoftLease,
 } from '@colatex/shared';
 import type { ProjectSectionSummary } from '../../api/client';
+import {
+  UNTRUSTED_DATA_PROMPT_NOTE,
+  sanitizePromptField,
+  wrapUntrustedPromptData,
+} from '../../utils/security';
 import type { ResolvedTrackedChange } from '../../editor/trackChanges';
 import type { AwarenessPresenceUser } from '../../stores/yjsManager';
 import type { DaemonStatus, OrchestrationCompanionTab } from '../../stores/workspaceStore';
@@ -776,13 +781,15 @@ export function buildSectionAgentPrompt(params: {
   instruction?: string;
 }): string {
   const { projectId, section, instruction } = params;
+  const safeProjectId = sanitizePromptField(projectId, 80);
+  const safeTitle = wrapUntrustedPromptData('section_title', section.title, 200);
   const target = section.path
-    ? `\`${section.path}\` (lines ${section.startLine}–${section.endLine}, section "${section.title}")`
-    : `section "${section.title}"`;
+    ? `${wrapUntrustedPromptData('file_path', section.path, 260)} (lines ${section.startLine}–${section.endLine}, section ${safeTitle})`
+    : `section ${safeTitle}`;
   const custom = instruction?.trim()
-    ? instruction.trim()
+    ? sanitizePromptField(instruction, 600)
     : 'Review for clarity, mathematical accuracy, and LaTeX conciseness.';
-  return `In CoLaTeX project \`${projectId}\`, inspect ${target} via MCP \`read_document\` (or \`colatex workspace sync\`). Task: ${custom} Submit proposed edits using MCP \`create_proposal\` (or \`colatex propose\`) with a clear rationale.`;
+  return `In CoLaTeX project \`${safeProjectId}\`, inspect ${target} via MCP \`read_document\` (or \`colatex workspace sync\`). Task: ${custom} Submit proposed edits using MCP \`create_proposal\` (or \`colatex propose\`) with a clear rationale. ${UNTRUSTED_DATA_PROMPT_NOTE}`;
 }
 
 export function buildDiagnosticAgentPrompt(params: {
@@ -791,9 +798,14 @@ export function buildDiagnosticAgentPrompt(params: {
   diagnostics: readonly CompileDiagnostic[];
 }): string {
   const { projectId, filePath, diagnostics } = params;
+  const safeProjectId = sanitizePromptField(projectId, 80);
+  const safeFilePath = wrapUntrustedPromptData('file_path', filePath, 260);
   const summary = diagnostics
     .slice(0, 5)
-    .map((d) => `- L${d.line ?? 1}: ${d.message}${d.hint ? ` (${d.hint})` : ''}`)
+    .map((d) => {
+      const msgText = `${d.message}${d.hint ? ` (Hint: ${d.hint})` : ''}`;
+      return `- L${d.line ?? 1}: ${wrapUntrustedPromptData('diagnostic', msgText, 300)}`;
+    })
     .join('\n');
-  return `In CoLaTeX project \`${projectId}\`, fix the LaTeX compile error(s) in \`${filePath}\`:\n${summary}\nInspect via MCP \`read_document\`, verify syntax, and submit a minimal fix via MCP \`create_proposal\` (or \`colatex propose\`).`;
+  return `In CoLaTeX project \`${safeProjectId}\`, fix the LaTeX compile error(s) in ${safeFilePath}:\n${summary}\nInspect via MCP \`read_document\`, verify syntax, and submit a minimal fix via MCP \`create_proposal\` (or \`colatex propose\`). ${UNTRUSTED_DATA_PROMPT_NOTE}`;
 }

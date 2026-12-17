@@ -13,6 +13,7 @@ import type { ResolvedTrackedChange } from '../editor/trackChanges';
 import {
   DEFAULT_THEME_CONFIG,
   clampEditorFontSize,
+  sanitizeThemeConfig,
   type ThemeConfig,
   type ThemeDefinition,
   type ThemePreferenceId,
@@ -507,6 +508,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           orchestrationAgentFilter: null,
           orchestrationCompanionTabPinned: false,
           orchestrationLiveEventCount: 0,
+          reviewedProposalFiles: {},
         }),
 
       openFile: (fileId) =>
@@ -889,10 +891,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           terminalFontSize: clampTerminalFontSize(
             p.terminalFontSize ?? current.terminalFontSize,
           ),
-          theme: {
-            ...current.theme,
-            ...(p.theme ?? {}),
-          },
+          theme: sanitizeThemeConfig(p.theme, current.theme),
           daemon: {
             ...current.daemon,
             ...(p.daemon ?? {}),

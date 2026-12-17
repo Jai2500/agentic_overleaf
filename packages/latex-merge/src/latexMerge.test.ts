@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_OUTLINE_SECTIONS,
+  MAX_SYNTAX_ISSUES,
   applyTextOps,
   assembleResolvedMerge,
   buildOutlineTree,
@@ -718,5 +720,80 @@ describe('@colatex/latex-merge: Wave 1 semantic merge, segments & structural war
     expect(merged.clean).toBe(true);
     expect(merged.mergedText).toContain('First real sentence by agent.');
     expect(merged.mergedText).toContain('Second real sentence by human.');
+  });
+
+  it('handles 6,000 duplicate \\section{a} headings and 10,000 unclosed headings in <50ms (H1)', () => {
+    const dupHeadings = '\\section{a}\n'.repeat(6_000);
+    const t0 = performance.now();
+    const sections = parseLatexOutline(dupHeadings, 'dup.tex');
+    const dupMs = performance.now() - t0;
+
+    expect(dupMs).toBeLessThan(50);
+    expect(sections).toHaveLength(MAX_OUTLINE_SECTIONS);
+    expect(sections[0].section_id).toBe('a');
+    expect(sections[1].section_id).toBe('a-2');
+    expect(sections[MAX_OUTLINE_SECTIONS - 1].section_id).toBe(`a-${MAX_OUTLINE_SECTIONS}`);
+
+    const unclosedHeadings = '\\section{a\n\n'.repeat(5_000) + '\\section{Valid}\nBody.\n';
+    const t1 = performance.now();
+    const unclosedOut = parseLatexOutline(unclosedHeadings, 'unclosed.tex');
+    const unclosedMs = performance.now() - t1;
+
+    expect(unclosedMs).toBeLessThan(50);
+    expect(unclosedOut.map((s) => s.title)).toEqual(['Valid']);
+  });
+
+  it('handles 6,000 mismatched \\begin/\\end environments and unclosed \\begin{x in <50ms with capped issues (H2)', () => {
+    const mismatched = '\\begin{a}'.repeat(6_000) + '\\end{b}'.repeat(6_000);
+    const t0 = performance.now();
+    const res1 = checkLatexSyntax(mismatched);
+    const ms1 = performance.now() - t0;
+
+    expect(ms1).toBeLessThan(50);
+    expect(res1.valid).toBe(false);
+    expect(res1.syntax_risk).toBe('unbalanced_env');
+    expect(res1.issues.length).toBeLessThanOrEqual(MAX_SYNTAX_ISSUES);
+
+    const unclosedBegins = '\\begin{x '.repeat(16_000) + '\n}';
+    const t1 = performance.now();
+    const res2 = checkLatexSyntax(unclosedBegins);
+    const ms2 = performance.now() - t1;
+
+    expect(ms2).toBeLessThan(50);
+    expect(res2.valid).toBe(false);
+    expect(res2.issues.length).toBeLessThanOrEqual(MAX_SYNTAX_ISSUES);
+  });
+
+  it('keeps computeMinimalTextOps lossless and fast when line Myers exceeds maxD fallback (M1)', () => {
+    const oldBig = Array.from({ length: 1_400 }, (_, i) => `Old line number ${i} alpha.\n`).join('');
+    const newBig = Array.from({ length: 1_400 }, (_, i) => `New line number ${i} beta.\n`).join('');
+    const t0 = performance.now();
+    const ops = computeMinimalTextOps(oldBig, newBig);
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(150);
+    expect(applyTextOps(oldBig, ops)).toBe(newBig);
+  });
+
+  it('bounds cumulative word-refinement budget on 400 alternating 300-word lines in <100ms (R3-M2)', () => {
+    const oldLines: string[] = [];
+    const newLines: string[] = [];
+    const oldWords = Array.from({ length: 300 }, (_, w) => `alpha${w}`).join(' ');
+    const newWords = Array.from({ length: 300 }, (_, w) => `beta${w}`).join(' ');
+    for (let i = 0; i < 400; i++) {
+      oldLines.push(`Anchor line ${i} unchanged.\n`);
+      newLines.push(`Anchor line ${i} unchanged.\n`);
+      oldLines.push(`Line ${i} ${oldWords}.\n`);
+      newLines.push(`Line ${i} ${newWords}.\n`);
+    }
+    const oldDoc = oldLines.join('');
+    const newDoc = newLines.join('');
+
+    const t0 = performance.now();
+    const ops = computeMinimalTextOps(oldDoc, newDoc);
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(100);
+    expect(applyTextOps(oldDoc, ops)).toBe(newDoc);
   });
 });

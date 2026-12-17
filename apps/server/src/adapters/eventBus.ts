@@ -3,6 +3,32 @@ import type { SqliteStore } from './sqlite.js';
 
 export type ProjectEventListener = (event: ProjectEvent) => void;
 
+export function sanitizeProjectEventForClient<T extends { payload?: Record<string, unknown> }>(
+  ev: T,
+): T {
+  if (!ev.payload || !Object.prototype.hasOwnProperty.call(ev.payload, 'visible_to_principal_ids')) {
+    return ev;
+  }
+  const { visible_to_principal_ids: _ignored, ...restPayload } = ev.payload;
+  return { ...ev, payload: restPayload };
+}
+
+const formattedSseFrameCache = new WeakMap<ProjectEvent, string>();
+
+/**
+ * Format an SSE wire frame (`id: ...\ndata: ...\n\n`) once per published `ProjectEvent`
+ * (with `visible_to_principal_ids` stripped) so fan-out across N subscribers avoids N × JSON.stringify.
+ * Callers MUST still enforce per-subscriber `visible_to_principal_ids` checks before writing!
+ */
+export function formatProjectEventSseFrame(event: ProjectEvent): string {
+  let cached = formattedSseFrameCache.get(event);
+  if (cached === undefined) {
+    cached = `id: ${event.seq}\ndata: ${JSON.stringify(sanitizeProjectEventForClient(event))}\n\n`;
+    formattedSseFrameCache.set(event, cached);
+  }
+  return cached;
+}
+
 export interface PendingWakeup {
   id: string;
   threadId: string;
@@ -47,7 +73,9 @@ export class RealtimeEventBus {
     });
 
     const projectListeners = this.listeners.get(input.projectId);
-    if (projectListeners) {
+    if (projectListeners && projectListeners.size > 0) {
+      // Pre-format SSE wire payload once per published event when live subscribers exist
+      formatProjectEventSseFrame(event);
       for (const listener of projectListeners) {
         try {
           listener(event);

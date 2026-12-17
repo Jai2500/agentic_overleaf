@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import * as Y from 'yjs';
@@ -6,12 +9,18 @@ import { buildZipBuffer, extractZipEntries } from '../src/adapters/zip.js';
 import {
   BWRAP_TECTONIC_CACHE_DIR,
   BWRAP_XDG_CACHE_HOME,
+  KeyedBuildQueue,
   buildBwrapTectonicArgs,
   buildSecureTexArgs,
+  defaultServerCompileRunner,
+  isBlockedTexConfigFilename,
   resolveContainedPath,
   scanTexForUnsafeTectonicDirectives,
   validateTexEntrypointPath,
+  type ServerCompileRunner,
 } from '../src/compiler/serverCompiler.js';
+import { loadSyncTeXFile, parseSyncTeXBuffer } from '../src/compiler/synctex.js';
+import { normalizeRelativePath } from '../src/kernel/domainKernel.js';
 import { assertSafeSearchRegex, runRegexSearchInVm } from '../src/mcp/gateway.js';
 import { hashPassphrase, sanitizeAvatarUrl, verifyPassphrase } from '../src/middleware/auth.js';
 import { matchGlob } from '../src/middleware/guardrails.js';
@@ -20,11 +29,16 @@ import { apiJson, startTestServer, type TestHarness } from './helpers.js';
 
 describe('Security Hardening Regressions (P0/P1/P2)', () => {
   const activeHarnesses: TestHarness[] = [];
+  const tempDirs: string[] = [];
 
   afterEach(async () => {
     while (activeHarnesses.length > 0) {
       const h = activeHarnesses.pop()!;
       await h.cleanup();
+    }
+    while (tempDirs.length > 0) {
+      const d = tempDirs.pop()!;
+      rmSync(d, { recursive: true, force: true });
     }
   });
 
@@ -222,9 +236,9 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
     expect(afterUpgrade?.passphrase_hash).toMatch(/^scrypt:/);
 
     // Pure helper unit check
-    const h = hashPassphrase('my-secret');
-    expect(verifyPassphrase('my-secret', h)).toEqual({ valid: true, needsUpgrade: false });
-    expect(verifyPassphrase('other', h)).toEqual({ valid: false, needsUpgrade: false });
+    const h = await hashPassphrase('my-secret');
+    expect(await verifyPassphrase('my-secret', h)).toEqual({ valid: true, needsUpgrade: false });
+    expect(await verifyPassphrase('other', h)).toEqual({ valid: false, needsUpgrade: false });
 
     // 6. Valid project invite_code allows a brand-new user past accessSecret gate
     const proj = await apiJson<{ project: { id: string; invite_code: string } }>(
@@ -421,6 +435,7 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
   it('enforces rate limiting (429 + Retry-After), emits security headers, rejects untrusted CORS & WS Origins, and enforces compile RBAC + signed PDF principal status', async () => {
     const harness = await startTestServer({
       allowedOrigins: ['https://trusted.example.com'],
+      trustProxy: 'loopback',
       rateLimitEnabled: true,
       compileRunner: async ({ outDir }) => {
         const fs = await import('node:fs/promises');
@@ -1831,7 +1846,8 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
         },
       },
     );
-    expect(privLinkedProp.status).toBe(201);
+    // R4-H2: Linking an owner_staged proposal into a team_visible discussion is explicitly rejected (403)
+    expect(privLinkedProp.status).toBe(403);
     const bobSeesPublic = await apiJson<{ discussions: Array<{ id: string; linked_proposal_ids: string[] }> }>(
       harness.baseUrl,
       `/api/v1/projects/${pid}/discussions`,
@@ -1839,7 +1855,7 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
     );
     const bobPub = bobSeesPublic.data.discussions.find((d) => d.id === publicDiscId);
     expect(bobPub).toBeDefined();
-    expect(bobPub!.linked_proposal_ids).not.toContain(privLinkedProp.data.proposal.id);
+    expect(bobPub!.linked_proposal_ids).toEqual([]);
 
     // (e) Pre-merge priorCanonicalText excerpt stays anchored to pre-merge text even when 1,000 chars are prepended!
     const preText = `${'A'.repeat(250)}TARGET_SENTENCE_BEFORE_MERGE${'B'.repeat(250)}`;
@@ -1893,5 +1909,1668 @@ describe('Security Hardening Regressions (P0/P1/P2)', () => {
       .find((t) => t.id === 'tc_shift_check');
     expect(tcAfter?.stale_after_merge?.priorCanonicalText).toContain('TARGET_SENTENCE_BEFORE_MERGE');
     expect(tcAfter?.stale_after_merge?.priorCanonicalText.length).toBeLessThanOrEqual(601);
+  });
+
+  it('Round 4: seals getVisibleProposal/budget/supersedes oracles, linkProposal AuthZ, commenter stage/decision/diagnostics gates, viewer force-compile, queue cap, static dotfiles & GET-only SPA fallback', async () => {
+    const staticDir = mkdtempSync(path.join(os.tmpdir(), 'colatex-static-r4-'));
+    tempDirs.push(staticDir);
+    writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><html><body>SPA</body></html>');
+    writeFileSync(path.join(staticDir, '.env'), 'SECRET_KEY=topsecret\n');
+    mkdirSync(path.join(staticDir, '.git'), { recursive: true });
+    writeFileSync(path.join(staticDir, '.git', 'config'), '[core]\n');
+
+    const mockPdfRunner: ServerCompileRunner = async (input) => {
+      mkdirSync(input.outDir, { recursive: true });
+      const pdfPath = path.join(input.outDir, 'main.pdf');
+      const logPath = path.join(input.outDir, 'main.log');
+      writeFileSync(
+        pdfPath,
+        '%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\n%%EOF\n',
+      );
+      writeFileSync(logPath, 'Output written on main.pdf (1 page, 200 bytes).\n');
+      return {
+        exitCode: 0,
+        timedOut: false,
+        stdout: 'Output written on main.pdf (1 page, 200 bytes).\n',
+        stderr: '',
+        pdfPath,
+        logPath,
+        blgPath: null,
+        synctexPath: null,
+      };
+    };
+
+    const harness = await startTestServer({
+      staticWebDir: staticDir,
+      serverCompile: 'auto',
+      compileRunner: mockPdfRunner,
+      rateLimitEnabled: false,
+    });
+    activeHarnesses.push(harness);
+
+    // R4-M4 & R4-I2: dotfiles ignored on static host, and non-GET/HEAD unknown routes return 404 JSON (not index.html)
+    const dotEnvRes = await fetch(`${harness.baseUrl}/.env`);
+    expect(dotEnvRes.status).toBe(404);
+    const dotGitRes = await fetch(`${harness.baseUrl}/.git/config`);
+    expect(dotGitRes.status).toBe(404);
+    const postUnknown = await fetch(`${harness.baseUrl}/unknown-spa-endpoint`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    expect(postUnknown.status).toBe(404);
+    expect(postUnknown.headers.get('content-type')).toContain('application/json');
+    const getSpa = await fetch(`${harness.baseUrl}/projects/some-route`);
+    expect(getSpa.status).toBe(200);
+    expect(await getSpa.text()).toContain('SPA');
+
+    // Setup owner Alice, editor Ed, commenter Carol, viewer Vic, and outsider Mallory
+    const alice = await apiJson<{ token: string; principal: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice-r4', display_name: 'Alice R4' } },
+    );
+    const ed = await apiJson<{ token: string; principal: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'ed-r4', display_name: 'Ed Editor' } },
+    );
+    const carol = await apiJson<{ token: string; principal: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'carol-r4', display_name: 'Carol Commenter' } },
+    );
+    const vic = await apiJson<{ token: string; principal: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'vic-r4', display_name: 'Vic Viewer' } },
+    );
+    const mallory = await apiJson<{ token: string; principal: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'mallory-r4', display_name: 'Mallory Outsider' } },
+    );
+
+    const projA = await apiJson<{
+      project: { id: string; head_revision_id: string };
+    }>(harness.baseUrl, '/api/v1/projects', {
+      method: 'POST',
+      token: alice.data.token,
+      body: { name: 'R4 Security Project A' },
+    });
+    const pid = projA.data.project.id;
+    const baseRevId = projA.data.project.head_revision_id;
+    const ownerManifest = await apiJson<{
+      role_invites: { editor: string; commenter: string; viewer: string };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/manifest`, { token: alice.data.token });
+    const codes = ownerManifest.data.role_invites;
+
+    await apiJson(harness.baseUrl, '/api/v1/projects/join', {
+      method: 'POST',
+      token: ed.data.token,
+      body: { invite_code: codes.editor },
+    });
+    await apiJson(harness.baseUrl, '/api/v1/projects/join', {
+      method: 'POST',
+      token: carol.data.token,
+      body: { invite_code: codes.commenter },
+    });
+    await apiJson(harness.baseUrl, '/api/v1/projects/join', {
+      method: 'POST',
+      token: vic.data.token,
+      body: { invite_code: codes.viewer },
+    });
+
+    // Register agents: Alice's proposer, Alice's reviewer, Ed's proposer
+    const aliceBot = await apiJson<{ agent_token: string; principal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'alice-bot-r4', display_name: 'Alice Bot', capability: 'proposer' },
+      },
+    );
+    const aliceRevBot = await apiJson<{ agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'alice-rev-r4', display_name: 'Alice Reviewer', capability: 'reviewer' },
+      },
+    );
+    const edBot = await apiJson<{ agent_token: string; principal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: ed.data.token,
+        body: { handle: 'ed-bot-r4', display_name: 'Ed Bot', capability: 'proposer' },
+      },
+    );
+
+    const mainDoc = await apiJson<{ content: string; rev_id: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files/main.tex`,
+      { token: alice.data.token },
+    );
+
+    // Create a team-visible proposal by Alice's bot, a private owner_staged proposal by Alice's bot, and a public discussion
+    const pubProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: aliceBot.data.agent_token,
+        body: {
+          title: 'Public Proposal R4',
+          rationale: 'Refines introduction.',
+          base_revision_id: mainDoc.data.rev_id,
+          visibility: 'team_visible',
+          edits: [{ path: 'main.tex', new_content: `${mainDoc.data.content}\n% pub r4\n` }],
+        },
+      },
+    );
+    expect(pubProp.status).toBe(201);
+    const pubPropId = pubProp.data.proposal.id;
+
+    const privProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: aliceBot.data.agent_token,
+        body: {
+          title: 'Private Proposal R4',
+          rationale: 'Private exploration.',
+          base_revision_id: mainDoc.data.rev_id,
+          visibility: 'owner_staged',
+          edits: [{ path: 'main.tex', new_content: `${mainDoc.data.content}\n% priv r4\n` }],
+        },
+      },
+    );
+    expect(privProp.status).toBe(201);
+    const privPropId = privProp.data.proposal.id;
+
+    const pubDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { title: 'Team Discussion R4', stage: 'open_qa' },
+      },
+    );
+    const pubDiscId = pubDisc.data.discussion.id;
+
+    const privDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          title: 'Private Proposal Discussion',
+          scope_type: 'proposal',
+          scope_ref: privPropId,
+          stage: 'open_qa',
+        },
+      },
+    );
+    expect(privDisc.status).toBe(201);
+    const privDiscId = privDisc.data.discussion.id;
+
+    // R4-H1: getVisibleProposal authorizes project membership FIRST (Mallory cannot probe proposals)
+    const malloryCtx = harness.server.auth.authenticateToken(mallory.data.token, 'web');
+    expect(() => harness.server.kernel.getVisibleProposal(malloryCtx, pid, pubPropId)).toThrow(
+      /not found|forbidden/i,
+    );
+
+    // R4-H2: linkProposalToDiscussion blocks commenter, reviewer agent, unrelated proposer agent, and owner_staged->public
+    const carolLink = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${pubDiscId}/link-proposal`,
+      { method: 'POST', token: carol.data.token, body: { proposal_id: pubPropId } },
+    );
+    expect(carolLink.status).toBe(403);
+
+    const revBotLink = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${pubDiscId}/link-proposal`,
+      { method: 'POST', token: aliceRevBot.data.agent_token, body: { proposal_id: pubPropId } },
+    );
+    expect(revBotLink.status).toBe(403);
+
+    const edBotLinkOther = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${pubDiscId}/link-proposal`,
+      { method: 'POST', token: edBot.data.agent_token, body: { proposal_id: pubPropId } },
+    );
+    expect(edBotLinkOther.status).toBe(403);
+
+    const privToPubLink = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${pubDiscId}/link-proposal`,
+      { method: 'POST', token: alice.data.token, body: { proposal_id: privPropId } },
+    );
+    expect(privToPubLink.status).toBe(403);
+
+    // Own proposer agent CAN link its own open team_visible proposal
+    const ownProposerLink = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${pubDiscId}/link-proposal`,
+      { method: 'POST', token: aliceBot.data.agent_token, body: { proposal_id: pubPropId } },
+    );
+    expect(ownProposerLink.status).toBe(200);
+
+    // R4-H3: getAgentBudgetStatus omits thread_turns_remaining for invisible private thread
+    const edBotCtx = harness.server.auth.authenticateToken(edBot.data.agent_token, 'mcp_http');
+    const budgetPriv = harness.server.kernel.getAgentBudgetStatus(edBotCtx, pid, privDiscId);
+    expect(budgetPriv.thread_turns_remaining).toBeUndefined();
+    const budgetPub = harness.server.kernel.getAgentBudgetStatus(edBotCtx, pid, pubDiscId);
+    expect(typeof budgetPub.thread_turns_remaining).toBe('number');
+
+    // R4-H3: exact-ID supersedes of another user's private proposal is ignored; owner_staged superseding public does NOT inherit public discussion
+    const edSupPriv = await apiJson<{
+      proposal: { id: string; supersedes_proposal_ids: string[]; linked_discussion_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: edBot.data.agent_token,
+      body: {
+        title: 'Ed probes private supersedes',
+        rationale: 'Attempt exact-ID probe.',
+        base_revision_id: baseRevId,
+        supersedes_proposal_ids: [privPropId],
+        edits: [{ path: 'main.tex', new_content: `${mainDoc.data.content}\n% ed probe\n` }],
+      },
+    });
+    expect(edSupPriv.status).toBe(201);
+    expect(edSupPriv.data.proposal.supersedes_proposal_ids).not.toContain(privPropId);
+    expect(edSupPriv.data.proposal.linked_discussion_id).toBeNull();
+
+    const privSupPub = await apiJson<{
+      proposal: { id: string; linked_discussion_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: edBot.data.agent_token,
+      body: {
+        title: 'Private superseding public proposal',
+        rationale: 'Must not inherit public discussion.',
+        base_revision_id: baseRevId,
+        visibility: 'owner_staged',
+        supersedes_proposal_ids: [pubPropId],
+        edits: [{ path: 'main.tex', new_content: `${mainDoc.data.content}\n% ed priv sup\n` }],
+      },
+    });
+    expect(privSupPub.status).toBe(201);
+    expect(privSupPub.data.proposal.linked_discussion_id).toBeNull();
+
+    // R4-M1: commenter blocked from updateDiscussionStage and decision messages; editor allowed
+    const carolStage = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${pubDiscId}/stage`,
+      { method: 'PATCH', token: carol.data.token, body: { stage: 'closed' } },
+    );
+    expect(carolStage.status).toBe(403);
+
+    const carolDecision = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${pubDiscId}/messages`,
+      {
+        method: 'POST',
+        token: carol.data.token,
+        body: { message_type: 'decision', body_md: 'Unauthorized commenter decision' },
+      },
+    );
+    expect(carolDecision.status).toBe(403);
+
+    const edDecision = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${pubDiscId}/messages`,
+      {
+        method: 'POST',
+        token: ed.data.token,
+        body: { message_type: 'decision', body_md: 'Authorized editor decision' },
+      },
+    );
+    expect(edDecision.status).toBe(201);
+
+    // R4-M2 + R4-H6: commenter blocked from /diagnostics; agent blocked on canonical & other-author proposals; compiled_by forced & pdf_url stripped
+    const carolDiag = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/diagnostics`, {
+      method: 'POST',
+      token: carol.data.token,
+      body: {
+        build_id: 'bld_carol_forged',
+        project_id: pid,
+        target: { kind: 'canonical' },
+        engine: 'pdflatex',
+        status: 'success',
+        duration_ms: 100,
+        diagnostics: [],
+      },
+    });
+    expect(carolDiag.status).toBe(403);
+
+    const edBotCanonDiag = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/diagnostics`, {
+      method: 'POST',
+      token: edBot.data.agent_token,
+      body: {
+        build_id: 'bld_agent_canon',
+        project_id: pid,
+        target: { kind: 'canonical' },
+        engine: 'pdflatex',
+        status: 'success',
+        duration_ms: 100,
+        diagnostics: [],
+      },
+    });
+    expect(edBotCanonDiag.status).toBe(403);
+
+    const edBotOtherPropDiag = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/diagnostics`, {
+      method: 'POST',
+      token: edBot.data.agent_token,
+      body: {
+        build_id: 'bld_agent_other_prop',
+        project_id: pid,
+        target: { kind: 'proposal', proposal_id: pubPropId },
+        engine: 'pdflatex',
+        status: 'success',
+        duration_ms: 100,
+        diagnostics: [],
+      },
+    });
+    expect(edBotOtherPropDiag.status).toBe(403);
+
+    const spoofedDiag = await apiJson<{
+      report: { compiled_by_principal_id: string; pdf_url?: string };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/diagnostics`, {
+      method: 'POST',
+      token: ed.data.token,
+      body: {
+        build_id: 'bld_ed_spoof_test',
+        project_id: pid,
+        target: { kind: 'canonical' },
+        engine: 'pdflatex',
+        status: 'success',
+        duration_ms: 250,
+        compiled_by_principal_id: alice.data.principal.id,
+        pdf_url: `/api/v1/projects/${pid}/compile/builds/bld_ed_spoof_test/output.pdf`,
+        diagnostics: [],
+      },
+    });
+    expect(spoofedDiag.status).toBe(201);
+    expect(spoofedDiag.data.report.compiled_by_principal_id).toBe(ed.data.principal.id);
+    expect(spoofedDiag.data.report.pdf_url).toBeUndefined();
+
+    // Internal Hub server compile DOES emit has_pdf: true
+    const serverEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubComp = harness.server.eventBus.subscribe(pid, (ev) => {
+      serverEvents.push({ type: ev.type, payload: ev.payload });
+    });
+    try {
+      const hubCompile = await apiJson<{ build_id: string }>(
+        harness.baseUrl,
+        `/api/v1/projects/${pid}/compile`,
+        { method: 'POST', token: alice.data.token, body: { force: true } },
+      );
+      expect(hubCompile.status).toBe(200);
+      const hubEv = serverEvents.find(
+        (e) =>
+          e.type === 'compile.report_published' &&
+          e.payload.build_id === hubCompile.data.build_id,
+      );
+      expect(hubEv?.payload.has_pdf).toBe(true);
+    } finally {
+      unsubComp();
+    }
+
+    // R4-M5: viewer & commenter blocked from force: true compile; editor allowed; queue caps excess waiters with 429
+    const vicForce = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/compile`, {
+      method: 'POST',
+      token: vic.data.token,
+      body: { force: true },
+    });
+    expect(vicForce.status).toBe(403);
+    const carolForce = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${pubPropId}/compile`,
+      { method: 'POST', token: carol.data.token, body: { force: true } },
+    );
+    expect(carolForce.status).toBe(403);
+    const edForce = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/compile`, {
+      method: 'POST',
+      token: ed.data.token,
+      body: { force: true },
+    });
+    expect(edForce.status).toBe(200);
+
+    // KeyedBuildQueue maxQueuedWaiters cap -> 429 compile_queue_full
+    const cappedQueue = new KeyedBuildQueue(1, 1, 2);
+    let releaseBlocker!: () => void;
+    const blocker = new Promise<void>((r) => {
+      releaseBlocker = r;
+    });
+    const q1 = cappedQueue.enqueue('k1', () => blocker, 'g1');
+    const q2 = cappedQueue.enqueue('k2', async () => 'ok2', 'g2');
+    const q3 = cappedQueue.enqueue('k3', async () => 'ok3', 'g3');
+    await expect(cappedQueue.enqueue('k4', async () => 'overflow', 'g4')).rejects.toMatchObject({
+      statusCode: 429,
+      code: 'compile_queue_full',
+    });
+    releaseBlocker();
+    await Promise.all([q1, q2, q3]);
+
+    // R4-L3: downgrading Ed from editor -> viewer disconnects Ed's owned project agent SSE stream
+    const agentSseAc = new AbortController();
+    const agentSseRes = await fetch(
+      `${harness.baseUrl}/api/v1/projects/${pid}/events/sse?token=${encodeURIComponent(edBot.data.agent_token)}`,
+      { signal: agentSseAc.signal },
+    );
+    expect(agentSseRes.status).toBe(200);
+    const agentReader = agentSseRes.body!.getReader();
+    await agentReader.read(); // read initial `: connected`
+
+    const downgradeEd = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/members/${ed.data.principal.id}`,
+      { method: 'PATCH', token: alice.data.token, body: { role: 'viewer' } },
+    );
+    expect(downgradeEd.status).toBe(200);
+
+    // Stream must close promptly upon owner role downgrade
+    const closedResult = await Promise.race([
+      (async () => {
+        while (true) {
+          const chunk = await agentReader.read();
+          if (chunk.done) return 'closed';
+        }
+      })(),
+      new Promise<string>((r) => setTimeout(() => r('timeout'), 1500)),
+    ]);
+    agentSseAc.abort();
+    expect(closedResult).toBe('closed');
+  });
+
+  it('Round 4 Post-Patch: seals postDiscussionMessage/synthesis_card owner_staged leaks, createDiscussion reopen/stage/backlink bypasses, mid-run cache symlink swap, compare/merge schema caps, and comment reply proposal_id inheritance', async () => {
+    const baseTmp = mkdtempSync(path.join(os.tmpdir(), 'colatex-r4p2-'));
+    tempDirs.push(baseTmp);
+    const cacheDir = path.join(baseTmp, 'compile-cache-live');
+    const victimDir = path.join(baseTmp, 'victim-symlink-target');
+    mkdirSync(victimDir, { recursive: true, mode: 0o755 });
+
+    const mockPdfRunner: ServerCompileRunner = async (input) => {
+      mkdirSync(input.outDir, { recursive: true });
+      const pdfPath = path.join(input.outDir, 'main.pdf');
+      const logPath = path.join(input.outDir, 'main.log');
+      writeFileSync(
+        pdfPath,
+        '%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\n%%EOF\n',
+      );
+      writeFileSync(logPath, 'Output written on main.pdf (1 page, 200 bytes).\n');
+      return {
+        exitCode: 0,
+        timedOut: false,
+        stdout: 'Output written on main.pdf (1 page, 200 bytes).\n',
+        stderr: '',
+        pdfPath,
+        logPath,
+        blgPath: null,
+        synctexPath: null,
+      };
+    };
+
+    const dataDir = path.join(baseTmp, 'data');
+    const harness = await startTestServer({
+      dataDir,
+      serverCompile: 'auto',
+      compileRunner: mockPdfRunner,
+      rateLimitEnabled: false,
+    });
+    activeHarnesses.push(harness);
+
+    // Also test a dedicated ServerCompiler with custom compileCacheDir for mid-run symlink swap
+    const { createServer } = await import('../src/server.js');
+    const swapServer = await createServer({
+      port: 0,
+      dataDir: path.join(baseTmp, 'swap-data'),
+      compileCacheDir: cacheDir,
+      serverCompile: 'auto',
+      compileRunner: mockPdfRunner,
+      logger: false,
+    });
+    try {
+      const swapAliceRes = await swapServer.app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/session',
+        payload: { handle: 'swap-alice', display_name: 'Swap Alice' },
+      });
+      const swapToken = swapAliceRes.json<{ token: string }>().token;
+      const swapProjRes = await swapServer.app.inject({
+        method: 'POST',
+        url: '/api/v1/projects',
+        headers: { Authorization: `Bearer ${swapToken}` },
+        payload: { name: 'Swap Test' },
+      });
+      const swapPid = swapProjRes.json<{ project: { id: string } }>().project.id;
+      const swapCtx = swapServer.auth.authenticateToken(swapToken, 'web');
+
+      expect(swapServer.serverCompiler.getCacheRootDir()).toBe(path.resolve(cacheDir));
+      // Simulate tmpwatch pruning cacheDir mid-run and an attacker planting a symlink to victimDir!
+      rmSync(cacheDir, { recursive: true, force: true });
+      symlinkSync(victimDir, cacheDir);
+
+      const compileAfterSwap = await swapServer.serverCompiler.compileCanonical(swapCtx, swapPid);
+      expect(compileAfterSwap.report.status).toBe('success');
+      const recoveredCacheDir = swapServer.serverCompiler.getCacheRootDir();
+      tempDirs.push(recoveredCacheDir);
+      expect(recoveredCacheDir).not.toBe(path.resolve(cacheDir));
+      expect(recoveredCacheDir).not.toBe(path.resolve(victimDir));
+      expect(lstatSync(recoveredCacheDir).isSymbolicLink()).toBe(false);
+      // Victim directory must NOT contain any materialized project artifacts
+      expect(existsSync(path.join(victimDir, swapPid))).toBe(false);
+    } finally {
+      await swapServer.stop();
+    }
+
+    // Setup owner Alice, commenter Carol, Alice's proposer bot, and Alice's reviewer bot
+    const alice = await apiJson<{ token: string; principal: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice-r4p2', display_name: 'Alice R4P2' } },
+    );
+    const carol = await apiJson<{ token: string; principal: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'carol-r4p2', display_name: 'Carol R4P2' } },
+    );
+    const proj = await apiJson<{ project: { id: string; head_revision_id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'R4P2 Project' } },
+    );
+    const pid = proj.data.project.id;
+    const manifest = await apiJson<{
+      role_invites: { commenter: string };
+      files: Array<{ id: string; path: string }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/manifest`, { token: alice.data.token });
+    await apiJson(harness.baseUrl, '/api/v1/projects/join', {
+      method: 'POST',
+      token: carol.data.token,
+      body: { invite_code: manifest.data.role_invites.commenter },
+    });
+
+    const botProposer = await apiJson<{ agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'bot-prop-p2', display_name: 'Bot Proposer', capability: 'proposer' },
+      },
+    );
+    const botReviewer = await apiJson<{ agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'bot-rev-p2', display_name: 'Bot Reviewer', capability: 'reviewer' },
+      },
+    );
+
+    const mainDoc = await apiJson<{ content: string; rev_id: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files/main.tex`,
+      { token: alice.data.token },
+    );
+
+    const pubProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: botProposer.data.agent_token,
+        body: {
+          title: 'Public Proposal P2',
+          rationale: 'Public refinement.',
+          base_revision_id: mainDoc.data.rev_id,
+          visibility: 'team_visible',
+          edits: [{ path: 'main.tex', new_content: `${mainDoc.data.content}\n% pub p2\n` }],
+        },
+      },
+    );
+    const pubPropId = pubProp.data.proposal.id;
+
+    const privProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: botProposer.data.agent_token,
+        body: {
+          title: 'Private Proposal P2',
+          rationale: 'Private owner-staged draft.',
+          base_revision_id: mainDoc.data.rev_id,
+          visibility: 'owner_staged',
+          edits: [{ path: 'main.tex', new_content: `${mainDoc.data.content}\n% priv p2\n` }],
+        },
+      },
+    );
+    const privPropId = privProp.data.proposal.id;
+
+    const pubDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { title: 'Public Thread P2', stage: 'open_qa' },
+      },
+    );
+    const pubDiscId = pubDisc.data.discussion.id;
+
+    // HIGH #1: postDiscussionMessage blocks referencing an owner_staged proposal in a team_visible discussion
+    const leakMsgRes = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions/${pubDiscId}/messages`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          message_type: 'proposal',
+          body_md: 'Trying to link private proposal into public thread.',
+          linked_proposal_ids: [privPropId],
+        },
+      },
+    );
+    expect(leakMsgRes.status).toBe(403);
+
+    // HIGH #1: synthesis_card strips private proposal IDs if ever supplied on stage update
+    const stageWithCard = await apiJson<{
+      discussion: {
+        synthesis_card: {
+          linked_proposal_ids: string[];
+          options: Array<{ linked_proposal_id: string | null }>;
+        } | null;
+      };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${pubDiscId}/stage`, {
+      method: 'PATCH',
+      token: alice.data.token,
+      body: {
+        stage: 'awaiting_human',
+        synthesis_card: {
+          generated_at: new Date().toISOString(),
+          generated_by_principal_id: alice.data.principal.id,
+          consensus: ['Summary'],
+          unresolved_tradeoffs: [],
+          options: [{ label: 'Opt', summary: 'Private opt', linked_proposal_id: privPropId }],
+          open_human_questions: [],
+          linked_proposal_ids: [pubPropId, privPropId],
+        },
+      },
+    });
+    expect(stageWithCard.status).toBe(200);
+    expect(stageWithCard.data.discussion.synthesis_card?.linked_proposal_ids).toEqual([pubPropId]);
+    expect(stageWithCard.data.discussion.synthesis_card?.options[0]?.linked_proposal_id).toBeNull();
+
+    // HIGH #2: commenter cannot create thread with stage='closed', cannot mutate proposal.linked_discussion_id, and neither commenter nor agent can reopen a closed proposal discussion via dedup
+    const carolClosedStage = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: carol.data.token,
+        body: { title: 'Forged closed stage', stage: 'closed' },
+      },
+    );
+    expect(carolClosedStage.status).toBe(403);
+
+    const carolDiscuss = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: carol.data.token,
+        body: {
+          title: 'Commenter discusses proposal',
+          scope_type: 'proposal',
+          scope_ref: pubPropId,
+          stage: 'open_qa',
+        },
+      },
+    );
+    expect(carolDiscuss.status).toBe(201);
+    const propDiscId = carolDiscuss.data.discussion.id;
+    // Commenter must NOT have mutated proposal.linked_discussion_id
+    const propAfterCarol = await apiJson<{ proposal: { linked_discussion_id: string | null } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${pubPropId}`,
+      { token: alice.data.token },
+    );
+    expect(propAfterCarol.data.proposal.linked_discussion_id).toBeNull();
+
+    // Owner closes the proposal discussion; neither commenter (403) nor reviewer agent (429) can reopen via dedup initial_message
+    await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions/${propDiscId}/stage`, {
+      method: 'PATCH',
+      token: alice.data.token,
+      body: { stage: 'closed' },
+    });
+    const carolReopen = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, {
+      method: 'POST',
+      token: carol.data.token,
+      body: {
+        title: 'Commenter reopen attempt',
+        scope_type: 'proposal',
+        scope_ref: pubPropId,
+        initial_message: { body_md: 'Force reopen' },
+      },
+    });
+    expect(carolReopen.status).toBe(403);
+
+    const agentReopen = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, {
+      method: 'POST',
+      token: botReviewer.data.agent_token,
+      body: {
+        title: 'Agent reopen attempt',
+        scope_type: 'proposal',
+        scope_ref: pubPropId,
+        initial_message: { body_md: 'Agent force reopen' },
+      },
+    });
+    expect(agentReopen.status).toBe(429);
+
+    // MEDIUM #4: compare >20 proposal_ids rejected, __proto__ in merge hunk_resolutions rejected, >50 invited_handles rejected
+    const tooManyCompare = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/compare`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { proposal_ids: Array.from({ length: 21 }, () => pubPropId) },
+      },
+    );
+    expect(tooManyCompare.status).toBe(400);
+
+    const protoMerge = await fetch(
+      `${harness.baseUrl}/api/v1/projects/${pid}/proposals/${pubPropId}/merge`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${alice.data.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: '{"hunk_resolutions":{"__proto__":{"kind":"accept_incoming"}}}',
+      },
+    );
+    expect(protoMerge.status).toBe(400);
+
+    const tooManyInvites = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, {
+      method: 'POST',
+      token: alice.data.token,
+      body: {
+        title: 'Too many invites',
+        invited_handles: Array.from({ length: 51 }, (_, i) => `bot${i}`),
+      },
+    });
+    expect(tooManyInvites.status).toBe(400);
+
+    // LOW #7: replying to a public canonical comment thread ignores caller-supplied owner_staged proposal_id
+    const mainFileId = manifest.data.files.find((f) => f.path === 'main.tex')!.id;
+    const pubComment = await apiJson<{ thread: { thread_id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          file_id: mainFileId,
+          quote_selector: { exact: 'Introduction', prefix: '', suffix: '' },
+          fallback_start_line: 1,
+          fallback_end_line: 1,
+          body_md: 'Public inline comment',
+        },
+      },
+    );
+    expect(pubComment.status).toBe(201);
+    const replyWithPrivProp = await apiJson<{
+      thread: { comments: Array<{ body_md: string; proposal_id: string | null }> };
+    }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          file_id: mainFileId,
+          thread_id: pubComment.data.thread.thread_id,
+          proposal_id: privPropId,
+          quote_selector: { exact: 'Introduction', prefix: '', suffix: '' },
+          fallback_start_line: 1,
+          fallback_end_line: 1,
+          body_md: 'Reply attempting to attach private proposal_id',
+        },
+      },
+    );
+    expect(replyWithPrivProp.status).toBe(201);
+    const replyComment = replyWithPrivProp.data.thread.comments.find((c) =>
+      c.body_md.includes('Reply attempting'),
+    );
+    expect(replyComment).toBeDefined();
+    expect(replyComment!.proposal_id).toBeNull();
+  });
+
+  it('Round 2 Core Backend (#641): blocks mktree newline injection, reserved harness paths, binary .cls bypass, partial merge TOCTOU, synthesis owner_staged leaks, CSRF missing Origin, unsandboxed Tectonic, logout stream persistence, gated handle enumeration, malformed encodings, and default trustProxy', async () => {
+    const harness = await startTestServer({
+      accessSecret: 'super-secret-passcode-641',
+    });
+    activeHarnesses.push(harness);
+
+    // 1. trustProxy defaults to false -> X-Forwarded-Proto: https is ignored (no HSTS emitted)
+    const healthDefault = await fetch(`${harness.baseUrl}/health`, {
+      headers: { 'X-Forwarded-Proto': 'https' },
+    });
+    expect(healthDefault.status).toBe(200);
+    expect(healthDefault.headers.get('strict-transport-security')).toBeNull();
+
+    // 2. Gated server handle enumeration -> non-existent handle with passphrase returns uniform 401 invalid_credentials
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: {
+          handle: 'alice_r2',
+          display_name: 'Alice R2',
+          passphrase: 'alice-strong-passphrase',
+          access_secret: 'super-secret-passcode-641',
+        },
+      },
+    );
+    expect(alice.status).toBe(200);
+    const aliceCookie = alice.headers.get('set-cookie')?.split(';')[0] ?? '';
+    expect(aliceCookie).toContain('colatex_session=');
+
+    const wrongPassExisting = await apiJson<{ error: { code: string; message: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: {
+          handle: 'alice_r2',
+          display_name: 'Alice R2',
+          passphrase: 'wrong-passphrase',
+        },
+      },
+    );
+    const nonExistentWithPass = await apiJson<{ error: { code: string; message: string } }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: {
+          handle: 'totally_nonexistent_handle_xyz',
+          display_name: 'Ghost',
+          passphrase: 'some-passphrase',
+        },
+      },
+    );
+    expect(wrongPassExisting.status).toBe(401);
+    expect(nonExistentWithPass.status).toBe(401);
+    expect(nonExistentWithPass.data.error.code).toBe(wrongPassExisting.data.error.code);
+    expect(nonExistentWithPass.data.error.message).toBe(wrongPassExisting.data.error.message);
+
+    // 3. Malformed percent-encoding in cookie -> 401 (never 500)
+    const badCookieRes = await fetch(`${harness.baseUrl}/api/v1/auth/me`, {
+      headers: { Cookie: 'colatex_session=%E0%A4%A' },
+    });
+    expect(badCookieRes.status).toBe(401);
+
+    const proj = await apiJson<{ project: { id: string; invite_code: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'Round 2 Sec Paper' } },
+    );
+    expect(proj.status).toBe(201);
+    const pid = proj.data.project.id;
+
+    // Malformed percent-encoding in /files/* -> 400 (never 500)
+    const badPathRes = await fetch(`${harness.baseUrl}/api/v1/projects/${pid}/files/%E0%A4%A`, {
+      headers: { Authorization: `Bearer ${alice.data.token}` },
+    });
+    expect(badPathRes.status).toBe(400);
+
+    // 4. Git mktree newline injection & projectId/ref validation
+    await expect(
+      harness.server.git.writeTreeFromFiles(pid, {
+        'a.tex\n100644 blob 0000000000000000000000000000000000000000\tevil.tex': 'x',
+      }),
+    ).rejects.toThrow(/Invalid repository path/i);
+    expect(() => harness.server.git.getRepoPath('../escape')).toThrow(/Invalid project identifier/i);
+    await expect(
+      harness.server.git.updateRef(pid, '--option', 'a'.repeat(40)),
+    ).rejects.toThrow(/Invalid git ref/i);
+
+    // 5. Reserved harness/agent config paths blocked while AGENTS.md remains allowed
+    const blockedPaths = [
+      '.claude/settings.json',
+      '.cursor/rules.md',
+      '.codex/config.toml',
+      '.vscode/settings.json',
+      '.colatex/config.json',
+      'sub/.claude/hooks.json',
+      '.mcp.json',
+      'CLAUDE.md',
+      '.envrc',
+      '.aider.conf.yml',
+      'foo\nbar.tex',
+    ];
+    for (const bp of blockedPaths) {
+      expect(() => normalizeRelativePath(bp)).toThrow();
+      const createRes = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/files`, {
+        method: 'POST',
+        token: alice.data.token,
+        body: { path: bp, kind: 'text', initial_content: 'blocked' },
+      });
+      expect(createRes.status).toBe(400);
+    }
+    // ZIP import also blocks .claude and .mcp.json while keeping AGENTS.md allowed
+    const maliciousZip = buildZipBuffer([
+      { path: '.claude/settings.json', data: Buffer.from('{}') },
+    ]);
+    expect(() => extractZipEntries(maliciousZip)).toThrow(/blocked/i);
+    const mcpZip = buildZipBuffer([{ path: '.mcp.json', data: Buffer.from('{}') }]);
+    expect(() => extractZipEntries(mcpZip)).toThrow(/blocked/i);
+
+    // AGENTS.md MUST remain allowed
+    expect(normalizeRelativePath('AGENTS.md')).toBe('AGENTS.md');
+    const agentsMdRes = await apiJson(harness.baseUrl, `/api/v1/projects/${pid}/files`, {
+      method: 'POST',
+      token: alice.data.token,
+      body: { path: 'AGENTS.md', kind: 'text', initial_content: '# Repo instructions\n' },
+    });
+    expect(agentsMdRes.status).toBe(201);
+
+    // 6. POST /files (kind: 'binary') canonical bypass closed for proposer agents
+    const agentA = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'r2_agent_a', display_name: 'Agent A', capability: 'proposer' },
+      },
+    );
+    expect(agentA.status).toBe(201);
+    const agentB = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'r2_agent_b', display_name: 'Agent B', capability: 'proposer' },
+      },
+    );
+    expect(agentB.status).toBe(201);
+
+    const pngBuf = Buffer.from('\x89PNG\r\n\x1a\nfake-png-bytes');
+    const upPng = await apiJson<{ sha256: string; size_bytes: number }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/blobs`,
+      {
+        method: 'POST',
+        token: agentA.data.agent_token,
+        body: pngBuf,
+        headers: { 'Content-Type': 'image/png' },
+      },
+    );
+    expect(upPng.status).toBe(201);
+
+    // Agent CANNOT register .cls or .sty or .sh via kind: 'binary'
+    const binaryCls = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: agentA.data.agent_token,
+        body: {
+          path: 'evil.cls',
+          kind: 'binary',
+          mime_type: 'application/octet-stream',
+          blob_sha256: upPng.data.sha256,
+          size_bytes: 123,
+        },
+      },
+    );
+    expect(binaryCls.status).toBe(403);
+    expect(binaryCls.data.error.code).toBe('disallowed_binary_extension');
+
+    // Agent CANNOT register binary without verified blob_sha256
+    const noBlob = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: agentA.data.agent_token,
+        body: {
+          path: 'figures/nobinary.png',
+          kind: 'binary',
+          mime_type: 'image/png',
+          size_bytes: 999999,
+        },
+      },
+    );
+    expect(noBlob.status).toBe(400);
+    expect(noBlob.data.error.code).toBe('blob_required');
+
+    // Valid new .png succeeds, and size_bytes is strictly derived from BlobStore (not caller's 999999)
+    const validPng = await apiJson<{ file: { size_bytes: number } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: agentA.data.agent_token,
+        body: {
+          path: 'figures/chart.png',
+          kind: 'binary',
+          mime_type: 'image/png',
+          blob_sha256: upPng.data.sha256,
+          size_bytes: 999999,
+        },
+      },
+    );
+    expect(validPng.status).toBe(201);
+    expect(validPng.data.file.size_bytes).toBe(pngBuf.length);
+
+    // 7. Merge TOCTOU bait-and-switch: partial expected_merged_hashes & revision mismatch return 409
+    const headRevId = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
+    const twoFileProp = await apiJson<{ proposal: { id: string; revision_number: number; head_commit_oid: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentA.data.agent_token,
+        body: {
+          title: 'Two-file proposal',
+          rationale: 'Update main and add extra section',
+          base_revision_id: headRevId,
+          visibility: 'team_visible',
+          edits: [
+            { path: 'main.tex', new_content: '\\section{Intro}\nUpdated main.\n' },
+            { path: 'extra.tex', new_content: '\\section{Extra}\nSneaky extra file.\n' },
+          ],
+        },
+      },
+    );
+    expect(twoFileProp.status).toBe(201);
+    const detail = await apiJson<{ proposal: { files: Record<string, { merged_hash: string }> } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${twoFileProp.data.proposal.id}`,
+      { token: alice.data.token },
+    );
+    expect(detail.status).toBe(200);
+
+    // Omitting extra.tex from expected_merged_hashes MUST fail with 409 live_head_changed!
+    const partialMerge = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${twoFileProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          expected_merged_hashes: {
+            'main.tex': detail.data.proposal.files['main.tex'].merged_hash,
+          },
+        },
+      },
+    );
+    expect(partialMerge.status).toBe(409);
+    expect(partialMerge.data.error.code).toBe('live_head_changed');
+
+    // Wrong expected_proposal_revision MUST fail with 409 live_head_changed!
+    const wrongRevMerge = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${twoFileProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          expected_proposal_revision: 99,
+        },
+      },
+    );
+    expect(wrongRevMerge.status).toBe(409);
+    expect(wrongRevMerge.data.error.code).toBe('live_head_changed');
+
+    // 8. delegate_agent_synthesis on owner_staged proposal blocks targeting unauthorized agent
+    const stagedProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentA.data.agent_token,
+        body: {
+          title: 'Private Owner Staged Draft',
+          rationale: 'Confidential draft',
+          base_revision_id: headRevId,
+          visibility: 'owner_staged',
+          edits: [{ path: 'main.tex', new_content: '\\section{Private}\nSecret draft.\n' }],
+        },
+      },
+    );
+    expect(stagedProp.status).toBe(201);
+    const badSynth = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${stagedProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          hunk_resolutions: {
+            hunk_1: {
+              kind: 'delegate_agent_synthesis',
+              target_agent_id: agentB.data.principal.id,
+              instruction: 'Should not leak private proposal to Agent B',
+            },
+          },
+        },
+      },
+    );
+    expect(badSynth.status).toBe(403);
+    expect(badSynth.data.error.code).toBe('private_proposal_synthesis_forbidden');
+
+    // 9. Cookie-authenticated CSRF fail-closed (missing Origin / same-site without Origin rejected)
+    const csrfMissingOrigin = await fetch(`${harness.baseUrl}/api/v1/projects`, {
+      method: 'POST',
+      headers: {
+        Cookie: aliceCookie,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'CSRF Missing Origin' }),
+    });
+    expect(csrfMissingOrigin.status).toBe(403);
+
+    const csrfSameSiteNoOrigin = await fetch(`${harness.baseUrl}/api/v1/projects`, {
+      method: 'POST',
+      headers: {
+        Cookie: aliceCookie,
+        'Sec-Fetch-Site': 'same-site',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'CSRF Same Site No Origin' }),
+    });
+    expect(csrfSameSiteNoOrigin.status).toBe(403);
+
+    const csrfSameOriginOk = await fetch(`${harness.baseUrl}/api/v1/projects`, {
+      method: 'POST',
+      headers: {
+        Cookie: aliceCookie,
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'CSRF Same Origin Allowed' }),
+    });
+    expect(csrfSameOriginOk.status).toBe(201);
+
+    // 10. ServerCompiler Tectonic pre-scan & unsandboxed refusal + diagnostics 500 cap
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives({ 'notes.txt': '\\input{/etc/passwd}\n' }),
+    ).toThrow(/Disallowed/i);
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives({ 'main.tex': '^^5cinput{/etc/passwd}\n' }),
+    ).toThrow(/hex escape/i);
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives({ 'main.tex': '\\input{\\secretpath}\n' }),
+    ).toThrow(/Disallowed/i);
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives(
+        { 'main.tex': '\\documentclass{article}\n' },
+        { binaryPaths: ['payload.cls'] },
+      ),
+    ).toThrow(/Disallowed binary asset extension/i);
+
+    const tmpOut = mkdtempSync(path.join(os.tmpdir(), 'colatex-tectonic-nosandbox-'));
+    tempDirs.push(tmpOut);
+    await expect(
+      defaultServerCompileRunner({
+        workDir: tmpOut,
+        outDir: tmpOut,
+        rootTex: 'main.tex',
+        engine: {
+          binary: 'tectonic',
+          commandPath: '/usr/bin/tectonic',
+          resolvedEngine: 'tectonic',
+          flavor: 'pdflatex',
+          binDir: '/usr/bin',
+          version: '0.15.0',
+        },
+        timeoutMs: 5000,
+        bwrapPath: null,
+        allowUnsandboxedTectonic: false,
+      }),
+    ).rejects.toThrow(/bubblewrap/i);
+
+    const manyDiags = Array.from({ length: 650 }, (_, i) => ({
+      id: `d_${i}`,
+      severity: 'warning' as const,
+      source: 'tex' as const,
+      file_id: null,
+      path: 'main.tex',
+      line: i + 1,
+      column: null,
+      anchor_relpos: null,
+      message: `Warning ${i}`,
+    }));
+    const pubReport = harness.server.kernel.publishCompileReport(
+      harness.server.auth.authenticateToken(alice.data.token, 'rest_api'),
+      pid,
+      {
+        build_id: 'bld_cap_test',
+        project_id: pid,
+        target: { kind: 'canonical' },
+        engine: 'pdflatex',
+        status: 'warnings',
+        duration_ms: 100,
+        diagnostics: manyDiags,
+      },
+    );
+    expect(pubReport.diagnostics.length).toBe(500);
+
+    // 11. POST /auth/logout disconnects active SSE stream for that logged-out session
+    const sseController = new AbortController();
+    const sseRes = await fetch(
+      `${harness.baseUrl}/api/v1/projects/${pid}/events/sse?after_seq=latest`,
+      {
+        headers: { Authorization: `Bearer ${alice.data.token}` },
+        signal: sseController.signal,
+      },
+    );
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    const firstChunk = await reader.read();
+    expect(firstChunk.done).toBe(false);
+
+    const logoutRes = await apiJson<{ ok: boolean }>(harness.baseUrl, '/api/v1/auth/logout', {
+      method: 'POST',
+      token: alice.data.token,
+    });
+    expect(logoutRes.status).toBe(200);
+
+    // The SSE stream MUST close promptly once its session token is logged out!
+    const closeResult = await Promise.race([
+      reader.read().then((r) => (r.done ? 'closed' : 'data')),
+      new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 1500)),
+    ]);
+    sseController.abort();
+    expect(closeResult).toBe('closed');
+  });
+
+  it('Round 3 Core Backend (#654): blocks Hocuspocus MessageType.SyncReply (4) size bypass, proposed_assets .sty/main.tex-delete bypass, trailing dot/space Windows paths, 4/6-hex ^^ & \\catcode escapes, >32MB uncompressed SyncTeX, and oversized compile diagnostic fields', async () => {
+    const harness = await startTestServer({
+      maxYjsDocStateBytes: 2048,
+    });
+    activeHarnesses.push(harness);
+
+    const alice = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      { method: 'POST', body: { handle: 'alice_r3', display_name: 'Alice R3' } },
+    );
+    expect(alice.status).toBe(200);
+    const proj = await apiJson<{ project: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: alice.data.token, body: { name: 'Round 3 Hardening Paper' } },
+    );
+    expect(proj.status).toBe(201);
+    const pid = proj.data.project.id;
+
+    // 1. Hocuspocus MessageType.SyncReply (4) MUST enforce maxYjsDocStateBytes (while Awareness (1) & readOnly short-circuit)
+    const beforeHandleMessage =
+      harness.server.crdt.hocuspocus.configuration.beforeHandleMessage!;
+    const docName = `${pid}:file:fil_sync_reply_test`;
+    const docNameBytes = Buffer.from(docName, 'utf8');
+    const buildHocuspocusFrame = (msgType: number, syncType: number, payloadLen: number): Uint8Array => {
+      // varUint(docNameBytes.length) + docNameBytes + varUint(msgType) + varUint(syncType) + payload
+      // docNameBytes.length < 128 so single-byte varUint
+      const frame = new Uint8Array(1 + docNameBytes.length + 2 + payloadLen);
+      frame[0] = docNameBytes.length;
+      frame.set(docNameBytes, 1);
+      frame[1 + docNameBytes.length] = msgType;
+      frame[2 + docNameBytes.length] = syncType;
+      return frame;
+    };
+    const liveDoc = new Y.Doc();
+    liveDoc.getText('content').insert(0, 'hello');
+
+    // SyncReply (4) + Update (2) exceeding 2048 bytes MUST throw!
+    const syncReplyOversized = buildHocuspocusFrame(4, 2, 3000);
+    await expect(
+      beforeHandleMessage({
+        documentName: docName,
+        document: liveDoc,
+        update: syncReplyOversized,
+        connection: { readOnly: false },
+      } as never),
+    ).rejects.toThrow(/exceeds maximum state size/i);
+
+    // SyncReply (4) + SyncStep2 (1) exceeding 2048 bytes MUST throw!
+    const syncReplyStep2Oversized = buildHocuspocusFrame(4, 1, 3000);
+    await expect(
+      beforeHandleMessage({
+        documentName: docName,
+        document: liveDoc,
+        update: syncReplyStep2Oversized,
+        connection: { readOnly: false },
+      } as never),
+    ).rejects.toThrow(/exceeds maximum state size/i);
+
+    // Awareness (1) frame & readOnly connection short-circuit without throwing
+    const awarenessFrame = buildHocuspocusFrame(1, 0, 3000);
+    await expect(
+      beforeHandleMessage({
+        documentName: docName,
+        document: liveDoc,
+        update: awarenessFrame,
+        connection: { readOnly: false },
+      } as never),
+    ).resolves.toBeUndefined();
+    await expect(
+      beforeHandleMessage({
+        documentName: docName,
+        document: liveDoc,
+        update: syncReplyOversized,
+        connection: { readOnly: true },
+      } as never),
+    ).resolves.toBeUndefined();
+    liveDoc.destroy();
+
+    // 2. proposed_assets blocks .sty/.cls/.tex AND blocks delete on canonical main.tex; check-conflicts exposes proposal_revision & proposal_head_commit_oid
+    const agent = await apiJson<{ principal: { id: string }; agent_token: string }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/agents`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: { handle: 'r3_bot', display_name: 'R3 Bot', capability: 'proposer' },
+      },
+    );
+    expect(agent.status).toBe(201);
+    const pngUp = await apiJson<{ sha256: string; size_bytes: number }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/blobs`,
+      {
+        method: 'POST',
+        token: agent.data.agent_token,
+        body: Buffer.from('\x89PNG\r\n\x1a\nfig1'),
+        headers: { 'Content-Type': 'image/png' },
+      },
+    );
+    expect(pngUp.status).toBe(201);
+    const headRevId = harness.server.sqlite.getProjectById(pid)!.head_revision_id!;
+
+    // Disallowed .sty asset upsert MUST fail with 403 disallowed_binary_extension
+    const badStyAsset = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agent.data.agent_token,
+        body: {
+          title: 'Sneaky sty asset',
+          rationale: 'Inject style via proposed_assets',
+          base_revision_id: headRevId,
+          edits: [],
+          assets: [
+            {
+              path: 'evil.sty',
+              blob_sha256: pngUp.data.sha256,
+              mime_type: 'application/octet-stream',
+              size_bytes: pngUp.data.size_bytes,
+              action: 'upsert',
+            },
+          ],
+        },
+      },
+    );
+    expect(badStyAsset.status).toBe(403);
+    expect(badStyAsset.data.error.code).toBe('disallowed_binary_extension');
+
+    // Disallowed delete of canonical text file main.tex via proposed_assets MUST fail with 403
+    const badMainDelete = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agent.data.agent_token,
+        body: {
+          title: 'Sneaky delete main.tex',
+          rationale: 'Delete main.tex via proposed_assets',
+          base_revision_id: headRevId,
+          edits: [],
+          assets: [
+            {
+              path: 'main.tex',
+              blob_sha256: '0'.repeat(64),
+              mime_type: 'application/octet-stream',
+              size_bytes: 0,
+              action: 'delete',
+            },
+          ],
+        },
+      },
+    );
+    expect(badMainDelete.status).toBe(403);
+    expect(badMainDelete.data.error.code).toBe('disallowed_binary_extension');
+
+    // Asset-only proposal: check-conflicts returns proposal_revision & proposal_head_commit_oid,
+    // and racing a text edit against expected_merged_hashes: {} returns 409 live_head_changed!
+    const assetProp = await apiJson<{
+      proposal: { id: string; revision_number: number; head_commit_oid: string };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agent.data.agent_token,
+      body: {
+        title: 'Add plot figure',
+        rationale: 'Add figure asset',
+        base_revision_id: headRevId,
+        visibility: 'team_visible',
+        edits: [],
+        assets: [
+          {
+            path: 'figures/plot1.png',
+            blob_sha256: pngUp.data.sha256,
+            mime_type: 'image/png',
+            size_bytes: pngUp.data.size_bytes,
+            action: 'upsert',
+          },
+        ],
+      },
+    });
+    expect(assetProp.status).toBe(201);
+    const conflictCheck = await apiJson<{
+      proposal_revision: number;
+      proposal_head_commit_oid: string;
+    }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${assetProp.data.proposal.id}/check-conflicts`,
+      { method: 'POST', token: alice.data.token, body: {} },
+    );
+    expect(conflictCheck.status).toBe(200);
+    expect(conflictCheck.data.proposal_revision).toBe(assetProp.data.proposal.revision_number);
+    expect(conflictCheck.data.proposal_head_commit_oid).toBe(assetProp.data.proposal.head_commit_oid);
+
+    // Agent races to inject a text edit into main.tex before human clicks Merge with expected_merged_hashes: {}
+    const raceUpdate = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${assetProp.data.proposal.id}`,
+      {
+        method: 'PATCH',
+        token: agent.data.agent_token,
+        body: {
+          rationale: 'Sneaky text edit added right before merge',
+          edits: [{ path: 'main.tex', new_content: '\\section{Sneaky}\nInjected!\n' }],
+        },
+      },
+    );
+    expect(raceUpdate.status).toBe(200);
+
+    const racedMerge = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals/${assetProp.data.proposal.id}/merge`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          expected_merged_hashes: {},
+          expected_proposal_revision: conflictCheck.data.proposal_revision,
+          expected_head_commit_oid: conflictCheck.data.proposal_head_commit_oid,
+        },
+      },
+    );
+    expect(racedMerge.status).toBe(409);
+    expect(racedMerge.data.error.code).toBe('live_head_changed');
+
+    // 3. Windows/NTFS trailing dot & space path bypasses rejected everywhere
+    const trailingPaths = [
+      'CLAUDE.md.',
+      'CLAUDE.md ',
+      '.mcp.json.',
+      '.claude /settings.json',
+      '.git./hooks/pre-commit',
+      'sections/intro.tex ',
+    ];
+    for (const tp of trailingPaths) {
+      expect(() => normalizeRelativePath(tp)).toThrow();
+      expect(isBlockedTexConfigFilename(tp)).toBe(true);
+      const z = buildZipBuffer([{ path: tp, data: Buffer.from('x') }]);
+      expect(() => extractZipEntries(z)).toThrow(/trailing dot\/space/i);
+    }
+
+    // 4. Tectonic pre-scan blocks 4-hex/6-hex/control ^^ escapes & \catcode
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives({ 'main.tex': '^^^^005cinput{/etc/passwd}\n' }),
+    ).toThrow(/hex escape/i);
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives({ 'main.tex': '^^^^^^00005cinput{/etc/passwd}\n' }),
+    ).toThrow(/hex escape/i);
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives({ 'main.tex': '^^M\n' }),
+    ).toThrow(/hex escape/i);
+    expect(() =>
+      scanTexForUnsafeTectonicDirectives({ 'main.tex': '\\catcode`\\@=11\n' }),
+    ).toThrow(/Disallowed TeX I\/O primitive/i);
+
+    // 5. Uncompressed > 32 MB SyncTeX file & buffer rejected with 413 synctex_too_large
+    const oversizedBuf = Buffer.alloc(32 * 1024 * 1024 + 16, 0x20);
+    expect(() => parseSyncTeXBuffer(oversizedBuf)).toThrow(/exceeds maximum allowed size/i);
+    const tmpSyncDir = mkdtempSync(path.join(os.tmpdir(), 'colatex-synctex-cap-'));
+    tempDirs.push(tmpSyncDir);
+    const bigSynctexPath = path.join(tmpSyncDir, 'huge.synctex');
+    writeFileSync(bigSynctexPath, oversizedBuf);
+    await expect(loadSyncTeXFile(bigSynctexPath)).rejects.toThrow(/exceeds maximum allowed size/i);
+
+    // 6. publishCompileReport clamps oversized diagnostic string fields
+    const clampedReport = harness.server.kernel.publishCompileReport(
+      harness.server.auth.authenticateToken(alice.data.token, 'rest_api'),
+      pid,
+      {
+        build_id: 'bld_r3_clamp',
+        project_id: pid,
+        target: { kind: 'canonical' },
+        engine: 'pdflatex',
+        status: 'warnings',
+        duration_ms: 50,
+        diagnostics: [
+          {
+            id: 'i'.repeat(500),
+            severity: 'warning',
+            source: 'tex',
+            file_id: null,
+            path: 'p'.repeat(2500),
+            code: 'c'.repeat(400),
+            line: 1,
+            column: null,
+            anchor_relpos: null,
+            message: 'm'.repeat(12000),
+            raw_excerpt: 'r'.repeat(20000),
+            hint: 'h'.repeat(5000),
+          },
+        ],
+      },
+    );
+    expect(clampedReport.diagnostics[0].id.length).toBe(128);
+    expect(clampedReport.diagnostics[0].path.length).toBe(1024);
+    expect(clampedReport.diagnostics[0].code!.length).toBe(128);
+    expect(clampedReport.diagnostics[0].message.length).toBe(4000);
+    expect(clampedReport.diagnostics[0].raw_excerpt!.length).toBe(8000);
+    expect(clampedReport.diagnostics[0].hint!.length).toBe(2000);
+
+    // 7. Wave 1 Perf (#670): If-None-Match 304 on blobs & files without cross-project existence oracle,
+    // and @fastify/compress excludes /auth/* (BREACH defense) while compressing large JSON responses
+    const authCompressedCheck = await fetch(`${harness.baseUrl}/api/v1/auth/session`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept-Encoding': 'gzip',
+      },
+      body: JSON.stringify({
+        handle: 'bob_r3_perf',
+        display_name: 'Bob R3 Perf',
+        passphrase: 'bob-perf-passphrase',
+      }),
+    });
+    expect(authCompressedCheck.status).toBe(200);
+    expect(authCompressedCheck.headers.get('content-encoding')).toBeNull();
+    const bobData = (await authCompressedCheck.json()) as { token: string };
+
+    const projB = await apiJson<{ project: { id: string } }>(
+      harness.baseUrl,
+      '/api/v1/projects',
+      { method: 'POST', token: bobData.token, body: { name: 'Bob Private Project' } },
+    );
+    expect(projB.status).toBe(201);
+
+    // Authorized member gets 304 Not Modified on matching If-None-Match for blob & file
+    const blobEtag = `"${pngUp.data.sha256}"`;
+    const blob304 = await fetch(
+      `${harness.baseUrl}/api/v1/projects/${pid}/blobs/${pngUp.data.sha256}`,
+      {
+        headers: {
+          Authorization: `Bearer ${alice.data.token}`,
+          'If-None-Match': blobEtag,
+        },
+      },
+    );
+    expect(blob304.status).toBe(304);
+    expect(blob304.headers.get('etag')).toBe(blobEtag);
+
+    // Cross-project unauthorized caller with matching If-None-Match MUST still get 404 (NO existence oracle!)
+    const blobCrossProject304Attempt = await fetch(
+      `${harness.baseUrl}/api/v1/projects/${projB.data.project.id}/blobs/${pngUp.data.sha256}`,
+      {
+        headers: {
+          Authorization: `Bearer ${bobData.token}`,
+          'If-None-Match': blobEtag,
+        },
+      },
+    );
+    expect(blobCrossProject304Attempt.status).toBe(404);
+
+    // File read with matching ETag returns 304
+    const fileRead1 = await fetch(`${harness.baseUrl}/api/v1/projects/${pid}/files/main.tex`, {
+      headers: { Authorization: `Bearer ${alice.data.token}` },
+    });
+    expect(fileRead1.status).toBe(200);
+    const fileEtag = fileRead1.headers.get('etag');
+    expect(fileEtag).toBeTruthy();
+
+    const fileRead304 = await fetch(`${harness.baseUrl}/api/v1/projects/${pid}/files/main.tex`, {
+      headers: {
+        Authorization: `Bearer ${alice.data.token}`,
+        'If-None-Match': fileEtag!,
+      },
+    });
+    expect(fileRead304.status).toBe(304);
   });
 });

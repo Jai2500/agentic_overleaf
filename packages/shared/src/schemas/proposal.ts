@@ -151,15 +151,15 @@ export const HunkResolutionActionSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('accept_both'),
     order: z.enum(['canonical_first', 'incoming_first']),
-    separator: z.string().optional(),
+    separator: z.string().max(64).optional(),
   }),
   z.object({
     kind: z.literal('manual_edit'),
-    resolved_text: z.string(),
+    resolved_text: z.string().max(1_000_000),
   }),
   z.object({
     kind: z.literal('delegate_agent_synthesis'),
-    target_agent_id: z.string().min(1),
+    target_agent_id: z.string().min(1).max(128),
     instruction: z.string().max(2000).optional(),
   }),
 ]);
@@ -177,9 +177,9 @@ export const ClashGroupSchema = z.object({
 export type ClashGroup = z.infer<typeof ClashGroupSchema>;
 
 export const ProposalAssetSchema = z.object({
-  path: z.string().min(1),
+  path: z.string().min(1).max(500),
   blob_sha256: z.string().regex(/^[a-f0-9]{64}$/i),
-  mime_type: z.string().min(1),
+  mime_type: z.string().min(1).max(128),
   size_bytes: z.number().int().nonnegative(),
   action: z.enum(['upsert', 'delete']).default('upsert'),
 });
@@ -188,9 +188,9 @@ export type ProposalAsset = z.infer<typeof ProposalAssetSchema>;
 export const ProposalSchema = z.object({
   id: z.string().min(1),
   project_id: z.string().min(1),
-  title: z.string().min(1).max(200),
-  rationale: z.string().trim().min(1, 'Proposal rationale is required').max(4000),
-  description_md: z.string().default(''),
+  title: z.string().min(1).max(300),
+  rationale: z.string().trim().min(1, 'Proposal rationale is required').max(8000),
+  description_md: z.string().max(32_000).default(''),
   git_ref: z.string().startsWith('refs/proposals/'),
   revision_number: z.number().int().min(1).default(1),
   base_revision_id: z.string().min(1),
@@ -203,7 +203,7 @@ export const ProposalSchema = z.object({
   mergeability: MergeabilityStatusSchema.default('unknown'),
   verification_badges: VerificationBadgesSchema.default(DEFAULT_VERIFICATION_BADGES),
   evaluated_against_head_oid: z.string().nullable().default(null),
-  supersedes_proposal_ids: z.array(z.string().min(1)).default([]),
+  supersedes_proposal_ids: z.array(z.string().min(1).max(128)).max(50).default([]),
   superseded_by_proposal_id: z.string().nullable().default(null),
   merged_revision_id: z.string().nullable().default(null),
   merged_by_principal_id: z.string().nullable().default(null),
@@ -211,7 +211,7 @@ export const ProposalSchema = z.object({
   linked_comment_id: z.string().nullable().optional(),
   files_touched: z.array(z.string()).default([]),
   hunks: z.array(ProposalHunkSchema).optional(),
-  proposed_assets: z.array(ProposalAssetSchema).optional(),
+  proposed_assets: z.array(ProposalAssetSchema).max(100).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
 });

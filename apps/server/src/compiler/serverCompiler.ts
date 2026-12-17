@@ -23,6 +23,7 @@ import { SignedTokenService } from '../middleware/signedTokens.js';
 import { loadSyncTeXFile, type ServerSyncTeXIndex } from './synctex.js';
 
 const execFileAsync = promisify(execFile);
+const gzipAsync = promisify(zlib.gzip);
 
 export type ServerCompileMode = 'auto' | 'on' | 'off';
 export type TexEngineBinary = 'latexmk' | 'pdflatex' | 'xelatex' | 'lualatex' | 'tectonic';
@@ -62,6 +63,8 @@ export interface ServerCompileRunnerInput {
   timeoutMs: number;
   dataDir?: string;
   bwrapPath?: string | null;
+  tectonicCacheDir?: string;
+  allowUnsandboxedTectonic?: boolean;
 }
 
 export interface ServerCompileRunnerOutput {
@@ -88,6 +91,7 @@ export interface ServerCompilerConfig {
   compileTimeoutMs?: number;
   compileCacheDir?: string;
   compileRunner?: ServerCompileRunner;
+  allowUnsandboxedTectonic?: boolean;
   pdfSigningSecret?: string;
   signedTokens?: SignedTokenService;
 }
@@ -123,6 +127,9 @@ export interface CachedBuildEntry {
 }
 
 const MAX_RETAINED_BUILDS_PER_PROJECT = 20;
+const MAX_CACHED_PROJECTS = 64;
+const MAX_CACHE_ENTRIES_PER_PROJECT = 100;
+export const MAX_QUEUED_WAITERS = 64;
 export const DEFAULT_MAX_CONCURRENT_COMPILES = 4;
 export const DEFAULT_MAX_CONCURRENT_COMPILES_PER_PROJECT = 2;
 export const DEFAULT_COMPILE_TIMEOUT_MS = 180_000;
@@ -134,6 +141,16 @@ const DRAFT_ENTRY_FILENAME = '_colatex_draft_entry.tex';
 const MATERIALIZE_CONCURRENCY = 8;
 const MAX_PDF_OBJSTM_INFLATE_BYTES = 16 * 1024 * 1024;
 const MAX_PDF_OBJSTM_CUMULATIVE_BYTES = 32 * 1024 * 1024;
+const MAX_SYNCTEX_ARTIFACT_BYTES = 32 * 1024 * 1024;
+const MAX_TEX_LOG_READ_BYTES = 2 * 1024 * 1024;
+const BLOCKED_RESERVED_DIR_SEGMENTS = new Set([
+  '.git',
+  '.colatex',
+  '.claude',
+  '.cursor',
+  '.codex',
+  '.vscode',
+]);
 const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
   '.latexmkrc',
   'latexmkrc',
@@ -141,6 +158,27 @@ const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
   '.colatex-manifest.json',
   '.colatex-materialized.json',
   '_colatex_draft_entry.tex',
+  '.mcp.json',
+  'claude.md',
+  '.envrc',
+  '.aider.conf.yml',
+]);
+const SAFE_TECTONIC_BINARY_ASSET_EXTS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.svg',
+  '.eps',
+  '.pdf',
+  '.tif',
+  '.tiff',
+  '.bmp',
+  '.otf',
+  '.ttf',
+  '.woff',
+  '.woff2',
 ]);
 const TRANSIENT_TEX_AUX_SUFFIXES = [
   '.aux',
@@ -200,22 +238,125 @@ const TEX_ENTRYPOINT_FORBIDDEN_RE = /[\\#%$~^{}\r\n]/;
 export function isBlockedTexConfigFilename(relPath: string): boolean {
   const normalized = relPath.replace(/\\/g, '/');
   const segments = normalized.split('/');
-  if (segments.some((s) => s.toLowerCase() === '.git')) {
+  if (
+    segments.some(
+      (s) => /[. ]$/.test(s) || BLOCKED_RESERVED_DIR_SEGMENTS.has(s.toLowerCase()),
+    )
+  ) {
     return true;
   }
   const base = path.posix.basename(normalized).toLowerCase();
   return BLOCKED_TEX_CONFIG_BASENAMES.has(base);
 }
 
+const TECTONIC_HEX_ESCAPE_RE = /\^\^/;
 const TECTONIC_FORBIDDEN_PRIMITIVE_STRICT_RE =
-  /\\(?:openin|openout|read|pdffiledump|csname|@@input)(?![A-Za-z@])|\\write\s*18(?![0-9])|\\(?:file_get(?:_full)?|ior_open|iow_open|sys_shell_now)[A-Za-z0-9_]*:[A-Za-z]+/;
+  /\\(?:catcode|openin|openout|read|pdffiledump|csname|@@input)(?![A-Za-z@])|\\write\s*18(?![0-9])|\\(?:file_get(?:_full)?|ior_open|iow_open|sys_shell_now)[A-Za-z0-9_]*:[A-Za-z]+/;
 const TECTONIC_FORBIDDEN_PRIMITIVE_SANDBOXED_RE =
   /\\(?:openin|openout|read|pdffiledump|@@input)(?![A-Za-z@])|\\write\s*18(?![0-9])|\\csname\s*(?:openin|openout|read|write|input|@@input|pdffiledump)(?![A-Za-z@])|\\(?:file_get(?:_full)?|ior_open|iow_open|sys_shell_now)[A-Za-z0-9_]*:[A-Za-z]+/;
 const TECTONIC_BRACED_INCLUDE_RE =
   /\\(?:input|include|includegraphics|verbatiminput|lstinputlisting|InputIfFileExists|bibliography|addbibresource|usepackage|documentclass|RequirePackage|LoadClass)(?![A-Za-z@])\s*(?:\[[^\]]*\]\s*)*\{([^}]+)\}/g;
 const TECTONIC_UNBRACED_INPUT_RE =
   /\\input(?![A-Za-z@])(?:\s*["']([^"'\r\n]+)["']|\s+([^\s%{}]+))/g;
-const TECTONIC_SKIP_SCAN_EXTS = new Set(['.bib', '.md', '.txt']);
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function countPdfPagesFromFile(filePath: string): Promise<number | null> {
+  const SMALL_PDF_THRESHOLD_BYTES = 2 * 1024 * 1024;
+  const CHUNK_BYTES = 512 * 1024;
+  const OVERLAP_BYTES = 64;
+  let handle: fs.FileHandle | null = null;
+  try {
+    const st = await fs.stat(filePath);
+    if (!st.isFile() || st.size <= 0) return null;
+    if (st.size <= SMALL_PDF_THRESHOLD_BYTES) {
+      const buf = await fs.readFile(filePath);
+      return countPdfPages(buf);
+    }
+
+    handle = await fs.open(filePath, 'r');
+    const maxPagesFromText = (latin: string): number | null => {
+      let maxCount = 0;
+      const pagesDictRe = /\/Type\s*\/Pages\b[\s\S]{0,600}?\/Count\s+(\d+)/g;
+      let m: RegExpExecArray | null;
+      while ((m = pagesDictRe.exec(latin)) !== null) {
+        const n = Number.parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxCount) maxCount = n;
+      }
+      const countBeforeTypeRe = /\/Count\s+(\d+)[\s\S]{0,600}?\/Type\s*\/Pages\b/g;
+      while ((m = countBeforeTypeRe.exec(latin)) !== null) {
+        const n = Number.parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxCount) maxCount = n;
+      }
+      return maxCount > 0 ? maxCount : null;
+    };
+
+    // Fast path: inspect tail 512 KB + head 512 KB for /Pages /Count N
+    const readSlice = async (pos: number, len: number): Promise<string> => {
+      const buf = Buffer.allocUnsafe(len);
+      const { bytesRead } = await handle!.read(buf, 0, len, pos);
+      return buf.subarray(0, bytesRead).toString('latin1');
+    };
+    const tailLen = Math.min(CHUNK_BYTES, st.size);
+    const tailText = await readSlice(Math.max(0, st.size - tailLen), tailLen);
+    const fromTail = maxPagesFromText(tailText);
+    if (fromTail !== null) return fromTail;
+
+    const headLen = Math.min(CHUNK_BYTES, st.size);
+    const headText = await readSlice(0, headLen);
+    const fromHead = maxPagesFromText(headText);
+    if (fromHead !== null) return fromHead;
+
+    // Streaming bounded fallback: scan file in 512 KB chunks with 64-byte overlap
+    let pageMatches = 0;
+    let carry = '';
+    const buf = Buffer.allocUnsafe(CHUNK_BYTES);
+    let offset = 0;
+    while (offset < st.size) {
+      const toRead = Math.min(CHUNK_BYTES, st.size - offset);
+      const { bytesRead } = await handle.read(buf, 0, toRead, offset);
+      if (bytesRead <= 0) break;
+      const chunkStr = buf.subarray(0, bytesRead).toString('latin1');
+      const combined = carry + chunkStr;
+      const fromChunk = maxPagesFromText(combined);
+      if (fromChunk !== null) return fromChunk;
+      const scanEnd = offset + bytesRead < st.size ? Math.max(0, combined.length - OVERLAP_BYTES) : combined.length;
+      const matches = combined.slice(0, scanEnd).match(/\/Type\s*\/Page\b(?!s)/g);
+      if (matches) pageMatches += matches.length;
+      carry = combined.slice(scanEnd);
+      offset += bytesRead;
+    }
+    return pageMatches > 0 ? pageMatches : null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function readFileHeadUtf8(filePath: string, maxBytes: number): Promise<string> {
+  let handle: fs.FileHandle | null = null;
+  try {
+    handle = await fs.open(filePath, 'r');
+    const st = await handle.stat();
+    const toRead = Math.min(st.size, maxBytes);
+    if (toRead <= 0) return '';
+    const buf = Buffer.allocUnsafe(toRead);
+    const { bytesRead } = await handle.read(buf, 0, toRead, 0);
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
 
 function stripTexLineComment(line: string): string {
   for (let i = 0; i < line.length; i++) {
@@ -236,7 +377,7 @@ function isUnsafeTectonicTargetPath(rawTarget: string): boolean {
   if (!trimmed) return false;
   if (
     trimmed.startsWith('/') ||
-    trimmed.startsWith('\\') ||
+    trimmed.includes('\\') ||
     trimmed.startsWith('~') ||
     /^[A-Za-z]:/.test(trimmed)
   ) {
@@ -264,22 +405,44 @@ function lineNumberAtOffset(text: string, offset: number): number {
  */
 export function scanTexForUnsafeTectonicDirectives(
   textFiles: Record<string, string>,
-  options?: { sandboxed?: boolean },
+  options?: { sandboxed?: boolean; binaryPaths?: string[] },
 ): void {
   const primitiveRe = options?.sandboxed
     ? TECTONIC_FORBIDDEN_PRIMITIVE_SANDBOXED_RE
     : TECTONIC_FORBIDDEN_PRIMITIVE_STRICT_RE;
 
+  if (options?.binaryPaths) {
+    for (const binPath of options.binaryPaths) {
+      const ext = path.posix.extname(binPath).toLowerCase();
+      if (!SAFE_TECTONIC_BINARY_ASSET_EXTS.has(ext)) {
+        throw new AppError(
+          400,
+          'unsafe_tex_directive',
+          `Disallowed binary asset extension '${ext || '(none)'}' for '${binPath}' under Tectonic server compilation.`,
+        );
+      }
+    }
+  }
+
   for (const [filePath, content] of Object.entries(textFiles)) {
     if (typeof content !== 'string' || !content) continue;
-    const ext = path.posix.extname(filePath).toLowerCase();
-    if (TECTONIC_SKIP_SCAN_EXTS.has(ext)) continue;
 
     const stripped = content
       .replace(/\r\n/g, '\n')
       .split('\n')
       .map(stripTexLineComment)
       .join('\n');
+
+    const hexEscapeMatch = TECTONIC_HEX_ESCAPE_RE.exec(stripped);
+    if (hexEscapeMatch) {
+      const lineNo = lineNumberAtOffset(stripped, hexEscapeMatch.index);
+      throw new AppError(
+        400,
+        'unsafe_tex_directive',
+        `Disallowed TeX hex escape '${hexEscapeMatch[0]}' in ${filePath}:${lineNo} (blocked under Tectonic server compilation).`,
+      );
+    }
+
     if (!stripped.includes('\\')) continue;
 
     const primMatch = primitiveRe.exec(stripped);
@@ -640,6 +803,7 @@ interface SemaphoreWaiter {
 export class KeyedBuildQueue {
   private readonly maxConcurrent: number;
   private readonly maxConcurrentPerGroup: number;
+  private readonly maxQueuedWaiters: number;
   private activeGlobal = 0;
   private readonly activeByGroup = new Map<string, number>();
   private readonly semaphoreWaiters: SemaphoreWaiter[] = [];
@@ -648,12 +812,14 @@ export class KeyedBuildQueue {
   constructor(
     maxConcurrent = DEFAULT_MAX_CONCURRENT_COMPILES,
     maxConcurrentPerGroup = DEFAULT_MAX_CONCURRENT_COMPILES_PER_PROJECT,
+    maxQueuedWaiters = MAX_QUEUED_WAITERS,
   ) {
     this.maxConcurrent = Math.max(1, Math.floor(maxConcurrent));
     this.maxConcurrentPerGroup = Math.max(
       1,
       Math.min(this.maxConcurrent, Math.floor(maxConcurrentPerGroup)),
     );
+    this.maxQueuedWaiters = Math.max(1, Math.floor(maxQueuedWaiters));
   }
 
   getMaxConcurrent(): number {
@@ -688,6 +854,15 @@ export class KeyedBuildQueue {
       this.activeGlobal += 1;
       this.activeByGroup.set(groupKey, (this.activeByGroup.get(groupKey) ?? 0) + 1);
       return Promise.resolve();
+    }
+    if (this.semaphoreWaiters.length >= this.maxQueuedWaiters) {
+      return Promise.reject(
+        new AppError(
+          429,
+          'compile_queue_full',
+          'Server compile queue is full; please retry shortly.',
+        ),
+      );
     }
     return new Promise<void>((resolve) => {
       this.semaphoreWaiters.push({ groupKey, grant: resolve });
@@ -1431,10 +1606,10 @@ function rootTexStem(rootTex: string): string {
   return parsed.name || 'main';
 }
 
-function resolveDirectFlavorCommand(engine: DiscoveredTexEngine): string {
+async function resolveDirectFlavorCommand(engine: DiscoveredTexEngine): Promise<string> {
   if (engine.binDir) {
     const candidate = path.join(engine.binDir, engine.flavor);
-    if (existsSync(candidate)) return candidate;
+    if (await pathExists(candidate)) return candidate;
   }
   return engine.flavor;
 }
@@ -1558,12 +1733,26 @@ export const defaultServerCompileRunner: ServerCompileRunner = async (input) => 
   let runCommand = engine.commandPath;
   let runArgs = buildSecureTexArgs(engine, outDir, entryTex, { fastDraft });
   if (engine.binary === 'latexmk' && fastDraft) {
-    runCommand = resolveDirectFlavorCommand(engine);
+    runCommand = await resolveDirectFlavorCommand(engine);
+  }
+
+  // Refuse running unsandboxed Tectonic unless explicitly opted in
+  if (
+    engine.binary === 'tectonic' &&
+    !(input.bwrapPath && process.platform === 'linux') &&
+    !input.allowUnsandboxedTectonic
+  ) {
+    throw new AppError(
+      503,
+      'tectonic_sandbox_required',
+      'Refusing to execute Tectonic without Linux bubblewrap (bwrap) confinement.',
+    );
   }
 
   // When running Tectonic on Linux with bubblewrap (`bwrap`), confine filesystem access to
-  // `realWorkDir`, `realOutDir`, and `realTectonicCacheDir` (mounted inside writable `/tmp`),
-  // hiding `<realDataDir>/state.sqlite` & `repos/` and avoiding symlinked `/home` mkdir errors.
+  // `realWorkDir`, `realOutDir`, and an isolated per-project `realTectonicCacheDir` (mounted
+  // inside writable `/tmp`), hiding `<realDataDir>/state.sqlite` & `repos/` and preventing
+  // cross-project cache poisoning.
   if (engine.binary === 'tectonic' && input.bwrapPath && process.platform === 'linux') {
     const safeRealpath = async (p: string): Promise<string> => {
       const resolved = path.resolve(p);
@@ -1574,9 +1763,9 @@ export const defaultServerCompileRunner: ServerCompileRunner = async (input) => 
       }
     };
     const tectonicCacheDir = path.resolve(
-      path.join(childEnv.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'Tectonic'),
+      input.tectonicCacheDir ?? path.join(workDir, '.tectonic-cache'),
     );
-    await fs.mkdir(tectonicCacheDir, { recursive: true }).catch(() => {});
+    await fs.mkdir(tectonicCacheDir, { recursive: true, mode: 0o700 }).catch(() => {});
     const [realWorkDir, realOutDir, realTectonicCacheDir, realDataDir, realHomeDir, realCommand] =
       await Promise.all([
         safeRealpath(workDir),
@@ -1608,18 +1797,25 @@ export const defaultServerCompileRunner: ServerCompileRunner = async (input) => 
   }
 
   const { exitCode, timedOut, stdout, stderr } = procResult;
+  const [hasPdf, hasLog, hasBlg, hasSynctexGz, hasSynctexRaw] = await Promise.all([
+    pathExists(candidatePdf),
+    pathExists(candidateLog),
+    pathExists(candidateBlg),
+    pathExists(candidateSynctexGz),
+    pathExists(candidateSynctexRaw),
+  ]);
 
   return {
     exitCode,
     timedOut,
     stdout,
     stderr,
-    pdfPath: existsSync(candidatePdf) ? candidatePdf : null,
-    logPath: existsSync(candidateLog) ? candidateLog : null,
-    blgPath: existsSync(candidateBlg) ? candidateBlg : null,
-    synctexPath: existsSync(candidateSynctexGz)
+    pdfPath: hasPdf ? candidatePdf : null,
+    logPath: hasLog ? candidateLog : null,
+    blgPath: hasBlg ? candidateBlg : null,
+    synctexPath: hasSynctexGz
       ? candidateSynctexGz
-      : existsSync(candidateSynctexRaw)
+      : hasSynctexRaw
         ? candidateSynctexRaw
         : null,
   };
@@ -1639,6 +1835,7 @@ export class ServerCompiler {
   private readonly compileTimeoutMs: number;
   private readonly compileRunner: ServerCompileRunner;
   private readonly hasCustomRunner: boolean;
+  private readonly allowUnsandboxedTectonic: boolean;
   private readonly signedTokens: SignedTokenService;
   readonly queue: KeyedBuildQueue;
 
@@ -1647,6 +1844,7 @@ export class ServerCompiler {
   private initialized = false;
   private readonly activeCanonicalBuildByProject = new Map<string, string>();
   private readonly synctexCache = new Map<string, ServerSyncTeXIndex>();
+  private readonly synctexInFlight = new Map<string, Promise<ServerSyncTeXIndex>>();
   private readonly buildCacheByProject = new Map<string, Map<string, CachedBuildEntry>>();
 
   constructor(kernel: DomainKernel, config: ServerCompilerConfig) {
@@ -1659,6 +1857,7 @@ export class ServerCompiler {
     this.texBinDir = config.texBinDir;
     this.compileTimeoutMs = config.compileTimeoutMs ?? DEFAULT_COMPILE_TIMEOUT_MS;
     this.hasCustomRunner = Boolean(config.compileRunner);
+    this.allowUnsandboxedTectonic = Boolean(config.allowUnsandboxedTectonic);
     this.compileRunner = config.compileRunner ?? defaultServerCompileRunner;
     this.signedTokens = config.signedTokens ?? new SignedTokenService(config.pdfSigningSecret);
     this.queue = new KeyedBuildQueue(
@@ -1718,76 +1917,170 @@ export class ServerCompiler {
     return null;
   }
 
+  private async createDirStepwiseNonRecursive(
+    targetDir: string,
+    uid: number | null,
+  ): Promise<string | null> {
+    // Try direct non-recursive mkdir first (the common case when parent already exists, e.g., `/tmp/colatex-compile-...`).
+    try {
+      await fs.mkdir(targetDir, { recursive: false, mode: 0o700 });
+      return null;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') {
+        return null;
+      }
+      if (code !== 'ENOENT') {
+        return `mkdir failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
+    // Parent does not exist yet: walk segments from nearest existing ancestor, verifying each via lstat
+    // and creating missing directories strictly with `{ recursive: false, mode: 0o700 }`.
+    const missingStack: string[] = [];
+    let cursor = targetDir;
+    while (true) {
+      missingStack.push(cursor);
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      try {
+        const st = await fs.lstat(parent);
+        if (st.isSymbolicLink()) {
+          return `parent path '${parent}' is a symbolic link`;
+        }
+        if (!st.isDirectory()) {
+          return `parent path '${parent}' is not a directory`;
+        }
+        const resolvedTmp = path.resolve(os.tmpdir());
+        const relToTmp = path.relative(resolvedTmp, parent);
+        const isStrictlyInsideTmp =
+          Boolean(relToTmp) && !relToTmp.startsWith('..') && !path.isAbsolute(relToTmp);
+        if (isStrictlyInsideTmp && uid !== null && st.uid !== uid) {
+          return `parent path '${parent}' is owned by uid ${st.uid}, expected ${uid}`;
+        }
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          cursor = parent;
+          continue;
+        }
+        return `failed to inspect parent '${parent}': ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
+    while (missingStack.length > 0) {
+      const segPath = missingStack.pop()!;
+      try {
+        await fs.mkdir(segPath, { recursive: false, mode: 0o700 });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'EEXIST') {
+          return `mkdir '${segPath}' failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+      try {
+        const st = await fs.lstat(segPath);
+        if (st.isSymbolicLink()) {
+          return `path component '${segPath}' is a symbolic link`;
+        }
+        if (!st.isDirectory()) {
+          return `path component '${segPath}' is not a directory`;
+        }
+        if (uid !== null && st.uid !== uid) {
+          return `path component '${segPath}' is owned by uid ${st.uid}, expected ${uid}`;
+        }
+      } catch (err) {
+        return `lstat '${segPath}' failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    return null;
+  }
+
   /**
    * Ensures the compile cache root directory exists, is not a symlink, is owned by the current
    * POSIX user, and has strict `0o700` permissions (critical on shared Linux clusters when using
-   * local `/tmp`). If a pre-existing custom cache path fails any check, falls back cleanly to a
-   * fresh `fs.mkdtemp(..., 0o700)` directory without touching the untrusted target.
+   * local `/tmp`). Uses TOCTOU-hardened non-recursive `mkdir` and always verifies `lstat`
+   * (non-symlink, directory, uid) BEFORE calling `chmod(0o700)`. If a pre-existing custom cache
+   * path fails any check, falls back cleanly to a fresh `fs.mkdtemp(..., 0o700)` directory
+   * without touching the untrusted target.
    */
   async ensureSecureCacheRootDir(): Promise<string> {
     const target = this.cacheRootDir;
-    if (!this.requestedCompileCacheDir) {
-      await fs.mkdir(target, { recursive: true, mode: 0o700 });
-      return target;
-    }
-
     const uid = typeof process.getuid === 'function' ? process.getuid() : null;
 
-    // Inspect target and any existing ancestor inside os.tmpdir() BEFORE calling mkdir/chmod
-    try {
-      const existing = await fs.lstat(target);
-      if (existing.isSymbolicLink()) {
-        return this.fallbackToSafeTempCacheDir('target is a symbolic link');
-      }
-      if (!existing.isDirectory()) {
-        return this.fallbackToSafeTempCacheDir('target is not a directory');
-      }
-      if (uid !== null && existing.uid !== uid) {
-        return this.fallbackToSafeTempCacheDir(
-          `owned by uid ${existing.uid}, expected ${uid}`,
-        );
-      }
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') {
-        const ancestorIssue = await this.hasUnsafeTmpAncestor(target);
-        if (ancestorIssue) {
-          return this.fallbackToSafeTempCacheDir(ancestorIssue);
-        }
-        try {
-          await fs.mkdir(target, { recursive: true, mode: 0o700 });
-        } catch (mkdirErr) {
-          return this.fallbackToSafeTempCacheDir(
-            `mkdir failed: ${mkdirErr instanceof Error ? mkdirErr.message : String(mkdirErr)}`,
-          );
-        }
-      } else {
-        return this.fallbackToSafeTempCacheDir(
-          `lstat failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+    // Step 1: Check any existing ancestors strictly inside os.tmpdir() BEFORE creating anything
+    const ancestorIssue = await this.hasUnsafeTmpAncestor(target);
+    if (ancestorIssue) {
+      return this.fallbackToSafeTempCacheDir(ancestorIssue);
     }
 
+    // Step 2: Create non-recursively (handles EEXIST cleanly without following symlinks)
+    const createIssue = await this.createDirStepwiseNonRecursive(target, uid);
+    if (createIssue) {
+      return this.fallbackToSafeTempCacheDir(createIssue);
+    }
+
+    // Step 3: ALWAYS lstat & verify non-symlink + directory + uid BEFORE calling chmod(0o700)
     try {
+      const beforeChmod = await fs.lstat(target);
+      if (beforeChmod.isSymbolicLink()) {
+        return this.fallbackToSafeTempCacheDir('target is a symbolic link');
+      }
+      if (!beforeChmod.isDirectory()) {
+        return this.fallbackToSafeTempCacheDir('target is not a directory');
+      }
+      if (uid !== null && beforeChmod.uid !== uid) {
+        return this.fallbackToSafeTempCacheDir(
+          `owned by uid ${beforeChmod.uid}, expected ${uid}`,
+        );
+      }
+
       await fs.chmod(target, 0o700);
-      const verified = await fs.lstat(target);
-      if (verified.isSymbolicLink()) {
+
+      const afterChmod = await fs.lstat(target);
+      if (afterChmod.isSymbolicLink()) {
         return this.fallbackToSafeTempCacheDir('target became a symbolic link');
       }
-      if (!verified.isDirectory()) {
-        return this.fallbackToSafeTempCacheDir('target is not a directory after creation');
+      if (!afterChmod.isDirectory()) {
+        return this.fallbackToSafeTempCacheDir('target is not a directory after chmod');
       }
-      if (uid !== null && verified.uid !== uid) {
+      if (uid !== null && afterChmod.uid !== uid) {
         return this.fallbackToSafeTempCacheDir(
-          `owned by uid ${verified.uid}, expected ${uid}`,
+          `owned by uid ${afterChmod.uid}, expected ${uid}`,
         );
       }
       return target;
     } catch (err) {
       return this.fallbackToSafeTempCacheDir(
-        `chmod/verify failed: ${err instanceof Error ? err.message : String(err)}`,
+        `verify/chmod failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+  }
+
+  /**
+   * Re-verifies `this.cacheRootDir` and its `/tmp` ancestors via non-symlink-following `lstat`
+   * on every compile (catching mid-run `/tmp` cron pruning + symlink replacement attacks),
+   * falling back cleanly via `ensureSecureCacheRootDir()` whenever any check fails.
+   */
+  private async verifyOrRecreateSecureCacheRootDir(): Promise<void> {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    try {
+      const ancestorIssue = await this.hasUnsafeTmpAncestor(this.cacheRootDir);
+      if (!ancestorIssue) {
+        const st = await fs.lstat(this.cacheRootDir);
+        const isSecure =
+          !st.isSymbolicLink() &&
+          st.isDirectory() &&
+          (uid === null || st.uid === uid) &&
+          (process.platform === 'win32' || (st.mode & 0o077) === 0);
+        if (isSecure) {
+          return;
+        }
+      }
+    } catch {
+      // Missing or inaccessible — fall through to ensureSecureCacheRootDir()
+    }
+    await this.ensureSecureCacheRootDir();
   }
 
   async init(): Promise<void> {
@@ -1815,10 +2108,18 @@ export class ServerCompiler {
       return;
     }
 
-    this.discoveredEngine = await discoverServerTexEngine({ texBinDir: this.texBinDir });
-    if (this.discoveredEngine?.binary === 'tectonic') {
+    const discovered = await discoverServerTexEngine({ texBinDir: this.texBinDir });
+    if (discovered?.binary === 'tectonic') {
       this.bwrapPath = await probeLinuxBwrap();
+      if (!(this.bwrapPath && process.platform === 'linux') && !this.allowUnsandboxedTectonic) {
+        console.warn(
+          '[ServerCompiler] Refusing to auto-select unsandboxed Tectonic because Linux bubblewrap (bwrap) is unavailable. Install TeX Live (pdflatex/latexmk) or bubblewrap, or set allowUnsandboxedTectonic: true to opt in explicitly.',
+        );
+        this.discoveredEngine = null;
+        return;
+      }
     }
+    this.discoveredEngine = discovered;
   }
 
   isEnabled(): boolean {
@@ -1933,9 +2234,29 @@ export class ServerCompiler {
     return resolveContainedPath(this.cacheRootDir, `${projectId}/${CACHE_INDEX_FILENAME}`);
   }
 
+  private setProjectCacheEntry(
+    cache: Map<string, CachedBuildEntry>,
+    cacheKey: string,
+    entry: CachedBuildEntry,
+  ): void {
+    // Refresh LRU position and cap per-project build cache entries
+    cache.delete(cacheKey);
+    cache.set(cacheKey, entry);
+    while (cache.size > MAX_CACHE_ENTRIES_PER_PROJECT) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+  }
+
   private async getProjectBuildCache(projectId: string): Promise<Map<string, CachedBuildEntry>> {
     let cache = this.buildCacheByProject.get(projectId);
-    if (cache) return cache;
+    if (cache) {
+      // Refresh project LRU order
+      this.buildCacheByProject.delete(projectId);
+      this.buildCacheByProject.set(projectId, cache);
+      return cache;
+    }
 
     cache = new Map<string, CachedBuildEntry>();
     const indexPath = this.getProjectCacheIndexPath(projectId);
@@ -1945,7 +2266,7 @@ export class ServerCompiler {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         for (const [hash, entry] of Object.entries(parsed)) {
           if (entry && typeof entry.build_id === 'string' && typeof entry.pdf_url === 'string') {
-            cache.set(hash, entry);
+            this.setProjectCacheEntry(cache, hash, entry);
           }
         }
       }
@@ -1953,6 +2274,11 @@ export class ServerCompiler {
       // Cache index does not exist yet
     }
     this.buildCacheByProject.set(projectId, cache);
+    while (this.buildCacheByProject.size > MAX_CACHED_PROJECTS) {
+      const oldestProjectId = this.buildCacheByProject.keys().next().value;
+      if (oldestProjectId === undefined) break;
+      this.buildCacheByProject.delete(oldestProjectId);
+    }
     return cache;
   }
 
@@ -2096,7 +2422,7 @@ export class ServerCompiler {
       const target = resolveContainedPath(workDir, relPath);
       const hash = sha256Text(text);
       desiredHashes[relPath] = hash;
-      if (prevHashes[relPath] === hash && existsSync(target)) {
+      if (prevHashes[relPath] === hash && (await pathExists(target))) {
         // Zero-I/O skip: unchanged text file preserves mtime for incremental TeX builds
         continue;
       }
@@ -2114,7 +2440,7 @@ export class ServerCompiler {
       const target = resolveContainedPath(workDir, relPath);
       const normalizedSha = blobSha.toLowerCase();
       desiredHashes[relPath] = normalizedSha;
-      if (prevHashes[relPath] === normalizedSha && existsSync(target)) {
+      if (prevHashes[relPath] === normalizedSha && (await pathExists(target))) {
         // Zero-I/O skip: never reads unchanged binary blob from BlobStore and preserves mtime!
         continue;
       }
@@ -2161,7 +2487,7 @@ export class ServerCompiler {
     }
 
     await fs.writeFile(manifestPath, JSON.stringify(desiredHashes, null, 2), 'utf8');
-    if (existsSync(legacyManifestPath)) {
+    if (await pathExists(legacyManifestPath)) {
       await fs.rm(legacyManifestPath, { force: true }).catch(() => {});
     }
   }
@@ -2171,38 +2497,50 @@ export class ServerCompiler {
     buildId: string,
     pdfPath: string | null,
     synctexPath: string | null,
-  ): Promise<{ pdfSaved: boolean; pdfBuffer: Buffer | null; synctexSaved: boolean }> {
+  ): Promise<{ pdfSaved: boolean; finalPdfPath: string | null; synctexSaved: boolean }> {
     const buildsDir = this.getProjectBuildsDir(projectId);
     await fs.mkdir(buildsDir, { recursive: true });
 
     let pdfSaved = false;
-    let pdfBuffer: Buffer | null = null;
-    if (pdfPath && existsSync(pdfPath)) {
-      pdfBuffer = await fs.readFile(pdfPath);
-      const finalPdf = this.getBuildPdfFilePath(projectId, buildId);
-      const tmpPdf = `${finalPdf}.${process.pid}.${Date.now()}.tmp`;
-      await fs.writeFile(tmpPdf, pdfBuffer);
-      await fs.rename(tmpPdf, finalPdf);
-      pdfSaved = true;
+    let finalPdfPath: string | null = null;
+    if (pdfPath) {
+      const pdfStat = await fs.lstat(pdfPath).catch(() => null);
+      if (pdfStat && pdfStat.isFile() && !pdfStat.isSymbolicLink()) {
+        const finalPdf = this.getBuildPdfFilePath(projectId, buildId);
+        const tmpPdf = `${finalPdf}.${process.pid}.${Date.now()}.tmp`;
+        // Zero-RAM-buffering copy + atomic rename (avoids 10-50 MB JS heap spikes per compile)
+        await fs.copyFile(pdfPath, tmpPdf);
+        await fs.rename(tmpPdf, finalPdf);
+        pdfSaved = true;
+        finalPdfPath = finalPdf;
+      }
     }
 
     let synctexSaved = false;
-    if (synctexPath && existsSync(synctexPath)) {
-      const rawSynctex = await fs.readFile(synctexPath);
-      const isGzip = rawSynctex.length >= 2 && rawSynctex[0] === 0x1f && rawSynctex[1] === 0x8b;
-      const gzBuffer = isGzip ? rawSynctex : zlib.gzipSync(rawSynctex);
-      const finalSynctex = this.getBuildSynctexFilePath(projectId, buildId);
-      const tmpSynctex = `${finalSynctex}.${process.pid}.${Date.now()}.tmp`;
-      await fs.writeFile(tmpSynctex, gzBuffer);
-      await fs.rename(tmpSynctex, finalSynctex);
-      synctexSaved = true;
+    if (synctexPath) {
+      const syncStat = await fs.lstat(synctexPath).catch(() => null);
+      if (
+        syncStat &&
+        syncStat.isFile() &&
+        !syncStat.isSymbolicLink() &&
+        syncStat.size <= MAX_SYNCTEX_ARTIFACT_BYTES
+      ) {
+        const rawSynctex = await fs.readFile(synctexPath);
+        const isGzip = rawSynctex.length >= 2 && rawSynctex[0] === 0x1f && rawSynctex[1] === 0x8b;
+        const gzBuffer = isGzip ? rawSynctex : ((await gzipAsync(rawSynctex)) as Buffer);
+        const finalSynctex = this.getBuildSynctexFilePath(projectId, buildId);
+        const tmpSynctex = `${finalSynctex}.${process.pid}.${Date.now()}.tmp`;
+        await fs.writeFile(tmpSynctex, gzBuffer);
+        await fs.rename(tmpSynctex, finalSynctex);
+        synctexSaved = true;
+      }
     }
 
     if (pdfSaved) {
       await this.pruneOldBuildArtifacts(projectId);
     }
 
-    return { pdfSaved, pdfBuffer, synctexSaved };
+    return { pdfSaved, finalPdfPath, synctexSaved };
   }
 
   private async pruneOldBuildArtifacts(projectId: string): Promise<void> {
@@ -2296,8 +2634,20 @@ export class ServerCompiler {
     resolveContainedPath(workDir, rootTex);
 
     if (engine.binary === 'tectonic') {
+      if (
+        !this.hasCustomRunner &&
+        !(this.bwrapPath && process.platform === 'linux') &&
+        !this.allowUnsandboxedTectonic
+      ) {
+        throw new AppError(
+          503,
+          'tectonic_sandbox_required',
+          'Refusing to execute Tectonic without Linux bubblewrap (bwrap) confinement.',
+        );
+      }
       scanTexForUnsafeTectonicDirectives(textFiles, {
         sandboxed: Boolean(this.bwrapPath && process.platform === 'linux'),
+        binaryPaths: Object.keys(binaryHashes),
       });
     }
 
@@ -2327,7 +2677,7 @@ export class ServerCompiler {
     const projectCache = await this.getProjectBuildCache(projectId);
     if (!force && !isPrivateProposal) {
       const cachedEntry = projectCache.get(cacheKey);
-      if (cachedEntry && existsSync(this.getBuildPdfFilePath(projectId, cachedEntry.build_id))) {
+      if (cachedEntry && (await pathExists(this.getBuildPdfFilePath(projectId, cachedEntry.build_id)))) {
         if (target.kind === 'canonical') {
           this.activeCanonicalBuildByProject.set(projectId, cachedEntry.build_id);
         } else if (targetProposal) {
@@ -2381,10 +2731,16 @@ export class ServerCompiler {
         'utf8',
       );
       entryTex = DRAFT_ENTRY_FILENAME;
-    } else if (existsSync(draftEntryPath)) {
+    } else if (await pathExists(draftEntryPath)) {
       await fs.rm(draftEntryPath, { force: true }).catch(() => {});
     }
 
+    const projectTectonicCacheDir = resolveContainedPath(
+      this.cacheRootDir,
+      target.kind === 'proposal'
+        ? path.posix.join(projectId, 'proposals-cache', target.proposal_id, 'tectonic-cache')
+        : path.posix.join(projectId, 'tectonic-cache'),
+    );
     let runResult: ServerCompileRunnerOutput;
     try {
       runResult = await this.compileRunner({
@@ -2397,6 +2753,8 @@ export class ServerCompiler {
         timeoutMs: this.compileTimeoutMs,
         dataDir: this.dataDir,
         bwrapPath: this.bwrapPath,
+        tectonicCacheDir: projectTectonicCacheDir,
+        allowUnsandboxedTectonic: this.allowUnsandboxedTectonic,
       });
     } finally {
       if (fastDraft) {
@@ -2405,21 +2763,21 @@ export class ServerCompiler {
     }
     const durationMs = Math.max(0, Date.now() - startedAt);
 
-    const { pdfSaved, pdfBuffer } = await this.persistImmutableArtifacts(
+    const { pdfSaved, finalPdfPath } = await this.persistImmutableArtifacts(
       projectId,
       buildId,
       runResult.pdfPath,
       runResult.synctexPath,
     );
 
-    const texLog =
-      runResult.logPath && existsSync(runResult.logPath)
-        ? await fs.readFile(runResult.logPath, 'utf8').catch(() => '')
-        : '';
-    const blgLog =
-      runResult.blgPath && existsSync(runResult.blgPath)
-        ? await fs.readFile(runResult.blgPath, 'utf8').catch(() => '')
-        : '';
+    const [texLog, blgLog] = await Promise.all([
+      runResult.logPath && (await pathExists(runResult.logPath))
+        ? readFileHeadUtf8(runResult.logPath, MAX_TEX_LOG_READ_BYTES)
+        : Promise.resolve(''),
+      runResult.blgPath && (await pathExists(runResult.blgPath))
+        ? readFileHeadUtf8(runResult.blgPath, MAX_TEX_LOG_READ_BYTES)
+        : Promise.resolve(''),
+    ]);
 
     if (runResult.timedOut) {
       // Purge truncated/corrupt TeX aux files after reading logs so the next compile starts clean
@@ -2474,8 +2832,8 @@ export class ServerCompiler {
     }
 
     const pageCount =
-      (pdfBuffer ? countPdfPages(pdfBuffer) : null) ??
-      parsePageCountFromTexOutput(texLog, runResult.stdout, runResult.stderr);
+      parsePageCountFromTexOutput(texLog, runResult.stdout, runResult.stderr) ??
+      (finalPdfPath ? await countPdfPagesFromFile(finalPdfPath) : null);
 
     const hasError =
       runResult.timedOut ||
@@ -2520,7 +2878,7 @@ export class ServerCompiler {
     }
 
     if (pdfSaved && status !== 'failed' && !isPrivateProposal) {
-      projectCache.set(cacheKey, {
+      this.setProjectCacheEntry(projectCache, cacheKey, {
         build_id: buildId,
         report,
         pdf_url: pdfUrl,
@@ -2544,14 +2902,19 @@ export class ServerCompiler {
   ): Promise<ServerCompileResult> {
     const isForced = Boolean(options?.force);
     this.kernel.middleware.authorize(ctx, projectId, {
-      requiredCapability: isForced && ctx.principal.kind !== 'human' ? 'proposer' : 'observer',
-      isWrite: isForced && ctx.principal.kind !== 'human',
+      requiredCapability: isForced
+        ? ctx.principal.kind === 'human'
+          ? 'co-editor'
+          : 'proposer'
+        : 'observer',
+      isWrite: isForced,
       enforcePause: true,
       action: 'compile.canonical',
     });
     const engine = this.assertAvailable();
 
     return this.queue.enqueue(`canonical:${projectId}`, async () => {
+      await this.verifyOrRecreateSecureCacheRootDir();
       const workDir = resolveContainedPath(this.cacheRootDir, `${projectId}/canonical`);
       const outDir = resolveContainedPath(this.cacheRootDir, `${projectId}/canonical-out`);
       const textFiles = this.kernel.crdt.readAllCanonicalTextFiles(projectId);
@@ -2590,9 +2953,15 @@ export class ServerCompiler {
     proposalId: string,
     options?: ServerCompileOptions,
   ): Promise<ServerCompileResult> {
+    const isForced = Boolean(options?.force);
     this.kernel.middleware.authorize(ctx, projectId, {
-      requiredCapability: ctx.principal.kind === 'human' ? 'observer' : 'proposer',
-      isWrite: ctx.principal.kind !== 'human',
+      requiredCapability:
+        ctx.principal.kind === 'human'
+          ? isForced
+            ? 'co-editor'
+            : 'observer'
+          : 'proposer',
+      isWrite: isForced || ctx.principal.kind !== 'human',
       enforcePause: true,
       action: 'compile.proposal',
       targetType: 'proposal',
@@ -2603,6 +2972,7 @@ export class ServerCompiler {
     this.kernel.getVisibleProposal(ctx, projectId, proposalId);
 
     return this.queue.enqueue(`proposal:${projectId}:${proposalId}`, async () => {
+      await this.verifyOrRecreateSecureCacheRootDir();
       const proposal = this.kernel.getVisibleProposal(ctx, projectId, proposalId);
       const workDir = resolveContainedPath(
         this.cacheRootDir,
@@ -2706,9 +3076,14 @@ export class ServerCompiler {
         this.cacheRootDir,
         `${projectId}/proposals-out/${proposalId}`,
       );
+      const propCacheDir = resolveContainedPath(
+        this.cacheRootDir,
+        `${projectId}/proposals-cache/${proposalId}`,
+      );
       await Promise.all([
         fs.rm(workDir, { recursive: true, force: true }).catch(() => {}),
         fs.rm(outDir, { recursive: true, force: true }).catch(() => {}),
+        fs.rm(propCacheDir, { recursive: true, force: true }).catch(() => {}),
       ]);
     } catch {
       // ignore invalid path or already-deleted workdir
@@ -2834,29 +3209,52 @@ export class ServerCompiler {
     const safeBuildId = validateBuildId(buildId);
     const cacheKey = `${projectId}:${safeBuildId}`;
     const cached = this.synctexCache.get(cacheKey);
-    if (cached) return cached;
-
-    const synctexPath = this.getBuildSynctexFilePath(projectId, safeBuildId);
-    if (!existsSync(synctexPath)) {
-      throw new AppError(
-        404,
-        'synctex_not_found',
-        `SyncTeX data for build '${safeBuildId}' is not available`,
-      );
+    if (cached) {
+      // Refresh LRU order on cache hit
+      this.synctexCache.delete(cacheKey);
+      this.synctexCache.set(cacheKey, cached);
+      return cached;
     }
 
-    const projectCacheDir = resolveContainedPath(this.cacheRootDir, projectId);
-    const index = await loadSyncTeXFile(synctexPath, {
-      rootDir: projectCacheDir,
-      fileIdByPath: this.buildFileIdByPath(projectId),
-    });
-
-    if (this.synctexCache.size >= 16) {
-      const oldestKey = this.synctexCache.keys().next().value;
-      if (oldestKey) this.synctexCache.delete(oldestKey);
+    // Singleflight dedup: concurrent SyncTeX clicks on the same build gunzip/parse once
+    const existingInFlight = this.synctexInFlight.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
     }
-    this.synctexCache.set(cacheKey, index);
-    return index;
+
+    const loader = (async () => {
+      const synctexPath = this.getBuildSynctexFilePath(projectId, safeBuildId);
+      if (!(await pathExists(synctexPath))) {
+        throw new AppError(
+          404,
+          'synctex_not_found',
+          `SyncTeX data for build '${safeBuildId}' is not available`,
+        );
+      }
+
+      const projectCacheDir = resolveContainedPath(this.cacheRootDir, projectId);
+      const index = await loadSyncTeXFile(synctexPath, {
+        rootDir: projectCacheDir,
+        fileIdByPath: this.buildFileIdByPath(projectId),
+      });
+
+      this.synctexCache.delete(cacheKey);
+      if (this.synctexCache.size >= 16) {
+        const oldestKey = this.synctexCache.keys().next().value;
+        if (oldestKey) this.synctexCache.delete(oldestKey);
+      }
+      this.synctexCache.set(cacheKey, index);
+      return index;
+    })();
+
+    this.synctexInFlight.set(cacheKey, loader);
+    try {
+      return await loader;
+    } finally {
+      if (this.synctexInFlight.get(cacheKey) === loader) {
+        this.synctexInFlight.delete(cacheKey);
+      }
+    }
   }
 
   async synctexForward(

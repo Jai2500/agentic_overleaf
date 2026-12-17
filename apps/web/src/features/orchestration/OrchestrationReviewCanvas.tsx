@@ -168,11 +168,20 @@ const WordDiffLineText: React.FC<{
 const WideDiscussionView: React.FC<{
   project: Project;
   thread: DiscussionThread;
+  canEdit: boolean;
   canComment: boolean;
   principalsById: Map<string, Principal>;
   proposals: Proposal[];
   onSelectProposalById: (proposalId: string) => void;
-}> = ({ project, thread, canComment, principalsById, proposals, onSelectProposalById }) => {
+}> = ({
+  project,
+  thread,
+  canEdit,
+  canComment,
+  principalsById,
+  proposals,
+  onSelectProposalById,
+}) => {
   const collapseAgentChatter = useWorkspaceStore((s) => s.collapseAgentChatter);
   const setCollapseAgentChatter = useWorkspaceStore((s) => s.setCollapseAgentChatter);
   const messagesQuery = useDiscussionMessages(project.id, thread.id);
@@ -205,16 +214,22 @@ const WideDiscussionView: React.FC<{
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!body.trim() || !canComment) return;
+    const effectiveMsgType: DiscussionMessageType =
+      msgType === 'decision' && !canEdit ? 'comment' : msgType;
     const mentions = Array.from(body.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]);
-    await postMessage.mutateAsync({
-      message_type: msgType,
-      body_md: body.trim(),
-      mentions,
-      referenced_hunk_ids: [],
-      linked_proposal_ids: linkedIds,
-    });
-    setBody('');
-    setMsgType('comment');
+    try {
+      await postMessage.mutateAsync({
+        message_type: effectiveMsgType,
+        body_md: body.trim(),
+        mentions,
+        referenced_hunk_ids: [],
+        linked_proposal_ids: linkedIds,
+      });
+      setBody('');
+      setMsgType('comment');
+    } catch {
+      // Mutation error surfaced via postMessage state
+    }
   };
 
   return (
@@ -268,12 +283,14 @@ const WideDiscussionView: React.FC<{
               )}
               {collapseAgentChatter ? 'Agent Chatter Hidden' : 'Collapse Chatter'}
             </button>
-            {canComment && (
+            {canEdit && (
               <button
                 type="button"
                 disabled={updateStage.isPending}
                 onClick={() =>
-                  void updateStage.mutateAsync({ stage: closed ? 'open_qa' : 'closed' })
+                  void updateStage
+                    .mutateAsync({ stage: closed ? 'open_qa' : 'closed' })
+                    .catch(() => {})
                 }
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-gray-200 bg-white text-xs font-medium text-gray-700 hover:bg-gray-50"
               >
@@ -311,10 +328,12 @@ const WideDiscussionView: React.FC<{
               <Lock className="w-4 h-4 text-violet-600" />
               Blind Round-1 Active — Independent agent proposals are sealed until revealed.
             </span>
-            {canComment && (
+            {canEdit && (
               <button
                 type="button"
-                onClick={() => void updateStage.mutateAsync({ stage: 'critique' })}
+                onClick={() =>
+                  void updateStage.mutateAsync({ stage: 'critique' }).catch(() => {})
+                }
                 className="px-3 py-1 rounded-md bg-violet-600 text-white text-xs font-medium hover:bg-violet-700 shrink-0"
               >
                 Reveal &amp; Advance
@@ -450,7 +469,7 @@ const WideDiscussionView: React.FC<{
                 className="rounded-md border border-gray-200 bg-gray-50 px-2.5 py-1 text-xs"
               >
                 <option value="comment">Comment</option>
-                <option value="decision">Decision</option>
+                {canEdit && <option value="decision">Decision</option>}
                 <option value="question">Question</option>
                 <option value="critique">Critique</option>
               </select>
@@ -471,6 +490,38 @@ const WideDiscussionView: React.FC<{
 };
 
 // ---- Competing Proposals Clash Deck View (ABScribe-style) ----
+
+const ComparisonHunkDiff: React.FC<{
+  baseText: string;
+  proposedText: string;
+  startLine: number;
+}> = React.memo(({ baseText, proposedText, startLine }) => {
+  const diffLines = useMemo(
+    () => computeLineDiff(baseText, proposedText, startLine),
+    [baseText, proposedText, startLine],
+  );
+  return (
+    <div className="rounded-lg border border-gray-200 overflow-hidden divide-y divide-gray-100">
+      {diffLines.map((dl, li) => (
+        <div
+          key={li}
+          className={`px-2 py-0.5 whitespace-pre-wrap break-words ${
+            dl.kind === 'add'
+              ? 'bg-emerald-50 text-emerald-900'
+              : dl.kind === 'del'
+                ? 'bg-red-50 text-red-800 line-through opacity-80'
+                : 'text-gray-600'
+          }`}
+        >
+          <span className="inline-block w-4 select-none opacity-60">
+            {dl.kind === 'add' ? '+' : dl.kind === 'del' ? '-' : ' '}
+          </span>
+          {dl.text || ' '}
+        </div>
+      ))}
+    </div>
+  );
+});
 
 const CompetingClashDeckView: React.FC<{
   project: Project;
@@ -573,13 +624,15 @@ const CompetingClashDeckView: React.FC<{
                 Visual PDF
               </button>
             )}
-            {canComment && (
+            {canEdit && (
               <button
                 type="button"
                 disabled={delegating}
                 onClick={() => {
                   setDelegating(true);
-                  void onDelegateSynthesis(item.proposals).finally(() => setDelegating(false));
+                  void onDelegateSynthesis(item.proposals)
+                    .catch(() => {})
+                    .finally(() => setDelegating(false));
                 }}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-indigo-200 bg-indigo-50 text-xs font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
               >
@@ -694,37 +747,14 @@ const CompetingClashDeckView: React.FC<{
                       {compareQuery.isLoading ? 'Loading comparison...' : 'No hunk preview available.'}
                     </div>
                   ) : (
-                    hunks.map((h) => {
-                      const diffLines = computeLineDiff(
-                        h.base_text,
-                        h.proposed_text,
-                        h.start_line ?? 1,
-                      );
-                      return (
-                        <div
-                          key={h.id}
-                          className="rounded-lg border border-gray-200 overflow-hidden divide-y divide-gray-100"
-                        >
-                          {diffLines.map((dl, li) => (
-                            <div
-                              key={li}
-                              className={`px-2 py-0.5 whitespace-pre-wrap break-words ${
-                                dl.kind === 'add'
-                                  ? 'bg-emerald-50 text-emerald-900'
-                                  : dl.kind === 'del'
-                                    ? 'bg-red-50 text-red-800 line-through opacity-80'
-                                    : 'text-gray-600'
-                              }`}
-                            >
-                              <span className="inline-block w-4 select-none opacity-60">
-                                {dl.kind === 'add' ? '+' : dl.kind === 'del' ? '-' : ' '}
-                              </span>
-                              {dl.text || ' '}
-                            </div>
-                          ))}
-                        </div>
-                      );
-                    })
+                    hunks.map((h) => (
+                      <ComparisonHunkDiff
+                        key={h.id}
+                        baseText={h.base_text}
+                        proposedText={h.proposed_text}
+                        startLine={h.start_line ?? 1}
+                      />
+                    ))
                   )}
                 </div>
 
@@ -787,7 +817,8 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
 }) => {
   const qc = useQueryClient();
   const { canEdit, canComment } = getRoleCapabilities(currentUserRole);
-  const daemon = useWorkspaceStore((s) => s.daemon);
+  const daemonPageBudgetLimit = useWorkspaceStore((s) => s.daemon.pageBudgetLimit);
+  const daemonPageCount = useWorkspaceStore((s) => s.daemon.pageCount);
   const diffLayout = useWorkspaceStore((s) => s.orchestrationDiffLayout);
   const setDiffLayout = useWorkspaceStore((s) => s.setOrchestrationDiffLayout);
   const reviewedProposalFiles = useWorkspaceStore((s) => s.reviewedProposalFiles);
@@ -864,6 +895,98 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
     [files],
   );
 
+  const selectedProposalFileChanges = useMemo(
+    () =>
+      selectedProposal
+        ? classifyProposalFileChanges(selectedProposal, existingFilePaths)
+        : [],
+    [selectedProposal, existingFilePaths],
+  );
+
+  const proposalDiffState = useMemo(() => {
+    if (!selectedProposal) {
+      return {
+        allTouchedPaths: [] as string[],
+        clampedFileIdx: 0,
+        activeFilePath: null as string | null,
+        activeFileChange: null,
+        activeFileDetail: null,
+        resolvedDiffView: null,
+        prevFileDetail: null,
+        rawDiffLines: [],
+        displayRows: [],
+        sideBySideRows: [],
+      };
+    }
+    const isConflicted = selectedProposal.mergeability === 'conflicted';
+    const detailFilePaths = detail?.files ? Object.keys(detail.files) : [];
+    const allTouchedPaths =
+      selectedProposalFileChanges.length > 0
+        ? selectedProposalFileChanges.map((fc) => fc.path)
+        : detailFilePaths.length > 0
+          ? detailFilePaths
+          : selectedProposal.files_touched;
+    const clampedFileIdx = Math.max(
+      0,
+      Math.min(activeFileIndex, Math.max(0, allTouchedPaths.length - 1)),
+    );
+    const activeFilePath = allTouchedPaths[clampedFileIdx] ?? null;
+    const activeFileChange =
+      selectedProposalFileChanges.find((fc) => fc.path === activeFilePath) ?? null;
+    const activeFileDetail = activeFilePath && detail?.files ? detail.files[activeFilePath] : null;
+    const resolvedDiffView = activeFileDetail
+      ? resolveProposalFileDiffView(activeFileDetail, lensOverride ?? undefined, isConflicted)
+      : null;
+    const prevFileDetail =
+      comparePrevVersion && activeFilePath && prevDetailQuery.data?.files
+        ? prevDetailQuery.data.files[activeFilePath]
+        : null;
+
+    let diffOldText = resolvedDiffView?.oldText ?? '';
+    let diffNewText = resolvedDiffView?.newText ?? '';
+    let diffStartLine = 1;
+    if (comparePrevVersion && prevFileDetail && activeFileDetail) {
+      diffOldText = prevFileDetail.proposed ?? prevFileDetail.merged ?? prevFileDetail.base ?? '';
+      diffNewText = activeFileDetail.proposed ?? activeFileDetail.merged ?? '';
+    } else if (!resolvedDiffView && activeFilePath) {
+      const fileHunks = (selectedProposal.hunks ?? []).filter(
+        (h) => h.file_path === activeFilePath,
+      );
+      if (fileHunks.length > 0) {
+        diffOldText = fileHunks.map((h) => h.base_text).join('\n');
+        diffNewText = fileHunks.map((h) => h.proposed_text).join('\n');
+        diffStartLine = fileHunks[0].start_line ?? 1;
+      }
+    }
+
+    const rawDiffLines = computeLineDiff(diffOldText, diffNewText, diffStartLine);
+    const displayRows = showFullContext ? rawDiffLines : collapseDiffContext(rawDiffLines, 3);
+    const sideBySideRows = diffLayout === 'side-by-side' ? buildSideBySideRows(displayRows) : [];
+
+    return {
+      allTouchedPaths,
+      clampedFileIdx,
+      activeFilePath,
+      activeFileChange,
+      activeFileDetail,
+      resolvedDiffView,
+      prevFileDetail,
+      rawDiffLines,
+      displayRows,
+      sideBySideRows,
+    };
+  }, [
+    selectedProposal,
+    selectedProposalFileChanges,
+    detail,
+    activeFileIndex,
+    lensOverride,
+    comparePrevVersion,
+    prevDetailQuery.data,
+    showFullContext,
+    diffLayout,
+  ]);
+
   const executeMerge = async (
     proposal: Proposal,
     trackChangePolicy?: 'block_on_overlap' | 'mark_stale',
@@ -894,7 +1017,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
         setClashResolverProposalId(proposal.id);
         return;
       }
-      const expectedMergedHashes = extractExpectedMergedHashes(loadedDetail);
+      const expectedMergedHashes = extractExpectedMergedHashes(loadedDetail) ?? {};
       await mergeProposal.mutateAsync({
         proposalId: proposal.id,
         input: {
@@ -902,7 +1025,11 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
           ...(loadedDetail.live_head_vector
             ? { expected_live_head_vector: loadedDetail.live_head_vector }
             : {}),
-          ...(expectedMergedHashes ? { expected_merged_hashes: expectedMergedHashes } : {}),
+          expected_merged_hashes: expectedMergedHashes,
+          expected_proposal_revision: loadedDetail.revision_number,
+          ...(loadedDetail.head_commit_oid
+            ? { expected_head_commit_oid: loadedDetail.head_commit_oid }
+            : {}),
           ...(trackChangePolicy ? { track_change_policy: trackChangePolicy } : {}),
         },
       });
@@ -991,16 +1118,17 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
     mode: 'proposal_preview' | 'visual_diff' = 'visual_diff',
   ) => {
     setActionError(null);
-    if (daemon.status === 'disconnected' || daemon.status === 'pna_blocked') {
+    const stateDaemon = useWorkspaceStore.getState().daemon;
+    if (stateDaemon.status === 'disconnected' || stateDaemon.status === 'pna_blocked') {
       setActionError('Connect local colatex daemon or Hub compiler to build PDF previews.');
       return;
     }
     setPreviewBuilding(true);
     try {
       const report = await buildProposalPreview(
-        daemon.daemonUrl,
+        stateDaemon.daemonUrl,
         proposalId,
-        daemon.pairingToken,
+        stateDaemon.pairingToken,
         project.id,
       );
       setProposalPreview(proposalId, report.page_count_delta ?? null, report.build_id, mode);
@@ -1092,6 +1220,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
         onOpenClashResolver={(pid) => setClashResolverProposalId(pid)}
         onPreviewVisualDiff={(pid) => handleCompilePreview(pid, 'visual_diff')}
         onDelegateSynthesis={async (clashProps) => {
+          if (!canEdit) return;
           const ids = clashProps.map((p) => p.id);
           const created = await createDiscussion.mutateAsync({
             title: `Synthesize clash in ${selectedItem.clashGroup.file_path} (L${selectedItem.clashGroup.start_line}–${selectedItem.clashGroup.end_line})`,
@@ -1123,6 +1252,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
       <WideDiscussionView
         project={project}
         thread={selectedItem.discussion}
+        canEdit={canEdit}
         canComment={canComment}
         principalsById={principalsById}
         proposals={proposals}
@@ -1333,47 +1463,18 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
   const warnings = detail?.merge_warnings ?? [];
   const allNoOp = detail ? !isConflicted && isProposalAllNoOp(detail) : false;
 
-  const fileChanges = classifyProposalFileChanges(proposal, existingFilePaths);
-  const detailFilePaths = detail?.files ? Object.keys(detail.files) : [];
-  const allTouchedPaths =
-    fileChanges.length > 0
-      ? fileChanges.map((fc) => fc.path)
-      : detailFilePaths.length > 0
-        ? detailFilePaths
-        : proposal.files_touched;
-  const clampedFileIdx = Math.max(0, Math.min(activeFileIndex, Math.max(0, allTouchedPaths.length - 1)));
-  const activeFilePath = allTouchedPaths[clampedFileIdx] ?? null;
-  const activeFileChange = fileChanges.find((fc) => fc.path === activeFilePath) ?? null;
-
-  const activeFileDetail = activeFilePath && detail?.files ? detail.files[activeFilePath] : null;
-  const resolvedDiffView = activeFileDetail
-    ? resolveProposalFileDiffView(activeFileDetail, lensOverride ?? undefined, isConflicted)
-    : null;
-
-  // Optional "Changes since v1" diff against predecessor proposal
-  const prevFileDetail =
-    comparePrevVersion && activeFilePath && prevDetailQuery.data?.files
-      ? prevDetailQuery.data.files[activeFilePath]
-      : null;
-
-  let diffOldText = resolvedDiffView?.oldText ?? '';
-  let diffNewText = resolvedDiffView?.newText ?? '';
-  let diffStartLine = 1;
-  if (comparePrevVersion && prevFileDetail && activeFileDetail) {
-    diffOldText = prevFileDetail.proposed ?? prevFileDetail.merged ?? prevFileDetail.base ?? '';
-    diffNewText = activeFileDetail.proposed ?? activeFileDetail.merged ?? '';
-  } else if (!resolvedDiffView && activeFilePath) {
-    const fileHunks = (proposal.hunks ?? []).filter((h) => h.file_path === activeFilePath);
-    if (fileHunks.length > 0) {
-      diffOldText = fileHunks.map((h) => h.base_text).join('\n');
-      diffNewText = fileHunks.map((h) => h.proposed_text).join('\n');
-      diffStartLine = fileHunks[0].start_line ?? 1;
-    }
-  }
-
-  const rawDiffLines = computeLineDiff(diffOldText, diffNewText, diffStartLine);
-  const displayRows = showFullContext ? rawDiffLines : collapseDiffContext(rawDiffLines, 3);
-  const sideBySideRows = diffLayout === 'side-by-side' ? buildSideBySideRows(displayRows) : [];
+  const fileChanges = selectedProposalFileChanges;
+  const {
+    allTouchedPaths,
+    clampedFileIdx,
+    activeFilePath,
+    activeFileChange,
+    activeFileDetail,
+    resolvedDiffView,
+    rawDiffLines,
+    displayRows,
+    sideBySideRows,
+  } = proposalDiffState;
 
   const reviewedKey = activeFilePath
     ? getProposalReviewedFileKey(proposal.id, proposal.revision_number, activeFilePath)
@@ -1388,10 +1489,10 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
     proposal.hunks?.[0]?.start_line ??
     1;
 
-  const pageLimit = project.policy?.page_budget_limit ?? daemon.pageBudgetLimit;
+  const pageLimit = project.policy?.page_budget_limit ?? daemonPageBudgetLimit;
   const projectedPages =
-    daemon.pageCount !== null && typeof badges.page_delta === 'number'
-      ? daemon.pageCount + badges.page_delta
+    daemonPageCount !== null && typeof badges.page_delta === 'number'
+      ? daemonPageCount + badges.page_delta
       : null;
   const exceedsPageBudget = Boolean(pageLimit && projectedPages && projectedPages > pageLimit);
 

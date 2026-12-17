@@ -457,7 +457,8 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     expect(reg1.data.file.path).toBe('figures/plot.pdf');
     expect(reg1.data.file.blob_sha256).toBe(up1.data.sha256);
 
-    // 3. Re-running plot script updates figures/plot.pdf smoothly (same file id, new blob_sha256, no 409!)
+    // 3. Proposer agent CANNOT overwrite an existing canonical binary figure directly (403 human_only_action),
+    // while human co-editor (Alice) CAN update figures/plot.pdf smoothly (same file id, new blob_sha256, BlobStore size).
     const pdfV2 = Buffer.from('%PDF-1.4\nplot v2 regenerated\n');
     const up2 = await apiJson<{ sha256: string; size_bytes: number }>(
       harness.baseUrl,
@@ -471,7 +472,7 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     );
     expect(up2.status).toBe(201);
 
-    const reg2 = await apiJson<{ file: { id: string; blob_sha256: string; size_bytes: number } }>(
+    const agentOverwrite = await apiJson<{ error: { code: string } }>(
       harness.baseUrl,
       `/api/v1/projects/${pid}/files`,
       {
@@ -483,6 +484,24 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
           mime_type: 'application/pdf',
           blob_sha256: up2.data.sha256,
           size_bytes: up2.data.size_bytes,
+        },
+      },
+    );
+    expect(agentOverwrite.status).toBe(403);
+    expect(agentOverwrite.data.error.code).toBe('human_only_action');
+
+    const reg2 = await apiJson<{ file: { id: string; blob_sha256: string; size_bytes: number } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/files`,
+      {
+        method: 'POST',
+        token: alice.data.token,
+        body: {
+          path: 'figures/plot.pdf',
+          kind: 'binary',
+          mime_type: 'application/pdf',
+          blob_sha256: up2.data.sha256,
+          size_bytes: 999999,
         },
       },
     );
@@ -527,7 +546,7 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
     expect(directTex.status).toBe(403);
     expect(directTex.data.error.code).toBe('human_only_action');
 
-    // 6. Proposer agent CANNOT overwrite existing text file `main.tex` as kind='binary' (409)
+    // 6. Proposer agent CANNOT overwrite or register `.tex` file `main.tex` as kind='binary' (403 disallowed_binary_extension)
     const clobberMain = await apiJson<{ error: { code: string } }>(
       harness.baseUrl,
       `/api/v1/projects/${pid}/files`,
@@ -543,8 +562,8 @@ describe('Auth, RBAC, Projects, Files, Blobs, Revisions & Provenance', () => {
         },
       },
     );
-    expect(clobberMain.status).toBe(409);
-    expect(clobberMain.data.error.code).toBe('file_already_exists');
+    expect(clobberMain.status).toBe(403);
+    expect(clobberMain.data.error.code).toBe('disallowed_binary_extension');
   });
 
   it('supports customizable agent identity (display_name, avatar_color, avatar_url, harness_hint) on register and live PATCH updates with agent.updated broadcast', async () => {

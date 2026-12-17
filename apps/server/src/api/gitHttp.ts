@@ -16,6 +16,7 @@ import {
 import { RATE_LIMIT_RULES, type RateLimiter } from '../middleware/rateLimit.js';
 
 const execFileAsync = promisify(execFile);
+const gunzipAsync = promisify(zlib.gunzip);
 
 const UPLOAD_PACK_HEADER = Buffer.from('001e# service=git-upload-pack\n0000', 'ascii');
 const RECEIVE_PACK_HEADER = Buffer.from('001f# service=git-receive-pack\n0000', 'ascii');
@@ -26,6 +27,15 @@ const MAX_GIT_RPC_STDOUT_BYTES = 50 * 1024 * 1024;
 const MAX_GIT_PUSH_CUMULATIVE_BYTES = 50 * 1024 * 1024;
 const MAX_GIT_PUSH_FILES = 200;
 const GIT_RPC_TIMEOUT_MS = 60_000;
+const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
+const BLOCKED_RESERVED_DIR_SEGMENTS = new Set([
+  '.git',
+  '.colatex',
+  '.claude',
+  '.cursor',
+  '.codex',
+  '.vscode',
+]);
 const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
   '.latexmkrc',
   'latexmkrc',
@@ -33,6 +43,10 @@ const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
   '.colatex-manifest.json',
   '.colatex-materialized.json',
   '_colatex_draft_entry.tex',
+  '.mcp.json',
+  'claude.md',
+  '.envrc',
+  '.aider.conf.yml',
 ]);
 
 export interface GitReceivePackCommand {
@@ -88,12 +102,14 @@ function normalizeGitProjectId(rawProjectId: string): string {
 }
 
 function validateSafePushedPath(rawPath: string): string {
+  if (ASCII_CONTROL_RE.test(rawPath)) {
+    throw new AppError(400, 'invalid_file_path', `Unsafe or reserved path in git push: '${rawPath}'`);
+  }
   const normalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
   const segments = normalized.split('/');
   const baseLower = (segments[segments.length - 1] ?? '').toLowerCase();
   if (
     !normalized ||
-    normalized.includes('\0') ||
     normalized.startsWith('/') ||
     /^[a-zA-Z]:/.test(normalized) ||
     segments.some(
@@ -102,10 +118,9 @@ function validateSafePushedPath(rawPath: string): string {
         seg === '' ||
         seg === '.' ||
         seg.startsWith('-') ||
-        seg.toLowerCase() === '.git',
+        /[. ]$/.test(seg) ||
+        BLOCKED_RESERVED_DIR_SEGMENTS.has(seg.toLowerCase()),
     ) ||
-    normalized === '.colatex' ||
-    normalized.startsWith('.colatex/') ||
     BLOCKED_TEX_CONFIG_BASENAMES.has(baseLower)
   ) {
     throw new AppError(400, 'invalid_file_path', `Unsafe or reserved path in git push: '${rawPath}'`);
@@ -276,7 +291,7 @@ function buildGitProcessEnv(req: FastifyRequest): NodeJS.ProcessEnv {
   return env;
 }
 
-function decodeRequestBuffer(req: FastifyRequest): Buffer {
+async function decodeRequestBuffer(req: FastifyRequest): Promise<Buffer> {
   let requestBody = Buffer.isBuffer(req.body)
     ? req.body
     : typeof req.body === 'string'
@@ -289,7 +304,9 @@ function decodeRequestBuffer(req: FastifyRequest): Buffer {
       : '';
   if (contentEncoding === 'gzip' && requestBody.length > 0) {
     try {
-      requestBody = zlib.gunzipSync(requestBody, { maxOutputLength: MAX_GIT_RPC_BODY_BYTES });
+      requestBody = (await gunzipAsync(requestBody, {
+        maxOutputLength: MAX_GIT_RPC_BODY_BYTES,
+      })) as Buffer;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'ERR_BUFFER_TOO_LARGE') {
@@ -539,7 +556,7 @@ export function registerGitHttpRoutes(
       const auth = authenticateGitRequest(req, reply, kernel, projectId, 'read', signedTokens);
       if (!auth) return reply;
 
-      const requestBody = decodeRequestBuffer(req);
+      const requestBody = await decodeRequestBuffer(req);
       const resultBuf = await spawnGitRpc(
         [
           '-c',
@@ -574,7 +591,7 @@ export function registerGitHttpRoutes(
       const auth = authenticateGitRequest(req, reply, kernel, projectId, 'push', signedTokens);
       if (!auth) return reply;
 
-      const requestBody = decodeRequestBuffer(req);
+      const requestBody = await decodeRequestBuffer(req);
       const commands = parseGitReceivePackCommands(requestBody);
 
       if (commands.length === 0) {
@@ -616,7 +633,66 @@ export function registerGitHttpRoutes(
       const targetProposalId = refMatch[1] ?? null;
 
       return withProjectPushLock(projectId, async () => {
-        let pushSucceeded = false;
+        // Pre-validate open-proposal cap and target proposal visibility/ownership/editability
+        // BEFORE spawning `git-receive-pack` so unauthorized or over-cap pushes never write
+        // unreferenced packfiles into the bare repo.
+        try {
+          const { project: preProject } = kernel.middleware.authorize(auth.ctx, projectId, {
+            requiredCapability: 'proposer',
+            isWrite: true,
+            action: targetProposalId ? 'proposal.update' : 'proposal.create',
+            targetType: 'proposal',
+            targetId: targetProposalId ?? projectId,
+          });
+          if (targetProposalId) {
+            const preExistingProp = kernel.getVisibleProposal(
+              auth.ctx,
+              projectId,
+              targetProposalId,
+            );
+            if (
+              auth.ctx.principal.kind === 'agent' &&
+              preExistingProp.author_principal_id !== auth.ctx.principal.id
+            ) {
+              throw new AppError(
+                403,
+                'not_proposal_author',
+                'Agents may only update their own proposals.',
+              );
+            }
+            if (
+              preExistingProp.status === 'merged' ||
+              preExistingProp.status === 'superseded'
+            ) {
+              throw new AppError(
+                409,
+                'proposal_immutable',
+                `Proposal ${targetProposalId} is '${preExistingProp.status}' and cannot be updated`,
+              );
+            }
+            if (
+              preExistingProp.status === 'rejected' ||
+              preExistingProp.status === 'withdrawn'
+            ) {
+              throw new AppError(
+                409,
+                'proposal_not_editable',
+                `Proposal ${targetProposalId} is '${preExistingProp.status}' and cannot be reopened or edited`,
+              );
+            }
+          } else {
+            kernel.middleware.assertOpenProposalCap(auth.ctx, preProject);
+          }
+        } catch (err) {
+          if (isAppError(err)) {
+            return reply
+              .code(err.statusCode)
+              .header('Content-Type', 'text/plain; charset=utf-8')
+              .send(`${err.message}\n`);
+          }
+          throw err;
+        }
+
         // Ensure ephemeral ref doesn't collide before receiving objects
         await execFileAsync('git', ['--git-dir', auth.repoPath, 'update-ref', '-d', cmd.refName]).catch(
           () => {},
@@ -887,8 +963,6 @@ export function registerGitHttpRoutes(
                 assets: proposedAssets.length > 0 ? proposedAssets : undefined,
               });
 
-          pushSucceeded = true;
-
           return reply
             .code(200)
             .header('Content-Type', 'application/x-git-receive-pack-result')
@@ -908,16 +982,6 @@ export function registerGitHttpRoutes(
           await execFileAsync('git', ['--git-dir', auth.repoPath, 'update-ref', '-d', cmd.refName]).catch(
             () => {},
           );
-          if (!pushSucceeded) {
-            await execFileAsync('git', ['--git-dir', auth.repoPath, 'gc', '--prune=now'], {
-              timeout: 15_000,
-              env: {
-                PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-                HOME: process.env.HOME ?? '/tmp',
-                GIT_TERMINAL_PROMPT: '0',
-              },
-            }).catch(() => {});
-          }
         }
       });
     },

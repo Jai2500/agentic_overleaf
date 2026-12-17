@@ -39,6 +39,7 @@ export interface CompilerRunInput {
   engine: LocalEngineChoice;
   shellEscape: boolean;
   fastDraft?: boolean;
+  isProposalPreview?: boolean;
   signal: AbortSignal;
 }
 
@@ -333,9 +334,31 @@ function isIgnoredBuildInputFile(relPath: string): boolean {
   return HASH_IGNORED_EXTENSIONS.has(ext);
 }
 
+const MAX_STAT_HASH_CACHE_ENTRIES = 2_000;
+
+interface FileStatDigestEntry {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  ino: number;
+  sha256: string;
+}
+
+const fileStatDigestCache = new Map<string, FileStatDigestEntry>();
+
+export function clearLocalBuildInputHashCache(): void {
+  fileStatDigestCache.clear();
+}
+
+export function getLocalBuildInputHashCacheSize(): number {
+  return fileStatDigestCache.size;
+}
+
 /**
  * Compute a deterministic SHA-256 content hash of all compile inputs for a local build
  * (`engine`, `fastDraft`, `rootTex`, and all non-build source/asset files inside `workDir`).
+ * Uses a bounded stat-keyed (`size`, `mtimeMs`, `ctimeMs`, `ino`) LRU cache so unchanged
+ * large binary figures are not re-read from disk on every save.
  */
 export async function computeLocalBuildInputHash(params: {
   engine: string;
@@ -370,12 +393,41 @@ export async function computeLocalBuildInputHash(params: {
 
   const fileDigests = await Promise.all(
     relFiles.map(async (rel) => {
-      const abs = path.join(rootDir, ...rel.split('/'));
+      const abs = path.resolve(rootDir, ...rel.split('/'));
       try {
+        const st = await fs.stat(abs);
+        const cached = fileStatDigestCache.get(abs);
+        if (
+          cached &&
+          cached.size === st.size &&
+          cached.mtimeMs === st.mtimeMs &&
+          cached.ctimeMs === st.ctimeMs &&
+          cached.ino === st.ino
+        ) {
+          fileStatDigestCache.delete(abs);
+          fileStatDigestCache.set(abs, cached);
+          return `${rel}\0${cached.sha256}`;
+        }
         const bytes = await fs.readFile(abs);
-        const digest = crypto.createHash('sha256').update(bytes).digest('hex');
-        return `${rel}\0${digest}`;
+        const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+        if (fileStatDigestCache.has(abs)) {
+          fileStatDigestCache.delete(abs);
+        } else if (fileStatDigestCache.size >= MAX_STAT_HASH_CACHE_ENTRIES) {
+          const oldestKey = fileStatDigestCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            fileStatDigestCache.delete(oldestKey);
+          }
+        }
+        fileStatDigestCache.set(abs, {
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          ctimeMs: st.ctimeMs,
+          ino: st.ino,
+          sha256,
+        });
+        return `${rel}\0${sha256}`;
       } catch {
+        fileStatDigestCache.delete(abs);
         return `${rel}\0missing`;
       }
     }),
@@ -555,6 +607,257 @@ export function buildTexCommand(params: {
   };
 }
 
+export const BWRAP_XDG_CACHE_HOME = '/tmp/xdg-cache';
+export const BWRAP_TECTONIC_CACHE_DIR = `${BWRAP_XDG_CACHE_HOME}/Tectonic`;
+
+const BWRAP_SYSTEM_RO_PREFIXES = ['/usr', '/lib', '/lib64', '/bin'];
+
+let cachedBwrapProbe: Promise<string | null> | null = null;
+let warnedUnsandboxedTectonic = false;
+
+function warnUnsandboxedTectonicOnce(): void {
+  if (warnedUnsandboxedTectonic) return;
+  warnedUnsandboxedTectonic = true;
+  process.stderr.write(
+    '[colatex] Security warning: running explicitly requested engine "tectonic" without Linux bubblewrap (bwrap) confinement. Avoid compiling untrusted proposals with Tectonic unless confined.\n',
+  );
+}
+
+function isUserHomePrefixDir(prefixDir: string, extraHomeDir?: string | null): boolean {
+  const normalized = prefixDir.replace(/\/+$/, '');
+  const homeCandidates = new Set<string>();
+  const rawHome = os.homedir().replace(/\/+$/, '');
+  if (rawHome) homeCandidates.add(rawHome);
+  if (extraHomeDir) homeCandidates.add(extraHomeDir.replace(/\/+$/, ''));
+  for (const h of homeCandidates) {
+    if (
+      normalized === h ||
+      normalized === `${h}/.local` ||
+      normalized === `${h}/.cargo` ||
+      normalized === `${h}/bin` ||
+      normalized === `${h}/.local/bin` ||
+      normalized === `${h}/.cargo/bin`
+    ) {
+      return true;
+    }
+  }
+  return (
+    /^\/(?:home|Users)\/[^/]+(?:\/(?:\.local|\.cargo))?(?:\/bin)?$/.test(normalized) ||
+    /^\/root(?:\/(?:\.local|\.cargo))?(?:\/bin)?$/.test(normalized) ||
+    /^\/mnt\/[^/]+\/[^/]+(?:\/(?:\.local|\.cargo))?(?:\/bin)?$/.test(normalized) ||
+    normalized.endsWith('/.local') ||
+    normalized.endsWith('/.local/bin') ||
+    normalized.endsWith('/.cargo') ||
+    normalized.endsWith('/.cargo/bin')
+  );
+}
+
+async function detectUsableLinuxBwrap(): Promise<string | null> {
+  if (process.platform !== 'linux') return null;
+  if (!cachedBwrapProbe) {
+    cachedBwrapProbe = (async () => {
+      const candidates = ['/usr/bin/bwrap', '/bin/bwrap'];
+      let bwrapBin: string | null = null;
+      for (const candidate of candidates) {
+        if (await fileExists(candidate)) {
+          bwrapBin = candidate;
+          break;
+        }
+      }
+      if (!bwrapBin) return null;
+      return new Promise<string | null>((resolve) => {
+        const probe = spawn(
+          bwrapBin,
+          [
+            '--ro-bind',
+            '/usr',
+            '/usr',
+            '--ro-bind-try',
+            '/lib',
+            '/lib',
+            '--ro-bind-try',
+            '/lib64',
+            '/lib64',
+            '--ro-bind-try',
+            '/bin',
+            '/bin',
+            '--unshare-pid',
+            '--die-with-parent',
+            '--',
+            '/bin/true',
+          ],
+          { stdio: 'ignore' },
+        );
+        const timer = setTimeout(() => {
+          try {
+            probe.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          resolve(null);
+        }, 2000);
+        probe.once('error', () => {
+          clearTimeout(timer);
+          resolve(null);
+        });
+        probe.once('close', (code) => {
+          clearTimeout(timer);
+          resolve(code === 0 ? bwrapBin : null);
+        });
+      });
+    })();
+  }
+  return cachedBwrapProbe;
+}
+
+/**
+ * Build Linux bubblewrap (`bwrap`) argv confining Tectonic to a minimal read-only OS allowlist
+ * plus `realWorkDir`, `realOutDir`, and an isolated `realTectonicCacheDir` mounted at
+ * `/tmp/xdg-cache/Tectonic`. Never exposes real `$HOME`, `~/.ssh`, `~/.aws`, or shared caches,
+ * and mounts ONLY the exact binary file when Tectonic resides under a user-home prefix
+ * (`~/bin`, `~/.local/bin`, `~/.cargo/bin`, etc.).
+ */
+export function buildBwrapTectonicArgs(params: {
+  realWorkDir: string;
+  realOutDir: string;
+  realTectonicCacheDir: string;
+  realHomeDir?: string | null;
+  command: string;
+  commandArgs: string[];
+}): string[] {
+  const { realWorkDir, realOutDir, realTectonicCacheDir, realHomeDir, command, commandArgs } =
+    params;
+  const bwrapArgs: string[] = [
+    '--unshare-pid',
+    '--unshare-ipc',
+    '--unshare-uts',
+    '--new-session',
+    '--ro-bind',
+    '/usr',
+    '/usr',
+    '--ro-bind-try',
+    '/lib',
+    '/lib',
+    '--ro-bind-try',
+    '/lib64',
+    '/lib64',
+    '--ro-bind-try',
+    '/bin',
+    '/bin',
+    '--ro-bind-try',
+    '/etc/ssl',
+    '/etc/ssl',
+    '--ro-bind-try',
+    '/etc/ca-certificates',
+    '/etc/ca-certificates',
+    '--ro-bind-try',
+    '/etc/pki/ca-trust',
+    '/etc/pki/ca-trust',
+    '--ro-bind-try',
+    '/etc/pki/tls/certs',
+    '/etc/pki/tls/certs',
+    '--ro-bind-try',
+    '/etc/pki/tls/cert.pem',
+    '/etc/pki/tls/cert.pem',
+    '--ro-bind-try',
+    '/etc/pki/tls/openssl.cnf',
+    '/etc/pki/tls/openssl.cnf',
+    '--ro-bind-try',
+    '/etc/pki/tls/openssl.d',
+    '/etc/pki/tls/openssl.d',
+    '--ro-bind-try',
+    '/etc/crypto-policies',
+    '/etc/crypto-policies',
+    '--ro-bind-try',
+    '/etc/nsswitch.conf',
+    '/etc/nsswitch.conf',
+    '--ro-bind-try',
+    '/etc/hosts',
+    '/etc/hosts',
+    '--ro-bind-try',
+    '/etc/resolv.conf',
+    '/etc/resolv.conf',
+    '--ro-bind-try',
+    '/etc/ld.so.cache',
+    '/etc/ld.so.cache',
+    '--ro-bind-try',
+    '/etc/alternatives',
+    '/etc/alternatives',
+    '--ro-bind-try',
+    '/etc/fonts',
+    '/etc/fonts',
+    '--dev',
+    '/dev',
+    '--proc',
+    '/proc',
+    '--tmpfs',
+    '/tmp',
+  ];
+
+  if (path.posix.isAbsolute(command)) {
+    const cmdDir = path.posix.dirname(command);
+    const coveredBySystem = BWRAP_SYSTEM_RO_PREFIXES.some(
+      (prefix) => cmdDir === prefix || cmdDir.startsWith(`${prefix}/`),
+    );
+    if (!coveredBySystem && cmdDir !== '/') {
+      const isBinDir = path.posix.basename(cmdDir) === 'bin';
+      const prefixDir = isBinDir ? path.posix.dirname(cmdDir) : cmdDir;
+      if (
+        isUserHomePrefixDir(prefixDir, realHomeDir) ||
+        isUserHomePrefixDir(cmdDir, realHomeDir)
+      ) {
+        bwrapArgs.push('--ro-bind', command, command);
+      } else {
+        bwrapArgs.push('--ro-bind', cmdDir, cmdDir);
+        if (isBinDir && prefixDir !== '/' && prefixDir !== '/home' && prefixDir !== '/mnt') {
+          for (const subdir of [
+            'lib',
+            'lib64',
+            'ssl/certs',
+            'etc/ssl',
+            'etc/fonts',
+            'share/fontconfig',
+          ]) {
+            const target = path.posix.join(prefixDir, subdir);
+            bwrapArgs.push('--ro-bind-try', target, target);
+          }
+        }
+      }
+    }
+  }
+
+  bwrapArgs.push(
+    '--bind',
+    realWorkDir,
+    realWorkDir,
+    '--bind',
+    realOutDir,
+    realOutDir,
+    '--bind',
+    realTectonicCacheDir,
+    BWRAP_TECTONIC_CACHE_DIR,
+    '--setenv',
+    'HOME',
+    realWorkDir,
+    '--setenv',
+    'XDG_CACHE_HOME',
+    BWRAP_XDG_CACHE_HOME,
+    '--setenv',
+    'TEXMFVAR',
+    realOutDir,
+    '--setenv',
+    'TEXMFCONFIG',
+    realOutDir,
+    '--chdir',
+    realWorkDir,
+    '--die-with-parent',
+    '--',
+    command,
+    ...commandArgs,
+  );
+  return bwrapArgs;
+}
+
 /**
  * Real TeX child-process driver supporting `latexmk`, `pdflatex`, `xelatex`, `lualatex`,
  * and `tectonic` with graceful engine-missing diagnostics, hardened TeX sandbox env
@@ -566,14 +869,23 @@ export class NativeTexDriver implements CompilerDriver {
   private readonly envChecker: () => Promise<EnvironmentStatus>;
   private readonly timeoutMs: number;
   private readonly maxOutputBytes: number;
+  private readonly allowUnsandboxedTectonic: boolean;
+  private readonly bwrapDetector: () => Promise<string | null>;
 
   constructor(
     envChecker: () => Promise<EnvironmentStatus> = () => checkEnvironment(),
-    opts?: { timeoutMs?: number; maxOutputBytes?: number },
+    opts?: {
+      timeoutMs?: number;
+      maxOutputBytes?: number;
+      allowUnsandboxedTectonic?: boolean;
+      bwrapDetector?: () => Promise<string | null>;
+    },
   ) {
     this.envChecker = envChecker;
     this.timeoutMs = opts?.timeoutMs ?? DEFAULT_COMPILE_TIMEOUT_MS;
     this.maxOutputBytes = opts?.maxOutputBytes ?? MAX_TEX_OUTPUT_BYTES;
+    this.allowUnsandboxedTectonic = opts?.allowUnsandboxedTectonic ?? false;
+    this.bwrapDetector = opts?.bwrapDetector ?? detectUsableLinuxBwrap;
   }
 
   private async getEnv(): Promise<EnvironmentStatus> {
@@ -606,16 +918,13 @@ export class NativeTexDriver implements CompilerDriver {
       if (env.tools.xelatex.available) {
         return { ok: true, selectedBinary: 'xelatex', texFlavor: 'xelatex' };
       }
-      if (env.tools.tectonic.available) {
-        return { ok: true, selectedBinary: 'tectonic', texFlavor: 'pdflatex' };
-      }
-      // Never auto-select lualatex (Lua io.open/os.getenv can bypass kpathsea openin_any=p);
-      // require explicit `--engine lualatex` opt-in.
+      // Never auto-select tectonic (no kpathsea openin_any=p enforcement without OS confinement)
+      // or lualatex (Lua io.open/os.getenv can bypass kpathsea openin_any=p); require explicit opt-in.
       return {
         ok: false,
         fallbackEngine: 'pdflatex',
         message:
-          'No local TeX engine found in PATH (checked latexmk, pdflatex, xelatex, tectonic). Install TeX Live, MiKTeX, or Tectonic (or pass `--engine lualatex` explicitly) to enable local PDF compilation.',
+          'No local TeX engine found in PATH (checked latexmk, pdflatex, xelatex). Install TeX Live or MiKTeX — or pass `--engine tectonic` / `--engine lualatex` explicitly — to enable local PDF compilation.',
       };
     }
 
@@ -782,14 +1091,76 @@ export class NativeTexDriver implements CompilerDriver {
       childEnv.TECTONIC_UNTRUSTED_MODE = '1';
     }
 
+    let spawnCommand = resolvedExecutable;
+    let spawnArgs = args;
+    if (resolved.selectedBinary === 'tectonic') {
+      const bwrapPath = !input.shellEscape ? await this.bwrapDetector() : null;
+      if (bwrapPath) {
+        const realWorkDir = await fs.realpath(input.workDir).catch(() => path.resolve(input.workDir));
+        const realOutDir = await fs.realpath(input.outDir).catch(() => path.resolve(input.outDir));
+        const rawCacheDir = path.join(realOutDir, '.tectonic-cache');
+        await fs.mkdir(rawCacheDir, { recursive: true, mode: 0o700 }).catch(() => undefined);
+        const realTectonicCacheDir = await fs.realpath(rawCacheDir).catch(() => rawCacheDir);
+        const realHomeDir = await fs.realpath(os.homedir()).catch(() => os.homedir());
+        const realBin = path.isAbsolute(resolvedExecutable)
+          ? await fs.realpath(resolvedExecutable).catch(() => path.resolve(resolvedExecutable))
+          : resolvedExecutable;
+
+        childEnv.HOME = realWorkDir;
+        childEnv.XDG_CACHE_HOME = BWRAP_XDG_CACHE_HOME;
+        childEnv.TEXMFVAR = realOutDir;
+        childEnv.TEXMFCONFIG = realOutDir;
+
+        const realArgs = buildTexCommand({
+          selectedBinary: resolved.selectedBinary,
+          texFlavor: resolved.texFlavor,
+          outDir: realOutDir,
+          rootTex: entryTex,
+          shellEscape: input.shellEscape,
+          fastDraft: useFastDraft && canSinglePassFlavor,
+        }).args;
+
+        spawnCommand = bwrapPath;
+        spawnArgs = buildBwrapTectonicArgs({
+          realWorkDir,
+          realOutDir,
+          realTectonicCacheDir,
+          realHomeDir,
+          command: realBin,
+          commandArgs: realArgs,
+        });
+      } else if (input.isProposalPreview && !this.allowUnsandboxedTectonic) {
+        const msg =
+          'Refused to compile untrusted proposal preview with unsandboxed "tectonic" because Linux bubblewrap (bwrap) confinement is unavailable. Install bwrap, switch to pdflatex/latexmk, or opt in explicitly with `--allow-unsandboxed-tectonic`.';
+        return {
+          exitCode: 126,
+          cancelled: false,
+          resolvedEngine: 'tectonic',
+          command: resolvedExecutable,
+          args: [],
+          stdout: '',
+          stderr: msg,
+          pdfPath: null,
+          logPath: null,
+          blgPath: null,
+          synctexPath: null,
+          flsPath: null,
+          engineMissing: true,
+          engineMissingMessage: msg,
+        };
+      } else {
+        warnUnsandboxedTectonicOnce();
+      }
+    }
+
     try {
       if (input.signal.aborted) {
         return {
           exitCode: null,
           cancelled: true,
           resolvedEngine,
-          command: resolvedExecutable,
-          args,
+          command: spawnCommand,
+          args: spawnArgs,
           stdout: '',
           stderr: '',
           pdfPath: null,
@@ -808,7 +1179,7 @@ export class NativeTexDriver implements CompilerDriver {
         stderr: string;
         spawnError?: NodeJS.ErrnoException;
       }>((resolve) => {
-        const child = spawn(resolvedExecutable, args, {
+        const child = spawn(spawnCommand, spawnArgs, {
           cwd: input.workDir,
           env: childEnv,
           detached: process.platform !== 'win32',
@@ -1397,6 +1768,7 @@ export class CompilerRunner extends EventEmitter {
       engine: this.engine,
       shellEscape: this.shellEscape,
       fastDraft: Boolean(params.fastDraft),
+      isProposalPreview: !params.isCanonical,
       signal: params.signal,
     });
 

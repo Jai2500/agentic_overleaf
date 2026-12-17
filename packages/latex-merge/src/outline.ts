@@ -39,7 +39,8 @@ export interface LatexOutlineNode extends LatexSection {
 }
 
 const SECTION_CMD_RE = /\\(part|chapter|section|subsection|subsubsection|paragraph)(\*)?(?=\s*[\[{])/g;
-const MAX_SECTION_GROUP_LEN = 4096;
+export const MAX_SECTION_GROUP_LEN = 512;
+export const MAX_OUTLINE_SECTIONS = 2_000;
 
 function readBalancedGroup(
   text: string,
@@ -54,6 +55,17 @@ function readBalancedGroup(
     const ch = text[i];
     if (ch === '\\') {
       i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      // Abort on blank-line paragraph break (`\n\n` or `\n[ \t]*\n`)
+      let k = i + 1;
+      while (k < maxEnd && (text[k] === ' ' || text[k] === '\t' || text[k] === '\r')) {
+        k += 1;
+      }
+      if (k < maxEnd && text[k] === '\n') {
+        return null;
+      }
       continue;
     }
     if (ch === openCh) depth += 1;
@@ -125,6 +137,7 @@ export function parseLatexOutline(tex: string, filePath?: string): LatexSection[
   SECTION_CMD_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = SECTION_CMD_RE.exec(cleaned)) !== null) {
+    if (rawSections.length >= MAX_OUTLINE_SECTIONS) break;
     const command = m[1] as SectionCommand;
     const starred = m[2] === '*';
     let cursor = m.index + m[0].length;
@@ -177,23 +190,39 @@ export function parseLatexOutline(tex: string, filePath?: string): LatexSection[
     wordPrefix[i + 1] = wordPrefix[i] + countProseWords(lines[i]);
   }
 
-  // Compute end_line, word_count, and unique section_id
-  const usedIds = new Set<string>();
-  const sections: LatexSection[] = rawSections.map((sec, idx) => {
-    let endLine = totalLines;
-    for (let j = idx + 1; j < rawSections.length; j++) {
-      if (rawSections[j].level <= sec.level) {
-        endLine = Math.max(sec.start_line, rawSections[j].start_line - 1);
-        break;
-      }
+  // Compute end_line in O(S) using a monotonic level stack
+  const endLines = new Int32Array(rawSections.length);
+  const levelStack: number[] = [];
+  for (let idx = 0; idx < rawSections.length; idx++) {
+    endLines[idx] = totalLines;
+    const lvl = rawSections[idx].level;
+    while (levelStack.length > 0 && rawSections[levelStack[levelStack.length - 1]].level >= lvl) {
+      const prevIdx = levelStack.pop()!;
+      endLines[prevIdx] = Math.max(
+        rawSections[prevIdx].start_line,
+        rawSections[idx].start_line - 1,
+      );
     }
+    levelStack.push(idx);
+  }
+
+  // Compute word_count and unique section_id in O(1) amortized per section
+  const usedIds = new Set<string>();
+  const nextSuffixByBaseId = new Map<string, number>();
+  const sections: LatexSection[] = rawSections.map((sec, idx) => {
+    const endLine = endLines[idx];
 
     const baseId = sec.label ?? (slugify(sec.title) || `sec-${sec.start_line}`);
     let sectionId = baseId;
-    let suffix = 2;
-    while (usedIds.has(sectionId)) {
+    if (usedIds.has(sectionId)) {
+      let suffix = nextSuffixByBaseId.get(baseId) ?? 2;
+      while (usedIds.has(`${baseId}-${suffix}`)) {
+        suffix += 1;
+      }
       sectionId = `${baseId}-${suffix}`;
-      suffix += 1;
+      nextSuffixByBaseId.set(baseId, suffix + 1);
+    } else {
+      nextSuffixByBaseId.set(baseId, 2);
     }
     usedIds.add(sectionId);
 

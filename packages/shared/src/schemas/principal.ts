@@ -14,18 +14,18 @@ export type HumanProjectRole = z.infer<typeof HumanProjectRoleSchema>;
 
 export const AgentSubscriptionFilterSchema = z.object({
   mentions: z.boolean().default(true),
-  topics: z.array(z.string()).default([]),
-  paths: z.array(z.string()).default([]),
+  topics: z.array(z.string().max(80)).max(50).default([]),
+  paths: z.array(z.string().max(500)).max(100).default([]),
   compile_diagnostics: z.boolean().default(false),
 });
 export type AgentSubscriptionFilter = z.infer<typeof AgentSubscriptionFilterSchema>;
 
 export const AgentScopeGrantSchema = z.object({
   project_id: z.string().min(1),
-  allow_paths: z.array(z.string()).default(['**']),
-  deny_paths: z.array(z.string()).default([]),
-  allow_sections: z.array(z.string()).optional(),
-  co_edit_branch: z.string().optional(),
+  allow_paths: z.array(z.string().max(500)).max(100).default(['**']),
+  deny_paths: z.array(z.string().max(500)).max(100).default([]),
+  allow_sections: z.array(z.string().max(200)).max(100).optional(),
+  co_edit_branch: z.string().max(200).optional(),
   can_trigger_webhooks: z.boolean().default(false),
   subscriptions: AgentSubscriptionFilterSchema.default({}),
 });

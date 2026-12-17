@@ -235,7 +235,14 @@ export function resolveActiveTheme(
   if (config.preset === 'system') {
     base = systemPrefersDark ? THEME_PRESETS.dark : THEME_PRESETS.light;
   } else if (config.preset === 'custom') {
-    base = config.customTheme ?? THEME_PRESETS.light;
+    const candidate = config.customTheme;
+    base =
+      candidate &&
+      typeof candidate === 'object' &&
+      candidate.colors &&
+      candidate.syntax
+        ? candidate
+        : THEME_PRESETS.light;
   } else {
     base = THEME_PRESETS[config.preset] ?? THEME_PRESETS.light;
   }
@@ -406,5 +413,64 @@ export function parseCustomThemeJson(
       colors,
       syntax,
     },
+  };
+}
+
+/**
+ * Validates hydrated `ThemeConfig` loaded from `localStorage` so malformed or
+ * poisoned `customTheme` payloads can never throw in `themeToCssVariables`.
+ */
+export function sanitizeThemeConfig(
+  raw: unknown,
+  fallback: ThemeConfig = DEFAULT_THEME_CONFIG,
+): ThemeConfig {
+  if (!raw || typeof raw !== 'object') {
+    return fallback;
+  }
+  const obj = raw as Record<string, unknown>;
+
+  let customTheme: ThemeDefinition | null = null;
+  if (obj.customTheme && typeof obj.customTheme === 'object') {
+    try {
+      const validated = parseCustomThemeJson(JSON.stringify(obj.customTheme));
+      if (validated.ok) {
+        customTheme = validated.theme;
+      }
+    } catch {
+      customTheme = null;
+    }
+  }
+
+  let preset: ThemePreferenceId = fallback.preset;
+  if (
+    obj.preset === 'system' ||
+    obj.preset === 'custom' ||
+    (typeof obj.preset === 'string' && Object.prototype.hasOwnProperty.call(THEME_PRESETS, obj.preset))
+  ) {
+    preset = obj.preset as ThemePreferenceId;
+  }
+  if (preset === 'custom' && !customTheme) {
+    preset = 'light';
+  }
+
+  const customAccent =
+    typeof obj.customAccent === 'string' && isValidCssColor(obj.customAccent)
+      ? obj.customAccent.trim()
+      : null;
+
+  const editorFontSize =
+    typeof obj.editorFontSize === 'number'
+      ? clampEditorFontSize(obj.editorFontSize)
+      : fallback.editorFontSize;
+
+  const invertPdfInDark =
+    typeof obj.invertPdfInDark === 'boolean' ? obj.invertPdfInDark : fallback.invertPdfInDark;
+
+  return {
+    preset,
+    customAccent,
+    editorFontSize,
+    invertPdfInDark,
+    customTheme,
   };
 }

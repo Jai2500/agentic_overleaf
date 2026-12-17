@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { ProjectEvent } from '@colatex/shared';
 import { buildSseUrl } from './client';
@@ -6,6 +6,92 @@ import { triggerLocalCompileFromStore } from './daemon';
 import { queryKeys } from './queries';
 import { eventTypeToDigestKind, shouldDeferEventToDigest } from '../stores/calmness';
 import { useWorkspaceStore } from '../stores/workspaceStore';
+
+const VALID_BUILD_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
+export const SSE_INVALIDATION_COALESCE_MS = 150;
+
+const connectedSseProjects = new Set<string>();
+const sseStatusListeners = new Set<() => void>();
+
+function setProjectSseConnected(projectId: string, connected: boolean): void {
+  const prev = connectedSseProjects.has(projectId);
+  if (prev === connected) return;
+  if (connected) {
+    connectedSseProjects.add(projectId);
+  } else {
+    connectedSseProjects.delete(projectId);
+  }
+  for (const listener of sseStatusListeners) {
+    listener();
+  }
+}
+
+export function isProjectSseConnected(projectId: string | null): boolean {
+  return Boolean(projectId && connectedSseProjects.has(projectId));
+}
+
+export function useProjectSseConnected(projectId: string | null): boolean {
+  return useSyncExternalStore(
+    (onStoreChange) => {
+      sseStatusListeners.add(onStoreChange);
+      return () => {
+        sseStatusListeners.delete(onStoreChange);
+      };
+    },
+    () => isProjectSseConnected(projectId),
+    () => false,
+  );
+}
+
+export interface CoalescedInvalidator {
+  invalidate: (queryKey: readonly unknown[]) => void;
+  flush: () => void;
+  cancel: () => void;
+}
+
+/**
+ * Coalesces rapid bursts of identical query-key invalidations (e.g., an agent emitting
+ * multiple proposal/discussion/comment events within milliseconds) into a single
+ * TanStack Query invalidation per unique key per `windowMs`.
+ */
+export function createCoalescedInvalidator(
+  queryClient: QueryClient,
+  windowMs = SSE_INVALIDATION_COALESCE_MS,
+): CoalescedInvalidator {
+  const pending = new Map<string, readonly unknown[]>();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const flush = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (pending.size === 0) return;
+    const keys = Array.from(pending.values());
+    pending.clear();
+    for (const queryKey of keys) {
+      void queryClient.invalidateQueries({ queryKey });
+    }
+  };
+
+  const invalidate = (queryKey: readonly unknown[]) => {
+    const serialized = JSON.stringify(queryKey);
+    pending.set(serialized, queryKey);
+    if (timer === null) {
+      timer = setTimeout(flush, windowMs);
+    }
+  };
+
+  const cancel = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    pending.clear();
+  };
+
+  return { invalidate, flush, cancel };
+}
 
 /**
  * Invalidates relevant TanStack Query slices for an incoming ProjectEvent and
@@ -17,56 +103,76 @@ export function handleProjectEvent(
   event: ProjectEvent,
   queryClient: QueryClient,
   currentPrincipalId: string | null,
+  invalidateFn?: (queryKey: readonly unknown[]) => void,
 ): void {
   const type = event.type;
+  const eventType = type as string;
+  const invalidate =
+    invalidateFn ??
+    ((queryKey: readonly unknown[]) => {
+      void queryClient.invalidateQueries({ queryKey });
+    });
+  const invalidateImmediate = (queryKey: readonly unknown[]) => {
+    void queryClient.invalidateQueries({ queryKey });
+  };
 
-  if (type.startsWith('proposal.') || type === 'synthesis.requested') {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.sections(projectId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.audit(projectId) });
+  if (
+    eventType.startsWith('member.') ||
+    eventType === 'project.updated' ||
+    eventType.startsWith('agent.')
+  ) {
+    // Security-critical role, membership, policy, and agent status changes bypass
+    // the 150ms coalescer so demotions, revocations, and pause flags apply immediately.
+    invalidateImmediate(queryKeys.manifest(projectId));
+    invalidateImmediate(queryKeys.audit(projectId));
+    invalidateImmediate(queryKeys.proposals(projectId));
+    if (eventType.startsWith('agent.')) {
+      invalidateImmediate(queryKeys.sections(projectId));
+    }
+  } else if (type.startsWith('proposal.') || type === 'synthesis.requested') {
+    invalidate(queryKeys.proposals(projectId));
+    invalidate(queryKeys.clashGroups(projectId));
+    invalidate(queryKeys.audit(projectId));
     if (type === 'proposal.merged') {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+      invalidate(queryKeys.revisions(projectId));
+      invalidate(queryKeys.manifest(projectId));
+      invalidate(queryKeys.sections(projectId));
       // Auto-refresh PDF when a proposal is merged even when typing auto-compile is off
       if (useWorkspaceStore.getState().daemon.status === 'connected') {
         void triggerLocalCompileFromStore();
       }
     }
   } else if (type.startsWith('comment.')) {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.sections(projectId) });
+    invalidate(queryKeys.comments(projectId));
     if (type === 'comment.promoted') {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+      invalidate(queryKeys.discussions(projectId));
     }
   } else if (type.startsWith('discussion.')) {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.audit(projectId) });
+    invalidate(queryKeys.discussions(projectId));
+    invalidate(queryKeys.audit(projectId));
     if (
       type === 'discussion.created' ||
       type === 'discussion.stage_changed' ||
-      (type as string) === 'discussion.proposal_linked'
+      eventType === 'discussion.proposal_linked'
     ) {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+      invalidate(queryKeys.proposals(projectId));
     }
     const threadId = typeof event.payload.thread_id === 'string' ? event.payload.thread_id : null;
     if (threadId) {
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.discussionMessages(projectId, threadId),
-      });
+      invalidate(queryKeys.discussionMessages(projectId, threadId));
     }
-  } else if (type.startsWith('file.') || type.startsWith('agent.')) {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.sections(projectId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.audit(projectId) });
+  } else if (type.startsWith('file.')) {
+    invalidate(queryKeys.manifest(projectId));
+    invalidate(queryKeys.sections(projectId));
+    invalidate(queryKeys.audit(projectId));
   } else if (type.startsWith('lease.')) {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.leases(projectId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.audit(projectId) });
+    invalidate(queryKeys.leases(projectId));
+    invalidate(queryKeys.audit(projectId));
   } else if (type === 'revision.created') {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.revisions(projectId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.sections(projectId) });
+    invalidate(queryKeys.revisions(projectId));
+    invalidate(queryKeys.sections(projectId));
   } else if (type.startsWith('compile.')) {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.diagnostics(projectId) });
+    invalidate(queryKeys.diagnostics(projectId));
     if (type === 'compile.report_published') {
       const target = event.payload.target as { kind?: unknown } | null | undefined;
       const buildId = event.payload.build_id;
@@ -77,17 +183,27 @@ export function handleProjectEvent(
       if (
         target?.kind === 'canonical' &&
         typeof buildId === 'string' &&
-        buildId.length > 0 &&
+        VALID_BUILD_ID_RE.test(buildId) &&
         status !== 'failed' &&
-        hasPdf !== false
+        hasPdf === true
       ) {
         const store = useWorkspaceStore.getState();
         if (store.daemon.compileBackend === 'hub_server') {
+          const validPageCount =
+            typeof pageCount === 'number' &&
+            Number.isInteger(pageCount) &&
+            pageCount >= 0 &&
+            pageCount <= 50_000;
+          const validDurationMs =
+            typeof durationMs === 'number' &&
+            Number.isFinite(durationMs) &&
+            durationMs >= 0 &&
+            durationMs <= 3_600_000;
           store.updateDaemon({
             activeBuildId: buildId,
             lastCompileStatus: status === 'warnings' ? 'warnings' : 'success',
-            ...(typeof pageCount === 'number' ? { pageCount } : {}),
-            ...(typeof durationMs === 'number' ? { lastCompileMs: durationMs } : {}),
+            ...(validPageCount ? { pageCount } : {}),
+            ...(validDurationMs ? { lastCompileMs: durationMs } : {}),
             pdfReloadNonce: (store.daemon.pdfReloadNonce ?? 0) + 1,
           });
         }
@@ -159,9 +275,12 @@ export function useProjectEventsSse(
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let retryDelayMs = 1000;
     let hasConnectedOnce = false;
+    const coalescer = createCoalescedInvalidator(queryClient, SSE_INVALIDATION_COALESCE_MS);
 
     const closeNow = () => {
       cancelled = true;
+      setProjectSseConnected(projectId, false);
+      coalescer.cancel();
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
@@ -184,7 +303,13 @@ export function useProjectEventsSse(
             if (typeof parsed.seq === 'number' && parsed.seq > lastSeqRef.current) {
               lastSeqRef.current = parsed.seq;
             }
-            handleProjectEvent(projectId, parsed, queryClient, currentPrincipalId);
+            handleProjectEvent(
+              projectId,
+              parsed,
+              queryClient,
+              currentPrincipalId,
+              coalescer.invalidate,
+            );
           }
         } catch {
           // Ignore keepalive / heartbeat comments
@@ -193,6 +318,7 @@ export function useProjectEventsSse(
 
       source.onopen = () => {
         retryDelayMs = 1000;
+        setProjectSseConnected(projectId, true);
         if (hasConnectedOnce) {
           // Resync collaboration queries immediately after a dropped SSE stream reconnects
           void queryClient.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
@@ -200,6 +326,7 @@ export function useProjectEventsSse(
           void queryClient.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.sections(projectId) });
         }
         hasConnectedOnce = true;
       };
@@ -216,6 +343,7 @@ export function useProjectEventsSse(
 
       source.onerror = () => {
         hasConnectedOnce = true;
+        setProjectSseConnected(projectId, false);
         source?.close();
         source = null;
         if (!cancelled) {

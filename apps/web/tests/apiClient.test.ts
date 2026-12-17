@@ -114,13 +114,13 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
       'http://127.0.0.1:47821/builds/proposal/prp_09/output.pdf',
     );
     expect(buildDaemonLaunchCommand('prj_abc', 'http://192.168.1.10:8443', '')).toContain(
-      'npm run colatex -- daemon --hub http://192.168.1.10:8443 --project prj_abc --token <YOUR_TOKEN> --pairing-token <GENERATE_SECRET_TOKEN>',
+      "npm run colatex -- daemon --hub 'http://192.168.1.10:8443' --project 'prj_abc' --token '<YOUR_TOKEN>' --pairing-token '<GENERATE_SECRET_TOKEN>'",
     );
     expect(buildDaemonLaunchCommand('prj_abc', 'http://192.168.1.10:8443', '')).not.toContain(
       '--no-pairing',
     );
     expect(buildDaemonLaunchCommand('prj_abc', 'http://192.168.1.10:8443', 'secret123')).toContain(
-      '--pairing-token secret123',
+      "--pairing-token 'secret123'",
     );
 
     const healthyFetch = (async () =>
@@ -559,11 +559,11 @@ describe('API Client, Daemon Helpers & Dual-Layer Anchor Helpers', () => {
     // 4. buildDaemonTerminalLaunchCommand never emits --no-pairing
     const emptyPairCmd = buildDaemonTerminalLaunchCommand('prj_sec', 'https://hub.example.com', '');
     expect(emptyPairCmd).not.toContain('--no-pairing');
-    expect(emptyPairCmd).toContain('--pairing-token <GENERATE_SECRET_TOKEN>');
+    expect(emptyPairCmd).toContain("--pairing-token '<GENERATE_SECRET_TOKEN>'");
     expect(emptyPairCmd).toContain('--enable-terminal');
 
     const withPairCmd = buildDaemonTerminalLaunchCommand('prj_sec', 'https://hub.example.com', 'mysecret99');
     expect(withPairCmd).not.toContain('--no-pairing');
-    expect(withPairCmd).toContain('--pairing-token mysecret99');
+    expect(withPairCmd).toContain("--pairing-token 'mysecret99'");
   });
 });

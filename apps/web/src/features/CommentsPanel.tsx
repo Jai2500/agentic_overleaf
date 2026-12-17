@@ -32,6 +32,8 @@ import {
 import { computeAlignedCardPositions } from './alignedLayout';
 import { TrackedChangeCard } from './TrackedChangeCard';
 
+const EMPTY_LINE_OFFSETS: Record<number, number> = {};
+
 interface CommentsPanelProps {
   projectId: string;
   currentUserRole?: ProjectMemberRole;
@@ -39,15 +41,17 @@ interface CommentsPanelProps {
   yjsManager: ProjectYjsManager | null;
   principalsById: Map<string, Principal>;
   comments: CommentThread[];
+  isVisible?: boolean;
 }
 
-export const CommentsPanel: React.FC<CommentsPanelProps> = ({
+export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
   projectId,
   currentUserRole,
   files,
   yjsManager,
   principalsById,
   comments,
+  isVisible = true,
 }) => {
   const { canEdit, canComment } = getRoleCapabilities(currentUserRole);
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
@@ -58,8 +62,13 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
   const activeTrackedChangeId = useWorkspaceStore((s) => s.activeTrackedChangeId);
   const setActiveTrackedChangeId = useWorkspaceStore((s) => s.setActiveTrackedChangeId);
   const activeFileTrackedChanges = useWorkspaceStore((s) => s.activeFileTrackedChanges);
-  const editorLineOffsets = useWorkspaceStore((s) => s.editorLineOffsets);
-  const editorViewportHeight = useWorkspaceStore((s) => s.editorViewportHeight);
+  const subscribeAlignedMetrics = isVisible && reviewAlignmentMode === 'aligned';
+  const editorLineOffsets = useWorkspaceStore((s) =>
+    subscribeAlignedMetrics ? s.editorLineOffsets : EMPTY_LINE_OFFSETS,
+  );
+  const editorViewportHeight = useWorkspaceStore((s) =>
+    subscribeAlignedMetrics ? s.editorViewportHeight : 600,
+  );
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
 
@@ -611,6 +620,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
                     <TrackedChangeCard
                       change={tc}
                       isActive={activeTrackedChangeId === tc.id}
+                      canEdit={canEdit}
                       showConnectorLine
                       onSelect={() => setActiveTrackedChangeId(tc.id)}
                       onJumpToLine={() => jumpToEditorLine(tc.filePath, tc.line, 1)}
@@ -672,6 +682,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
                   key={tc.id}
                   change={tc}
                   isActive={activeTrackedChangeId === tc.id}
+                  canEdit={canEdit}
                   onSelect={() => setActiveTrackedChangeId(tc.id)}
                   onJumpToLine={() => jumpToEditorLine(tc.filePath, tc.line, 1)}
                   onAccept={() => handleAcceptTracked(tc)}
@@ -700,4 +711,4 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
       )}
     </div>
   );
-};
+});

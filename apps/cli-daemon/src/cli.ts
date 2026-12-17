@@ -171,6 +171,11 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
       'Default working directory for the opt-in local PTY terminal (defaults to current directory)',
     )
     .option('--cache-dir <dir>', 'Override local project cache directory (default ~/.cache/colatex)')
+    .option(
+      '--allow-unsandboxed-tectonic',
+      'Explicitly allow compiling proposal previews with Tectonic when Linux bwrap confinement is unavailable (unsafe for untrusted proposals)',
+      false,
+    )
     .option('--no-yjs', 'Disable live Yjs WebSocket mirroring (REST sync only)')
     .action(async (cmdOpts) => {
       const port = Number.parseInt(String(cmdOpts.port), 10);
@@ -242,7 +247,9 @@ export function createCliProgram(opts: CreateCliOptions = {}): Command {
         rootTex: String(cmdOpts.rootTex),
         engine: engineChoice,
         shellEscape: Boolean(cmdOpts.shellEscape),
-        driver: new NativeTexDriver(async () => envStatus),
+        driver: new NativeTexDriver(async () => envStatus, {
+          allowUnsandboxedTectonic: Boolean(cmdOpts.allowUnsandboxedTectonic),
+        }),
         fileIdByPath: () => mirror.getFileIdByPath(),
         onReport: async (report) => {
           if (!mirror.localOnly) {

@@ -24,6 +24,7 @@ import { apiClient } from '../api/client';
 import { useCreateFile, useDeleteFile, useRenameFile } from '../api/queries';
 import { getRoleCapabilities } from '../stores/permissions';
 import { useWorkspaceStore } from '../stores/workspaceStore';
+import { useOutlineTextStore } from '../stores/outlineTextStore';
 import {
   buildFileTree,
   collectFolderPaths,
@@ -34,17 +35,17 @@ import {
 interface LeftNavPaneProps {
   projectId: string;
   files: DocumentFile[];
-  activeText: string;
+  activeText?: string;
   proposals: Proposal[];
   width: number;
   currentUserRole?: ProjectMemberRole;
   onOpenAgentsMd?: () => void;
 }
 
-export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
+export const LeftNavPane: React.FC<LeftNavPaneProps> = React.memo(({
   projectId,
   files,
-  activeText,
+  activeText: activeTextProp,
   proposals,
   width,
   currentUserRole,
@@ -52,6 +53,10 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
 }) => {
   const { canEdit } = getRoleCapabilities(currentUserRole);
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
+  const storeOutlineText = useOutlineTextStore((s) =>
+    s.fileId && s.fileId === activeFileId ? s.text : '',
+  );
+  const activeText = activeTextProp ?? storeOutlineText;
   const openFile = useWorkspaceStore((s) => s.openFile);
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
   const calmnessMode = useWorkspaceStore((s) => s.calmnessMode);
@@ -105,8 +110,10 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
     });
   }, [activeFileId, activeFile?.path]);
 
-  const outline: LatexSection[] = useMemo(() => {
-    if (!activeFile || !activeFile.path.endsWith('.tex') || !activeText) return [];
+  const outline = useMemo<LatexSection[]>(() => {
+    if (!activeFile || !activeFile.path.endsWith('.tex') || !activeText) {
+      return [];
+    }
     return parseLatexOutline(activeText, activeFile.path);
   }, [activeFile, activeText]);
 
@@ -608,4 +615,4 @@ export const LeftNavPane: React.FC<LeftNavPaneProps> = ({
       </div>
     </aside>
   );
-};
+});

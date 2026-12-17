@@ -14,12 +14,27 @@ interface DiffChunk<T> {
   items: T[];
 }
 
+const MAX_LINE_MYERS_D = 1024;
+const MAX_WORD_MYERS_D = 512;
+const MAX_TOTAL_WORD_REFINE_CHARS = 64_000;
+const MAX_WORD_REFINE_CHUNKS = 64;
+const MAX_SINGLE_CHUNK_WORD_REFINE_CHARS = 16_000;
+
+interface MyersDiffResult<T> {
+  chunks: DiffChunk<T>[];
+  fellBack: boolean;
+}
+
 /**
  * Compute shortest edit script (Myers O(ND) algorithm) over two token sequences.
  * Falls back to prefix/suffix + middle replacement only for pathological huge diffs
- * where D exceeds `maxD` to guarantee bounded latency.
+ * where D exceeds `maxD` to guarantee bounded latency and heap usage.
  */
-function myersDiff<T>(a: readonly T[], b: readonly T[], maxD = 2000): DiffChunk<T>[] {
+function myersDiff<T>(
+  a: readonly T[],
+  b: readonly T[],
+  maxD = MAX_LINE_MYERS_D,
+): MyersDiffResult<T> {
   const n = a.length;
   const m = b.length;
 
@@ -43,6 +58,7 @@ function myersDiff<T>(a: readonly T[], b: readonly T[], maxD = 2000): DiffChunk<
   const bMid = b.slice(prefixLen, m - suffixLen);
 
   const chunks: DiffChunk<T>[] = [];
+  let fellBack = false;
   if (prefixLen > 0) {
     chunks.push({ type: 'equal', items: a.slice(0, prefixLen) });
   }
@@ -54,27 +70,30 @@ function myersDiff<T>(a: readonly T[], b: readonly T[], maxD = 2000): DiffChunk<
   } else if (bMid.length === 0) {
     chunks.push({ type: 'delete', items: [...aMid] });
   } else {
-    const midChunks = myersCore(aMid, bMid, maxD);
-    chunks.push(...midChunks);
+    const midResult = myersCore(aMid, bMid, maxD);
+    fellBack = midResult.fellBack;
+    chunks.push(...midResult.chunks);
   }
 
   if (suffixLen > 0) {
     chunks.push({ type: 'equal', items: a.slice(n - suffixLen) });
   }
 
-  return coalesceChunks(chunks);
+  return { chunks: coalesceChunks(chunks), fellBack };
 }
 
-function myersCore<T>(a: readonly T[], b: readonly T[], maxD: number): DiffChunk<T>[] {
+function myersCore<T>(a: readonly T[], b: readonly T[], maxD: number): MyersDiffResult<T> {
   const n = a.length;
   const m = b.length;
   const max = Math.min(n + m, maxD);
   const offset = max;
   const v = new Int32Array(2 * max + 1);
+  // Store only the active slice [offset - d, offset + d + 1] (length 2*d + 1) per step
+  // so heap usage stays bounded at O(D^2) rather than O(D * maxD).
   const trace: Int32Array[] = [];
 
   for (let d = 0; d <= max; d++) {
-    trace.push(v.slice());
+    trace.push(v.slice(offset - d, offset + d + 1));
     for (let k = -d; k <= d; k += 2) {
       const kIdx = k + offset;
       let x: number;
@@ -91,16 +110,19 @@ function myersCore<T>(a: readonly T[], b: readonly T[], maxD: number): DiffChunk
       v[kIdx] = x;
 
       if (x >= n && y >= m) {
-        return backtrackMyers(a, b, trace, d, offset);
+        return { chunks: backtrackMyers(a, b, trace, d), fellBack: false };
       }
     }
   }
 
   // Fallback if edit distance exceeds maxD
-  return [
-    { type: 'delete', items: [...a] },
-    { type: 'insert', items: [...b] },
-  ];
+  return {
+    chunks: [
+      { type: 'delete', items: [...a] },
+      { type: 'insert', items: [...b] },
+    ],
+    fellBack: true,
+  };
 }
 
 function backtrackMyers<T>(
@@ -108,7 +130,6 @@ function backtrackMyers<T>(
   b: readonly T[],
   trace: Int32Array[],
   dFinal: number,
-  offset: number,
 ): DiffChunk<T>[] {
   let x = a.length;
   let y = b.length;
@@ -117,7 +138,7 @@ function backtrackMyers<T>(
   for (let d = dFinal; d > 0; d--) {
     const v = trace[d];
     const k = x - y;
-    const kIdx = k + offset;
+    const kIdx = k + d;
 
     let prevK: number;
     if (k === -d || (k !== d && v[kIdx - 1] < v[kIdx + 1])) {
@@ -126,7 +147,7 @@ function backtrackMyers<T>(
       prevK = k - 1;
     }
 
-    const prevX = v[prevK + offset];
+    const prevX = v[prevK + d];
     const prevY = prevX - prevK;
 
     while (x > prevX && y > prevY) {
@@ -242,7 +263,7 @@ function emitCharTrimmedReplacement(ops: TextOp[], delStr: string, insStr: strin
 function emitWordRefinedOps(ops: TextOp[], delText: string, insText: string): void {
   const delWords = splitWords(delText);
   const insWords = splitWords(insText);
-  const wordChunks = myersDiff(delWords, insWords, 1500);
+  const { chunks: wordChunks } = myersDiff(delWords, insWords, MAX_WORD_MYERS_D);
 
   let i = 0;
   while (i < wordChunks.length) {
@@ -320,9 +341,19 @@ export function computeMinimalTextOps(oldText: string, newText: string): TextOp[
     const newLines = splitLinesPreservingNewlines(newMid);
 
     if (oldLines.length <= 1 && newLines.length <= 1) {
-      emitWordRefinedOps(ops, oldMid, newMid);
+      if (oldMid.length + newMid.length <= MAX_SINGLE_CHUNK_WORD_REFINE_CHARS) {
+        emitWordRefinedOps(ops, oldMid, newMid);
+      } else {
+        emitCharTrimmedReplacement(ops, oldMid, newMid);
+      }
     } else {
-      const lineChunks = myersDiff(oldLines, newLines, 2000);
+      const { chunks: lineChunks, fellBack: lineFellBack } = myersDiff(
+        oldLines,
+        newLines,
+        MAX_LINE_MYERS_D,
+      );
+      let wordRefineChunksUsed = 0;
+      let wordRefineCharsUsed = 0;
       let i = 0;
       while (i < lineChunks.length) {
         const chunk = lineChunks[i];
@@ -334,11 +365,21 @@ export function computeMinimalTextOps(oldText: string, newText: string): TextOp[
           i + 1 < lineChunks.length &&
           lineChunks[i + 1].type === 'insert'
         ) {
-          emitWordRefinedOps(
-            ops,
-            chunk.items.join(''),
-            lineChunks[i + 1].items.join(''),
-          );
+          const delStr = chunk.items.join('');
+          const insStr = lineChunks[i + 1].items.join('');
+          const chunkChars = delStr.length + insStr.length;
+          if (
+            lineFellBack ||
+            wordRefineChunksUsed >= MAX_WORD_REFINE_CHUNKS ||
+            chunkChars > MAX_SINGLE_CHUNK_WORD_REFINE_CHARS ||
+            wordRefineCharsUsed + chunkChars > MAX_TOTAL_WORD_REFINE_CHARS
+          ) {
+            emitCharTrimmedReplacement(ops, delStr, insStr);
+          } else {
+            wordRefineChunksUsed += 1;
+            wordRefineCharsUsed += chunkChars;
+            emitWordRefinedOps(ops, delStr, insStr);
+          }
           i += 2;
         } else if (chunk.type === 'delete') {
           pushOp(ops, { type: 'delete', count: chunk.items.join('').length });

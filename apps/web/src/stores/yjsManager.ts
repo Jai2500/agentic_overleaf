@@ -105,6 +105,11 @@ export interface ManagedFileDoc {
 export type SyncConnectionState = 'connecting' | 'connected' | 'offline';
 
 const trackedIndexedDbNames = new Set<string>();
+const activeYjsManagers = new Set<ProjectYjsManager>();
+
+export function buildScopedIndexedDbName(principalId: string, docKey: string): string {
+  return `colatex:${principalId}:${docKey}`;
+}
 
 export function getTrackedIndexedDbNames(): string[] {
   return Array.from(trackedIndexedDbNames);
@@ -112,6 +117,83 @@ export function getTrackedIndexedDbNames(): string[] {
 
 export function clearTrackedIndexedDbNames(): void {
   trackedIndexedDbNames.clear();
+}
+
+export async function destroyAllActiveYjsManagers(
+  options?: { keepPrincipalId?: string | null },
+): Promise<void> {
+  const keepPrincipalId = options?.keepPrincipalId ?? null;
+  const targets = Array.from(activeYjsManagers).filter(
+    (mgr) => !keepPrincipalId || mgr.principal.id !== keepPrincipalId,
+  );
+  await Promise.allSettled(targets.map((mgr) => mgr.destroyAndClose()));
+}
+
+/**
+ * Closes active Yjs IndexedDB handles and deletes cached `colatex:*` databases.
+ * When `keepPrincipalId` is provided, purges other principals' DBs and legacy
+ * unscoped `colatex:prj_*` DBs while leaving `colatex:<keepPrincipalId>:*` intact.
+ */
+export async function purgeColatexIndexedDbs(
+  options?: { keepPrincipalId?: string | null },
+): Promise<void> {
+  const keepPrincipalId = options?.keepPrincipalId ?? null;
+  await destroyAllActiveYjsManagers({ keepPrincipalId });
+
+  if (typeof indexedDB === 'undefined') {
+    if (!keepPrincipalId) clearTrackedIndexedDbNames();
+    return;
+  }
+
+  const keepPrefix = keepPrincipalId ? `colatex:${keepPrincipalId}:` : null;
+  const shouldDelete = (name: string): boolean => {
+    if (!name.startsWith('colatex:')) return false;
+    if (keepPrefix && name.startsWith(keepPrefix)) return false;
+    return true;
+  };
+
+  const dbNames = new Set<string>();
+  for (const name of trackedIndexedDbNames) {
+    if (shouldDelete(name)) dbNames.add(name);
+  }
+  if (typeof indexedDB.databases === 'function') {
+    try {
+      const dbs = await indexedDB.databases();
+      for (const db of dbs) {
+        if (db.name && shouldDelete(db.name)) {
+          dbNames.add(db.name);
+        }
+      }
+    } catch {
+      // Ignore browsers restricting indexedDB.databases()
+    }
+  }
+
+  const deleteOne = (name: string): Promise<void> =>
+    new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        trackedIndexedDbNames.delete(name);
+        resolve();
+      };
+      const timer = setTimeout(done, 1500);
+      try {
+        const req = indexedDB.deleteDatabase(name);
+        req.onsuccess = done;
+        req.onerror = done;
+        req.onblocked = done;
+      } catch {
+        done();
+      }
+    });
+
+  await Promise.allSettled(Array.from(dbNames).map(deleteOne));
+  if (!keepPrincipalId) {
+    clearTrackedIndexedDbNames();
+  }
 }
 
 function buildYjsWsUrl(): string {
@@ -154,6 +236,7 @@ export class ProjectYjsManager {
     cursorCol: null,
   };
   private destroyed = false;
+  private pendingSyncWaiters = new Set<() => void>();
   private handlePageUnload = (): void => {
     this.destroy();
   };
@@ -173,10 +256,11 @@ export class ProjectYjsManager {
     const mKey = manifestDocKey(projectId);
     this.manifestDoc = new Y.Doc();
     if (typeof indexedDB !== 'undefined') {
-      const dbName = `colatex:${mKey}`;
+      const dbName = buildScopedIndexedDbName(this.principal.id, mKey);
       trackedIndexedDbNames.add(dbName);
       this.manifestIdb = new IndexeddbPersistence(dbName, this.manifestDoc);
     }
+    activeYjsManagers.add(this);
 
     this.manifestProvider = new HocuspocusProvider({
       websocketProvider: this.socket,
@@ -333,7 +417,7 @@ export class ProjectYjsManager {
 
     let idb: IndexeddbPersistence | null = null;
     if (typeof indexedDB !== 'undefined') {
-      const dbName = `colatex:${docKey}`;
+      const dbName = buildScopedIndexedDbName(this.principal.id, docKey);
       trackedIndexedDbNames.add(dbName);
       idb = new IndexeddbPersistence(dbName, ydoc);
     }
@@ -382,26 +466,86 @@ export class ProjectYjsManager {
     return this.fileDocs.get(fileId)?.ytext.toString() ?? null;
   }
 
-  destroy(): void {
-    if (this.destroyed) return;
+  isDestroyed(): boolean {
+    return this.destroyed;
+  }
+
+  /**
+   * Ensures a file's Y.Doc has completed initial Hocuspocus server sync before
+   * performing a full-document replacement, preventing CRDT concatenation races.
+   */
+  async waitForFileSync(fileId: string, timeoutMs = 4000): Promise<boolean> {
+    if (this.destroyed) return false;
+    const managed = this.getOrOpenFileDoc(fileId);
+    if (managed.provider.isSynced) return !this.destroyed;
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        managed.provider.off('synced', onSynced);
+        this.pendingSyncWaiters.delete(onDestroy);
+        resolve(ok && !this.destroyed);
+      };
+      const onSynced = (payload?: { state?: boolean }) => {
+        if (!payload || payload.state !== false) {
+          finish(true);
+        }
+      };
+      const onDestroy = () => finish(false);
+      this.pendingSyncWaiters.add(onDestroy);
+      const timer = setTimeout(() => finish(managed.provider.isSynced), timeoutMs);
+      managed.provider.on('synced', onSynced);
+      if (managed.provider.isSynced) {
+        finish(true);
+      }
+    });
+  }
+
+  private teardownSync(): Promise<unknown>[] {
+    if (this.destroyed) return [];
     this.destroyed = true;
+    activeYjsManagers.delete(this);
+    for (const cancelWaiter of Array.from(this.pendingSyncWaiters)) {
+      cancelWaiter();
+    }
+    this.pendingSyncWaiters.clear();
     if (typeof window !== 'undefined') {
       window.removeEventListener('beforeunload', this.handlePageUnload);
       window.removeEventListener('pagehide', this.handlePageUnload);
     }
+    const idbClosures: Promise<unknown>[] = [];
     for (const managed of this.fileDocs.values()) {
       managed.undoManager.destroy();
       managed.provider.destroy();
-      void managed.idb?.destroy();
+      if (managed.idb) {
+        idbClosures.push(Promise.resolve(managed.idb.destroy()).catch(() => {}));
+      }
       managed.ydoc.destroy();
     }
     this.fileDocs.clear();
     this.manifestProvider.destroy();
-    void this.manifestIdb?.destroy();
+    if (this.manifestIdb) {
+      idbClosures.push(Promise.resolve(this.manifestIdb.destroy()).catch(() => {}));
+      this.manifestIdb = null;
+    }
     this.manifestDoc.destroy();
     this.socket.destroy();
     this.connectionListeners.clear();
     this.presenceListeners.clear();
+    return idbClosures;
+  }
+
+  destroy(): void {
+    this.teardownSync();
+  }
+
+  async destroyAndClose(): Promise<void> {
+    const closures = this.teardownSync();
+    if (closures.length > 0) {
+      await Promise.allSettled(closures);
+    }
   }
 }
 

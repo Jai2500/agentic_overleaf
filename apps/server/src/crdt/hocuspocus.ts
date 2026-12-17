@@ -15,7 +15,7 @@ import {
   type RevisionKind,
 } from '@colatex/shared';
 import type { BlobStore } from '../adapters/blobs.js';
-import type { BareGitStore } from '../adapters/git.js';
+import type { BareGitStore, ResolvedTreeEntryInput } from '../adapters/git.js';
 import type { SqliteStore } from '../adapters/sqlite.js';
 import type { AuthService } from '../middleware/auth.js';
 import { AppError } from '../errors.js';
@@ -111,11 +111,70 @@ export function parseProjectIdFromDocKey(docKey: string): string | null {
   return projectId.startsWith('prj_') ? projectId : null;
 }
 
+function readLib0VarUint(buf: Uint8Array, startOffset: number): { value: number; nextOffset: number } | null {
+  let num = 0;
+  let mult = 1;
+  let offset = startOffset;
+  while (offset < buf.length) {
+    const byte = buf[offset++];
+    num += (byte & 0x7f) * mult;
+    if ((byte & 0x80) === 0) {
+      return { value: num, nextOffset: offset };
+    }
+    mult *= 128;
+    if (offset - startOffset > 8) return null;
+  }
+  return null;
+}
+
+/**
+ * Inspects a raw Hocuspocus WebSocket frame (`[varString(docName), varUint(msgType), varUint(syncType), ...]`)
+ * and returns true ONLY for frames that can mutate Y.Doc state (`MessageType.Sync` (0) or
+ * `MessageType.SyncReply` (4) with `SyncStep2` (1) or `Update` (2)), skipping Awareness, SyncStep1,
+ * Auth, QueryAwareness, and Stateless frames.
+ */
+function isYjsDocumentMutationFrame(update: Uint8Array, expectedDocName: string): boolean {
+  const docNameLen = readLib0VarUint(update, 0);
+  if (!docNameLen || docNameLen.value === 0) return true;
+  const afterDocName = docNameLen.nextOffset + docNameLen.value;
+  if (afterDocName > update.length) return true;
+  const decodedDocName = Buffer.from(
+    update.subarray(docNameLen.nextOffset, afterDocName),
+  ).toString('utf8');
+  if (decodedDocName !== expectedDocName) {
+    // Raw/unrecognized frame shape -> fail safe and run size check
+    return true;
+  }
+  if (afterDocName >= update.length) return false;
+  const msgType = readLib0VarUint(update, afterDocName);
+  if (!msgType) return true;
+  if (msgType.value !== 0 && msgType.value !== 4) {
+    // Not MessageType.Sync (0) or MessageType.SyncReply (4) -> e.g., Awareness (1), Auth (2), QueryAwareness (3), Stateless (5)
+    return false;
+  }
+  const syncType = readLib0VarUint(update, msgType.nextOffset);
+  if (!syncType) return true;
+  // SyncStep1 (0) only sends a state vector; SyncStep2 (1) and Update (2) apply CRDT updates
+  return syncType.value === 1 || syncType.value === 2;
+}
+
 /**
  * Real-Time CRDT Gateway (`@hocuspocus/server` on `/ws/yjs`) + CRDT <-> Git Bridge.
  * Manages multiplexed per-file `Y.Doc`s with SQLite persistence, 25s keepalive,
  * auth verification, `snapshotToGit`, and minimal-delta CRDT merge injection.
  */
+const MAX_COLD_TEXT_CACHE_BYTES = 32 * 1024 * 1024;
+const MAX_COLD_TEXT_CACHE_ENTRIES = 500;
+const MAX_SINGLE_COLD_TEXT_ENTRY_BYTES = 8 * 1024 * 1024;
+const EMPTY_YJS_STATE_VECTOR_B64 = (() => {
+  const empty = new Y.Doc();
+  try {
+    return Buffer.from(Y.encodeStateVector(empty)).toString('base64');
+  } finally {
+    empty.destroy();
+  }
+})();
+
 export class CrdtManager {
   readonly hocuspocus: Hocuspocus;
   private readonly sqlite: SqliteStore;
@@ -144,6 +203,19 @@ export class CrdtManager {
   private readonly socketByRequest = new WeakMap<IncomingMessage, WebSocket>();
   private readonly activeWebSocketsByPrincipal = new Map<string, Set<WebSocket>>();
   private readonly activeWebSocketsByProjectPrincipal = new Map<string, Set<WebSocket>>();
+  private readonly activeWebSocketsByTokenId = new Map<string, Set<WebSocket>>();
+  private readonly trackedTokenIdsBySocket = new WeakMap<WebSocket, Set<string>>();
+  private readonly approxDocStateBytes = new Map<string, number>();
+  private readonly coldTextCache = new Map<
+    string,
+    { text: string; bytes: number; hasTrackChanges: boolean }
+  >();
+  private coldTextCacheBytes = 0;
+  private readonly cleanHeadCommitByProject = new Map<
+    string,
+    { revisionId: string; commitOid: string }
+  >();
+  private readonly projectMutationEpoch = new Map<string, number>();
   private destroyed = false;
 
   constructor(deps: {
@@ -224,7 +296,7 @@ export class CrdtManager {
         this.acquirePrincipalSocketSlot(ctx.principal.id, socketId, documentName);
         const rawSocket = this.socketByRequest.get(request);
         if (rawSocket) {
-          this.trackPrincipalWebSocket(ctx.principal.id, projectId, rawSocket);
+          this.trackPrincipalWebSocket(ctx.principal.id, projectId, ctx.tokenId, rawSocket);
         }
 
         // Agents, Viewers, and Reviewers (commenters) are strictly read-only on canonical live Y.Doc
@@ -245,17 +317,32 @@ export class CrdtManager {
           readOnly: connection.readOnly,
         };
       },
-      beforeHandleMessage: async ({ documentName, document, update }) => {
-        // Enforce 10 MB Y.Doc state cap BEFORE mutating live in-memory Y.Doc
-        const currentBytes = Y.encodeStateAsUpdate(document).byteLength;
-        if (currentBytes + update.byteLength > this.maxDocStateBytes) {
-          const err = Object.assign(
-            new Error(
-              `Yjs document '${documentName}' exceeds maximum state size (${this.maxDocStateBytes} bytes)`,
-            ),
-            { code: 4009, reason: 'Document size limit exceeded' },
-          );
-          throw err;
+      beforeHandleMessage: async ({ documentName, document, update, connection }) => {
+        if (connection?.readOnly) {
+          return;
+        }
+        if (!isYjsDocumentMutationFrame(update, documentName)) {
+          return;
+        }
+        // Enforce 10 MB Y.Doc state cap using cached approximate size (re-checking exact encoded
+        // size only when approaching the threshold to avoid O(doc_size) encoding on every frame).
+        let approxBytes = this.approxDocStateBytes.get(documentName);
+        if (approxBytes === undefined) {
+          approxBytes = Y.encodeStateAsUpdate(document).byteLength;
+          this.approxDocStateBytes.set(documentName, approxBytes);
+        }
+        if (approxBytes + update.byteLength > this.maxDocStateBytes) {
+          const exactBytes = Y.encodeStateAsUpdate(document).byteLength;
+          this.approxDocStateBytes.set(documentName, exactBytes);
+          if (exactBytes + update.byteLength > this.maxDocStateBytes) {
+            const err = Object.assign(
+              new Error(
+                `Yjs document '${documentName}' exceeds maximum state size (${this.maxDocStateBytes} bytes)`,
+              ),
+              { code: 4009, reason: 'Document size limit exceeded' },
+            );
+            throw err;
+          }
         }
       },
       onDisconnect: async ({ socketId, documentName }) => {
@@ -265,15 +352,27 @@ export class CrdtManager {
         const stored = this.sqlite.getYjsDocument(documentName);
         if (stored && stored.state_blob.byteLength > 0) {
           Y.applyUpdate(document, stored.state_blob);
+          this.approxDocStateBytes.set(documentName, stored.state_blob.byteLength);
+        } else {
+          this.approxDocStateBytes.set(documentName, 0);
         }
         return document;
       },
       onStoreDocument: async ({ documentName, document }) => {
         this.persistDoc(documentName, document);
       },
-      onChange: async ({ documentName, context }) => {
+      afterUnloadDocument: async ({ documentName }) => {
+        this.approxDocStateBytes.delete(documentName);
+      },
+      onChange: async ({ documentName, context, update }) => {
+        this.invalidateColdTextCache(documentName);
+        if (update && update.byteLength > 0) {
+          const prev = this.approxDocStateBytes.get(documentName) ?? 0;
+          this.approxDocStateBytes.set(documentName, prev + update.byteLength);
+        }
         const projectId = parseProjectIdFromDocKey(documentName);
         if (!projectId) return;
+        this.markCanonicalStateDirty(projectId);
         const principal = context?.principal as Principal | undefined;
         if (principal?.kind === 'human') {
           this.lastHumanEditAt.set(projectId, Date.now());
@@ -342,6 +441,7 @@ export class CrdtManager {
   private trackPrincipalWebSocket(
     principalId: string,
     projectId: string,
+    tokenId: string,
     socket: WebSocket,
   ): void {
     const projectKey = `${projectId}:${principalId}`;
@@ -355,9 +455,21 @@ export class CrdtManager {
       ppSet = new Set<WebSocket>();
       this.activeWebSocketsByProjectPrincipal.set(projectKey, ppSet);
     }
+    let tSet = this.activeWebSocketsByTokenId.get(tokenId);
+    if (!tSet) {
+      tSet = new Set<WebSocket>();
+      this.activeWebSocketsByTokenId.set(tokenId, tSet);
+    }
+    let sockTokens = this.trackedTokenIdsBySocket.get(socket);
+    if (!sockTokens) {
+      sockTokens = new Set<string>();
+      this.trackedTokenIdsBySocket.set(socket, sockTokens);
+    }
     const alreadyTrackedForProject = ppSet.has(socket);
     pSet.add(socket);
     ppSet.add(socket);
+    tSet.add(socket);
+    sockTokens.add(tokenId);
     if (alreadyTrackedForProject) return;
 
     const untrack = () => {
@@ -375,9 +487,110 @@ export class CrdtManager {
           this.activeWebSocketsByProjectPrincipal.delete(projectKey);
         }
       }
+      const associatedTokenIds = this.trackedTokenIdsBySocket.get(socket);
+      if (associatedTokenIds) {
+        for (const tid of associatedTokenIds) {
+          const ts = this.activeWebSocketsByTokenId.get(tid);
+          if (ts) {
+            ts.delete(socket);
+            if (ts.size === 0) {
+              this.activeWebSocketsByTokenId.delete(tid);
+            }
+          }
+        }
+        associatedTokenIds.clear();
+      }
     };
     socket.once('close', untrack);
     socket.once('error', untrack);
+  }
+
+  markCanonicalStateDirty(projectId: string): void {
+    this.cleanHeadCommitByProject.delete(projectId);
+    this.projectMutationEpoch.set(projectId, (this.projectMutationEpoch.get(projectId) ?? 0) + 1);
+  }
+
+  isProjectCleanAtRevision(projectId: string, headRevisionId: string | null | undefined): boolean {
+    if (!headRevisionId) return false;
+    const clean = this.cleanHeadCommitByProject.get(projectId);
+    return Boolean(clean && clean.revisionId === headRevisionId);
+  }
+
+  clearProjectCaches(projectId: string): void {
+    this.clearProjectDirty(projectId);
+    this.cleanHeadCommitByProject.delete(projectId);
+    this.projectMutationEpoch.delete(projectId);
+    this.lastHumanEditAt.delete(projectId);
+    const prefix = `${projectId}:`;
+    for (const key of Array.from(this.coldTextCache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.invalidateColdTextCache(key);
+      }
+    }
+    for (const key of Array.from(this.approxDocStateBytes.keys())) {
+      if (key.startsWith(prefix)) {
+        this.approxDocStateBytes.delete(key);
+      }
+    }
+  }
+
+  evictDocStateSizeCache(docKey: string): void {
+    this.approxDocStateBytes.delete(docKey);
+    this.invalidateColdTextCache(docKey);
+    const projectId = parseProjectIdFromDocKey(docKey);
+    if (projectId) {
+      this.markCanonicalStateDirty(projectId);
+    }
+  }
+
+  private invalidateColdTextCache(docKey: string): void {
+    const existing = this.coldTextCache.get(docKey);
+    if (!existing) return;
+    this.coldTextCache.delete(docKey);
+    this.coldTextCacheBytes = Math.max(0, this.coldTextCacheBytes - existing.bytes);
+  }
+
+  private getColdCachedEntry(
+    docKey: string,
+  ): { text: string; bytes: number; hasTrackChanges: boolean } | undefined {
+    const entry = this.coldTextCache.get(docKey);
+    if (!entry) return undefined;
+    // Refresh LRU order
+    this.coldTextCache.delete(docKey);
+    this.coldTextCache.set(docKey, entry);
+    return entry;
+  }
+
+  private setColdCachedEntry(docKey: string, text: string, hasTrackChanges: boolean): void {
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (bytes > MAX_SINGLE_COLD_TEXT_ENTRY_BYTES) {
+      this.invalidateColdTextCache(docKey);
+      return;
+    }
+    this.invalidateColdTextCache(docKey);
+    while (
+      this.coldTextCache.size >= MAX_COLD_TEXT_CACHE_ENTRIES ||
+      this.coldTextCacheBytes + bytes > MAX_COLD_TEXT_CACHE_BYTES
+    ) {
+      const oldestKey = this.coldTextCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.invalidateColdTextCache(oldestKey);
+    }
+    this.coldTextCache.set(docKey, { text, bytes, hasTrackChanges });
+    this.coldTextCacheBytes += bytes;
+  }
+
+  disconnectSessionToken(tokenId: string, reason = 'Session logged out'): void {
+    const sockets = this.activeWebSocketsByTokenId.get(tokenId);
+    if (!sockets) return;
+    this.activeWebSocketsByTokenId.delete(tokenId);
+    for (const sock of Array.from(sockets)) {
+      try {
+        sock.close(4001, reason);
+      } catch {
+        // Ignore close errors on already-closed sockets
+      }
+    }
   }
 
   disconnectPrincipal(principalId: string): void {
@@ -527,12 +740,18 @@ export class CrdtManager {
   }
 
   private persistDoc(docKey: string, doc: Y.Doc): void {
+    this.invalidateColdTextCache(docKey);
+    const projectId = parseProjectIdFromDocKey(docKey);
+    if (projectId) {
+      this.markCanonicalStateDirty(projectId);
+    }
     const state = Y.encodeStateAsUpdate(doc);
     if (state.byteLength > this.maxDocStateBytes) {
       throw new Error(
         `Yjs document '${docKey}' exceeds maximum persisted state size (${this.maxDocStateBytes} bytes)`,
       );
     }
+    this.approxDocStateBytes.set(docKey, state.byteLength);
     const vector = Y.encodeStateVector(doc);
     this.sqlite.saveYjsDocument(docKey, state, vector);
   }
@@ -544,6 +763,13 @@ export class CrdtManager {
    * Otherwise loads from SQLite, executes `fn`, and persists if `mutate` is true.
    */
   withDoc<T>(docKey: string, fn: (doc: Y.Doc) => T, mutate = false): T {
+    if (mutate) {
+      this.invalidateColdTextCache(docKey);
+      const projectId = parseProjectIdFromDocKey(docKey);
+      if (projectId) {
+        this.markCanonicalStateDirty(projectId);
+      }
+    }
     const liveDoc = this.hocuspocus.documents.get(docKey);
     if (liveDoc) {
       const result = fn(liveDoc);
@@ -571,7 +797,24 @@ export class CrdtManager {
 
   getFileText(projectId: string, fileId: string): string {
     const key = fileDocKey(projectId, fileId);
-    return this.withDoc(key, (doc) => doc.getText(YJS_TEXT_FIELD).toString(), false);
+    const liveDoc = this.hocuspocus.documents.get(key);
+    if (liveDoc) {
+      return liveDoc.getText(YJS_TEXT_FIELD).toString();
+    }
+    const cached = this.getColdCachedEntry(key);
+    if (cached !== undefined) {
+      return cached.text;
+    }
+    const loaded = this.withDoc(
+      key,
+      (doc) => ({
+        text: doc.getText(YJS_TEXT_FIELD).toString(),
+        hasTrackChanges: doc.getMap(YJS_TRACK_CHANGES_FIELD).size > 0,
+      }),
+      false,
+    );
+    this.setColdCachedEntry(key, loaded.text, loaded.hasTrackChanges);
+    return loaded.text;
   }
 
   setInitialFileText(projectId: string, fileId: string, content: string): void {
@@ -631,19 +874,37 @@ export class CrdtManager {
 
   /**
    * Return base64-encoded Yjs state vectors keyed by `file_id` for all active text files.
+   * Uses live in-memory docs where open and batch-reads persisted `state_vector` blobs from
+   * SQLite for cold docs without hydrating `Y.Doc`s.
    */
   getProjectStateVectors(projectId: string): Record<string, string> {
     const files = this.sqlite.listDocumentFiles(projectId, false);
     const vectors: Record<string, string> = {};
+    const coldEntries: Array<{ fileId: string; docKey: string }> = [];
+
     for (const f of files) {
       if (f.kind !== 'text') continue;
       const key = fileDocKey(projectId, f.id);
-      vectors[f.id] = this.withDoc(
-        key,
-        (doc) => Buffer.from(Y.encodeStateVector(doc)).toString('base64'),
-        false,
-      );
+      const liveDoc = this.hocuspocus.documents.get(key);
+      if (liveDoc) {
+        vectors[f.id] = Buffer.from(Y.encodeStateVector(liveDoc)).toString('base64');
+      } else {
+        coldEntries.push({ fileId: f.id, docKey: key });
+      }
     }
+
+    if (coldEntries.length > 0) {
+      const persistedVectors = this.sqlite.getYjsStateVectorsBatch(
+        coldEntries.map((e) => e.docKey),
+      );
+      for (const { fileId, docKey } of coldEntries) {
+        const persisted = persistedVectors.get(docKey);
+        vectors[fileId] = persisted
+          ? Buffer.from(persisted).toString('base64')
+          : EMPTY_YJS_STATE_VECTOR_B64;
+      }
+    }
+
     return vectors;
   }
 
@@ -700,6 +961,40 @@ export class CrdtManager {
         } catch {
           return null;
         }
+      },
+      false,
+    );
+  }
+
+  /**
+   * Batch-resolve multiple base64-encoded `Y.RelativePosition` pairs against a single file's `Y.Doc`
+   * in ONE hydration (also returning the file's live text) so clash-group calculations never
+   * re-hydrate cold documents per hunk.
+   */
+  resolveRelativeAnchorsBatch(
+    projectId: string,
+    fileId: string,
+    anchors: Array<{ startRelPos: string; endRelPos: string }>,
+  ): { liveText: string; resolved: Array<{ startIndex: number; endIndex: number } | null> } {
+    const key = fileDocKey(projectId, fileId);
+    return this.withDoc(
+      key,
+      (doc) => {
+        const liveText = doc.getText(YJS_TEXT_FIELD).toString();
+        const resolved = anchors.map(({ startRelPos, endRelPos }) => {
+          if (!startRelPos || !endRelPos) return null;
+          try {
+            const startRel = Y.decodeRelativePosition(Buffer.from(startRelPos, 'base64'));
+            const endRel = Y.decodeRelativePosition(Buffer.from(endRelPos, 'base64'));
+            const startAbs = Y.createAbsolutePositionFromRelativePosition(startRel, doc);
+            const endAbs = Y.createAbsolutePositionFromRelativePosition(endRel, doc);
+            if (!startAbs || !endAbs) return null;
+            return { startIndex: startAbs.index, endIndex: endAbs.index };
+          } catch {
+            return null;
+          }
+        });
+        return { liveText, resolved };
       },
       false,
     );
@@ -1017,13 +1312,21 @@ export class CrdtManager {
 
     for (const file of activeTextFiles) {
       const key = fileDocKey(projectId, file.id);
+      if (!this.hocuspocus.documents.has(key)) {
+        const cached = this.getColdCachedEntry(key);
+        if (cached && !cached.hasTrackChanges) {
+          continue;
+        }
+      }
       const fileChanges = this.withDoc(
         key,
         (doc) => {
           const map = doc.getMap<RawTrackedChangeRecord>(YJS_TRACK_CHANGES_FIELD);
+          const text = doc.getText(YJS_TEXT_FIELD).toString();
+          if (!this.hocuspocus.documents.has(key)) {
+            this.setColdCachedEntry(key, text, map.size > 0);
+          }
           if (map.size === 0) return [];
-          const ytext = doc.getText(YJS_TEXT_FIELD);
-          const text = ytext.toString();
           const docLen = text.length;
           const entries: TrackChangeSummary[] = [];
 
@@ -1140,25 +1443,47 @@ export class CrdtManager {
       throw new Error(`Project ${projectId} not found`);
     }
 
+    const canUseCleanFastPath =
+      !opts.forceCommit && (!opts.extraParents || opts.extraParents.length === 0);
+    if (canUseCleanFastPath && project.head_revision_id) {
+      const clean = this.cleanHeadCommitByProject.get(projectId);
+      if (clean && clean.revisionId === project.head_revision_id) {
+        const existingRev = this.sqlite.getRevisionById(projectId, clean.revisionId);
+        if (existingRev && existingRev.git_commit_oid === clean.commitOid) {
+          return existingRev;
+        }
+      }
+    }
+
+    const epochBefore = this.projectMutationEpoch.get(projectId) ?? 0;
     const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
-    const treeEntries: Record<string, string | Buffer> = {};
+    const treeEntries: Record<string, ResolvedTreeEntryInput> = {};
     for (const f of activeFiles) {
       if (f.kind === 'text') {
         const text = this.getFileText(projectId, f.id);
-        treeEntries[f.path] = text;
+        treeEntries[f.path] = { kind: 'content', content: text };
         const sizeBytes = Buffer.byteLength(text, 'utf8');
         if (sizeBytes !== f.size_bytes) {
           this.sqlite.updateDocumentFile(projectId, f.id, { size_bytes: sizeBytes });
         }
       } else if (f.blob_sha256) {
-        const data = await this.blobs.get(f.blob_sha256);
-        if (data) {
-          treeEntries[f.path] = data;
+        const cachedGitOid = this.git.getCachedGitBlobOid(projectId, f.blob_sha256);
+        if (cachedGitOid) {
+          treeEntries[f.path] = { kind: 'oid', oid: cachedGitOid };
+        } else {
+          const data = await this.blobs.get(f.blob_sha256);
+          if (data) {
+            treeEntries[f.path] = {
+              kind: 'content',
+              content: data,
+              contentSha256: f.blob_sha256,
+            };
+          }
         }
       }
     }
 
-    const treeOid = await this.git.writeTreeFromFiles(projectId, treeEntries);
+    const treeOid = await this.git.writeTreeFromResolvedEntries(projectId, treeEntries);
     const currentHeadOid = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
 
     // If tree hasn't changed and caller didn't force a commit (e.g. manual checkpoint / merge commit), return existing head revision
@@ -1171,6 +1496,13 @@ export class CrdtManager {
       if (currentTreeOid === treeOid && project.head_revision_id) {
         const existingRev = this.sqlite.getRevisionById(projectId, project.head_revision_id);
         if (existingRev) {
+          if ((this.projectMutationEpoch.get(projectId) ?? 0) === epochBefore) {
+            this.cleanHeadCommitByProject.set(projectId, {
+              revisionId: existingRev.id,
+              commitOid: existingRev.git_commit_oid,
+            });
+          }
+          this.clearProjectDirty(projectId);
           return existingRev;
         }
       }
@@ -1221,6 +1553,12 @@ export class CrdtManager {
       updated_at: now,
     });
 
+    if ((this.projectMutationEpoch.get(projectId) ?? 0) === epochBefore) {
+      this.cleanHeadCommitByProject.set(projectId, {
+        revisionId: revision.id,
+        commitOid: revision.git_commit_oid,
+      });
+    }
     this.clearProjectDirty(projectId);
 
     return revision;

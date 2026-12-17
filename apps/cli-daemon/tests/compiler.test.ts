@@ -3,13 +3,15 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import pako from 'pako';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkEnvironment, formatEnvironmentReport } from '../src/compiler/env.js';
 import {
   buildTexCommand,
+  clearLocalBuildInputHashCache,
   CompilerRunner,
   computeLocalBuildInputHash,
   countPdfPages,
+  getLocalBuildInputHashCacheSize,
   NativeTexDriver,
   parseFlsDependencies,
   parsePageCountFromTexOutput,
@@ -675,5 +677,47 @@ describe('CompilerRunner debouncing, cancellation, log parsing & proposal previe
     expect(runCount).toBe(6);
 
     runner.dispose();
+  });
+
+  it('caches file SHA-256 digests in computeLocalBuildInputHash by stat metadata and invalidates on edits (#671)', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-stathash-'));
+    tempDirs.push(tmp);
+    const mainPath = path.join(tmp, 'main.tex');
+    const figPath = path.join(tmp, 'figure.pdf');
+    await fs.writeFile(mainPath, '\\documentclass{article}\n\\begin{document}v1\\end{document}\n');
+    await fs.writeFile(figPath, Buffer.alloc(64 * 1024, 0x41));
+
+    clearLocalBuildInputHashCache();
+    const readSpy = vi.spyOn(fs, 'readFile');
+    try {
+      const h1 = await computeLocalBuildInputHash({
+        engine: 'pdflatex',
+        rootTex: 'main.tex',
+        workDir: tmp,
+      });
+      expect(readSpy).toHaveBeenCalledTimes(2);
+      expect(getLocalBuildInputHashCacheSize()).toBe(2);
+
+      // Second call with unchanged files hits stat cache -> ZERO fs.readFile calls!
+      const h2 = await computeLocalBuildInputHash({
+        engine: 'pdflatex',
+        rootTex: 'main.tex',
+        workDir: tmp,
+      });
+      expect(h2).toBe(h1);
+      expect(readSpy).toHaveBeenCalledTimes(2);
+
+      // Editing main.tex re-reads ONLY main.tex (figure.pdf stays cached!)
+      await fs.writeFile(mainPath, '\\documentclass{article}\n\\begin{document}v2-changed\\end{document}\n');
+      const h3 = await computeLocalBuildInputHash({
+        engine: 'pdflatex',
+        rootTex: 'main.tex',
+        workDir: tmp,
+      });
+      expect(h3).not.toBe(h1);
+      expect(readSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      readSpy.mockRestore();
+    }
   });
 });

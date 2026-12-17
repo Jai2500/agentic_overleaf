@@ -1,5 +1,6 @@
 export * from './constants.js';
 export * from './ids.js';
+export * from './schemas/safeRecord.js';
 export * from './schemas/principal.js';
 export * from './schemas/project.js';
 export * from './schemas/proposal.js';

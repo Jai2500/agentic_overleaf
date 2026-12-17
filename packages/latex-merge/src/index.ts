@@ -6,6 +6,7 @@ export {
 
 export {
   checkLatexSyntax,
+  MAX_SYNTAX_ISSUES,
   type LatexSyntaxIssue,
   type LatexSyntaxCheckResult,
 } from './syntaxCheck.js';
@@ -20,6 +21,7 @@ export {
 export {
   parseLatexOutline,
   buildOutlineTree,
+  MAX_OUTLINE_SECTIONS,
   SECTION_LEVEL,
   type SectionCommand,
   type LatexSection,

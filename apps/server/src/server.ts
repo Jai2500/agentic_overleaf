@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import fastifyCompress from '@fastify/compress';
 import fastifyCookie from '@fastify/cookie';
 import fastifyCors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
@@ -179,6 +180,7 @@ export interface ServerConfig {
   compileTimeoutMs?: number;
   compileCacheDir?: string;
   compileRunner?: ServerCompileRunner;
+  allowUnsandboxedTectonic?: boolean;
   signingSecret?: string;
   pdfSigningSecret?: string;
   allowedOrigins?: string[];
@@ -309,6 +311,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     compileTimeoutMs: config.compileTimeoutMs,
     compileCacheDir: config.compileCacheDir,
     compileRunner: config.compileRunner,
+    allowUnsandboxedTectonic: config.allowUnsandboxedTectonic,
     pdfSigningSecret: config.pdfSigningSecret,
     signedTokens,
   });
@@ -354,7 +357,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   const app = Fastify({
     logger: config.logger ?? false,
     bodyLimit: DEFAULT_BODY_LIMIT_BYTES,
-    trustProxy: config.trustProxy ?? 'loopback',
+    trustProxy: config.trustProxy ?? false,
     keepAliveTimeout: 5000,
   });
   const activeSseCleanups = new Set<() => void>();
@@ -377,6 +380,56 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     },
   });
   await app.register(fastifyCookie);
+  // Register onRoute BEFORE @fastify/compress so @fastify/compress's own onRoute hook sees
+  // `routeOptions.compress = false` on SSE streams and secret-bearing routes (BREACH defense).
+  app.addHook('onRoute', (routeOptions) => {
+    const url = (routeOptions.url ?? '').toLowerCase();
+    const methods = Array.isArray(routeOptions.method)
+      ? routeOptions.method.map((m) => m.toUpperCase())
+      : [String(routeOptions.method ?? '').toUpperCase()];
+    const isAuthOrSecretRoute =
+      url.startsWith('/api/v1/auth/') ||
+      url === '/api/v1/projects' ||
+      url === '/api/v1/projects/import-zip' ||
+      url === '/api/v1/projects/join' ||
+      url.endsWith('/manifest') ||
+      url.endsWith('/members') ||
+      url.endsWith('/policy') ||
+      url.includes('/events/sse') ||
+      url.includes('/invite') ||
+      url.includes('/token') ||
+      url.includes('/export.zip') ||
+      url.includes('/output.pdf') ||
+      url.includes('/git/') ||
+      (url.endsWith('/agents') && methods.includes('POST'));
+    if (isAuthOrSecretRoute) {
+      routeOptions.compress = false;
+    }
+  });
+  await app.register(fastifyCompress, {
+    global: true,
+    globalDecompression: false,
+    threshold: 1024,
+    respectNoTransform: true,
+    encodings: ['br', 'gzip', 'deflate'],
+    customTypes: (contentType: string) => {
+      const lower = contentType.toLowerCase();
+      if (
+        lower.includes('text/event-stream') ||
+        lower.startsWith('application/pdf') ||
+        lower.startsWith('image/') ||
+        lower.startsWith('application/zip') ||
+        lower.startsWith('application/x-zip') ||
+        lower.startsWith('application/x-git-') ||
+        lower.startsWith('application/octet-stream')
+      ) {
+        return false;
+      }
+      return /^(?:text\/|application\/(?:json|javascript|xml|x-javascript)|.*\+json|.*\+xml)/i.test(
+        lower,
+      );
+    },
+  });
   await app.register(fastifyWebsocket, {
     options: {
       maxPayload: MAX_WS_PAYLOAD_BYTES,
@@ -384,6 +437,7 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
   });
 
   // Cookie-authenticated CSRF protection on state-mutating requests (no Authorization: Bearer header)
+  // Fail-closed: require verified same-origin or allowed Origin/Referer on cookie-authenticated mutations.
   app.addHook('preHandler', async (req, reply) => {
     const method = req.method.toUpperCase();
     if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
@@ -404,6 +458,11 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
       typeof req.headers['sec-fetch-site'] === 'string'
         ? req.headers['sec-fetch-site'].trim().toLowerCase()
         : '';
+    const origin =
+      typeof req.headers.origin === 'string' && req.headers.origin.trim()
+        ? req.headers.origin.trim()
+        : undefined;
+
     if (secFetchSite === 'cross-site') {
       return reply.code(403).send({
         error: {
@@ -412,12 +471,48 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
         },
       });
     }
-    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (origin && !isOriginAllowed(origin, req.host, req.protocol)) {
+
+    if (secFetchSite === 'same-site') {
+      if (!origin || !isOriginAllowed(origin, req.host, req.protocol)) {
+        return reply.code(403).send({
+          error: {
+            code: 'csrf_origin_rejected',
+            message: 'Same-site cookie-authenticated mutation requires an allowed Origin header',
+          },
+        });
+      }
+      return;
+    }
+
+    if (secFetchSite === 'same-origin') {
+      if (origin && !isOriginAllowed(origin, req.host, req.protocol)) {
+        return reply.code(403).send({
+          error: {
+            code: 'csrf_origin_rejected',
+            message: 'Cross-origin cookie-authenticated mutation rejected',
+          },
+        });
+      }
+      return;
+    }
+
+    // Sec-Fetch-Site is absent, 'none', or unrecognized -> fail closed unless Origin (or Referer origin) is present & allowed
+    let candidateOrigin = origin;
+    if (!candidateOrigin && typeof req.headers.referer === 'string' && req.headers.referer.trim()) {
+      try {
+        const parsedReferer = new URL(req.headers.referer.trim());
+        if (parsedReferer.protocol === 'http:' || parsedReferer.protocol === 'https:') {
+          candidateOrigin = parsedReferer.origin;
+        }
+      } catch {
+        candidateOrigin = undefined;
+      }
+    }
+    if (!candidateOrigin || !isOriginAllowed(candidateOrigin, req.host, req.protocol)) {
       return reply.code(403).send({
         error: {
           code: 'csrf_origin_rejected',
-          message: 'Cross-origin cookie-authenticated mutation rejected',
+          message: 'Cookie-authenticated mutation requires verified same-origin headers',
         },
       });
     }
@@ -527,6 +622,24 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
     isOriginAllowed,
     publicOrigin: config.publicOrigin,
     principalStreamCleanups,
+    onSessionRevoked: (tokenId: string) => {
+      crdt.disconnectSessionToken(tokenId, 'Session logged out');
+      for (const [principalId, handles] of Array.from(principalStreamCleanups.entries())) {
+        for (const h of Array.from(handles)) {
+          if (h.tokenId === tokenId) {
+            handles.delete(h);
+            try {
+              h.close();
+            } catch {
+              // ignore close errors
+            }
+          }
+        }
+        if (handles.size === 0) {
+          principalStreamCleanups.delete(principalId);
+        }
+      }
+    },
   });
 
   // Register Read-Only & Proposal-Push Git Smart HTTP routes under `/git/:projectId(.git)/*`
@@ -548,21 +661,28 @@ export async function createServer(config: ServerConfig): Promise<ColatexServerI
       root: resolvedStaticDir,
       prefix: '/',
       wildcard: true,
+      dotfiles: 'ignore',
       cacheControl: false,
-      setHeaders: (res, filePath) => {
+      setHeaders: (reply, filePath) => {
         const relPath = path.relative(resolvedStaticDir, filePath).split(path.sep).join('/');
         if (relPath === 'index.html' || relPath.endsWith('.html')) {
-          res.setHeader('Cache-Control', NO_CACHE_HEADER);
+          reply.header('Cache-Control', NO_CACHE_HEADER);
         } else if (relPath.startsWith('assets/')) {
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          reply.header('Cache-Control', 'public, max-age=31536000, immutable');
         } else {
-          res.setHeader('Cache-Control', 'no-cache');
+          reply.header('Cache-Control', 'no-cache');
         }
       },
     });
     app.setNotFoundHandler((req, reply) => {
       const pathname = (req.url.split('?')[0] ?? req.url).trim();
+      const isGetOrHead = req.method === 'GET' || req.method === 'HEAD';
+      const hasDotSegment = pathname
+        .split('/')
+        .some((seg) => seg.startsWith('.') || seg.toLowerCase().startsWith('%2e'));
       if (
+        !isGetOrHead ||
+        hasDotSegment ||
         pathname.startsWith('/api/') ||
         pathname.startsWith('/mcp') ||
         pathname.startsWith('/ws/') ||

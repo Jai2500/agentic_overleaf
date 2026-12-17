@@ -6,6 +6,7 @@ import { PrincipalAvatar } from '../components/PrincipalBadge';
 interface TrackedChangeCardProps {
   change: ResolvedTrackedChange;
   isActive: boolean;
+  canEdit?: boolean;
   showConnectorLine?: boolean;
   onSelect: () => void;
   onJumpToLine: () => void;
@@ -16,6 +17,7 @@ interface TrackedChangeCardProps {
 export const TrackedChangeCard: React.FC<TrackedChangeCardProps> = ({
   change,
   isActive,
+  canEdit = false,
   showConnectorLine = false,
   onSelect,
   onJumpToLine,
@@ -143,49 +145,51 @@ export const TrackedChangeCard: React.FC<TrackedChangeCardProps> = ({
             minute: '2-digit',
           })}
         </span>
-        <div className="flex items-center gap-1.5">
-          {isStale ? (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onReject();
-              }}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 text-amber-800 hover:bg-red-50 hover:text-red-700 hover:border-red-200 text-[10.5px] font-medium transition-colors"
-              title="Discard stale tracked change without modifying canonical source"
-            >
-              <X className="w-3 h-3" />
-              Discard
-            </button>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onAccept();
-                }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10.5px] font-medium hover:bg-emerald-700 transition-colors"
-                title="Accept tracked change into LaTeX source"
-              >
-                <Check className="w-3 h-3" />
-                Accept
-              </button>
+        {canEdit && (
+          <div className="flex items-center gap-1.5">
+            {isStale ? (
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   onReject();
                 }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-gray-200 bg-white text-gray-700 hover:bg-red-50 hover:text-red-700 hover:border-red-200 text-[10.5px] font-medium transition-colors"
-                title="Reject tracked change"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 text-amber-800 hover:bg-red-50 hover:text-red-700 hover:border-red-200 text-[10.5px] font-medium transition-colors"
+                title="Discard stale tracked change without modifying canonical source"
               >
                 <X className="w-3 h-3" />
-                Reject
+                Discard
               </button>
-            </>
-          )}
-        </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onAccept();
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10.5px] font-medium hover:bg-emerald-700 transition-colors"
+                  title="Accept tracked change into LaTeX source"
+                >
+                  <Check className="w-3 h-3" />
+                  Accept
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onReject();
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-gray-200 bg-white text-gray-700 hover:bg-red-50 hover:text-red-700 hover:border-red-200 text-[10.5px] font-medium transition-colors"
+                  title="Reject tracked change"
+                >
+                  <X className="w-3 h-3" />
+                  Reject
+                </button>
+              </>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

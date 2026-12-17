@@ -84,27 +84,18 @@ function buildXtermTheme(theme: ThemeDefinition): ITheme {
   };
 }
 
-export function isTerminalToggleShortcut(e: {
-  ctrlKey: boolean;
-  altKey: boolean;
-  metaKey: boolean;
-  code?: string;
-  key?: string;
-}): boolean {
-  return Boolean(
-    e.ctrlKey &&
-      !e.altKey &&
-      !e.metaKey &&
-      (e.code === 'Backquote' || e.key === '`' || e.key === '~'),
-  );
-}
+import { isTerminalToggleShortcut } from '../utils/shortcuts';
+export { isTerminalToggleShortcut };
 
 interface LocalTerminalDrawerProps {
   projectId: string;
 }
 
 export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projectId }) => {
-  const daemon = useWorkspaceStore((s) => s.daemon);
+  const daemonStatus = useWorkspaceStore((s) => s.daemon.status);
+  const daemonTerminalEnabled = useWorkspaceStore((s) => s.daemon.terminalEnabled);
+  const daemonUrl = useWorkspaceStore((s) => s.daemon.daemonUrl);
+  const daemonPairingToken = useWorkspaceStore((s) => s.daemon.pairingToken);
   const terminalDrawerOpen = useWorkspaceStore((s) => s.terminalDrawerOpen);
   const terminalDrawerHeight = useWorkspaceStore((s) => s.terminalDrawerHeight);
   const terminalDock = useWorkspaceStore((s) => s.terminalDock);
@@ -134,8 +125,8 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
   const [hasActivated, setHasActivated] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  const daemonConnected = daemon.status === 'connected' || daemon.status === 'compiling';
-  const terminalAvailable = daemonConnected && daemon.terminalEnabled;
+  const daemonConnected = daemonStatus === 'connected' || daemonStatus === 'compiling';
+  const terminalAvailable = daemonConnected && daemonTerminalEnabled;
   const sessionActive = hasActivated && terminalAvailable;
 
   // Activate persistent session on first open while terminal is available; reset if daemon disconnects
@@ -226,7 +217,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
 
     const cols = term.cols || 100;
     const rows = term.rows || 24;
-    const wsUrl = buildDaemonTerminalWsUrl(daemon.daemonUrl, cols, rows, daemon.pairingToken);
+    const wsUrl = buildDaemonTerminalWsUrl(daemonUrl, cols, rows, daemonPairingToken);
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
@@ -312,7 +303,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
       fitAddonRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionActive, daemon.daemonUrl, daemon.pairingToken, sessionNonce]);
+  }, [sessionActive, daemonUrl, daemonPairingToken, sessionNonce]);
 
   // Refit and focus terminal immediately whenever drawer toggles open or switches dock mode
   useEffect(() => {
@@ -375,7 +366,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
   }, []);
 
   const handleCopyEnableCommand = async () => {
-    const cmd = buildDaemonTerminalLaunchCommand(projectId, undefined, daemon.pairingToken);
+    const cmd = buildDaemonTerminalLaunchCommand(projectId, undefined, daemonPairingToken);
     try {
       await navigator.clipboard.writeText(cmd);
       setCopiedCmd(true);
@@ -388,7 +379,7 @@ export const LocalTerminalDrawer: React.FC<LocalTerminalDrawerProps> = ({ projec
   // Keep mounted via CSS `hidden` once activated so Ctrl+` hides without killing bash/Claude!
   if (!terminalDrawerOpen && !sessionActive) return null;
 
-  const enableCmd = buildDaemonTerminalLaunchCommand(projectId, undefined, daemon.pairingToken);
+  const enableCmd = buildDaemonTerminalLaunchCommand(projectId, undefined, daemonPairingToken);
   const isSideDocked = terminalDock === 'left' || terminalDock === 'right';
   const isFloating = terminalDock === 'float';
   const isNarrowLayout =

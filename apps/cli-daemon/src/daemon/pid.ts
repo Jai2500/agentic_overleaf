@@ -46,6 +46,10 @@ export async function readDaemonPidFile(
 ): Promise<DaemonPidRecord | null> {
   const pidFile = resolveDaemonPidFilePath(port, cacheRoot);
   try {
+    const stat = await fs.lstat(pidFile);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return null;
+    }
     const raw = await fs.readFile(pidFile, 'utf8');
     const parsed = JSON.parse(raw) as Partial<DaemonPidRecord>;
     if (
@@ -74,6 +78,14 @@ export async function removeDaemonPidFile(
   expectedPid?: number,
 ): Promise<void> {
   const pidFile = resolveDaemonPidFilePath(port, cacheRoot);
+  try {
+    const stat = await fs.lstat(pidFile);
+    if (stat.isSymbolicLink()) {
+      return;
+    }
+  } catch {
+    return;
+  }
   if (expectedPid !== undefined) {
     const existing = await readDaemonPidFile(port, cacheRoot);
     if (existing && existing.pid !== expectedPid) {
@@ -95,7 +107,26 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 /**
- * Best-effort verification on Linux that `pid` still belongs to a `colatex` / `node` process
+ * Strictly verify that a process cmdline belongs to a CoLaTeX daemon process (never matching
+ * bare `node` such as `node server.js`, so PID reuse can never kill unrelated Node servers/tools).
+ */
+export function isLikelyColatexCmdline(cmdline: string): boolean {
+  const normalized = cmdline.replace(/\0+/g, ' ').trim().toLowerCase();
+  if (!normalized) return false;
+  const hasColatexMarker =
+    /\bcolatex\b/.test(normalized) ||
+    normalized.includes('cli-daemon') ||
+    normalized.includes('@colatex/');
+  if (!hasColatexMarker) return false;
+  return (
+    /\bdaemon\b/.test(normalized) ||
+    normalized.includes('cli-daemon') ||
+    /(?:^|[\s/\\])colatex(?:\.js|\.mjs|\.cjs)?(?:\s|$)/.test(normalized)
+  );
+}
+
+/**
+ * Best-effort verification on Linux that `pid` still belongs to a `colatex` daemon process
  * (by inspecting `/proc/<pid>/cmdline`) so recycled OS PIDs are never signaled by mistake.
  */
 export async function isLikelyColatexProcess(pid: number): Promise<boolean> {
@@ -103,9 +134,7 @@ export async function isLikelyColatexProcess(pid: number): Promise<boolean> {
   if (process.platform !== 'linux') return true;
   try {
     const raw = await fs.readFile(`/proc/${pid}/cmdline`);
-    const cmdline = raw.toString('utf8').replace(/\0+/g, ' ').trim().toLowerCase();
-    if (!cmdline) return false;
-    return cmdline.includes('colatex') || cmdline.includes('node');
+    return isLikelyColatexCmdline(raw.toString('utf8'));
   } catch {
     // ENOENT/ESRCH (exited) or EACCES (owned by another user) -> never signal
     return false;
@@ -153,7 +182,7 @@ export async function stopDaemonByPort(options: {
       pid: record.pid,
       port,
       pidFile,
-      message: `Cleaned up stale PID file for port ${port} (PID ${record.pid} is not a CoLaTeX/Node process; skipped SIGTERM).`,
+      message: `Cleaned up stale PID file for port ${port} (PID ${record.pid} is not a CoLaTeX daemon process; skipped SIGTERM).`,
     };
   }
 

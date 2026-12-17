@@ -57,6 +57,7 @@ const CoupledThreadBody: React.FC<{
   project: Project;
   thread: DiscussionThread;
   linkedProposal?: Proposal | null;
+  canEdit: boolean;
   canComment: boolean;
   principalsById: Map<string, Principal>;
   focusComposerNonce: number;
@@ -65,6 +66,7 @@ const CoupledThreadBody: React.FC<{
   project,
   thread,
   linkedProposal,
+  canEdit,
   canComment,
   principalsById,
   focusComposerNonce,
@@ -115,16 +117,22 @@ const CoupledThreadBody: React.FC<{
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!body.trim() || !canComment) return;
+    const effectiveMsgType: DiscussionMessageType =
+      msgType === 'decision' && !canEdit ? 'comment' : msgType;
     const mentions = Array.from(body.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]);
-    await postMessage.mutateAsync({
-      message_type: msgType,
-      body_md: body.trim(),
-      mentions,
-      referenced_hunk_ids: [],
-      linked_proposal_ids: linkedProposal ? [linkedProposal.id] : [],
-    });
-    setBody('');
-    setMsgType('comment');
+    try {
+      await postMessage.mutateAsync({
+        message_type: effectiveMsgType,
+        body_md: body.trim(),
+        mentions,
+        referenced_hunk_ids: [],
+        linked_proposal_ids: linkedProposal ? [linkedProposal.id] : [],
+      });
+      setBody('');
+      setMsgType('comment');
+    } catch {
+      // Mutation error surfaced via postMessage state
+    }
   };
 
   return (
@@ -203,10 +211,12 @@ const CoupledThreadBody: React.FC<{
               <Lock className="w-3.5 h-3.5 text-violet-600" />
               Blind Round-1 Active
             </span>
-            {canComment && (
+            {canEdit && (
               <button
                 type="button"
-                onClick={() => void updateStage.mutateAsync({ stage: 'critique' })}
+                onClick={() =>
+                  void updateStage.mutateAsync({ stage: 'critique' }).catch(() => {})
+                }
                 className="px-2 py-0.5 rounded bg-violet-600 text-white text-[10px] font-medium hover:bg-violet-700"
               >
                 Reveal &amp; Advance
@@ -373,7 +383,7 @@ const CoupledThreadBody: React.FC<{
               <option value="comment">Comment</option>
               <option value="question">Question</option>
               <option value="critique">Critique</option>
-              <option value="decision">Decision</option>
+              {canEdit && <option value="decision">Decision</option>}
             </select>
             <button
               type="submit"
@@ -402,7 +412,7 @@ export const OrchestrationDiscussionCompanion: React.FC<
   onSelectProposalById,
   onSwitchCompanionTab,
 }) => {
-  const { canComment } = getRoleCapabilities(currentUserRole);
+  const { canEdit, canComment } = getRoleCapabilities(currentUserRole);
   const createDiscussion = useCreateDiscussion(project.id);
   const [starterBody, setStarterBody] = useState('');
   const [starterError, setStarterError] = useState<string | null>(null);
@@ -445,6 +455,7 @@ export const OrchestrationDiscussionCompanion: React.FC<
           project={project}
           thread={selectedItem.linkedDiscussion}
           linkedProposal={proposal}
+          canEdit={canEdit}
           canComment={canComment}
           principalsById={principalsById}
           focusComposerNonce={focusComposerNonce}

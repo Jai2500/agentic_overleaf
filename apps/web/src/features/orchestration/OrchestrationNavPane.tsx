@@ -53,9 +53,11 @@ import {
   type TriageQueueItem,
   type TriageQuickFilter,
 } from './triageQueue';
+import { sanitizePromptField } from '../../utils/security';
 
 interface OrchestrationNavPaneProps {
   project: Project;
+  currentPrincipalId: string;
   currentUserRole?: ProjectMemberRole;
   width: number;
   principalsById: Map<string, Principal>;
@@ -106,6 +108,7 @@ function heatBarClass(heat: SectionActivityEntry['heat']): string {
 
 export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
   project,
+  currentPrincipalId,
   currentUserRole,
   width,
   principalsById,
@@ -128,14 +131,15 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
   onOpenDiscussionThread,
 }) => {
   const queryClient = useQueryClient();
-  const { canEdit, canComment, canManageAgents } = getRoleCapabilities(currentUserRole);
+  const { isOwner, canEdit, canComment, canManagePolicy, canManageAgents } =
+    getRoleCapabilities(currentUserRole);
   const navTab = useWorkspaceStore((s) => s.orchestrationNavTab);
   const setNavTab = useWorkspaceStore((s) => s.setOrchestrationNavTab);
   const sectionFilter = useWorkspaceStore((s) => s.orchestrationSectionFilter);
   const setSectionFilter = useWorkspaceStore((s) => s.setOrchestrationSectionFilter);
   const agentFilter = useWorkspaceStore((s) => s.orchestrationAgentFilter);
   const setAgentFilter = useWorkspaceStore((s) => s.setOrchestrationAgentFilter);
-  const daemon = useWorkspaceStore((s) => s.daemon);
+  const daemonTerminalEnabled = useWorkspaceStore((s) => s.daemon.terminalEnabled);
   const setTerminalDrawerOpen = useWorkspaceStore((s) => s.setTerminalDrawerOpen);
 
   const updatePolicy = useUpdateProjectPolicy(project.id);
@@ -830,8 +834,8 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
                 <Shield className="w-3.5 h-3.5 text-indigo-600" />
                 Project Guardrails
               </span>
-              {!canManageAgents && (
-                <span className="text-[10px] text-gray-400">Read-only</span>
+              {!canManagePolicy && (
+                <span className="text-[10px] text-gray-400">Owner only</span>
               )}
             </div>
 
@@ -840,10 +844,12 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
                 <span className="text-gray-600">Pause all agent writes</span>
                 <input
                   type="checkbox"
-                  disabled={!canManageAgents || updatePolicy.isPending}
+                  disabled={!canManagePolicy || updatePolicy.isPending}
                   checked={Boolean(project.policy?.agents_paused)}
                   onChange={(e) =>
-                    void updatePolicy.mutateAsync({ agents_paused: e.target.checked })
+                    void updatePolicy
+                      .mutateAsync({ agents_paused: e.target.checked })
+                      .catch(() => {})
                   }
                   className="rounded border-gray-300 text-indigo-600"
                 />
@@ -853,10 +859,12 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
                 <span className="text-gray-600">Read-only lock</span>
                 <input
                   type="checkbox"
-                  disabled={!canManageAgents || updatePolicy.isPending}
+                  disabled={!canManagePolicy || updatePolicy.isPending}
                   checked={Boolean(project.policy?.agents_read_only)}
                   onChange={(e) =>
-                    void updatePolicy.mutateAsync({ agents_read_only: e.target.checked })
+                    void updatePolicy
+                      .mutateAsync({ agents_read_only: e.target.checked })
+                      .catch(() => {})
                   }
                   className="rounded border-gray-300 text-indigo-600"
                 />
@@ -865,14 +873,16 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <span className="text-gray-600">Default visibility</span>
                 <select
-                  disabled={!canManageAgents || updatePolicy.isPending}
+                  disabled={!canManagePolicy || updatePolicy.isPending}
                   value={project.policy?.default_proposal_visibility ?? 'team_visible'}
                   onChange={(e) =>
-                    void updatePolicy.mutateAsync({
-                      default_proposal_visibility: e.target.value as
-                        | 'team_visible'
-                        | 'owner_staged',
-                    })
+                    void updatePolicy
+                      .mutateAsync({
+                        default_proposal_visibility: e.target.value as
+                          | 'team_visible'
+                          | 'owner_staged',
+                      })
+                      .catch(() => {})
                   }
                   className="rounded border border-gray-200 bg-gray-50 px-1.5 py-0.5 text-[10.5px]"
                 >
@@ -988,16 +998,19 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
                       <Filter className="w-2.5 h-2.5" />
                       {isFiltered ? 'Show All' : 'Filter Queue'}
                     </button>
-                    {canManageAgents && (
+                    {canManageAgents &&
+                      (isOwner || agent.owner_user_id === currentPrincipalId) && (
                       <>
                         <button
                           type="button"
                           disabled={updateAgent.isPending}
                           onClick={() =>
-                            void updateAgent.mutateAsync({
-                              agentId: agent.id,
-                              input: { status: isPaused ? 'active' : 'paused' },
-                            })
+                            void updateAgent
+                              .mutateAsync({
+                                agentId: agent.id,
+                                input: { status: isPaused ? 'active' : 'paused' },
+                              })
+                              .catch(() => {})
                           }
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-gray-200 bg-white text-[10px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
                         >
@@ -1017,10 +1030,12 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
                                 `Revoke token for ${agent.display_name}? It will no longer be able to connect.`,
                               )
                             ) {
-                              void updateAgent.mutateAsync({
-                                agentId: agent.id,
-                                input: { status: 'revoked' },
-                              });
+                              void updateAgent
+                                .mutateAsync({
+                                  agentId: agent.id,
+                                  input: { status: 'revoked' },
+                                })
+                                .catch(() => {});
                             }
                           }}
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-red-200 bg-white text-[10px] font-medium text-red-600 hover:bg-red-50 disabled:opacity-50"
@@ -1095,8 +1110,10 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
                           section: sec,
                           instruction: promptInstruction,
                         })
-                      : `In CoLaTeX project \`${project.id}\`, sync workspace (\`colatex workspace sync\` or MCP \`list_sections\`). Task: ${
-                          promptInstruction.trim() || 'Review open proposals and manuscript clarity.'
+                      : `In CoLaTeX project \`${sanitizePromptField(project.id, 80)}\`, sync workspace (\`colatex workspace sync\` or MCP \`list_sections\`). Task: ${
+                          promptInstruction.trim()
+                            ? sanitizePromptField(promptInstruction, 600)
+                            : 'Review open proposals and manuscript clarity.'
                         } Submit changes via MCP \`create_proposal\`.`;
                     void copyText('fleet-prompt', prompt);
                   }}
@@ -1120,7 +1137,7 @@ export const OrchestrationNavPane: React.FC<OrchestrationNavPaneProps> = ({
                     Post @Directive
                   </button>
                 )}
-                {daemon.terminalEnabled && (
+                {daemonTerminalEnabled && (
                   <button
                     type="button"
                     onClick={() => setTerminalDrawerOpen(true)}

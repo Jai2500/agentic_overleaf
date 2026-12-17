@@ -120,11 +120,28 @@ export interface KatexRendererLike {
   ) => string;
 }
 
+export const MAX_INLINE_PARSE_LINE_LENGTH = 8_192;
+export const MAX_LINK_URL_SCAN = 2_048;
+export const MAX_KATEX_INLINE_EXPR_LENGTH = 4_096;
+export const MAX_KATEX_DISPLAY_EXPR_LENGTH = 8_192;
+export const KATEX_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+export const MAX_BLOCK_WIDGETS_PER_DOC = 200;
+export const MAX_TABLE_WIDGET_ROWS = 100;
+export const MAX_TABLE_WIDGET_CELLS = 1_000;
+export const MAX_TABLE_KATEX_EXPRESSIONS = 100;
+
+const MAX_LINK_PAREN_DEPTH = 8;
+
 const KATEX_CACHE_MAX = 500;
 const katexHtmlCache = new Map<string, string>();
+let katexCacheBytes = 0;
 let katexInstance: KatexRendererLike | null = null;
 let katexLoadPromise: Promise<KatexRendererLike | null> | null = null;
 const katexReadyListeners = new Set<() => void>();
+
+function katexEntryBytes(key: string, value: string): number {
+  return (key.length + value.length) * 2;
+}
 
 export const katexLoadedEffect = StateEffect.define<void>();
 
@@ -172,13 +189,19 @@ export function ensureKatexLoaded(onReady?: () => void): Promise<KatexRendererLi
 /**
  * Renders LaTeX math via KaTeX using strict safe options (`trust: false`,
  * `throwOnError: false`, `maxExpand: 200`, `maxSize: 100`) backed by a bounded
- * 500-entry LRU cache. Returns `null` while KaTeX is still lazy-loading.
+ * 500-entry / 4 MB LRU cache. Returns `null` while KaTeX is still lazy-loading
+ * or when `expr` exceeds the per-mode length cap.
  */
 export function renderKatexSafe(
   expr: string,
   displayMode: boolean,
   overrideRenderer?: KatexRendererLike | null,
 ): string | null {
+  const maxExprLength = displayMode
+    ? MAX_KATEX_DISPLAY_EXPR_LENGTH
+    : MAX_KATEX_INLINE_EXPR_LENGTH;
+  if (expr.length > maxExprLength) return null;
+
   const renderer = overrideRenderer !== undefined ? overrideRenderer : katexInstance;
   if (!renderer) return null;
 
@@ -203,13 +226,25 @@ export function renderKatexSafe(
       maxSize: 100,
     });
     if (overrideRenderer === undefined) {
-      if (katexHtmlCache.size >= KATEX_CACHE_MAX) {
-        const oldestKey = katexHtmlCache.keys().next().value;
-        if (oldestKey !== undefined) {
-          katexHtmlCache.delete(oldestKey);
+      const entryBytes = katexEntryBytes(cacheKey, html);
+      if (entryBytes <= KATEX_CACHE_MAX_BYTES) {
+        while (
+          katexHtmlCache.size >= KATEX_CACHE_MAX ||
+          (katexHtmlCache.size > 0 && katexCacheBytes + entryBytes > KATEX_CACHE_MAX_BYTES)
+        ) {
+          const oldestEntry = katexHtmlCache.entries().next().value as
+            | [string, string]
+            | undefined;
+          if (!oldestEntry) break;
+          katexHtmlCache.delete(oldestEntry[0]);
+          katexCacheBytes = Math.max(
+            0,
+            katexCacheBytes - katexEntryBytes(oldestEntry[0], oldestEntry[1]),
+          );
         }
+        katexHtmlCache.set(cacheKey, html);
+        katexCacheBytes += entryBytes;
       }
-      katexHtmlCache.set(cacheKey, html);
     }
     return html;
   } catch {
@@ -219,6 +254,11 @@ export function renderKatexSafe(
 
 export function clearKatexRenderCache(): void {
   katexHtmlCache.clear();
+  katexCacheBytes = 0;
+}
+
+export function getKatexRenderCacheStats(): { entries: number; bytes: number } {
+  return { entries: katexHtmlCache.size, bytes: katexCacheBytes };
 }
 
 const OPEN_FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
@@ -251,15 +291,45 @@ function findUnescapedDoubleDollar(text: string, fromIndex = 0, endOffset = text
   return -1;
 }
 
+interface LineScanMemo {
+  noCodeCloser: Set<number>;
+  noDisplayMath: boolean;
+  noInlineMath: boolean;
+  noCloseBracket: boolean;
+  noCloseParen: boolean;
+  noBoldStar: boolean;
+  noBoldUnderscore: boolean;
+  noStrike: boolean;
+  noItalicStar: boolean;
+  noItalicUnderscore: boolean;
+}
+
+function createLineScanMemo(): LineScanMemo {
+  return {
+    noCodeCloser: new Set<number>(),
+    noDisplayMath: false,
+    noInlineMath: false,
+    noCloseBracket: false,
+    noCloseParen: false,
+    noBoldStar: false,
+    noBoldUnderscore: false,
+    noStrike: false,
+    noItalicStar: false,
+    noItalicUnderscore: false,
+  };
+}
+
 function matchInlineCodeSpan(
   text: string,
   start: number,
   endOffset: number,
+  memo?: LineScanMemo,
 ): { to: number; contentFrom: number; contentTo: number } | null {
   if (text[start] !== '`') return null;
   let tickEnd = start;
   while (tickEnd < endOffset && text[tickEnd] === '`') tickEnd += 1;
   const tickLen = tickEnd - start;
+  if (memo?.noCodeCloser.has(tickLen)) return null;
   const delim = '`'.repeat(tickLen);
 
   let searchFrom = tickEnd;
@@ -277,6 +347,7 @@ function matchInlineCodeSpan(
     }
     searchFrom = candidate + 1;
   }
+  memo?.noCodeCloser.add(tickLen);
   return null;
 }
 
@@ -284,9 +355,15 @@ function matchDisplayMathSpan(
   text: string,
   start: number,
   endOffset: number,
+  memo?: LineScanMemo,
 ): { to: number; contentFrom: number; contentTo: number; expr: string } | null {
   if (start + 1 >= endOffset || text[start] !== '$' || text[start + 1] !== '$') return null;
+  if (memo?.noDisplayMath) return null;
   const closeIdx = findUnescapedDoubleDollar(text, start + 2, endOffset);
+  if (closeIdx === -1) {
+    if (memo) memo.noDisplayMath = true;
+    return null;
+  }
   if (closeIdx > start + 2) {
     const expr = text.slice(start + 2, closeIdx).trim();
     if (expr.length > 0) {
@@ -305,10 +382,12 @@ function matchInlineMathSpan(
   text: string,
   start: number,
   endOffset: number,
+  memo?: LineScanMemo,
 ): { to: number; contentFrom: number; contentTo: number; expr: string } | null {
   if (text[start] !== '$' || (start + 1 < endOffset && text[start + 1] === '$')) return null;
   const nextCh = start + 1 < endOffset ? text[start + 1] : undefined;
   if (!nextCh || nextCh === ' ' || nextCh === '\t') return null;
+  if (memo?.noInlineMath) return null;
 
   for (let j = start + 1; j < endOffset; j += 1) {
     if (text[j] === '\\') {
@@ -336,13 +415,19 @@ function matchInlineMathSpan(
       }
     }
   }
+  if (memo) memo.noInlineMath = true;
   return null;
 }
 
-function skipAtomicSpan(text: string, index: number, endOffset: number): number {
+function skipAtomicSpan(
+  text: string,
+  index: number,
+  endOffset: number,
+  memo?: LineScanMemo,
+): number {
   const ch = text[index];
   if (ch === '`') {
-    const code = matchInlineCodeSpan(text, index, endOffset);
+    const code = matchInlineCodeSpan(text, index, endOffset, memo);
     if (code) return code.to;
     let tickEnd = index;
     while (tickEnd < endOffset && text[tickEnd] === '`') tickEnd += 1;
@@ -350,10 +435,10 @@ function skipAtomicSpan(text: string, index: number, endOffset: number): number 
   }
   if (ch === '$') {
     if (index + 1 < endOffset && text[index + 1] === '$') {
-      const dm = matchDisplayMathSpan(text, index, endOffset);
+      const dm = matchDisplayMathSpan(text, index, endOffset, memo);
       if (dm) return dm.to;
     } else {
-      const im = matchInlineMathSpan(text, index, endOffset);
+      const im = matchInlineMathSpan(text, index, endOffset, memo);
       if (im) return im.to;
     }
   }
@@ -443,8 +528,10 @@ export function findMultiLineMathBlocks(
     }
 
     let closedAt = -1;
+    let stoppedAtFenceLine = -1;
     for (let j = ln + 1; j <= lineCount; j += 1) {
       if ((resolvedFences.get(j)?.state ?? 'none') !== 'none') {
+        stoppedAtFenceLine = j;
         break;
       }
       const curLine = getLine(j);
@@ -473,6 +560,12 @@ export function findMultiLineMathBlocks(
         });
       }
       ln = closedAt;
+    } else if (stoppedAtFenceLine !== -1) {
+      // No closing `$$` existed before the fence; advance past scanned lines for O(Lines) bound
+      ln = stoppedAtFenceLine;
+    } else {
+      // Reached EOF without finding any closing `$$`; no later opening can close either
+      break;
     }
   }
 
@@ -487,8 +580,9 @@ export function findMultiLineMathBlocks(
  */
 export function splitTableRowCells(line: string): string[] {
   const trimmed = line.trim();
-  if (!trimmed) return [];
+  if (!trimmed || trimmed.length > MAX_INLINE_PARSE_LINE_LENGTH) return [];
 
+  const memo = createLineScanMemo();
   const pipePositions: number[] = [];
   for (let i = 0; i < trimmed.length; i += 1) {
     const ch = trimmed[i];
@@ -497,7 +591,7 @@ export function splitTableRowCells(line: string): string[] {
       continue;
     }
     if (ch === '`' || ch === '$') {
-      const skipTo = skipAtomicSpan(trimmed, i, trimmed.length);
+      const skipTo = skipAtomicSpan(trimmed, i, trimmed.length, memo);
       if (skipTo !== -1) {
         i = skipTo - 1;
         continue;
@@ -553,10 +647,9 @@ function parseTableDelimiterRow(line: string): TableColumnAlign[] | null {
 }
 
 function cellContainsMath(cell: string): boolean {
-  if (!cell.includes('$')) return false;
-  return parseMarkdownInline(cell).some(
-    (tok) => tok.kind === 'math_inline' || tok.kind === 'math_display',
-  );
+  const first = cell.indexOf('$');
+  if (first === -1) return false;
+  return cell.indexOf('$', first + 1) !== -1;
 }
 
 /**
@@ -573,13 +666,21 @@ export function findMarkdownTables(
   const resolvedMath =
     mathBlocks ?? findMultiLineMathBlocks(lineCount, getLine, resolvedFences);
 
-  const isExcludedLine = (ln: number): boolean => {
-    if ((resolvedFences.get(ln)?.state ?? 'none') !== 'none') return true;
-    for (const m of resolvedMath) {
-      if (ln >= m.startLine && ln <= m.endLine) return true;
+  // Pre-build O(Lines) exclusion mask so checking fence/math membership is O(1) per line
+  const excludedMask = new Uint8Array(lineCount + 1);
+  for (let ln = 1; ln <= lineCount; ln += 1) {
+    if ((resolvedFences.get(ln)?.state ?? 'none') !== 'none') {
+      excludedMask[ln] = 1;
     }
-    return false;
-  };
+  }
+  for (const m of resolvedMath) {
+    const start = Math.max(1, m.startLine);
+    const end = Math.min(lineCount, m.endLine);
+    for (let ln = start; ln <= end; ln += 1) {
+      excludedMask[ln] = 1;
+    }
+  }
+  const isExcludedLine = (ln: number): boolean => excludedMask[ln] === 1;
 
   const tables: MarkdownTableBlock[] = [];
 
@@ -670,6 +771,11 @@ export function parseMarkdownInline(
 ): MarkdownInlineToken[] {
   const tokens: MarkdownInlineToken[] = [];
   const len = Math.min(text.length, endOffset);
+  if (depth === 0 && len - startOffset > MAX_INLINE_PARSE_LINE_LENGTH) {
+    return tokens;
+  }
+
+  const memo = createLineScanMemo();
   let i = startOffset;
 
   while (i < len) {
@@ -683,7 +789,7 @@ export function parseMarkdownInline(
 
     // Inline code span: `...` (atomic leaf)
     if (ch === '`') {
-      const code = matchInlineCodeSpan(text, i, len);
+      const code = matchInlineCodeSpan(text, i, len, memo);
       if (code) {
         tokens.push({
           kind: 'code',
@@ -701,7 +807,7 @@ export function parseMarkdownInline(
 
     // Single-line display math: $$...$$ (atomic leaf)
     if (ch === '$' && i + 1 < len && text[i + 1] === '$') {
-      const dm = matchDisplayMathSpan(text, i, len);
+      const dm = matchDisplayMathSpan(text, i, len, memo);
       if (dm) {
         tokens.push({
           kind: 'math_display',
@@ -720,7 +826,7 @@ export function parseMarkdownInline(
 
     // Inline math: $...$ (atomic leaf; Pandoc/Obsidian rules avoid currency false positives)
     if (ch === '$' && (i + 1 >= len || text[i + 1] !== '$')) {
-      const im = matchInlineMathSpan(text, i, len);
+      const im = matchInlineMathSpan(text, i, len, memo);
       if (im) {
         tokens.push({
           kind: 'math_inline',
@@ -736,45 +842,78 @@ export function parseMarkdownInline(
     }
 
     // Inline link: [label](url) (skip image syntax `![alt](src)`)
-    if (ch === '[' && (i === 0 || text[i - 1] !== '!')) {
+    if (ch === '[' && !memo.noCloseBracket && (i === 0 || text[i - 1] !== '!')) {
       let closeBracket = -1;
+      let hitNestedOpen = false;
       for (let j = i + 1; j < len; j += 1) {
         if (text[j] === '\\') {
           j += 1;
           continue;
         }
         if (text[j] === '`' || text[j] === '$') {
-          const skipTo = skipAtomicSpan(text, j, len);
+          const skipTo = skipAtomicSpan(text, j, len, memo);
           if (skipTo !== -1) {
             j = skipTo - 1;
             continue;
           }
         }
-        if (text[j] === '[') break;
+        if (text[j] === '[') {
+          hitNestedOpen = true;
+          break;
+        }
         if (text[j] === ']') {
           closeBracket = j;
           break;
         }
       }
-      if (closeBracket > i + 1 && closeBracket + 1 < len && text[closeBracket + 1] === '(') {
+      if (closeBracket === -1 && !hitNestedOpen) {
+        memo.noCloseBracket = true;
+      }
+      if (
+        !memo.noCloseParen &&
+        closeBracket > i + 1 &&
+        closeBracket + 1 < len &&
+        text[closeBracket + 1] === '('
+      ) {
         let closeParen = -1;
         let parenDepth = 0;
-        for (let j = closeBracket + 2; j < len; j += 1) {
+        let hitWhitespace = false;
+        let hitDepthCap = false;
+        let sawCloseParen = false;
+        const urlScanLimit = Math.min(len, closeBracket + 2 + MAX_LINK_URL_SCAN);
+        for (let j = closeBracket + 2; j < urlScanLimit; j += 1) {
           const c = text[j];
           if (c === '\\') {
             j += 1;
             continue;
           }
-          if (c === ' ' || c === '\t') break;
+          if (c === ' ' || c === '\t') {
+            hitWhitespace = true;
+            break;
+          }
           if (c === '(') {
             parenDepth += 1;
+            if (parenDepth > MAX_LINK_PAREN_DEPTH) {
+              hitDepthCap = true;
+              break;
+            }
           } else if (c === ')') {
+            sawCloseParen = true;
             if (parenDepth === 0) {
               closeParen = j;
               break;
             }
             parenDepth -= 1;
           }
+        }
+        if (
+          closeParen === -1 &&
+          !hitWhitespace &&
+          !hitDepthCap &&
+          !sawCloseParen &&
+          urlScanLimit === len
+        ) {
+          memo.noCloseParen = true;
         }
         if (closeParen > closeBracket + 2) {
           const url = text.slice(closeBracket + 2, closeParen).trim();
@@ -800,7 +939,8 @@ export function parseMarkdownInline(
     // Bold: **text** or __text__
     if (
       i + 1 < len &&
-      ((ch === '*' && text[i + 1] === '*') || (ch === '_' && text[i + 1] === '_'))
+      ((ch === '*' && text[i + 1] === '*' && !memo.noBoldStar) ||
+        (ch === '_' && text[i + 1] === '_' && !memo.noBoldUnderscore))
     ) {
       const wordBoundOk = ch === '*' || !isWordChar(text[i - 1]);
       if (wordBoundOk && i + 2 < len && text[i + 2] !== ' ' && text[i + 2] !== '\t') {
@@ -811,7 +951,7 @@ export function parseMarkdownInline(
             continue;
           }
           if (text[j] === '`' || text[j] === '$') {
-            const skipTo = skipAtomicSpan(text, j, len);
+            const skipTo = skipAtomicSpan(text, j, len, memo);
             if (skipTo !== -1) {
               j = skipTo - 1;
               continue;
@@ -841,11 +981,13 @@ export function parseMarkdownInline(
           i = closeIdx + 2;
           continue;
         }
+        if (ch === '*') memo.noBoldStar = true;
+        else memo.noBoldUnderscore = true;
       }
     }
 
     // Strikethrough: ~~text~~
-    if (i + 1 < len && ch === '~' && text[i + 1] === '~') {
+    if (i + 1 < len && ch === '~' && text[i + 1] === '~' && !memo.noStrike) {
       if (i + 2 < len && text[i + 2] !== ' ' && text[i + 2] !== '\t') {
         let closeIdx = -1;
         for (let j = i + 2; j < len - 1; j += 1) {
@@ -854,7 +996,7 @@ export function parseMarkdownInline(
             continue;
           }
           if (text[j] === '`' || text[j] === '$') {
-            const skipTo = skipAtomicSpan(text, j, len);
+            const skipTo = skipAtomicSpan(text, j, len, memo);
             if (skipTo !== -1) {
               j = skipTo - 1;
               continue;
@@ -882,13 +1024,14 @@ export function parseMarkdownInline(
           i = closeIdx + 2;
           continue;
         }
+        memo.noStrike = true;
       }
     }
 
     // Italic: *text* or _text_
     if (
-      (ch === '*' && (i + 1 >= len || text[i + 1] !== '*')) ||
-      (ch === '_' && (i + 1 >= len || text[i + 1] !== '_'))
+      (ch === '*' && !memo.noItalicStar && (i + 1 >= len || text[i + 1] !== '*')) ||
+      (ch === '_' && !memo.noItalicUnderscore && (i + 1 >= len || text[i + 1] !== '_'))
     ) {
       const wordBoundOk = ch === '*' || !isWordChar(text[i - 1]);
       if (wordBoundOk && i + 1 < len && text[i + 1] !== ' ' && text[i + 1] !== '\t') {
@@ -899,7 +1042,7 @@ export function parseMarkdownInline(
             continue;
           }
           if (text[j] === '`' || text[j] === '$') {
-            const skipTo = skipAtomicSpan(text, j, len);
+            const skipTo = skipAtomicSpan(text, j, len, memo);
             if (skipTo !== -1) {
               j = skipTo - 1;
               continue;
@@ -929,6 +1072,8 @@ export function parseMarkdownInline(
           i = closeIdx + 1;
           continue;
         }
+        if (ch === '*') memo.noItalicStar = true;
+        else memo.noItalicUnderscore = true;
       }
     }
 
@@ -1101,13 +1246,12 @@ class CodeFenceLangWidget extends WidgetType {
   }
 }
 
-class KatexMathWidget extends WidgetType {
+export class KatexMathWidget extends WidgetType {
   constructor(
     private readonly expr: string,
     private readonly displayMode: boolean,
     private readonly html: string,
-    private readonly blockFrom?: number,
-    private readonly blockTo?: number,
+    private readonly isMultiLineBlock = false,
   ) {
     super();
   }
@@ -1117,26 +1261,29 @@ class KatexMathWidget extends WidgetType {
       this.expr === other.expr &&
       this.displayMode === other.displayMode &&
       this.html === other.html &&
-      this.blockFrom === other.blockFrom &&
-      this.blockTo === other.blockTo
+      this.isMultiLineBlock === other.isMultiLineBlock
     );
   }
 
   override toDOM(view: EditorView): HTMLElement {
-    const isMultiLineBlock =
-      this.displayMode && this.blockFrom !== undefined && this.blockTo !== undefined;
-    const el = document.createElement(isMultiLineBlock ? 'div' : 'span');
+    const isMultiLine = this.displayMode && this.isMultiLineBlock;
+    const el = document.createElement(isMultiLine ? 'div' : 'span');
     el.className = this.displayMode ? 'cx-md-math-block' : 'cx-md-math-inline';
     el.setAttribute('data-md-math', this.displayMode ? 'display' : 'inline');
     el.title = 'Click to edit LaTeX math';
     el.innerHTML = this.html;
 
-    if (isMultiLineBlock) {
-      const from = this.blockFrom!;
-      const to = this.blockTo!;
+    if (isMultiLine) {
       el.addEventListener('mousedown', (ev) => {
         ev.preventDefault();
-        const anchor = Math.min(from + 2, to);
+        let domPos = -1;
+        try {
+          domPos = view.posAtDOM(el);
+        } catch {
+          domPos = -1;
+        }
+        const anchor = resolveDynamicBlockClickAnchor(view.state, 'math', domPos);
+        if (anchor === null) return;
         view.dispatch({
           selection: { anchor },
           scrollIntoView: true,
@@ -1148,7 +1295,7 @@ class KatexMathWidget extends WidgetType {
   }
 
   override ignoreEvent(): boolean {
-    return this.displayMode && this.blockFrom !== undefined && this.blockTo !== undefined;
+    return this.displayMode && this.isMultiLineBlock;
   }
 }
 
@@ -1173,7 +1320,7 @@ class TaskCheckboxWidget extends WidgetType {
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.checked = this.checked;
-    input.disabled = !this.editable;
+    input.disabled = !this.editable || view.state.readOnly;
     input.className = 'cx-md-checkbox';
     input.setAttribute(
       'aria-label',
@@ -1183,7 +1330,7 @@ class TaskCheckboxWidget extends WidgetType {
       // Prevent CM6 from placing the cursor on the checkbox line before toggle completes
       ev.preventDefault();
       ev.stopPropagation();
-      if (!this.editable) return;
+      if (!this.editable || view.state.readOnly) return;
       const pos = this.checkCharPos;
       if (pos < 0 || pos + 1 > view.state.doc.length) return;
       const current = view.state.doc.sliceString(pos, pos + 1);
@@ -1201,11 +1348,18 @@ class TaskCheckboxWidget extends WidgetType {
   }
 }
 
+export function isTableEligibleForWidget(table: MarkdownTableBlock): boolean {
+  if (table.rows.length > MAX_TABLE_WIDGET_ROWS) return false;
+  const totalCells = table.headers.length + table.rows.length * table.alignments.length;
+  return totalCells <= MAX_TABLE_WIDGET_CELLS;
+}
+
 function renderInlineRangeToFragment(
   text: string,
   start: number,
   end: number,
   depth = 0,
+  katexBudget?: { remaining: number },
 ): DocumentFragment {
   const frag = document.createDocumentFragment();
   if (start >= end) return frag;
@@ -1226,7 +1380,11 @@ function renderInlineRangeToFragment(
       frag.appendChild(codeEl);
     } else if (tok.kind === 'math_inline' || tok.kind === 'math_display') {
       const displayMode = tok.kind === 'math_display';
-      const html = renderKatexSafe(tok.expr, displayMode);
+      let html: string | null = null;
+      if (!katexBudget || katexBudget.remaining > 0) {
+        if (katexBudget) katexBudget.remaining -= 1;
+        html = renderKatexSafe(tok.expr, displayMode);
+      }
       if (html) {
         const span = document.createElement('span');
         span.className = displayMode ? 'cx-md-math-block' : 'cx-md-math-inline';
@@ -1240,7 +1398,7 @@ function renderInlineRangeToFragment(
       const el = document.createElement(tag);
       if (depth < MAX_INLINE_NESTING_DEPTH) {
         el.appendChild(
-          renderInlineRangeToFragment(text, tok.contentFrom, tok.contentTo, depth + 1),
+          renderInlineRangeToFragment(text, tok.contentFrom, tok.contentTo, depth + 1, katexBudget),
         );
       } else {
         el.textContent = text.slice(tok.contentFrom, tok.contentTo);
@@ -1257,7 +1415,9 @@ function renderInlineRangeToFragment(
         el.setAttribute('title', `${tok.url} (Ctrl/Cmd+Click to open)`);
       }
       if (depth < MAX_INLINE_NESTING_DEPTH) {
-        el.appendChild(renderInlineRangeToFragment(text, tok.labelFrom, tok.labelTo, depth + 1));
+        el.appendChild(
+          renderInlineRangeToFragment(text, tok.labelFrom, tok.labelTo, depth + 1, katexBudget),
+        );
       } else {
         el.textContent = text.slice(tok.labelFrom, tok.labelTo);
       }
@@ -1273,7 +1433,7 @@ function renderInlineRangeToFragment(
   return frag;
 }
 
-class MarkdownTableWidget extends WidgetType {
+export class MarkdownTableWidget extends WidgetType {
   private readonly signature: string;
 
   constructor(
@@ -1282,11 +1442,9 @@ class MarkdownTableWidget extends WidgetType {
   ) {
     super();
     this.signature = JSON.stringify({
-      from: table.from,
-      to: table.to,
       headers: table.headers,
       alignments: table.alignments,
-      rows: table.rows.map((r) => [r.lineFrom, r.cells]),
+      rows: table.rows.map((r) => r.cells),
       katexReady,
     });
   }
@@ -1303,15 +1461,16 @@ class MarkdownTableWidget extends WidgetType {
 
     const tableEl = document.createElement('table');
     tableEl.className = 'cx-md-table';
+    const katexBudget = { remaining: MAX_TABLE_KATEX_EXPRESSIONS };
 
     const thead = document.createElement('thead');
     const headTr = document.createElement('tr');
-    headTr.setAttribute('data-row-from', String(this.table.headerLineFrom));
+    headTr.setAttribute('data-row-index', '-1');
     this.table.headers.forEach((cellText, colIdx) => {
       const th = document.createElement('th');
       const align = this.table.alignments[colIdx];
       if (align) th.style.textAlign = align;
-      th.appendChild(renderInlineRangeToFragment(cellText, 0, cellText.length, 0));
+      th.appendChild(renderInlineRangeToFragment(cellText, 0, cellText.length, 0, katexBudget));
       headTr.appendChild(th);
     });
     thead.appendChild(headTr);
@@ -1319,18 +1478,18 @@ class MarkdownTableWidget extends WidgetType {
 
     if (this.table.rows.length > 0) {
       const tbody = document.createElement('tbody');
-      for (const row of this.table.rows) {
+      this.table.rows.forEach((row, rowIdx) => {
         const tr = document.createElement('tr');
-        tr.setAttribute('data-row-from', String(row.lineFrom));
+        tr.setAttribute('data-row-index', String(rowIdx));
         row.cells.forEach((cellText, colIdx) => {
           const td = document.createElement('td');
           const align = this.table.alignments[colIdx];
           if (align) td.style.textAlign = align;
-          td.appendChild(renderInlineRangeToFragment(cellText, 0, cellText.length, 0));
+          td.appendChild(renderInlineRangeToFragment(cellText, 0, cellText.length, 0, katexBudget));
           tr.appendChild(td);
         });
         tbody.appendChild(tr);
-      }
+      });
       tableEl.appendChild(tbody);
     }
 
@@ -1349,11 +1508,21 @@ class MarkdownTableWidget extends WidgetType {
         }
       }
       ev.preventDefault();
-      const trEl = target?.closest('tr[data-row-from]') as HTMLElement | null;
-      const rawPos = Number(trEl?.getAttribute('data-row-from'));
-      const targetPos = Number.isFinite(rawPos)
-        ? Math.max(this.table.from, Math.min(rawPos, this.table.to))
-        : this.table.headerLineFrom;
+      let domPos = -1;
+      try {
+        domPos = view.posAtDOM(wrap);
+      } catch {
+        domPos = -1;
+      }
+      const trEl = target?.closest('tr[data-row-index]') as HTMLElement | null;
+      const rawRowIdx = trEl ? Number(trEl.getAttribute('data-row-index')) : -1;
+      const targetPos = resolveDynamicBlockClickAnchor(
+        view.state,
+        'table',
+        domPos,
+        Number.isInteger(rawRowIdx) ? rawRowIdx : -1,
+      );
+      if (targetPos === null) return;
       view.dispatch({
         selection: { anchor: targetPos },
         scrollIntoView: true,
@@ -1375,19 +1544,82 @@ interface MarkdownBlocksFieldValue {
   mathBlocks: MultiLineMathBlock[];
   tables: MarkdownTableBlock[];
   hasMath: boolean;
+  activeBlockKey: string;
   decorations: DecorationSet;
 }
 
-function buildMarkdownBlockDecorations(
+function collectOverlappingSortedBlockIndices(
+  blocks: ReadonlyArray<{ from: number; to: number }>,
+  selectionRanges: ReadonlyArray<{ from: number; to: number }>,
+  prefix: 'm' | 't',
+  out: string[],
+): void {
+  if (blocks.length === 0 || selectionRanges.length === 0) return;
+  const seen = new Set<number>();
+  for (const sel of selectionRanges) {
+    // Binary search first block with block.to >= sel.from
+    let lo = 0;
+    let hi = blocks.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (blocks[mid].to < sel.from) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    for (let i = lo; i < blocks.length && blocks[i].from <= sel.to; i += 1) {
+      if (!seen.has(i)) {
+        seen.add(i);
+        out.push(`${prefix}${i}`);
+      }
+    }
+  }
+}
+
+function findSortedBlockContainingLine(
+  blocks: ReadonlyArray<{ startLine: number; endLine: number }>,
+  lineNumber: number,
+): number {
+  let lo = 0;
+  let hi = blocks.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const b = blocks[mid];
+    if (lineNumber < b.startLine) {
+      hi = mid - 1;
+    } else if (lineNumber > b.endLine) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return -1;
+}
+
+function computeActiveBlockKey(
+  mathBlocks: MultiLineMathBlock[],
+  tables: MarkdownTableBlock[],
+  selectionRanges: ReadonlyArray<{ from: number; to: number }>,
+): string {
+  const activeParts: string[] = [];
+  collectOverlappingSortedBlockIndices(mathBlocks, selectionRanges, 'm', activeParts);
+  collectOverlappingSortedBlockIndices(tables, selectionRanges, 't', activeParts);
+  return activeParts.join(',');
+}
+
+export function buildMarkdownBlockDecorations(
   mathBlocks: MultiLineMathBlock[],
   tables: MarkdownTableBlock[],
   selectionRanges: ReadonlyArray<{ from: number; to: number }>,
 ): DecorationSet {
   const decos: Range<Decoration>[] = [];
   const katexReady = Boolean(katexInstance);
+  let renderedWidgets = 0;
 
   if (katexReady) {
     for (const block of mathBlocks) {
+      if (renderedWidgets >= MAX_BLOCK_WIDGETS_PER_DOC) break;
       if (isLineTouchedBySelection(block.from, block.to, selectionRanges)) {
         continue;
       }
@@ -1395,14 +1627,19 @@ function buildMarkdownBlockDecorations(
       if (!html) continue;
       decos.push(
         Decoration.replace({
-          widget: new KatexMathWidget(block.expr, true, html, block.from, block.to),
+          widget: new KatexMathWidget(block.expr, true, html, true),
           block: true,
         }).range(block.from, block.to),
       );
+      renderedWidgets += 1;
     }
   }
 
   for (const table of tables) {
+    if (renderedWidgets >= MAX_BLOCK_WIDGETS_PER_DOC) break;
+    if (!isTableEligibleForWidget(table)) {
+      continue;
+    }
     if (isLineTouchedBySelection(table.from, table.to, selectionRanges)) {
       continue;
     }
@@ -1412,6 +1649,7 @@ function buildMarkdownBlockDecorations(
         block: true,
       }).range(table.from, table.to),
     );
+    renderedWidgets += 1;
   }
 
   return Decoration.set(decos, true);
@@ -1433,13 +1671,189 @@ function scanMarkdownBlocksForDoc(doc: Text): {
   return { mathBlocks, tables, hasMath };
 }
 
-const markdownBlocksStateField = StateField.define<MarkdownBlocksFieldValue>({
+export function hasBlockStructuralMarker(lineText: string): boolean {
+  return (
+    lineText.includes('```') ||
+    lineText.includes('~~~') ||
+    lineText.includes('$$') ||
+    lineText.includes('|')
+  );
+}
+
+interface FastMapEligibility {
+  eligible: boolean;
+  minChangedPos: number;
+}
+
+function checkFastMapEligibility(
+  value: MarkdownBlocksFieldValue,
+  tr: {
+    startState: EditorState;
+    state: EditorState;
+    changes: {
+      iterChanges: (
+        fn: (fromA: number, toA: number, fromB: number, toB: number) => void,
+      ) => void;
+    };
+  },
+): FastMapEligibility {
+  const oldDoc = tr.startState.doc;
+  const newDoc = tr.state.doc;
+  // Any newline insertion/deletion shifts line numbers -> full rescan
+  if (oldDoc.lines !== newDoc.lines) {
+    return { eligible: false, minChangedPos: 0 };
+  }
+
+  let eligible = true;
+  let minChangedPos = Number.POSITIVE_INFINITY;
+
+  tr.changes.iterChanges((fromA, toA, fromB, toB) => {
+    if (!eligible) return;
+    if (fromA < minChangedPos) minChangedPos = fromA;
+    const oldStartLine = oldDoc.lineAt(fromA).number;
+    const oldEndLine = oldDoc.lineAt(toA).number;
+    const newStartLine = newDoc.lineAt(fromB).number;
+    const newEndLine = newDoc.lineAt(toB).number;
+    if (oldStartLine !== oldEndLine || newStartLine !== newEndLine || oldStartLine !== newStartLine) {
+      eligible = false;
+      return;
+    }
+
+    const ln = oldStartLine;
+    // Editing inside or immediately adjacent to an existing multi-line block requires rescan
+    if (
+      findSortedBlockContainingLine(value.mathBlocks, ln) !== -1 ||
+      findSortedBlockContainingLine(value.mathBlocks, ln - 1) !== -1 ||
+      findSortedBlockContainingLine(value.mathBlocks, ln + 1) !== -1 ||
+      findSortedBlockContainingLine(value.tables, ln) !== -1 ||
+      findSortedBlockContainingLine(value.tables, ln - 1) !== -1 ||
+      findSortedBlockContainingLine(value.tables, ln + 1) !== -1
+    ) {
+      eligible = false;
+      return;
+    }
+
+    const oldText = oldDoc.line(ln).text;
+    const newText = newDoc.line(ln).text;
+    if (hasBlockStructuralMarker(oldText) || hasBlockStructuralMarker(newText)) {
+      eligible = false;
+    }
+  });
+
+  if (!eligible || minChangedPos === Number.POSITIVE_INFINITY) {
+    return { eligible: false, minChangedPos: 0 };
+  }
+  return { eligible: true, minChangedPos };
+}
+
+function mapMathBlocksAfterEdit(
+  blocks: MultiLineMathBlock[],
+  minChangedPos: number,
+  mapPos: (pos: number) => number,
+): { blocks: MultiLineMathBlock[]; shiftedAny: boolean } {
+  if (blocks.length === 0 || blocks[blocks.length - 1].to < minChangedPos) {
+    return { blocks, shiftedAny: false };
+  }
+  let shiftedAny = false;
+  const mapped = blocks.map((b) => {
+    if (b.to < minChangedPos) return b;
+    const from = mapPos(b.from);
+    const to = mapPos(b.to);
+    if (from === b.from && to === b.to) return b;
+    shiftedAny = true;
+    return { ...b, from, to };
+  });
+  return { blocks: shiftedAny ? mapped : blocks, shiftedAny };
+}
+
+function mapTablesAfterEdit(
+  tables: MarkdownTableBlock[],
+  minChangedPos: number,
+  mapPos: (pos: number) => number,
+): { tables: MarkdownTableBlock[]; shiftedAny: boolean } {
+  if (tables.length === 0 || tables[tables.length - 1].to < minChangedPos) {
+    return { tables, shiftedAny: false };
+  }
+  let shiftedAny = false;
+  const mapped = tables.map((t) => {
+    if (t.to < minChangedPos) return t;
+    const from = mapPos(t.from);
+    const to = mapPos(t.to);
+    const headerLineFrom = mapPos(t.headerLineFrom);
+    if (from === t.from && to === t.to && headerLineFrom === t.headerLineFrom) {
+      return t;
+    }
+    shiftedAny = true;
+    return {
+      ...t,
+      from,
+      to,
+      headerLineFrom,
+      rows: t.rows.map((r) => ({ ...r, lineFrom: mapPos(r.lineFrom) })),
+    };
+  });
+  return { tables: shiftedAny ? mapped : tables, shiftedAny };
+}
+
+function findSortedBlockContainingPos<T extends { from: number; to: number }>(
+  blocks: readonly T[],
+  pos: number,
+): T | null {
+  let lo = 0;
+  let hi = blocks.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const b = blocks[mid];
+    if (pos < b.from) {
+      hi = mid - 1;
+    } else if (pos > b.to) {
+      lo = mid + 1;
+    } else {
+      return b;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the live document cursor target when clicking a reused block widget
+ * (`KatexMathWidget` or `MarkdownTableWidget`), avoiding stale closure offsets.
+ */
+export function resolveDynamicBlockClickAnchor(
+  state: EditorState,
+  kind: 'math' | 'table',
+  domPos: number,
+  rowIndex = -1,
+): number | null {
+  if (domPos < 0 || domPos > state.doc.length) return null;
+  const field = state.field(markdownBlocksStateField, false);
+  if (kind === 'math') {
+    const block = field ? findSortedBlockContainingPos(field.mathBlocks, domPos) : null;
+    if (block) {
+      return Math.max(0, Math.min(block.from + 2, block.to, state.doc.length));
+    }
+    return Math.max(0, Math.min(domPos + 2, state.doc.length));
+  }
+  const table = field ? findSortedBlockContainingPos(field.tables, domPos) : null;
+  if (table) {
+    const rawPos =
+      rowIndex >= 0 && rowIndex < table.rows.length
+        ? table.rows[rowIndex].lineFrom
+        : table.headerLineFrom;
+    return Math.max(table.from, Math.min(rawPos, table.to, state.doc.length));
+  }
+  return Math.max(0, Math.min(domPos, state.doc.length));
+}
+
+export const markdownBlocksStateField = StateField.define<MarkdownBlocksFieldValue>({
   create(state) {
     const { mathBlocks, tables, hasMath } = scanMarkdownBlocksForDoc(state.doc);
+    const activeBlockKey = computeActiveBlockKey(mathBlocks, tables, state.selection.ranges);
     return {
       mathBlocks,
       tables,
       hasMath,
+      activeBlockKey,
       decorations: buildMarkdownBlockDecorations(mathBlocks, tables, state.selection.ranges),
     };
   },
@@ -1448,13 +1862,78 @@ const markdownBlocksStateField = StateField.define<MarkdownBlocksFieldValue>({
     if (!tr.docChanged && !tr.selection && !katexJustLoaded) {
       return value;
     }
+    if (!tr.docChanged && !katexJustLoaded) {
+      const nextActiveKey = computeActiveBlockKey(
+        value.mathBlocks,
+        value.tables,
+        tr.state.selection.ranges,
+      );
+      if (nextActiveKey === value.activeBlockKey) {
+        return value;
+      }
+      return {
+        ...value,
+        activeBlockKey: nextActiveKey,
+        decorations: buildMarkdownBlockDecorations(
+          value.mathBlocks,
+          value.tables,
+          tr.state.selection.ranges,
+        ),
+      };
+    }
+
+    // Incremental fast-path: single-line plain-prose edits outside structural blocks
+    // skip the O(Lines) full-document fence/math/table scan.
+    if (tr.docChanged && !katexJustLoaded) {
+      const fastCheck = checkFastMapEligibility(value, tr);
+      if (fastCheck.eligible) {
+        const mapPos = (p: number) => tr.changes.mapPos(p);
+        const mappedMath = mapMathBlocksAfterEdit(
+          value.mathBlocks,
+          fastCheck.minChangedPos,
+          mapPos,
+        );
+        const mappedTables = mapTablesAfterEdit(
+          value.tables,
+          fastCheck.minChangedPos,
+          mapPos,
+        );
+        const nextActiveKey = computeActiveBlockKey(
+          mappedMath.blocks,
+          mappedTables.tables,
+          tr.state.selection.ranges,
+        );
+        const canReuseMappedDecos = nextActiveKey === value.activeBlockKey;
+
+        return {
+          mathBlocks: mappedMath.blocks,
+          tables: mappedTables.tables,
+          hasMath: value.hasMath,
+          activeBlockKey: nextActiveKey,
+          decorations: canReuseMappedDecos
+            ? value.decorations.map(tr.changes)
+            : buildMarkdownBlockDecorations(
+                mappedMath.blocks,
+                mappedTables.tables,
+                tr.state.selection.ranges,
+              ),
+        };
+      }
+    }
+
     const scanned = tr.docChanged
       ? scanMarkdownBlocksForDoc(tr.state.doc)
       : { mathBlocks: value.mathBlocks, tables: value.tables, hasMath: value.hasMath };
+    const nextActiveKey = computeActiveBlockKey(
+      scanned.mathBlocks,
+      scanned.tables,
+      tr.state.selection.ranges,
+    );
     return {
       mathBlocks: scanned.mathBlocks,
       tables: scanned.tables,
       hasMath: scanned.hasMath,
+      activeBlockKey: nextActiveKey,
       decorations: buildMarkdownBlockDecorations(
         scanned.mathBlocks,
         scanned.tables,
@@ -1493,12 +1972,9 @@ function buildDecorationsForVisibleRanges(
   const visitedLines = new Set<number>();
 
   const isLineOwnedByBlockField = (ln: number): boolean => {
-    for (const b of multiLineBlocks) {
-      if (ln >= b.startLine && ln <= b.endLine) return true;
-    }
-    for (const t of tables) {
-      if (ln >= t.startLine && ln <= t.endLine) return true;
-    }
+    if (findSortedBlockContainingLine(multiLineBlocks, ln) !== -1) return true;
+    const tableIdx = findSortedBlockContainingLine(tables, ln);
+    if (tableIdx !== -1 && isTableEligibleForWidget(tables[tableIdx])) return true;
     return false;
   };
 

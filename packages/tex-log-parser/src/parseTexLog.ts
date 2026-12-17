@@ -1,6 +1,7 @@
 import type { CompileDiagnostic } from '@colatex/shared';
 import { TexFileStack, normalizeTexPath } from './fileStack.js';
 import { classifyTexDiagnostic, hashDiagnosticId } from './hints.js';
+import { BoundedDiagnosticCollector, clampLogInput } from './limits.js';
 import { unwrapTexLog } from './unwrap.js';
 
 export interface ParseTexLogOptions {
@@ -68,14 +69,27 @@ export function parseTexLog(rawLog: string, options: ParseTexLogOptions = {}): C
     maxPrintLine = 79,
   } = options;
 
-  const lines = unwrapTexLog(rawLog, { maxPrintLine }).map((l) =>
+  const boundedLog = clampLogInput(rawLog);
+  const lines = unwrapTexLog(boundedLog, { maxPrintLine }).map((l) =>
     l.length > MAX_SCANNED_LINE_LENGTH ? l.slice(0, MAX_SCANNED_LINE_LENGTH) : l,
   );
   const fileStack = new TexFileStack(rootDir);
-  const diagnostics: CompileDiagnostic[] = [];
-  const seenIds = new Set<string>();
+  const collector = new BoundedDiagnosticCollector();
 
   const pushDiag = (diag: Omit<CompileDiagnostic, 'id' | 'file_id' | 'anchor_relpos'>) => {
+    if (!collector.canAccept(diag.severity)) {
+      if (diag.severity === 'error') {
+        // Still record that an error was seen even if the error bucket is full
+        collector.add({
+          ...diag,
+          id: '',
+          path: '',
+          file_id: null,
+          anchor_relpos: null,
+        });
+      }
+      return;
+    }
     const normalizedPath = diag.path ? normalizeTexPath(diag.path, rootDir) : defaultPath;
     const id = hashDiagnosticId(
       diag.source,
@@ -84,9 +98,7 @@ export function parseTexLog(rawLog: string, options: ParseTexLogOptions = {}): C
       diag.code,
       diag.message,
     );
-    if (seenIds.has(id)) return;
-    seenIds.add(id);
-    diagnostics.push({
+    collector.add({
       ...diag,
       id,
       path: normalizedPath,
@@ -208,7 +220,7 @@ export function parseTexLog(rawLog: string, options: ParseTexLogOptions = {}): C
       }
 
       // Avoid emitting standalone noisy "==> Fatal error occurred" when actual error was already captured
-      if (/^==> Fatal error occurred/i.test(message) && diagnostics.some((d) => d.severity === 'error')) {
+      if (/^==> Fatal error occurred/i.test(message) && collector.hasError) {
         i = endIdx + 1;
         continue;
       }
@@ -272,12 +284,14 @@ export function parseTexLog(rawLog: string, options: ParseTexLogOptions = {}): C
       const parts = [line.trim()];
       let endIdx = i;
 
+      const pkgPrefix = pkgName ? `(${pkgName})` : '';
       for (let k = i + 1; k < Math.min(lines.length, i + 6); k++) {
         const nextLine = lines[k];
         if (!isWarningContinuation(nextLine, pkgName)) break;
-        const cleaned = pkgName
-          ? nextLine.replace(new RegExp(`^\\(${pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)\\s*`), '')
-          : nextLine.trim();
+        const cleaned =
+          pkgPrefix && nextLine.startsWith(pkgPrefix)
+            ? nextLine.slice(pkgPrefix.length).trimStart()
+            : nextLine.trim();
         parts.push(cleaned);
         endIdx = k;
       }
@@ -340,5 +354,5 @@ export function parseTexLog(rawLog: string, options: ParseTexLogOptions = {}): C
     i += 1;
   }
 
-  return diagnostics;
+  return collector.toArray();
 }

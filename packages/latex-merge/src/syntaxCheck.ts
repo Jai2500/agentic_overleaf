@@ -13,6 +13,13 @@ export interface LatexSyntaxCheckResult {
   issues: LatexSyntaxIssue[];
 }
 
+export const MAX_SYNTAX_ISSUES = 500;
+const MAX_ENV_NAME_LEN = 128;
+
+function isAsciiLetterCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
 const VERBATIM_ENVS = new Set([
   'verbatim',
   'verbatim*',
@@ -35,9 +42,35 @@ const VERBATIM_ENVS = new Set([
  */
 export function checkLatexSyntax(tex: string): LatexSyntaxCheckResult {
   const issues: LatexSyntaxIssue[] = [];
+  let hasEnvIssue = false;
+  let hasBraceIssue = false;
+  let hasMathIssue = false;
   const braceStack: Array<{ line: number; col: number }> = [];
   const envStack: Array<{ name: string; line: number; col: number }> = [];
+  const envCounts = new Map<string, number>();
   const mathStack: Array<{ delim: '$' | '$$' | '\\[' | '\\('; line: number; col: number }> = [];
+
+  const pushIssue = (issue: LatexSyntaxIssue): void => {
+    if (issue.kind === 'unbalanced_env') hasEnvIssue = true;
+    else if (issue.kind === 'unbalanced_braces') hasBraceIssue = true;
+    else hasMathIssue = true;
+    if (issues.length < MAX_SYNTAX_ISSUES) {
+      issues.push(issue);
+    }
+  };
+
+  const pushEnv = (name: string, envLine: number, envCol: number): void => {
+    envStack.push({ name, line: envLine, col: envCol });
+    envCounts.set(name, (envCounts.get(name) ?? 0) + 1);
+  };
+
+  const popEnv = (): void => {
+    const popped = envStack.pop();
+    if (!popped) return;
+    const prev = envCounts.get(popped.name) ?? 0;
+    if (prev <= 1) envCounts.delete(popped.name);
+    else envCounts.set(popped.name, prev - 1);
+  };
 
   let line = 1;
   let col = 1;
@@ -68,7 +101,7 @@ export function checkLatexSyntax(tex: string): LatexSyntaxCheckResult {
         break;
       }
       advance(found - i);
-      envStack.pop();
+      popEnv();
       activeVerbatimEnv = null;
       advance(endTag.length);
       continue;
@@ -105,7 +138,7 @@ export function checkLatexSyntax(tex: string): LatexSyntaxCheckResult {
         if (top && top.delim === '\\[') {
           mathStack.pop();
         } else {
-          issues.push({
+          pushIssue({
             kind: 'unbalanced_math',
             message: 'Unexpected closing display math delimiter \\]',
             line: startLine,
@@ -125,7 +158,7 @@ export function checkLatexSyntax(tex: string): LatexSyntaxCheckResult {
         if (top && top.delim === '\\(') {
           mathStack.pop();
         } else {
-          issues.push({
+          pushIssue({
             kind: 'unbalanced_math',
             message: 'Unexpected closing inline math delimiter \\)',
             line: startLine,
@@ -135,7 +168,7 @@ export function checkLatexSyntax(tex: string): LatexSyntaxCheckResult {
         advance(2);
         continue;
       }
-      if (!/[A-Za-z]/.test(next)) {
+      if (!isAsciiLetterCode(tex.charCodeAt(i + 1))) {
         // Escaped punctuation (\{, \}, \$, \%, \\, etc.)
         advance(2);
         continue;
@@ -143,7 +176,7 @@ export function checkLatexSyntax(tex: string): LatexSyntaxCheckResult {
 
       // Read control sequence name
       let j = i + 1;
-      while (j < len && /[A-Za-z]/.test(tex[j])) {
+      while (j < len && isAsciiLetterCode(tex.charCodeAt(j))) {
         j += 1;
       }
       const cmd = tex.slice(i + 1, j);
@@ -170,38 +203,58 @@ export function checkLatexSyntax(tex: string): LatexSyntaxCheckResult {
         let k = j;
         while (k < len && (tex[k] === ' ' || tex[k] === '\t')) k += 1;
         if (k < len && tex[k] === '{') {
-          const closeBrace = tex.indexOf('}', k + 1);
-          if (closeBrace !== -1 && !tex.slice(k + 1, closeBrace).includes('\n')) {
+          const maxClose = Math.min(len, k + 1 + MAX_ENV_NAME_LEN);
+          let closeBrace = -1;
+          for (let p = k + 1; p < maxClose; p++) {
+            const code = tex.charCodeAt(p);
+            if (code === 10 || code === 92 || code === 123) break; // '\n', '\\', '{'
+            if (code === 125) {
+              // '}'
+              closeBrace = p;
+              break;
+            }
+          }
+          if (closeBrace !== -1) {
             const envName = tex.slice(k + 1, closeBrace).trim();
             advance(closeBrace + 1 - i);
 
             if (cmd === 'begin') {
-              envStack.push({ name: envName, line: startLine, col: startCol });
+              pushEnv(envName, startLine, startCol);
               if (VERBATIM_ENVS.has(envName)) {
                 activeVerbatimEnv = envName;
               }
             } else {
               const top = envStack[envStack.length - 1];
               if (!top) {
-                issues.push({
+                pushIssue({
                   kind: 'unbalanced_env',
                   message: `Stray \\end{${envName}} with no matching \\begin`,
                   line: startLine,
                   column: startCol,
                 });
               } else if (top.name === envName) {
-                envStack.pop();
+                popEnv();
               } else {
-                // Check if envName exists deeper in the stack
-                const matchIdx = envStack.map((e) => e.name).lastIndexOf(envName);
-                issues.push({
+                pushIssue({
                   kind: 'unbalanced_env',
                   message: `Mismatched environment: \\begin{${top.name}} (line ${top.line}) ended by \\end{${envName}}`,
                   line: startLine,
                   column: startCol,
                 });
-                if (matchIdx !== -1) {
-                  envStack.splice(matchIdx);
+                // Check in O(1) whether envName exists deeper in the stack before scanning backward
+                if ((envCounts.get(envName) ?? 0) > 0) {
+                  let matchIdx = -1;
+                  for (let idx = envStack.length - 1; idx >= 0; idx--) {
+                    if (envStack[idx].name === envName) {
+                      matchIdx = idx;
+                      break;
+                    }
+                  }
+                  if (matchIdx !== -1) {
+                    while (envStack.length > matchIdx) {
+                      popEnv();
+                    }
+                  }
                 }
               }
             }
@@ -222,7 +275,7 @@ export function checkLatexSyntax(tex: string): LatexSyntaxCheckResult {
     }
     if (ch === '}') {
       if (braceStack.length === 0) {
-        issues.push({
+        pushIssue({
           kind: 'unbalanced_braces',
           message: 'Extra closing brace } with no matching {',
           line,
@@ -250,7 +303,7 @@ export function checkLatexSyntax(tex: string): LatexSyntaxCheckResult {
         top &&
         top.delim === '$$'
       ) {
-        issues.push({
+        pushIssue({
           kind: 'unbalanced_math',
           message: `Single $ encountered inside display math $$ opened at line ${top.line}`,
           line: startLine,
@@ -267,44 +320,56 @@ export function checkLatexSyntax(tex: string): LatexSyntaxCheckResult {
   }
 
   // Report remaining unclosed delimiters
-  for (const unclosed of envStack) {
-    issues.push({
-      kind: 'unbalanced_env',
-      message: `Unclosed environment \\begin{${unclosed.name}}`,
-      line: unclosed.line,
-      column: unclosed.col,
-    });
+  if (envStack.length > 0) {
+    hasEnvIssue = true;
+    for (const unclosed of envStack) {
+      if (issues.length >= MAX_SYNTAX_ISSUES) break;
+      pushIssue({
+        kind: 'unbalanced_env',
+        message: `Unclosed environment \\begin{${unclosed.name}}`,
+        line: unclosed.line,
+        column: unclosed.col,
+      });
+    }
   }
 
-  for (const unclosed of braceStack) {
-    issues.push({
-      kind: 'unbalanced_braces',
-      message: 'Unclosed opening brace {',
-      line: unclosed.line,
-      column: unclosed.col,
-    });
+  if (braceStack.length > 0) {
+    hasBraceIssue = true;
+    for (const unclosed of braceStack) {
+      if (issues.length >= MAX_SYNTAX_ISSUES) break;
+      pushIssue({
+        kind: 'unbalanced_braces',
+        message: 'Unclosed opening brace {',
+        line: unclosed.line,
+        column: unclosed.col,
+      });
+    }
   }
 
-  for (const unclosed of mathStack) {
-    issues.push({
-      kind: 'unbalanced_math',
-      message: `Unclosed math delimiter ${unclosed.delim}`,
-      line: unclosed.line,
-      column: unclosed.col,
-    });
+  if (mathStack.length > 0) {
+    hasMathIssue = true;
+    for (const unclosed of mathStack) {
+      if (issues.length >= MAX_SYNTAX_ISSUES) break;
+      pushIssue({
+        kind: 'unbalanced_math',
+        message: `Unclosed math delimiter ${unclosed.delim}`,
+        line: unclosed.line,
+        column: unclosed.col,
+      });
+    }
   }
 
   let syntax_risk: HunkSyntaxRisk = 'none';
-  if (issues.some((x) => x.kind === 'unbalanced_env')) {
+  if (hasEnvIssue) {
     syntax_risk = 'unbalanced_env';
-  } else if (issues.some((x) => x.kind === 'unbalanced_braces')) {
+  } else if (hasBraceIssue) {
     syntax_risk = 'unbalanced_braces';
-  } else if (issues.some((x) => x.kind === 'unbalanced_math')) {
+  } else if (hasMathIssue) {
     syntax_risk = 'unbalanced_math';
   }
 
   return {
-    valid: issues.length === 0,
+    valid: !hasEnvIssue && !hasBraceIssue && !hasMathIssue,
     syntax_risk,
     issues,
   };

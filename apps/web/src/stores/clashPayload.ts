@@ -240,6 +240,8 @@ export function buildMergeResolutionPayload(params: {
   choices: HunkChoiceMap;
   expectedLiveHeadVector?: Record<string, string>;
   expectedMergedHashes?: Record<string, string>;
+  expectedProposalRevision?: number;
+  expectedHeadCommitOid?: string;
   acknowledgeWarnings?: boolean;
   trackChangePolicy?: 'block_on_overlap' | 'mark_stale';
   commitMessage?: string;
@@ -250,6 +252,8 @@ export function buildMergeResolutionPayload(params: {
     choices,
     expectedLiveHeadVector,
     expectedMergedHashes,
+    expectedProposalRevision,
+    expectedHeadCommitOid,
     acknowledgeWarnings,
     trackChangePolicy,
     commitMessage,
@@ -268,9 +272,11 @@ export function buildMergeResolutionPayload(params: {
   return {
     hunk_resolutions: hunkResolutions,
     ...(expectedLiveHeadVector ? { expected_live_head_vector: expectedLiveHeadVector } : {}),
-    ...(expectedMergedHashes && Object.keys(expectedMergedHashes).length > 0
-      ? { expected_merged_hashes: expectedMergedHashes }
+    ...(expectedMergedHashes !== undefined ? { expected_merged_hashes: expectedMergedHashes } : {}),
+    ...(expectedProposalRevision !== undefined
+      ? { expected_proposal_revision: expectedProposalRevision }
       : {}),
+    ...(expectedHeadCommitOid ? { expected_head_commit_oid: expectedHeadCommitOid } : {}),
     ...(acknowledgeWarnings !== undefined ? { acknowledge_warnings: acknowledgeWarnings } : {}),
     ...(trackChangePolicy ? { track_change_policy: trackChangePolicy } : {}),
     ...(commitMessage?.trim() ? { commit_message: commitMessage.trim() } : {}),

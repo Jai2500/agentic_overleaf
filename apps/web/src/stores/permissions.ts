@@ -7,6 +7,7 @@ export interface RoleCapabilities {
   canComment: boolean;
   canManageMembers: boolean;
   canManageInvites: boolean;
+  canManagePolicy: boolean;
   canManageAgents: boolean;
   canPauseAgents: boolean;
   roleLabel: string;
@@ -49,10 +50,10 @@ export const MEMBER_ROLE_ORDER: readonly ProjectMemberRole[] = [
 
 /**
  * Computes frontend capability flags for a human project member role.
- * Defaults to `'owner'` when absent for backward compatibility with older manifests.
+ * Fails closed to `'viewer'` when absent so missing role metadata never exposes write/owner UI.
  */
 export function getRoleCapabilities(role?: ProjectMemberRole | null): RoleCapabilities {
-  const resolved: ProjectMemberRole = role ?? 'owner';
+  const resolved: ProjectMemberRole = role ?? 'viewer';
   const isOwner = resolved === 'owner';
   const canEdit = resolved === 'owner' || resolved === 'editor';
   const canComment = resolved === 'owner' || resolved === 'editor' || resolved === 'commenter';
@@ -64,8 +65,9 @@ export function getRoleCapabilities(role?: ProjectMemberRole | null): RoleCapabi
     canComment,
     canManageMembers: isOwner,
     canManageInvites: isOwner,
+    canManagePolicy: isOwner,
     canManageAgents: canEdit,
-    canPauseAgents: canEdit,
+    canPauseAgents: isOwner,
     roleLabel: PROJECT_ROLE_META[resolved].label,
   };
 }

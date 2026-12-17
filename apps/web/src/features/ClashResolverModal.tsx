@@ -62,13 +62,13 @@ import {
   buildMergeResolutionPayload,
   classifyCombinedResultLines,
   evaluateHunkPreview,
-  evaluateResolutionReadiness,
   extractBlockingWarningsFromMergeError,
   formatRawConflictPreview,
   getDefaultKeepBothSeparator,
   mergeUniqueBlockingWarnings,
   preserveChoicesOnRefresh,
   type HunkChoiceMap,
+  type HunkPreviewState,
 } from '../stores/clashPayload';
 import { computeWordDiffTokens } from './lineDiff';
 
@@ -106,11 +106,14 @@ const WordDiffHighlight: React.FC<{
   baseText: string;
   targetText: string;
   accent: 'ours' | 'theirs';
-}> = ({ baseText, targetText, accent }) => {
+}> = React.memo(({ baseText, targetText, accent }) => {
+  const tokens = useMemo(
+    () => (targetText ? computeWordDiffTokens(baseText, targetText) : []),
+    [baseText, targetText],
+  );
   if (!targetText) {
     return <span className="italic opacity-65">(deleted / empty)</span>;
   }
-  const tokens = computeWordDiffTokens(baseText, targetText);
   const addCls =
     accent === 'ours'
       ? 'cx-clash-mark-ours rounded-xs px-0.5 font-medium'
@@ -141,7 +144,7 @@ const WordDiffHighlight: React.FC<{
       })}
     </>
   );
-};
+});
 
 const setOriginHighlightEffect = StateEffect.define<{
   baseText: string;
@@ -461,14 +464,59 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
     };
   }, [projectId, proposalId, recheckNonce, qc]);
 
+  const hunks: ConflictHunk[] = useMemo(() => report?.conflicts ?? [], [report?.conflicts]);
+  const hunkPreviewCacheRef = useRef<
+    Map<
+      string,
+      {
+        hunk: ConflictHunk;
+        choice: HunkResolutionAction | undefined;
+        preview: HunkPreviewState;
+      }
+    >
+  >(new Map());
+
+  const readiness = useMemo(() => {
+    const cache = hunkPreviewCacheRef.current;
+    const activeIds = new Set(hunks.map((h) => h.id));
+    for (const cachedId of Array.from(cache.keys())) {
+      if (!activeIds.has(cachedId)) cache.delete(cachedId);
+    }
+    const previews = hunks.map((hunk) => {
+      const choice = choices[hunk.id];
+      const cached = cache.get(hunk.id);
+      if (cached && cached.hunk === hunk && cached.choice === choice) {
+        return cached.preview;
+      }
+      const preview = evaluateHunkPreview(hunk, choice);
+      cache.set(hunk.id, { hunk, choice, preview });
+      return preview;
+    });
+    const resolvedCount = previews.filter((p) => p.action !== null).length;
+    const hasSyntaxIssues = previews.some(
+      (p) => p.action !== null && !p.delegatesSynthesis && !p.syntaxCheck.valid,
+    );
+    const hasConflictMarkers = previews.some(
+      (p) => p.action !== null && !p.delegatesSynthesis && p.hasConflictMarkers,
+    );
+    const hasSynthesisDelegation = previews.some((p) => p.delegatesSynthesis);
+    return {
+      resolvedCount,
+      totalCount: hunks.length,
+      allResolved: hunks.length === 0 || resolvedCount === hunks.length,
+      hasSyntaxIssues,
+      hasConflictMarkers,
+      hasSynthesisDelegation,
+      previews,
+    };
+  }, [hunks, choices]);
+
   if (!proposal) return null;
 
-  const hunks: ConflictHunk[] = report?.conflicts ?? [];
   const blockingWarnings = mergeUniqueBlockingWarnings(
     report?.merge_warnings,
     postResolutionWarnings,
   );
-  const readiness = evaluateResolutionReadiness(hunks, choices);
   const overlapsToDisplay =
     pendingOverlaps ??
     (report?.track_change_overlaps && report.track_change_overlaps.length > 0
@@ -478,7 +526,7 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
   const safeIdx = hunks.length > 0 ? Math.min(activeHunkIdx, hunks.length - 1) : 0;
   const activeHunk = hunks[safeIdx] ?? null;
   const activeChoice = activeHunk ? choices[activeHunk.id] : undefined;
-  const activePreview = activeHunk ? evaluateHunkPreview(activeHunk, activeChoice) : null;
+  const activePreview = activeHunk ? readiness.previews[safeIdx] ?? null : null;
 
   const setHunkChoice = (hunkId: string, action: HunkResolutionAction) => {
     setChoices((prev) => ({ ...prev, [hunkId]: action }));
@@ -499,7 +547,9 @@ export const ClashResolverModal: React.FC<ClashResolverModalProps> = ({
         hunks,
         choices,
         expectedLiveHeadVector: report?.live_head_vector,
-        expectedMergedHashes: report?.merged_hashes,
+        expectedMergedHashes: report?.merged_hashes ?? {},
+        expectedProposalRevision: report?.proposal_revision ?? proposal.revision_number,
+        expectedHeadCommitOid: report?.proposal_head_commit_oid ?? proposal.head_commit_oid,
         ...(shouldAcknowledgeWarnings ? { acknowledgeWarnings: true } : {}),
         trackChangePolicy: options?.trackChangePolicy,
         commitMessage: `Resolve clash and merge proposal: ${proposal.title}`,

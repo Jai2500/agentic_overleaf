@@ -48,6 +48,57 @@ export interface EvaluatedProposalResult {
   noOpMerge: boolean;
   clashGroups: ClashGroup[];
   competingOpenProposals: string[];
+  baseFiles: Record<string, string>;
+  liveFiles: Record<string, string>;
+  proposedFiles: Record<string, string>;
+}
+
+interface PreloadedLiveContext {
+  liveHeadOid: string;
+  liveHeadVector: Record<string, string>;
+  liveStateVectorHash: string;
+  rawLiveFiles: Record<string, string>;
+  activeFiles: ReturnType<SqliteStore['listDocumentFiles']>;
+  trackChangesHash: string;
+}
+
+interface MemoizedPureEval {
+  mergeability: MergeabilityStatus;
+  conflicts: ConflictHunk[];
+  resolvedFiles: Record<string, string>;
+  mergedHashes: Record<string, string>;
+  warnings: MergeWarning[];
+  trackChangeOverlaps: TrackChangeOverlap[];
+  noOpMerge: boolean;
+  baseFiles: Record<string, string>;
+  liveFiles: Record<string, string>;
+  proposedFiles: Record<string, string>;
+  bytes: number;
+}
+
+const MAX_EVAL_MEMO_CACHE_ENTRIES = 256;
+const MAX_EVAL_MEMO_CACHE_BYTES = 32 * 1024 * 1024;
+const MAX_SINGLE_EVAL_MEMO_BYTES = 8 * 1024 * 1024;
+
+function pickFileMap(
+  source: Record<string, string>,
+  paths: readonly string[],
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const p of paths) {
+    if (Object.prototype.hasOwnProperty.call(source, p)) {
+      out[p] = source[p];
+    }
+  }
+  return out;
+}
+
+function estimateFileMapBytes(map: Record<string, string>): number {
+  let bytes = 0;
+  for (const [k, v] of Object.entries(map)) {
+    bytes += Buffer.byteLength(k, 'utf8') + Buffer.byteLength(v, 'utf8');
+  }
+  return bytes;
 }
 
 export interface CandidateMergeEvaluation {
@@ -80,6 +131,8 @@ export interface FlexibleHunkResolutionAction {
 export interface MergeProposalInput {
   expected_live_head_vector?: Record<string, string>;
   expected_merged_hashes?: Record<string, string>;
+  expected_proposal_revision?: number;
+  expected_head_commit_oid?: string;
   acknowledge_warnings?: boolean;
   track_change_policy?: 'block_on_overlap' | 'mark_stale';
   hunk_resolutions?: Record<string, HunkResolutionAction | FlexibleHunkResolutionAction>;
@@ -575,12 +628,20 @@ export class MergeEngine {
   private readonly lastEvalSummaryByProposal = new Map<
     string,
     {
+      projectId: string;
       warnings: MergeWarning[];
       trackChangeOverlaps: TrackChangeOverlap[];
       noOpMerge: boolean;
       conflictsCount: number;
     }
   >();
+  /**
+   * LRU-bounded, byte-capped memoization cache for pure `evaluateProposal` outputs (strictly
+   * storing ONLY `touchedTextPaths` and strictly EXCLUDING caller-filtered `clashGroups` and
+   * `competingOpenProposals`).
+   */
+  private readonly evalMemoCache = new Map<string, MemoizedPureEval>();
+  private evalMemoCacheBytes = 0;
 
   constructor(deps: {
     sqlite: SqliteStore;
@@ -605,6 +666,7 @@ export class MergeEngine {
   private setLastEvaluationSummary(
     proposalId: string,
     summary: {
+      projectId: string;
       warnings: MergeWarning[];
       trackChangeOverlaps: TrackChangeOverlap[];
       noOpMerge: boolean;
@@ -620,8 +682,78 @@ export class MergeEngine {
     }
   }
 
+  private deleteEvalMemoEntry(key: string): void {
+    const existing = this.evalMemoCache.get(key);
+    if (!existing) return;
+    this.evalMemoCache.delete(key);
+    this.evalMemoCacheBytes = Math.max(0, this.evalMemoCacheBytes - existing.bytes);
+  }
+
   evictEvaluationSummary(proposalId: string): void {
     this.lastEvalSummaryByProposal.delete(proposalId);
+    const token = `:${proposalId}:`;
+    for (const key of Array.from(this.evalMemoCache.keys())) {
+      if (key.includes(token)) {
+        this.deleteEvalMemoEntry(key);
+      }
+    }
+  }
+
+  clearProjectCaches(projectId: string): void {
+    const prefix = `${projectId}:`;
+    for (const key of Array.from(this.evalMemoCache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.deleteEvalMemoEntry(key);
+      }
+    }
+    for (const [proposalId, summary] of Array.from(this.lastEvalSummaryByProposal.entries())) {
+      if (summary.projectId === projectId) {
+        this.lastEvalSummaryByProposal.delete(proposalId);
+      }
+    }
+  }
+
+  getEvalMemoCacheStats(): { entries: number; bytes: number } {
+    return { entries: this.evalMemoCache.size, bytes: this.evalMemoCacheBytes };
+  }
+
+  private computeLiveStateVectorHash(liveHeadVector: Record<string, string>): string {
+    const entries = Object.entries(liveHeadVector).sort(([a], [b]) => a.localeCompare(b));
+    return createHash('sha256').update(JSON.stringify(entries)).digest('hex').slice(0, 16);
+  }
+
+  private computeTrackChangesHash(projectId: string): string {
+    const changes = this.crdt.listTrackChanges(projectId);
+    if (changes.length === 0) return 'none';
+    const summary = changes.map(
+      (c) =>
+        `${c.id}:${c.file_id}:${c.from}:${c.to}:${c.updated_at}:${c.stale_after_merge?.proposalId ?? ''}`,
+    );
+    return createHash('sha256').update(summary.join('|')).digest('hex').slice(0, 16);
+  }
+
+  private getMemoizedPureEval(key: string): MemoizedPureEval | undefined {
+    const entry = this.evalMemoCache.get(key);
+    if (!entry) return undefined;
+    // Refresh LRU order
+    this.evalMemoCache.delete(key);
+    this.evalMemoCache.set(key, entry);
+    return entry;
+  }
+
+  private setMemoizedPureEval(key: string, value: MemoizedPureEval): void {
+    this.deleteEvalMemoEntry(key);
+    if (value.bytes > MAX_SINGLE_EVAL_MEMO_BYTES) return;
+    while (
+      this.evalMemoCache.size >= MAX_EVAL_MEMO_CACHE_ENTRIES ||
+      this.evalMemoCacheBytes + value.bytes > MAX_EVAL_MEMO_CACHE_BYTES
+    ) {
+      const oldest = this.evalMemoCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.deleteEvalMemoEntry(oldest);
+    }
+    this.evalMemoCache.set(key, value);
+    this.evalMemoCacheBytes += value.bytes;
   }
 
   getLastEvaluationSummary(proposalId: string): {
@@ -678,7 +810,6 @@ export class MergeEngine {
       string,
       Array<{ proposalId: string; fileId: string; filePath: string; start: number; end: number }>
     >();
-    const liveTextByFileId = new Map<string, string>();
     const activeByPath = new Map(
       this.sqlite
         .listDocumentFiles(projectId, false)
@@ -686,45 +817,82 @@ export class MergeEngine {
         .map((f) => [f.path, f]),
     );
 
-    const getLiveText = (fileId: string): string => {
-      let cached = liveTextByFileId.get(fileId);
-      if (cached === undefined) {
-        cached = this.crdt.getFileText(projectId, fileId);
-        liveTextByFileId.set(fileId, cached);
-      }
-      return cached;
-    };
+    // Collect hunks and batch relative-anchor resolution ONCE per fileId (avoiding N cold Y.Doc hydrations)
+    const pendingItems: Array<{
+      proposalId: string;
+      fileId: string;
+      filePath: string;
+      start: number;
+      end: number;
+      activeFileId?: string;
+      startRelPos?: string;
+      endRelPos?: string;
+    }> = [];
+    const anchorIndicesByFileId = new Map<string, number[]>();
 
     for (const p of openProposals) {
       const hunks = p.hunks ?? this.sqlite.listProposalHunks(p.id);
       for (const h of hunks) {
-        let start = h.start_line ?? 1;
-        let end = h.end_line ?? start;
+        const start = h.start_line ?? 1;
+        const end = h.end_line ?? start;
         const activeFile = activeByPath.get(h.file_path);
         const resolvedFileId = activeFile?.id ?? h.file_id;
-        if (activeFile && h.base_start_relpos && h.base_end_relpos) {
-          const anchor = this.crdt.resolveRelativeAnchor(
-            projectId,
-            activeFile.id,
-            h.base_start_relpos,
-            h.base_end_relpos,
-          );
-          if (anchor) {
-            const liveText = getLiveText(activeFile.id);
-            start = lineNumberAtOffset(liveText, anchor.startIndex);
-            end = Math.max(start, lineNumberAtOffset(liveText, anchor.endIndex));
-          }
-        }
-        const list = byFile.get(h.file_path) ?? [];
-        list.push({
+        const idx = pendingItems.length;
+        const hasAnchor = Boolean(activeFile && h.base_start_relpos && h.base_end_relpos);
+        pendingItems.push({
           proposalId: p.id,
           fileId: resolvedFileId,
           filePath: h.file_path,
           start,
           end,
+          ...(hasAnchor
+            ? {
+                activeFileId: activeFile!.id,
+                startRelPos: h.base_start_relpos!,
+                endRelPos: h.base_end_relpos!,
+              }
+            : {}),
         });
-        byFile.set(h.file_path, list);
+        if (hasAnchor) {
+          let indices = anchorIndicesByFileId.get(activeFile!.id);
+          if (!indices) {
+            indices = [];
+            anchorIndicesByFileId.set(activeFile!.id, indices);
+          }
+          indices.push(idx);
+        }
       }
+    }
+
+    for (const [fileId, indices] of anchorIndicesByFileId.entries()) {
+      const batch = this.crdt.resolveRelativeAnchorsBatch(
+        projectId,
+        fileId,
+        indices.map((i) => ({
+          startRelPos: pendingItems[i].startRelPos!,
+          endRelPos: pendingItems[i].endRelPos!,
+        })),
+      );
+      for (let k = 0; k < indices.length; k++) {
+        const anchor = batch.resolved[k];
+        if (anchor) {
+          const item = pendingItems[indices[k]];
+          item.start = lineNumberAtOffset(batch.liveText, anchor.startIndex);
+          item.end = Math.max(item.start, lineNumberAtOffset(batch.liveText, anchor.endIndex));
+        }
+      }
+    }
+
+    for (const item of pendingItems) {
+      const list = byFile.get(item.filePath) ?? [];
+      list.push({
+        proposalId: item.proposalId,
+        fileId: item.fileId,
+        filePath: item.filePath,
+        start: item.start,
+        end: item.end,
+      });
+      byFile.set(item.filePath, list);
     }
 
     const groups: ClashGroup[] = [];
@@ -1011,95 +1179,152 @@ export class MergeEngine {
     projectId: string,
     proposalId: string,
     snapshotActor?: { id: string; handle: string; display_name: string },
+    preloadedLive?: PreloadedLiveContext,
   ): Promise<EvaluatedProposalResult> {
     const proposal = this.sqlite.getProposalById(projectId, proposalId);
     if (!proposal) {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
 
-    // Ensure latest live CRDT text is materialized in Git if there are unsaved changes
-    const author =
-      this.sqlite.getPrincipalById(snapshotActor?.id ?? proposal.owner_user_id) ??
-      this.sqlite.getPrincipalById(proposal.author_principal_id);
-    let liveHeadOid = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
-    if (author) {
-      const snap = await this.crdt.snapshotToGit(projectId, {
-        kind: 'auto',
-        summary: 'Auto-snapshot before conflict evaluation',
-        authorPrincipal: author,
-      });
-      liveHeadOid = snap.git_commit_oid;
-    }
-    if (!liveHeadOid) {
-      throw new AppError(500, 'missing_main_ref', 'Project has no canonical main commit');
-    }
+    let liveHeadOid: string;
+    let liveHeadVector: Record<string, string>;
+    let liveStateVectorHash: string;
+    let activeFiles: ReturnType<SqliteStore['listDocumentFiles']>;
+    let trackChangesHash: string;
 
-    const liveHeadVector = this.crdt.getProjectStateVectors(projectId);
-    const activeFiles = this.sqlite.listDocumentFiles(projectId, false);
-    const fileIdByPath = new Map(activeFiles.map((f) => [f.path, f.id]));
-    const binaryAssetPaths = new Set([
-      ...activeFiles.filter((f) => f.kind === 'binary').map((f) => f.path),
-      ...(proposal.proposed_assets ?? []).map((a) => a.path),
-    ]);
-
-    const touchedTextPaths = proposal.files_touched.filter((p) => !binaryAssetPaths.has(p));
-    const [rawBaseFiles, rawLiveFiles, rawProposedFiles] = await Promise.all([
-      this.git.readAllTextFilesAtCommit(projectId, proposal.base_commit_oid),
-      this.git.readAllTextFilesAtCommit(projectId, liveHeadOid),
-      this.git.readAllTextFilesAtCommit(projectId, proposal.head_commit_oid),
-    ]);
-
-    const filterText = (map: Record<string, string>): Record<string, string> => {
-      const out: Record<string, string> = {};
-      for (const [k, v] of Object.entries(map)) {
-        if (!binaryAssetPaths.has(k)) out[k] = v;
-      }
-      return out;
-    };
-    const baseFiles = filterText(rawBaseFiles);
-    const liveFiles = filterText(rawLiveFiles);
-    const proposedFiles = filterText(rawProposedFiles);
-
-    const cand = this.evaluateCandidateFiles({
-      projectId,
-      proposalId,
-      baseFiles,
-      liveFiles,
-      proposedFiles,
-      touchedPaths: touchedTextPaths,
-      fileIdByPath,
-      baseDiffersFromLiveHead: proposal.base_commit_oid !== liveHeadOid,
-    });
-
-    const hasBlockingWarning = cand.warnings.some((w) => w.severity === 'blocking');
-    let mergeability: MergeabilityStatus;
-    if (cand.conflicts.length > 0 || hasBlockingWarning) {
-      mergeability = 'conflicted';
-    } else if (proposal.base_commit_oid === liveHeadOid) {
-      mergeability = 'clean';
+    if (preloadedLive) {
+      liveHeadOid = preloadedLive.liveHeadOid;
+      liveHeadVector = preloadedLive.liveHeadVector;
+      liveStateVectorHash = preloadedLive.liveStateVectorHash;
+      activeFiles = preloadedLive.activeFiles;
+      trackChangesHash = preloadedLive.trackChangesHash;
     } else {
-      mergeability = 'auto_rebased';
+      // Ensure latest live CRDT text is materialized in Git if there are unsaved changes.
+      // Call snapshotToGit FIRST (zero-git clean fast-path!) and only fall back to git.resolveRef when !author.
+      const author =
+        this.sqlite.getPrincipalById(snapshotActor?.id ?? proposal.owner_user_id) ??
+        this.sqlite.getPrincipalById(proposal.author_principal_id);
+      let resolvedHeadOid: string | null = null;
+      if (author) {
+        const snap = await this.crdt.snapshotToGit(projectId, {
+          kind: 'auto',
+          summary: 'Auto-snapshot before conflict evaluation',
+          authorPrincipal: author,
+        });
+        resolvedHeadOid = snap.git_commit_oid;
+      } else {
+        resolvedHeadOid = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
+      }
+      if (!resolvedHeadOid) {
+        throw new AppError(500, 'missing_main_ref', 'Project has no canonical main commit');
+      }
+      liveHeadOid = resolvedHeadOid;
+      liveHeadVector = this.crdt.getProjectStateVectors(projectId);
+      liveStateVectorHash = this.computeLiveStateVectorHash(liveHeadVector);
+      activeFiles = this.sqlite.listDocumentFiles(projectId, false);
+      trackChangesHash = this.computeTrackChangesHash(projectId);
     }
 
-    const noOpMerge =
-      cand.conflicts.length === 0 &&
-      !hasBlockingWarning &&
-      cand.noOpMerge &&
-      (proposal.proposed_assets?.length ?? 0) === 0;
+    const memoKey = `${projectId}:${proposalId}:r${proposal.revision_number}:${proposal.head_commit_oid}:${proposal.base_commit_oid}:${liveHeadOid}:${liveStateVectorHash}:${trackChangesHash}`;
+    let pureEval = this.getMemoizedPureEval(memoKey);
+
+    if (!pureEval) {
+      const fileIdByPath = new Map(activeFiles.map((f) => [f.path, f.id]));
+      const binaryAssetPaths = new Set([
+        ...activeFiles.filter((f) => f.kind === 'binary').map((f) => f.path),
+        ...(proposal.proposed_assets ?? []).map((a) => a.path),
+      ]);
+
+      const touchedTextPaths = proposal.files_touched.filter((p) => !binaryAssetPaths.has(p));
+      const [rawBaseFiles, rawLiveFiles, rawProposedFiles] = await Promise.all([
+        this.git.readAllTextFilesAtCommit(projectId, proposal.base_commit_oid),
+        preloadedLive
+          ? Promise.resolve(preloadedLive.rawLiveFiles)
+          : this.git.readAllTextFilesAtCommit(projectId, liveHeadOid),
+        this.git.readAllTextFilesAtCommit(projectId, proposal.head_commit_oid),
+      ]);
+
+      const filterText = (map: Record<string, string>): Record<string, string> => {
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(map)) {
+          if (!binaryAssetPaths.has(k)) out[k] = v;
+        }
+        return out;
+      };
+      const baseFiles = filterText(rawBaseFiles);
+      const liveFiles = filterText(rawLiveFiles);
+      const proposedFiles = filterText(rawProposedFiles);
+
+      const cand = this.evaluateCandidateFiles({
+        projectId,
+        proposalId,
+        baseFiles,
+        liveFiles,
+        proposedFiles,
+        touchedPaths: touchedTextPaths,
+        fileIdByPath,
+        baseDiffersFromLiveHead: proposal.base_commit_oid !== liveHeadOid,
+      });
+
+      const hasBlockingWarning = cand.warnings.some((w) => w.severity === 'blocking');
+      let mergeability: MergeabilityStatus;
+      if (cand.conflicts.length > 0 || hasBlockingWarning) {
+        mergeability = 'conflicted';
+      } else if (proposal.base_commit_oid === liveHeadOid) {
+        mergeability = 'clean';
+      } else {
+        mergeability = 'auto_rebased';
+      }
+
+      const noOpMerge =
+        cand.conflicts.length === 0 &&
+        !hasBlockingWarning &&
+        cand.noOpMerge &&
+        (proposal.proposed_assets?.length ?? 0) === 0;
+
+      // Retain ONLY touchedTextPaths inside pureEval so evalMemoCache never duplicates full-project maps
+      const touchedBaseFiles = pickFileMap(baseFiles, touchedTextPaths);
+      const touchedLiveFiles = pickFileMap(liveFiles, touchedTextPaths);
+      const touchedProposedFiles = pickFileMap(proposedFiles, touchedTextPaths);
+      const entryBytes =
+        estimateFileMapBytes(touchedBaseFiles) +
+        estimateFileMapBytes(touchedLiveFiles) +
+        estimateFileMapBytes(touchedProposedFiles) +
+        estimateFileMapBytes(cand.resolvedFiles);
+
+      pureEval = {
+        mergeability,
+        conflicts: cand.conflicts,
+        resolvedFiles: cand.resolvedFiles,
+        mergedHashes: cand.mergedHashes,
+        warnings: cand.warnings,
+        trackChangeOverlaps: cand.trackChangeOverlaps,
+        noOpMerge,
+        baseFiles: touchedBaseFiles,
+        liveFiles: touchedLiveFiles,
+        proposedFiles: touchedProposedFiles,
+        bytes: entryBytes,
+      };
+      this.setMemoizedPureEval(memoKey, pureEval);
+    }
 
     // Persist evaluated mergeability & updated hunk statuses (`clean` | `auto_rebased` | `conflicted`)
-    if (proposal.status === 'open' || proposal.status === 'draft') {
+    if (
+      (proposal.status === 'open' || proposal.status === 'draft') &&
+      (proposal.evaluated_against_head_oid !== liveHeadOid ||
+        proposal.mergeability !== pureEval.mergeability)
+    ) {
       this.sqlite.updateProposal(projectId, proposalId, {
-        mergeability,
+        mergeability: pureEval.mergeability,
         evaluated_against_head_oid: liveHeadOid,
       });
 
       const existingHunks = this.sqlite.listProposalHunks(proposalId);
       if (existingHunks.length > 0) {
-        const conflictedPaths = new Set(cand.conflicts.map((c) => c.file_path));
+        const conflictedPaths = new Set(pureEval.conflicts.map((c) => c.file_path));
         const updatedHunks = existingHunks.map((h) => {
-          const baseText = baseFiles[h.file_path] ?? '';
-          const liveText = liveFiles[h.file_path] ?? '';
+          const baseText = pureEval!.baseFiles[h.file_path] ?? '';
+          const liveText = pureEval!.liveFiles[h.file_path] ?? '';
           const status: ProposalHunk['status'] = conflictedPaths.has(h.file_path)
             ? 'conflicted'
             : baseText !== liveText
@@ -1116,12 +1341,14 @@ export class MergeEngine {
     }
 
     this.setLastEvaluationSummary(proposalId, {
-      warnings: cand.warnings,
-      trackChangeOverlaps: cand.trackChangeOverlaps,
-      noOpMerge,
-      conflictsCount: cand.conflicts.length,
+      projectId,
+      warnings: pureEval.warnings,
+      trackChangeOverlaps: pureEval.trackChangeOverlaps,
+      noOpMerge: pureEval.noOpMerge,
+      conflictsCount: pureEval.conflicts.length,
     });
 
+    // ALWAYS compute clashGroups fresh per caller (never cached across principals!)
     const clashGroups = this.computeClashGroups(projectId, snapshotActor?.id ?? null);
     const competingSet = new Set<string>();
     for (const g of clashGroups) {
@@ -1134,17 +1361,20 @@ export class MergeEngine {
 
     return {
       proposalId,
-      mergeability,
+      mergeability: pureEval.mergeability,
       liveHeadOid,
       liveHeadVector,
-      conflicts: cand.conflicts,
-      resolvedFiles: cand.resolvedFiles,
-      mergedHashes: cand.mergedHashes,
-      warnings: cand.warnings,
-      trackChangeOverlaps: cand.trackChangeOverlaps,
-      noOpMerge,
+      conflicts: pureEval.conflicts,
+      resolvedFiles: pureEval.resolvedFiles,
+      mergedHashes: pureEval.mergedHashes,
+      warnings: pureEval.warnings,
+      trackChangeOverlaps: pureEval.trackChangeOverlaps,
+      noOpMerge: pureEval.noOpMerge,
       clashGroups,
       competingOpenProposals: Array.from(competingSet),
+      baseFiles: pureEval.baseFiles,
+      liveFiles: pureEval.liveFiles,
+      proposedFiles: pureEval.proposedFiles,
     };
   }
 
@@ -1168,10 +1398,45 @@ export class MergeEngine {
     actorPrincipalId: string,
     options?: { skipProposalId?: string; forceBroadcast?: boolean },
   ): Promise<void> {
+    const openProposals = this.sqlite
+      .listProposals(projectId, { status: 'open' })
+      .filter((p) => !(options?.skipProposalId && p.id === options.skipProposalId));
+    if (openProposals.length === 0) return;
+
     const actor = this.sqlite.getPrincipalById(actorPrincipalId) ?? undefined;
-    const openProposals = this.sqlite.listProposals(projectId, { status: 'open' });
+    // Hoist snapshotToGit + liveFiles + state vectors + trackChangesHash ONCE outside the proposal loop.
+    // Call snapshotToGit first (zero-git clean fast-path) and only fall back to git.resolveRef when !snapAuthor.
+    let liveHeadOid: string | null = null;
+    const snapAuthor =
+      actor ??
+      this.sqlite.getPrincipalById(openProposals[0].owner_user_id) ??
+      this.sqlite.getPrincipalById(openProposals[0].author_principal_id);
+    if (snapAuthor) {
+      const snap = await this.crdt.snapshotToGit(projectId, {
+        kind: 'auto',
+        summary: 'Auto-snapshot before conflict re-evaluation',
+        authorPrincipal: snapAuthor,
+      });
+      liveHeadOid = snap.git_commit_oid;
+    } else {
+      liveHeadOid = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
+    }
+
+    let preloadedLive: PreloadedLiveContext | undefined;
+    if (liveHeadOid) {
+      const liveHeadVector = this.crdt.getProjectStateVectors(projectId);
+      const rawLiveFiles = await this.git.readAllTextFilesAtCommit(projectId, liveHeadOid);
+      preloadedLive = {
+        liveHeadOid,
+        liveHeadVector,
+        liveStateVectorHash: this.computeLiveStateVectorHash(liveHeadVector),
+        rawLiveFiles,
+        activeFiles: this.sqlite.listDocumentFiles(projectId, false),
+        trackChangesHash: this.computeTrackChangesHash(projectId),
+      };
+    }
+
     for (const other of openProposals) {
-      if (options?.skipProposalId && other.id === options.skipProposalId) continue;
       const prevMergeability = other.mergeability;
       const prevHeadOid = other.evaluated_against_head_oid;
       const prevSummary = this.lastEvalSummaryByProposal.get(other.id);
@@ -1184,6 +1449,7 @@ export class MergeEngine {
           projectId,
           other.id,
           actor ? { id: actor.id, handle: actor.handle, display_name: actor.display_name } : undefined,
+          preloadedLive,
         );
         const changed =
           evalRes.mergeability !== prevMergeability ||
@@ -1285,6 +1551,17 @@ export class MergeEngine {
             `Target synthesis agent '${targetAgentId}' was not found or is not active in project ${projectId}.`,
           );
         }
+        const stagedVisibleTo =
+          proposal.visibility === 'owner_staged'
+            ? Array.from(new Set([proposal.owner_user_id, proposal.author_principal_id]))
+            : undefined;
+        if (stagedVisibleTo && !stagedVisibleTo.includes(targetAgent.id)) {
+          throw new AppError(
+            403,
+            'private_proposal_synthesis_forbidden',
+            `Target synthesis agent '${targetAgent.handle}' is not authorized to access owner_staged proposal ${proposalId}.`,
+          );
+        }
         const evaluation = await this.evaluateProposal(projectId, proposalId, ctx.principal);
         const now = new Date().toISOString();
         const mentionHandle = targetAgent.handle;
@@ -1301,19 +1578,20 @@ export class MergeEngine {
           return visibleToHuman && visibleToAgent;
         });
         const competingProposalIds = Array.from(new Set([proposalId, ...filteredCompetingIds]));
-        const stagedVisibleTo =
-          proposal.visibility === 'owner_staged'
-            ? Array.from(new Set([proposal.owner_user_id, proposal.author_principal_id]))
-            : undefined;
 
-        // Reuse an existing open linked proposal discussion, or create a dedicated synthesis thread
+        // Reuse an existing open linked proposal discussion, or create a dedicated synthesis thread.
+        // For owner_staged proposals, NEVER reuse a thread whose visibility scope is wider than
+        // `stagedVisibleTo` (only threads strictly scoped to `scope_type === 'proposal' && scope_ref === proposalId`).
         let thread: DiscussionThreadInternal | null = null;
         if (proposal.linked_discussion_id) {
           const linked = this.sqlite.getDiscussionThreadById(
             projectId,
             proposal.linked_discussion_id,
           );
-          if (linked && linked.status === 'open' && linked.stage !== 'closed') {
+          const scopeSafeForStaged =
+            !stagedVisibleTo ||
+            (linked?.scope_type === 'proposal' && linked?.scope_ref === proposalId);
+          if (linked && linked.status === 'open' && linked.stage !== 'closed' && scopeSafeForStaged) {
             thread = linked;
           }
         }
@@ -1479,11 +1757,56 @@ export class MergeEngine {
         approvedByPrincipalId: ctx.principal.id,
       };
       let appliedSuccessfully = false;
+      let manifestDirty = false;
 
       for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
         // Capture synchronous live CRDT vectors BEFORE async Git snapshot/evaluation
         const preVectors = this.crdt.getProjectStateVectors(projectId);
         const evaluation = await this.evaluateProposal(projectId, proposalId, ctx.principal);
+
+        // Optional proposal revision / head-commit OID guards against TOCTOU bait-and-switch
+        if (
+          input.expected_proposal_revision !== undefined &&
+          proposal.revision_number !== input.expected_proposal_revision
+        ) {
+          throw new AppError(
+            409,
+            'live_head_changed',
+            `Proposal revision changed since review started (expected r${input.expected_proposal_revision}, current r${proposal.revision_number})`,
+            {
+              proposal_id: proposal.id,
+              expected_proposal_revision: input.expected_proposal_revision,
+              current_proposal_revision: proposal.revision_number,
+              current_head_commit_oid: proposal.head_commit_oid,
+              conflicts: evaluation.conflicts,
+              merge_warnings: evaluation.warnings,
+              track_change_overlaps: evaluation.trackChangeOverlaps,
+              live_head_vector: evaluation.liveHeadVector,
+              merged_hashes: evaluation.mergedHashes,
+            },
+          );
+        }
+        if (
+          input.expected_head_commit_oid !== undefined &&
+          proposal.head_commit_oid !== input.expected_head_commit_oid
+        ) {
+          throw new AppError(
+            409,
+            'live_head_changed',
+            `Proposal head commit changed since review started`,
+            {
+              proposal_id: proposal.id,
+              expected_head_commit_oid: input.expected_head_commit_oid,
+              current_head_commit_oid: proposal.head_commit_oid,
+              current_proposal_revision: proposal.revision_number,
+              conflicts: evaluation.conflicts,
+              merge_warnings: evaluation.warnings,
+              track_change_overlaps: evaluation.trackChangeOverlaps,
+              live_head_vector: evaluation.liveHeadVector,
+              merged_hashes: evaluation.mergedHashes,
+            },
+          );
+        }
 
         // Unconditional Optimistic Concurrency Control across ALL touched existing text files
         if (input.expected_live_head_vector || input.expected_merged_hashes) {
@@ -1501,6 +1824,34 @@ export class MergeEngine {
               w.kind === 'adjacent_sentence_coedit',
           );
 
+          // When `expected_merged_hashes` is supplied, require exact key-set parity across ALL
+          // touched files so a bait-and-switch update adding an unreviewed file cannot slip past!
+          if (input.expected_merged_hashes) {
+            const expectedPaths = Object.keys(input.expected_merged_hashes);
+            const missingFromExpected = touchedPaths.filter(
+              (p) => !Object.prototype.hasOwnProperty.call(input.expected_merged_hashes, p),
+            );
+            const extraInExpected = expectedPaths.filter(
+              (p) => !Object.prototype.hasOwnProperty.call(evaluation.resolvedFiles, p),
+            );
+            if (missingFromExpected.length > 0 || extraInExpected.length > 0) {
+              throw new AppError(
+                409,
+                'live_head_changed',
+                `Proposal file set changed since review started (${missingFromExpected.length} unreviewed file(s), ${extraInExpected.length} removed file(s))`,
+                {
+                  missing_expected_paths: missingFromExpected,
+                  extra_expected_paths: extraInExpected,
+                  conflicts: evaluation.conflicts,
+                  merge_warnings: evaluation.warnings,
+                  track_change_overlaps: evaluation.trackChangeOverlaps,
+                  live_head_vector: evaluation.liveHeadVector,
+                  merged_hashes: evaluation.mergedHashes,
+                },
+              );
+            }
+          }
+
           for (const filePath of touchedPaths) {
             const docFile = activeByPath.get(filePath);
             const expectedVec =
@@ -1513,7 +1864,7 @@ export class MergeEngine {
             const expectedHash = input.expected_merged_hashes?.[filePath];
             const currentHash = evaluation.mergedHashes[filePath];
             const hashMismatched = Boolean(
-              expectedHash && currentHash && expectedHash !== currentHash,
+              input.expected_merged_hashes && (!expectedHash || !currentHash || expectedHash !== currentHash),
             );
 
             if (vectorDrifted) {
@@ -1771,7 +2122,7 @@ export class MergeEngine {
             updated_at: nowNew,
           };
           this.sqlite.insertDocumentFile(docFile);
-          this.crdt.syncManifestDoc(projectId);
+          manifestDirty = true;
           this.crdt.applyMinimalDeltaMerge(projectId, docFile.id, mergedText, originMeta);
           this.eventBus.publish({
             projectId,
@@ -1805,12 +2156,12 @@ export class MergeEngine {
         for (const asset of proposedAssets) {
           const existingBin = this.sqlite.getActiveDocumentFileByPath(projectId, asset.path);
           if (asset.action === 'delete') {
-            if (existingBin) {
+            if (existingBin && existingBin.kind === 'binary') {
               this.sqlite.updateDocumentFile(projectId, existingBin.id, {
                 deleted_at: now,
                 updated_at: now,
               });
-              this.crdt.syncManifestDoc(projectId);
+              manifestDirty = true;
               this.eventBus.publish({
                 projectId,
                 type: 'file.deleted',
@@ -1831,7 +2182,7 @@ export class MergeEngine {
                 size_bytes: asset.size_bytes,
                 updated_at: now,
               })!;
-              this.crdt.syncManifestDoc(projectId);
+              manifestDirty = true;
               this.eventBus.publish({
                 projectId,
                 type: 'file.created',
@@ -1860,7 +2211,7 @@ export class MergeEngine {
                 updated_at: now,
               };
               this.sqlite.insertDocumentFile(newAssetFile);
-              this.crdt.syncManifestDoc(projectId);
+              manifestDirty = true;
               this.eventBus.publish({
                 projectId,
                 type: 'file.created',
@@ -1876,6 +2227,10 @@ export class MergeEngine {
             }
           }
         }
+      }
+
+      if (manifestDirty) {
+        this.crdt.syncManifestDoc(projectId);
       }
 
       // 2. Write 2-parent Git merge commit onto refs/heads/main with dual attribution trailers

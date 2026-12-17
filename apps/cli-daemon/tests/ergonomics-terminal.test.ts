@@ -96,10 +96,14 @@ describe('Daemon ergonomics (--tex-bin, condabin discovery, PID/stop, idle-timeo
     expect(stale.status).toBe('stale_cleaned');
     expect(await readDaemonPidFile(48124, tmp)).toBeNull();
 
-    // 3. Real process graceful SIGTERM termination
-    const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
-      stdio: 'ignore',
-    });
+    // 3. Real process graceful SIGTERM termination (simulating a live colatex daemon cmdline)
+    const sleeper = spawn(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 10000)', '--', 'colatex', 'daemon'],
+      {
+        stdio: 'ignore',
+      },
+    );
     cleanups.push(async () => {
       try {
         sleeper.kill('SIGKILL');

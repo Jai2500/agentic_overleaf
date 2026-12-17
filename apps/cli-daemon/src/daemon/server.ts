@@ -17,7 +17,11 @@ import {
   type CompilerRunner,
   validateRootTexPath,
 } from '../compiler/runner.js';
-import { isForbiddenProjectFilePath, SAFE_ENTITY_ID_RE } from './sync.js';
+import {
+  isForbiddenProjectFilePath,
+  resolveSafeProjectPath,
+  SAFE_ENTITY_ID_RE,
+} from './sync.js';
 import { spawnTerminalSession, type TerminalSession } from './terminal.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
@@ -180,10 +184,19 @@ export function isAllowedOrigin(
     if (normalizedAllowlist.includes(normalizedOrigin)) {
       return true;
     }
-    // Preserve strict explicit-list behavior when called with a bare string[] allowlist
-    if (Array.isArray(allowlistOrOpts)) {
-      return false;
+    // When explicit allowedOrigins are configured, do NOT wildcard-allow arbitrary loopback ports;
+    // only allow explicitly configured allowedHostnames if passed programmatically.
+    if (allowedHostnames && allowedHostnames.length > 0) {
+      try {
+        const host = new URL(normalizedOrigin).hostname.toLowerCase();
+        if (allowedHostnames.some((h) => h.trim().toLowerCase() === host)) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
     }
+    return false;
   }
 
   try {
@@ -204,6 +217,80 @@ export function isAllowedOrigin(
   } catch {
     return false;
   }
+}
+
+const MAX_INLINE_PROPOSAL_FILES = 200;
+const FORBIDDEN_INLINE_FILE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function safeDecodeUriComponent(raw: string, label: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpRequestValidationError(
+      400,
+      'invalid_uri_encoding',
+      `Malformed percent-encoding in ${label}.`,
+    );
+  }
+}
+
+function validateInlineProposalFiles(
+  rawFiles: unknown,
+  workDir: string,
+): Record<string, string> | undefined {
+  if (rawFiles === undefined) return undefined;
+  if (rawFiles === null || typeof rawFiles !== 'object' || Array.isArray(rawFiles)) {
+    throw new HttpRequestValidationError(
+      400,
+      'invalid_files_payload',
+      'Request field "files" must be a JSON object mapping relative file paths to strings.',
+    );
+  }
+  const ownKeys = Object.getOwnPropertyNames(rawFiles);
+  if (ownKeys.length > MAX_INLINE_PROPOSAL_FILES) {
+    throw new HttpRequestValidationError(
+      400,
+      'too_many_files',
+      `Request field "files" exceeds maximum of ${MAX_INLINE_PROPOSAL_FILES} files.`,
+    );
+  }
+  const validated = Object.create(null) as Record<string, string>;
+  const record = rawFiles as Record<string, unknown>;
+  for (const relPath of ownKeys) {
+    if (FORBIDDEN_INLINE_FILE_KEYS.has(relPath)) {
+      throw new HttpRequestValidationError(
+        400,
+        'invalid_files_payload',
+        `Disallowed property key "${relPath}" in "files".`,
+      );
+    }
+    if (isForbiddenProjectFilePath(relPath)) {
+      throw new HttpRequestValidationError(
+        400,
+        'forbidden_file',
+        `Forbidden file path "${relPath}" is not permitted.`,
+      );
+    }
+    const content = record[relPath];
+    if (typeof content !== 'string') {
+      throw new HttpRequestValidationError(
+        400,
+        'invalid_file_content',
+        `File content for "${relPath}" must be a string.`,
+      );
+    }
+    try {
+      resolveSafeProjectPath(workDir, relPath);
+    } catch (err) {
+      throw new HttpRequestValidationError(
+        400,
+        'invalid_file_path',
+        err instanceof Error ? err.message : `Invalid file path "${relPath}".`,
+      );
+    }
+    validated[relPath] = content;
+  }
+  return validated;
 }
 
 class HttpRequestValidationError extends Error {
@@ -988,7 +1075,7 @@ export class DaemonServer {
       // 3. POST /builds/proposal/:proposalId
       const proposalBuildMatch = /^\/builds\/proposal\/([^/]+)$/.exec(pathname);
       if (method === 'POST' && proposalBuildMatch) {
-        const proposalId = decodeURIComponent(proposalBuildMatch[1]);
+        const proposalId = safeDecodeUriComponent(proposalBuildMatch[1], 'proposalId');
         if (!SAFE_ENTITY_ID_RE.test(proposalId)) {
           sendJson(res, 400, {
             error: {
@@ -1008,23 +1095,7 @@ export class DaemonServer {
           return;
         }
         const body = await readJsonBody(req);
-        const inlineFiles =
-          body.files && typeof body.files === 'object' && !Array.isArray(body.files)
-            ? (body.files as Record<string, string>)
-            : undefined;
-        if (inlineFiles) {
-          for (const relPath of Object.keys(inlineFiles)) {
-            if (isForbiddenProjectFilePath(relPath)) {
-              sendJson(res, 400, {
-                error: {
-                  code: 'forbidden_file',
-                  message: `Forbidden file path "${relPath}" is not permitted.`,
-                },
-              });
-              return;
-            }
-          }
-        }
+        const inlineFiles = validateInlineProposalFiles(body.files, this.compiler.workDir);
         const rawRootTex = typeof body.root_tex === 'string' ? body.root_tex : undefined;
         let rootTex: string | undefined;
         if (rawRootTex !== undefined) {
@@ -1068,7 +1139,7 @@ export class DaemonServer {
       // 4. GET /builds/proposal/:proposalId/output.pdf
       const proposalPdfMatch = /^\/builds\/proposal\/([^/]+)\/output\.pdf$/.exec(pathname);
       if (method === 'GET' && proposalPdfMatch) {
-        const proposalId = decodeURIComponent(proposalPdfMatch[1]);
+        const proposalId = safeDecodeUriComponent(proposalPdfMatch[1], 'proposalId');
         if (!SAFE_ENTITY_ID_RE.test(proposalId)) {
           sendJson(res, 400, {
             error: {
@@ -1095,7 +1166,7 @@ export class DaemonServer {
       // 5. GET /builds/:buildId/output.pdf
       const buildPdfMatch = /^\/builds\/([^/]+)\/output\.pdf$/.exec(pathname);
       if (method === 'GET' && buildPdfMatch) {
-        const buildId = decodeURIComponent(buildPdfMatch[1]);
+        const buildId = safeDecodeUriComponent(buildPdfMatch[1], 'buildId');
         const record = this.compiler.getBuild(buildId);
         if (!record?.pdfPath) {
           sendJson(res, 404, {
@@ -1113,7 +1184,7 @@ export class DaemonServer {
       // 6. GET /builds/:buildId/synctex/forward?file=...&line=...&col=...
       const synctexForwardMatch = /^\/builds\/([^/]+)\/synctex\/forward$/.exec(pathname);
       if (method === 'GET' && synctexForwardMatch) {
-        const buildId = decodeURIComponent(synctexForwardMatch[1]);
+        const buildId = safeDecodeUriComponent(synctexForwardMatch[1], 'buildId');
         const synctex = this.compiler.getSyncTeX(buildId);
         if (!synctex) {
           sendJson(res, 404, {
@@ -1156,7 +1227,7 @@ export class DaemonServer {
       // 7. GET /builds/:buildId/synctex/inverse?page=...&x=...&y=...
       const synctexInverseMatch = /^\/builds\/([^/]+)\/synctex\/inverse$/.exec(pathname);
       if (method === 'GET' && synctexInverseMatch) {
-        const buildId = decodeURIComponent(synctexInverseMatch[1]);
+        const buildId = safeDecodeUriComponent(synctexInverseMatch[1], 'buildId');
         const synctex = this.compiler.getSyncTeX(buildId);
         if (!synctex) {
           sendJson(res, 404, {

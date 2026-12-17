@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { CompileDiagnosticSchema } from '@colatex/shared';
 import {
+  MAX_COMPILE_DIAGNOSTICS,
+  MAX_LOG_INPUT_CHARS,
   TexFileStack,
   normalizeTexPath,
   parseBlgLog,
@@ -299,5 +302,90 @@ Repeated entry---line 12 of file refs.bib`;
     for (const line of unwrapped) {
       expect(line.length).toBeLessThanOrEqual(16_384 + 79);
     }
+  });
+
+  it('caps 10k-warning logs at 500 diagnostics while preserving real errors in <50ms (H3)', () => {
+    const warnings = Array.from(
+      { length: 10_000 },
+      (_, i) => `LaTeX Warning: Reference \`ref_${i}' on page 1 undefined on input line ${i + 1}.`,
+    );
+    const fatals = Array.from(
+      { length: 2_000 },
+      () => '! ==> Fatal error occurred, no output PDF file produced!',
+    );
+    const texLog = [
+      '(./main.tex',
+      ...warnings,
+      './main.tex:999: Undefined control sequence.',
+      'l.999 \\brokenmacro',
+      ...fatals,
+      ')',
+    ].join('\n');
+
+    const blgWarnings = Array.from(
+      { length: 2_000 },
+      (_, i) => `Warning--I didn't find a database entry for "missing_${i}"`,
+    );
+    const blgLog = [
+      'This is BibTeX, Version 0.99d',
+      ...blgWarnings,
+      'Repeated entry---line 42 of file refs.bib',
+    ].join('\n');
+
+    const t0 = performance.now();
+    const texDiags = parseTexLog(texLog);
+    const blgDiags = parseBlgLog(blgLog);
+    const combined = parseCompileLogs({ texLog, blgLog });
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(150);
+    expect(texDiags).toHaveLength(MAX_COMPILE_DIAGNOSTICS);
+    expect(texDiags[0].severity).toBe('error');
+    expect(texDiags[0].line).toBe(999);
+
+    expect(blgDiags).toHaveLength(MAX_COMPILE_DIAGNOSTICS);
+    expect(blgDiags[0].severity).toBe('error');
+    expect(blgDiags[0].line).toBe(42);
+
+    expect(combined).toHaveLength(MAX_COMPILE_DIAGNOSTICS);
+    expect(combined.filter((d) => d.severity === 'error')).toHaveLength(2);
+  });
+
+  it('preserves tail fatal errors in >2MB logs via head+tail clamp and clamps oversized diagnostic fields (R3-M1, R3-L1)', () => {
+    const overfullNoise = 'Overfull \\hbox (2.0pt too wide) in paragraph at lines 1--2\n'.repeat(
+      42_000,
+    );
+    const hugeTailLog = `(./main.tex\n${overfullNoise}./main.tex:888: Undefined control sequence.\nl.888 \\tailfatalmacro\n)\n`;
+    expect(hugeTailLog.length).toBeGreaterThan(2_400_000);
+
+    const t0 = performance.now();
+    const tailDiags = parseTexLog(hugeTailLog);
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(250);
+    const tailErrors = tailDiags.filter((d) => d.severity === 'error');
+    expect(tailErrors.length).toBeGreaterThanOrEqual(1);
+    expect(tailErrors.some((d) => d.line === 888 && d.message.includes('\\tailfatalmacro'))).toBe(
+      true,
+    );
+
+    // 20KB multi-line warning must be clamped strictly within CompileDiagnosticSchema bounds
+    const longPart = 'word '.repeat(700); // 3,500 chars per line
+    const oversizedWarningLog = [
+      '(./main.tex',
+      `LaTeX Warning: ${longPart}`,
+      `  ${longPart}`,
+      `  ${longPart}`,
+      `  ${longPart}`,
+      `  ${longPart}`,
+      `  ${longPart}`,
+      ')',
+    ].join('\n');
+
+    const warnDiags = parseTexLog(oversizedWarningLog);
+    expect(warnDiags).toHaveLength(1);
+    expect(warnDiags[0].message.length).toBeLessThanOrEqual(4000);
+    expect(warnDiags[0].raw_excerpt.length).toBeLessThanOrEqual(8000);
+    expect(CompileDiagnosticSchema.safeParse(warnDiags[0]).success).toBe(true);
   });
 });

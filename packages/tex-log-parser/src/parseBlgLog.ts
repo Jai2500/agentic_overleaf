@@ -1,6 +1,7 @@
 import type { CompileDiagnostic } from '@colatex/shared';
 import { normalizeTexPath } from './fileStack.js';
 import { hashDiagnosticId } from './hints.js';
+import { BoundedDiagnosticCollector, clampLogInput } from './limits.js';
 
 export interface ParseBlgLogOptions {
   rootDir?: string;
@@ -35,15 +36,16 @@ function clampLine(raw: string): string {
  */
 export function parseBlgLog(rawBlg: string, options: ParseBlgLogOptions = {}): CompileDiagnostic[] {
   const { rootDir, fileIdByPath = {}, defaultBibPath = 'refs.bib' } = options;
-  const lines = rawBlg.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-  const diagnostics: CompileDiagnostic[] = [];
-  const seenIds = new Set<string>();
+  const boundedBlg = clampLogInput(rawBlg);
+  const lines = boundedBlg.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const collector = new BoundedDiagnosticCollector();
 
-  const headerSample = rawBlg.slice(0, MAX_SCANNED_LINE_LENGTH);
+  const headerSample = boundedBlg.slice(0, MAX_SCANNED_LINE_LENGTH);
   const isBiber = /This is Biber/i.test(headerSample) || /\bINFO - /.test(headerSample);
   const source: 'bibtex' | 'biber' = isBiber ? 'biber' : 'bibtex';
 
   const pushDiag = (diag: Omit<CompileDiagnostic, 'id' | 'file_id' | 'anchor_relpos'>) => {
+    if (!collector.canAccept(diag.severity)) return;
     const normalizedPath = diag.path ? normalizeTexPath(diag.path, rootDir) : defaultBibPath;
     const id = hashDiagnosticId(
       diag.source,
@@ -52,9 +54,7 @@ export function parseBlgLog(rawBlg: string, options: ParseBlgLogOptions = {}): C
       diag.code,
       diag.message,
     );
-    if (seenIds.has(id)) return;
-    seenIds.add(id);
-    diagnostics.push({
+    collector.add({
       ...diag,
       id,
       path: normalizedPath,
@@ -257,5 +257,5 @@ export function parseBlgLog(rawBlg: string, options: ParseBlgLogOptions = {}): C
     }
   }
 
-  return diagnostics;
+  return collector.toArray();
 }

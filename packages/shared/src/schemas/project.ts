@@ -36,7 +36,7 @@ export const ProjectPolicySchema = z.object({
     .min(1)
     .max(20)
     .default(DEFAULT_MAX_TURNS_PER_AGENT_PER_ROUND),
-  page_budget_limit: z.number().positive().nullable().optional(),
+  page_budget_limit: z.number().finite().positive().max(50_000).nullable().optional(),
 });
 export type ProjectPolicy = z.infer<typeof ProjectPolicySchema>;
 

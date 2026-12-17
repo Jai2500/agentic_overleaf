@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import katex from 'katex';
 import {
+  buildMarkdownBlockDecorations,
   clearKatexRenderCache,
   computeFenceStates,
   findMarkdownTables,
   findMultiLineMathBlocks,
   isLineTouchedBySelection,
   isSafeMarkdownLinkUrl,
+  isTableEligibleForWidget,
   parseMarkdownInline,
   parseMarkdownLine,
   renderKatexSafe,
@@ -323,5 +325,54 @@ describe('Obsidian-style Markdown Live Preview parser helpers', () => {
         { from: lineInfos[3].from + 4, to: lineInfos[3].from + 4 },
       ]),
     ).toBe(true);
+  });
+
+  it('bounds single-table widgets (150-row table stays raw Markdown) and handles 5,000 math blocks + [a]( lines in <50ms', () => {
+    // 1. Adversarial link-paren scan [a]( repeated 2000x
+    const tLink0 = performance.now();
+    expect(parseMarkdownInline('[a]('.repeat(2000))).toEqual([]);
+    expect(parseMarkdownInline(`${'[a]('.repeat(1999)}x)`)).toHaveLength(1);
+    expect(performance.now() - tLink0).toBeLessThan(50);
+
+    // 2. 5,000 multi-line math blocks scanned by findMarkdownTables in O(Lines)
+    const mathLines: Array<{ from: number; to: number; text: string }> = [];
+    let pos = 0;
+    for (let i = 0; i < 5_000; i += 1) {
+      for (const text of ['$$', 'x', '$$']) {
+        mathLines.push({ from: pos, to: pos + text.length, text });
+        pos += text.length + 1;
+      }
+    }
+    const tMath0 = performance.now();
+    const mathBlocks = findMultiLineMathBlocks(mathLines.length, (ln) => mathLines[ln - 1]);
+    const tablesInMathDoc = findMarkdownTables(
+      mathLines.length,
+      (ln) => mathLines[ln - 1],
+      undefined,
+      mathBlocks,
+    );
+    expect(mathBlocks).toHaveLength(5_000);
+    expect(tablesInMathDoc).toEqual([]);
+    expect(performance.now() - tMath0).toBeLessThan(50);
+
+    // 3. 150-row table skips widget replacement cleanly
+    const tableLines = [
+      '| Col A | Col B |',
+      '| --- | --- |',
+      ...Array.from({ length: 150 }, (_, i) => `| row ${i} | $x_${i}$ |`),
+    ];
+    let tOff = 0;
+    const tLineInfos = tableLines.map((text) => {
+      const from = tOff;
+      const to = from + text.length;
+      tOff = to + 1;
+      return { from, to, text };
+    });
+    const bigTables = findMarkdownTables(tLineInfos.length, (ln) => tLineInfos[ln - 1]);
+    expect(bigTables).toHaveLength(1);
+    expect(bigTables[0].rows).toHaveLength(150);
+    expect(isTableEligibleForWidget(bigTables[0])).toBe(false);
+    const decos = buildMarkdownBlockDecorations([], bigTables, [{ from: 0, to: 0 }]);
+    expect(decos.size).toBe(0);
   });
 });

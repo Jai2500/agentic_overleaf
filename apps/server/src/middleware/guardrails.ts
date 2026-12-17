@@ -533,15 +533,18 @@ export class MiddlewarePipeline {
     principalsById: Map<string, Principal>,
     generatedByPrincipalId: string | null,
     reason?: string,
+    isProposalAllowed?: (proposalId: string) => boolean,
   ): SynthesisCard {
-    const proposals = new Set<string>(thread.linked_proposal_ids);
+    const allowed = (pid: string): boolean => (isProposalAllowed ? isProposalAllowed(pid) : true);
+    const proposals = new Set<string>(thread.linked_proposal_ids.filter(allowed));
     const options: SynthesisCard['options'] = [];
     const disagreements: string[] = [];
     const consensus: string[] = [];
     const openQuestions: string[] = [];
 
     for (const m of messages) {
-      for (const pid of m.linked_proposal_ids) proposals.add(pid);
+      const msgVisibleProposals = m.linked_proposal_ids.filter(allowed);
+      for (const pid of msgVisibleProposals) proposals.add(pid);
       const author = principalsById.get(m.author_principal_id);
       const label = author ? `@${author.handle}` : m.author_principal_id;
       const snippet = truncateAtWordBoundary(m.body_md, MAX_SYNTHESIS_SNIPPET_CHARS);
@@ -550,7 +553,7 @@ export class MiddlewarePipeline {
         options.push({
           label: `${label} proposal`,
           summary: snippet,
-          linked_proposal_id: m.linked_proposal_ids[0] ?? null,
+          linked_proposal_id: msgVisibleProposals[0] ?? null,
         });
       } else if (m.message_type === 'critique') {
         disagreements.push(`${label}: ${snippet}`);

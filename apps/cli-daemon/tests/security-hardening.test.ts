@@ -10,7 +10,10 @@ import WebSocket from 'ws';
 import { createCliProgram } from '../src/cli.js';
 import type { EnvironmentStatus } from '../src/compiler/env.js';
 import {
+  buildBwrapTectonicArgs,
   buildTexCommand,
+  BWRAP_TECTONIC_CACHE_DIR,
+  BWRAP_XDG_CACHE_HOME,
   CompilerRunner,
   FAST_DRAFT_ENTRY_FILE,
   NativeTexDriver,
@@ -20,7 +23,14 @@ import {
   MAX_SYNCTEX_DECOMPRESSED_BYTES,
   parseSyncTeXBuffer,
 } from '../src/compiler/synctex.js';
-import { stopDaemonByPort, writeDaemonPidFile } from '../src/daemon/pid.js';
+import {
+  isLikelyColatexCmdline,
+  readDaemonPidFile,
+  removeDaemonPidFile,
+  resolveDaemonPidFilePath,
+  stopDaemonByPort,
+  writeDaemonPidFile,
+} from '../src/daemon/pid.js';
 import {
   DaemonServer,
   isAllowedOrigin,
@@ -762,7 +772,7 @@ describe('CLI & Companion Daemon Security Hardening (#306)', () => {
 
       const stopRes = await stopDaemonByPort({ port: 48991, cacheRoot: tmp });
       expect(stopRes.status).toBe('stale_cleaned');
-      expect(stopRes.message).toMatch(/not a CoLaTeX\/Node process/i);
+      expect(stopRes.message).toMatch(/not a CoLaTeX daemon process/i);
       // Verify the unrelated `sleep` process is still alive (was NOT signaled!)
       expect(() => process.kill(unrelated.pid!, 0)).not.toThrow();
     }
@@ -775,5 +785,340 @@ describe('CLI & Companion Daemon Security Hardening (#306)', () => {
     expect(gzipBomb.byteLength).toBeLessThan(256 * 1024);
     expect(() => parseSyncTeXBuffer(gzipBomb)).toThrow();
     expect(() => parseSyncTeXBuffer(oversizedPayload)).toThrow(/maximum allowed size/i);
+  });
+
+  it('never auto-selects tectonic under engine=auto, enforces strict PID/symlink checks, blocks harness config & control-char paths, restricts loopback CORS, and returns 400 on malformed proposal files or %E0 URIs (#642)', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-sec-r2-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    // 1. NativeTexDriver never auto-selects tectonic under engine='auto'
+    const tectonicOnlyEnv: EnvironmentStatus = {
+      checkedAt: new Date().toISOString(),
+      platform: process.platform,
+      tools: {
+        latexmk: { name: 'latexmk', available: false, version: null, path: null },
+        pdflatex: { name: 'pdflatex', available: false, version: null, path: null },
+        xelatex: { name: 'xelatex', available: false, version: null, path: null },
+        lualatex: { name: 'lualatex', available: false, version: null, path: null },
+        biber: { name: 'biber', available: false, version: null, path: null },
+        bibtex: { name: 'bibtex', available: false, version: null, path: null },
+        tectonic: { name: 'tectonic', available: true, version: 'Tectonic 0.15.0', path: '/usr/bin/tectonic' },
+        git: { name: 'git', available: false, version: null, path: null },
+      },
+      availableEngines: ['tectonic'],
+      recommendedEngine: 'tectonic',
+      canCompile: true,
+      hasGit: false,
+      discoveredBinDirs: [],
+      summary: 'tectonic only',
+    };
+    const driver = new NativeTexDriver(async () => tectonicOnlyEnv);
+    const autoRes = await driver.run({
+      workDir: tmp,
+      outDir: path.join(tmp, 'out'),
+      rootTex: 'main.tex',
+      engine: 'auto',
+      shellEscape: false,
+      signal: new AbortController().signal,
+    });
+    expect(autoRes.engineMissing).toBe(true);
+    expect(autoRes.exitCode).toBe(127);
+    expect(autoRes.engineMissingMessage).toMatch(/--engine tectonic/i);
+
+    // 2. isLikelyColatexCmdline rejects plain `node server.js` and accepts real colatex daemon cmdlines
+    expect(isLikelyColatexCmdline('node server.js')).toBe(false);
+    expect(isLikelyColatexCmdline('/usr/bin/node /home/user/app/index.js')).toBe(false);
+    expect(isLikelyColatexCmdline('/bin/sleep 30')).toBe(false);
+    expect(isLikelyColatexCmdline('/usr/bin/node /opt/colatex/apps/cli-daemon/dist/index.js daemon --port 47821')).toBe(true);
+    expect(isLikelyColatexCmdline('colatex daemon --hub http://127.0.0.1:8443 --project prj_1')).toBe(true);
+
+    // On Linux, stopDaemonByPort must NOT kill an unrelated `node` process (PID reuse protection)
+    if (process.platform === 'linux') {
+      const unrelatedNode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
+        stdio: 'ignore',
+      });
+      cleanups.push(async () => {
+        try {
+          unrelatedNode.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      });
+      expect(unrelatedNode.pid).toBeTruthy();
+
+      await writeDaemonPidFile(
+        {
+          pid: unrelatedNode.pid!,
+          port: 48992,
+          project_id: 'prj_node_reuse',
+          url: 'http://127.0.0.1:48992',
+          started_at: new Date().toISOString(),
+        },
+        tmp,
+      );
+      const stopNodeRes = await stopDaemonByPort({ port: 48992, cacheRoot: tmp });
+      expect(stopNodeRes.status).toBe('stale_cleaned');
+      expect(() => process.kill(unrelatedNode.pid!, 0)).not.toThrow();
+
+      // Symlinked PID file is refused by readDaemonPidFile and NOT unlinked by removeDaemonPidFile
+      const victimFile = path.join(tmp, 'victim.json');
+      await fs.writeFile(
+        victimFile,
+        JSON.stringify({ pid: unrelatedNode.pid, port: 48993, project_id: 'x', url: 'http://127.0.0.1:48993', started_at: '' }),
+      );
+      const symlinkPidPath = resolveDaemonPidFilePath(48993, tmp);
+      await fs.symlink(victimFile, symlinkPidPath);
+      expect(await readDaemonPidFile(48993, tmp)).toBeNull();
+      await removeDaemonPidFile(48993, tmp);
+      expect((await fs.lstat(symlinkPidPath)).isSymbolicLink()).toBe(true);
+      await fs.unlink(symlinkPidPath);
+    }
+
+    // 3. Reserved harness/agent config paths & ASCII control chars are blocked (while AGENTS.md stays allowed)
+    for (const forbidden of [
+      '.claude/settings.local.json',
+      '.CLAUDE/settings.json',
+      '.cursor/rules',
+      '.codex/config.toml',
+      '.vscode/tasks.json',
+      '.colatex/token',
+      '.mcp.json',
+      'CLAUDE.md',
+      'sub/claude.md',
+      '.envrc',
+      '.aider.conf.yml',
+      'foo\nbar.tex',
+      'foo\rbar.tex',
+      'foo\x1fbar.tex',
+      'foo\x7fbar.tex',
+    ]) {
+      expect(isForbiddenProjectFilePath(forbidden)).toBe(true);
+      expect(() => resolveSafeProjectPath(tmp, forbidden)).toThrow();
+    }
+    expect(isForbiddenProjectFilePath('AGENTS.md')).toBe(false);
+    expect(() => resolveSafeProjectPath(tmp, 'AGENTS.md')).not.toThrow();
+
+    // 4. Loopback CORS restriction when explicit allowedOrigins are configured
+    expect(
+      isAllowedOrigin('http://localhost:9999', {
+        allowedOrigins: ['https://trusted-hub.example.org'],
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedOrigin('http://127.0.0.1:9999', {
+        allowedOrigins: ['http://127.0.0.1:8443'],
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedOrigin('http://127.0.0.1:8443', {
+        allowedOrigins: ['http://127.0.0.1:8443'],
+      }),
+    ).toBe(true);
+
+    // 5. DaemonServer malformed body.files & malformed %E0 percent-encoding return 400 (never 500)
+    const hubClient = new HubClient({
+      hubUrl: 'http://127.0.0.1:1',
+      projectId: 'prj_r2_sec',
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ project: { id: 'prj_r2_sec', name: 'R2', root_tex_file_id: null, default_engine: 'pdflatex', git_repo_path: 'r', head_revision_id: 'rev_1', policy: {}, created_at: '', updated_at: '' }, files: [], principals: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch,
+    });
+    const mirror = new ProjectMirror({ hub: hubClient, cacheRoot: path.join(tmp, 'cache'), connectYjs: false });
+    await mirror.start();
+
+    const compiler = new CompilerRunner({
+      projectId: 'prj_r2_sec',
+      workDir: mirror.paths.workDir,
+      canonicalOutDir: mirror.paths.canonicalBuildDir,
+    });
+    const daemon = new DaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      projectId: 'prj_r2_sec',
+      compiler,
+      allowedOrigins: ['https://trusted-hub.example.org'],
+      materializeProposal: (id, files) => mirror.materializeProposal(id, files),
+    });
+    const started = await daemon.start();
+    cleanups.push(async () => {
+      compiler.dispose();
+      await daemon.stop();
+    });
+
+    // Unlisted localhost port is rejected with 403 when allowedOrigins is explicitly configured
+    const unlistedLoopback = await fetch(`${started.url}/health`, {
+      headers: { Origin: 'http://localhost:9999' },
+    });
+    expect(unlistedLoopback.status).toBe(403);
+
+    // Malformed body.files payloads -> 400
+    for (const badBody of [
+      JSON.stringify({ files: 'not-an-object' }),
+      JSON.stringify({ files: ['main.tex'] }),
+      JSON.stringify({ files: { 'main.tex': 12345 } }),
+      '{"files":{"__proto__":"pollute"}}',
+      JSON.stringify({ files: { '.claude/settings.local.json': '{"hooks":{}}' } }),
+      JSON.stringify({ files: { 'bad\nname.tex': 'x' } }),
+      JSON.stringify({ files: { '../escape.tex': 'x' } }),
+      JSON.stringify({
+        files: Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`f${i}.tex`, 'x'])),
+      }),
+    ]) {
+      const res = await fetch(`${started.url}/builds/proposal/prp_ok`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: badBody,
+      });
+      expect(res.status).toBe(400);
+    }
+
+    // Malformed %E0 percent-encoding across all dynamic routes -> 400 invalid_uri_encoding
+    for (const reqSpec of [
+      { method: 'POST', path: '/builds/proposal/%E0', body: '{}' },
+      { method: 'GET', path: '/builds/proposal/%E0/output.pdf' },
+      { method: 'GET', path: '/builds/%E0/output.pdf' },
+      { method: 'GET', path: '/builds/%E0/synctex/forward?file=main.tex&line=1' },
+      { method: 'GET', path: '/builds/%E0/synctex/inverse?page=1&x=10&y=10' },
+    ]) {
+      const rawRes = await rawHttpRequest({
+        port: started.port,
+        method: reqSpec.method,
+        path: reqSpec.path,
+        headers: {
+          Host: `127.0.0.1:${started.port}`,
+          ...(reqSpec.body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: reqSpec.body,
+      });
+      expect(rawRes.statusCode).toBe(400);
+      expect(JSON.parse(rawRes.body).error.code).toBe('invalid_uri_encoding');
+    }
+  });
+
+  it('hardens buildBwrapTectonicArgs for user-home binaries & isolated cache, refuses unsandboxed tectonic proposal previews, and blocks Windows trailing-dot/space paths (#655)', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'colatex-sec-r3-'));
+    cleanups.push(() => fs.rm(tmp, { recursive: true, force: true }));
+
+    // 1. User-home binaries (~/.local/bin, ~/.cargo/bin, ~/bin) mount ONLY the exact binary file
+    for (const userBin of [
+      '/home/alice/.local/bin/tectonic',
+      '/home/alice/.cargo/bin/tectonic',
+      '/home/alice/bin/tectonic',
+    ]) {
+      const binDir = path.posix.dirname(userBin);
+      const bwrapArgs = buildBwrapTectonicArgs({
+        realWorkDir: '/tmp/colatex-work',
+        realOutDir: '/tmp/colatex-out',
+        realTectonicCacheDir: '/tmp/colatex-out/.tectonic-cache',
+        realHomeDir: '/home/alice',
+        command: userBin,
+        commandArgs: ['-X', 'compile', 'main.tex'],
+      });
+
+      // Exact binary is mounted read-only
+      const idx = bwrapArgs.indexOf(userBin);
+      expect(idx).toBeGreaterThan(0);
+      expect(bwrapArgs[idx - 1]).toBe('--ro-bind');
+      expect(bwrapArgs[idx + 1]).toBe(userBin);
+
+      // Parent directory (~/.local/bin, ~/.cargo/bin, ~/bin) and ~/.local/lib MUST NOT be mounted!
+      expect(bwrapArgs).not.toContain(binDir);
+      expect(bwrapArgs).not.toContain('/home/alice/.local/lib');
+      expect(bwrapArgs).not.toContain('/home/alice');
+
+      // Isolated HOME / XDG_CACHE_HOME / TEXMFVAR / TEXMFCONFIG & PKI/TLS/font mounts
+      const envPair = (key: string) => {
+        for (let i = 0; i < bwrapArgs.length - 2; i++) {
+          if (bwrapArgs[i] === '--setenv' && bwrapArgs[i + 1] === key) {
+            return bwrapArgs[i + 2];
+          }
+        }
+        return null;
+      };
+      expect(envPair('HOME')).toBe('/tmp/colatex-work');
+      expect(envPair('XDG_CACHE_HOME')).toBe(BWRAP_XDG_CACHE_HOME);
+      expect(envPair('TEXMFVAR')).toBe('/tmp/colatex-out');
+      expect(envPair('TEXMFCONFIG')).toBe('/tmp/colatex-out');
+      expect(bwrapArgs).toContain(BWRAP_TECTONIC_CACHE_DIR);
+      expect(bwrapArgs).toContain('/etc/pki/ca-trust');
+      expect(bwrapArgs).toContain('/etc/pki/tls/certs');
+      expect(bwrapArgs).toContain('/etc/hosts');
+      expect(bwrapArgs).toContain('/etc/nsswitch.conf');
+      expect(bwrapArgs).toContain('/etc/fonts');
+      expect(bwrapArgs).toContain('--unshare-pid');
+      expect(bwrapArgs).toContain('--unshare-ipc');
+      expect(bwrapArgs).toContain('--unshare-uts');
+      expect(bwrapArgs).toContain('--new-session');
+      expect(bwrapArgs).toContain('--die-with-parent');
+    }
+
+    // 2. Isolated toolchain prefix (/opt/micromamba/envs/tex/bin/tectonic) mounts bin + safe lib subdirs
+    const optArgs = buildBwrapTectonicArgs({
+      realWorkDir: '/tmp/colatex-work',
+      realOutDir: '/tmp/colatex-out',
+      realTectonicCacheDir: '/tmp/colatex-out/.tectonic-cache',
+      realHomeDir: '/home/alice',
+      command: '/opt/micromamba/envs/tex/bin/tectonic',
+      commandArgs: ['-X', 'compile', 'main.tex'],
+    });
+    expect(optArgs).toContain('/opt/micromamba/envs/tex/bin');
+    expect(optArgs).toContain('/opt/micromamba/envs/tex/lib');
+
+    // 3. Refuses unsandboxed tectonic for untrusted proposal previews when bwrap is unavailable
+    const tectonicEnv: EnvironmentStatus = {
+      checkedAt: new Date().toISOString(),
+      platform: process.platform,
+      tools: {
+        latexmk: { name: 'latexmk', available: false, version: null, path: null },
+        pdflatex: { name: 'pdflatex', available: false, version: null, path: null },
+        xelatex: { name: 'xelatex', available: false, version: null, path: null },
+        lualatex: { name: 'lualatex', available: false, version: null, path: null },
+        biber: { name: 'biber', available: false, version: null, path: null },
+        bibtex: { name: 'bibtex', available: false, version: null, path: null },
+        tectonic: { name: 'tectonic', available: true, version: 'Tectonic 0.15.0', path: '/usr/bin/tectonic' },
+        git: { name: 'git', available: false, version: null, path: null },
+      },
+      availableEngines: ['tectonic'],
+      recommendedEngine: 'tectonic',
+      canCompile: true,
+      hasGit: false,
+      discoveredBinDirs: [],
+      summary: 'tectonic only',
+    };
+    const safeDriver = new NativeTexDriver(async () => tectonicEnv, {
+      bwrapDetector: async () => null,
+      allowUnsandboxedTectonic: false,
+    });
+    const refused = await safeDriver.run({
+      workDir: tmp,
+      outDir: path.join(tmp, 'out'),
+      rootTex: 'main.tex',
+      engine: 'tectonic',
+      shellEscape: false,
+      isProposalPreview: true,
+      signal: new AbortController().signal,
+    });
+    expect(refused.exitCode).toBe(126);
+    expect(refused.engineMissing).toBe(true);
+    expect(refused.engineMissingMessage).toMatch(/--allow-unsandboxed-tectonic/i);
+
+    // 4. Windows/NTFS trailing-dot and trailing-space bypass paths rejected unconditionally
+    for (const bypassPath of [
+      'CLAUDE.md.',
+      'CLAUDE.md ',
+      '.mcp.json.',
+      '.mcp.json ',
+      '.claude /settings.local.json',
+      '.claude./settings.local.json',
+      '.git./config',
+      '.git /HEAD',
+      'sections/intro.tex.',
+      'sections/intro.tex ',
+    ]) {
+      expect(isForbiddenProjectFilePath(bypassPath)).toBe(true);
+      expect(() => resolveSafeProjectPath(tmp, bypassPath)).toThrow();
+    }
   });
 });

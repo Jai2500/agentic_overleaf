@@ -1321,8 +1321,8 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
         ),
       ).toBe(true);
 
-      // 4. compile.report_published SSE event includes has_pdf, duration_ms, and engine
-      const diagWithPdf = await apiJson<{ report: { build_id: string } }>(
+      // 4. compile.report_published SSE event includes has_pdf (false for external diagnostics), duration_ms, and engine
+      const diagWithPdf = await apiJson<{ report: { build_id: string; pdf_url?: string } }>(
         harness.baseUrl,
         `/api/v1/projects/${pid}/diagnostics`,
         {
@@ -1342,6 +1342,8 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
         },
       );
       expect(diagWithPdf.status).toBe(201);
+      // R4-H6: External /diagnostics ignores caller-supplied pdf_url and emits has_pdf: false
+      expect(diagWithPdf.data.report.pdf_url).toBeUndefined();
 
       const diagNoPdf = await apiJson<{ report: { build_id: string } }>(
         harness.baseUrl,
@@ -1368,7 +1370,7 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
           e.type === 'compile.report_published' && e.payload.build_id === 'bld_sync_pdf_1',
       );
       expect(evWithPdf).toBeDefined();
-      expect(evWithPdf!.payload.has_pdf).toBe(true);
+      expect(evWithPdf!.payload.has_pdf).toBe(false);
       expect(evWithPdf!.payload.duration_ms).toBe(1420);
       expect(evWithPdf!.payload.engine).toBe('pdflatex');
 

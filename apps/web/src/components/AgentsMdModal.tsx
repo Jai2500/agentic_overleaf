@@ -20,7 +20,42 @@ import { useCreateFile } from '../api/queries';
 import type { ProjectYjsManager } from '../stores/yjsManager';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 
-export const DEFAULT_AGENTS_MD_STORAGE_KEY = 'colatex_default_agents_md_v1';
+import {
+  DEFAULT_AGENTS_MD_STORAGE_KEY,
+  MAX_AGENTS_MD_BYTES,
+  readSavedDefaultAgentsMd,
+  writeSavedDefaultAgentsMd,
+  clearSavedDefaultAgentsMd,
+} from '../utils/agentsMdStorage';
+
+export {
+  DEFAULT_AGENTS_MD_STORAGE_KEY,
+  MAX_AGENTS_MD_BYTES,
+  readSavedDefaultAgentsMd,
+  writeSavedDefaultAgentsMd,
+  clearSavedDefaultAgentsMd,
+};
+
+export function validateAgentsMdBytes(
+  bytes: Uint8Array,
+): { ok: true; text: string } | { ok: false; error: string } {
+  if (bytes.byteLength > MAX_AGENTS_MD_BYTES) {
+    return {
+      ok: false,
+      error: `File exceeds the ${Math.round(MAX_AGENTS_MD_BYTES / 1024)} KB limit for AGENTS.md.`,
+    };
+  }
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false, error: 'Selected file is not valid UTF-8 text.' };
+  }
+  if (text.includes('\0')) {
+    return { ok: false, error: 'Binary or NUL-byte content is not allowed in AGENTS.md.' };
+  }
+  return { ok: true, text };
+}
 
 export const STARTER_AGENTS_MD_TEMPLATE = `# AGENTS.md — CoLaTeX Project Instructions
 
@@ -46,69 +81,6 @@ Follow these project rules before proposing edits to this manuscript.
 - Keep figure files under \`figures/\` untouched unless specifically asked to regenerate or replace a figure.
 `;
 
-function getBrowserStorage(
-  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null,
-): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
-  if (storage !== undefined) return storage;
-  if (typeof window === 'undefined') return null;
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
-export function readSavedDefaultAgentsMd(
-  storage?: Pick<Storage, 'getItem'> | null,
-): string | null {
-  const store =
-    storage !== undefined
-      ? storage
-      : getBrowserStorage();
-  if (!store) return null;
-  try {
-    const val = store.getItem(DEFAULT_AGENTS_MD_STORAGE_KEY);
-    return val && val.trim().length > 0 ? val : null;
-  } catch {
-    return null;
-  }
-}
-
-export function writeSavedDefaultAgentsMd(
-  content: string,
-  storage?: Pick<Storage, 'setItem' | 'removeItem'> | null,
-): void {
-  const store =
-    storage !== undefined
-      ? storage
-      : getBrowserStorage();
-  if (!store) return;
-  try {
-    if (!content.trim()) {
-      store.removeItem(DEFAULT_AGENTS_MD_STORAGE_KEY);
-    } else {
-      store.setItem(DEFAULT_AGENTS_MD_STORAGE_KEY, content);
-    }
-  } catch {
-    // Ignore storage quota or private-mode errors
-  }
-}
-
-export function clearSavedDefaultAgentsMd(
-  storage?: Pick<Storage, 'removeItem'> | null,
-): void {
-  const store =
-    storage !== undefined
-      ? storage
-      : getBrowserStorage();
-  if (!store) return;
-  try {
-    store.removeItem(DEFAULT_AGENTS_MD_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 type AgentsMdTab = 'template' | 'projects' | 'default' | 'upload';
 
 interface AgentsMdModalProps {
@@ -116,6 +88,7 @@ interface AgentsMdModalProps {
   projectName: string;
   files: DocumentFile[];
   yjsManager: ProjectYjsManager | null;
+  canEdit?: boolean;
   open: boolean;
   onClose: () => void;
 }
@@ -125,6 +98,7 @@ export const AgentsMdModal: React.FC<AgentsMdModalProps> = ({
   projectName,
   files,
   yjsManager,
+  canEdit = false,
   open,
   onClose,
 }) => {
@@ -160,6 +134,16 @@ export const AgentsMdModal: React.FC<AgentsMdModalProps> = ({
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -262,6 +246,15 @@ export const AgentsMdModal: React.FC<AgentsMdModalProps> = ({
 
   const handleSaveDefaultDraft = () => {
     setError(null);
+    if (
+      defaultDraft.includes('\0') ||
+      new TextEncoder().encode(defaultDraft).byteLength > MAX_AGENTS_MD_BYTES
+    ) {
+      setError(
+        `Default AGENTS.md cannot contain NUL bytes or exceed ${Math.round(MAX_AGENTS_MD_BYTES / 1024)} KB.`,
+      );
+      return;
+    }
     writeSavedDefaultAgentsMd(defaultDraft);
     setSavedDefaultText(defaultDraft.trim() ? defaultDraft : '');
     setDefaultStatusMsg(
@@ -281,9 +274,20 @@ export const AgentsMdModal: React.FC<AgentsMdModalProps> = ({
     if (!file) return;
     setError(null);
     try {
-      const text = await file.text();
+      if (file.size > MAX_AGENTS_MD_BYTES) {
+        setError(
+          `File exceeds the ${Math.round(MAX_AGENTS_MD_BYTES / 1024)} KB limit for AGENTS.md.`,
+        );
+        return;
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const validated = validateAgentsMdBytes(bytes);
+      if (!validated.ok) {
+        setError(validated.error);
+        return;
+      }
       setUploadedFileName(file.name);
-      setUploadedContent(text);
+      setUploadedContent(validated.text);
       setConfirmReplace(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to read selected file');
@@ -293,8 +297,21 @@ export const AgentsMdModal: React.FC<AgentsMdModalProps> = ({
   };
 
   const handleApplyContent = async () => {
+    if (!canEdit) {
+      setError('Only project editors or owners can create or update AGENTS.md.');
+      return;
+    }
     if (!activeContent.trim()) {
       setError('Select or enter AGENTS.md content first.');
+      return;
+    }
+    if (
+      activeContent.includes('\0') ||
+      new TextEncoder().encode(activeContent).byteLength > MAX_AGENTS_MD_BYTES
+    ) {
+      setError(
+        `AGENTS.md must be valid UTF-8 text without NUL bytes and at most ${Math.round(MAX_AGENTS_MD_BYTES / 1024)} KB.`,
+      );
       return;
     }
     setError(null);
@@ -304,24 +321,40 @@ export const AgentsMdModal: React.FC<AgentsMdModalProps> = ({
         setConfirmReplace(true);
         return;
       }
+      if (!yjsManager || yjsManager.isDestroyed()) {
+        setError('Live document sync is unavailable. Please reconnect and try again.');
+        return;
+      }
       setApplying(true);
       try {
-        if (yjsManager) {
-          const managed = yjsManager.getOrOpenFileDoc(existingAgentsFile.id);
-          managed.ydoc.transact(() => {
-            if (managed.ytext.length > 0) {
-              managed.ytext.delete(0, managed.ytext.length);
-            }
-            managed.ytext.insert(0, activeContent);
-          }, 'agents-md-replace');
+        const synced = await yjsManager.waitForFileSync(existingAgentsFile.id, 4000);
+        if (!mountedRef.current || !openRef.current || yjsManager.isDestroyed()) {
+          return;
         }
+        if (!synced) {
+          setError(
+            'Could not finish syncing AGENTS.md from the server before replacing. Open AGENTS.md in the editor and try again.',
+          );
+          return;
+        }
+        const managed = yjsManager.getOrOpenFileDoc(existingAgentsFile.id);
+        managed.ydoc.transact(() => {
+          if (managed.ytext.length > 0) {
+            managed.ytext.delete(0, managed.ytext.length);
+          }
+          managed.ytext.insert(0, activeContent);
+        }, 'agents-md-replace');
         openFile(existingAgentsFile.id);
         onClose();
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to update AGENTS.md');
+        if (mountedRef.current) {
+          setError(err instanceof Error ? err.message : 'Failed to update AGENTS.md');
+        }
       } finally {
-        setApplying(false);
-        setConfirmReplace(false);
+        if (mountedRef.current) {
+          setApplying(false);
+          setConfirmReplace(false);
+        }
       }
       return;
     }
@@ -789,7 +822,7 @@ export const AgentsMdModal: React.FC<AgentsMdModalProps> = ({
             </button>
             <button
               type="button"
-              disabled={applying || !activeContent.trim()}
+              disabled={!canEdit || applying || !activeContent.trim()}
               onClick={() => void handleApplyContent()}
               className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-white text-xs font-medium disabled:opacity-40 transition-colors ${
                 existingAgentsFile && confirmReplace

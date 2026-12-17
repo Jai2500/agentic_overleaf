@@ -61,7 +61,7 @@ describe('AGENTS.md Templates, Personal Default Storage & Claude MCP Reconnect C
       'colatex_agt_secret',
     );
     expect(cmd).toBe(
-      'claude mcp remove colatex 2>/dev/null || true; claude mcp add --transport http colatex "https://warm-sky-123.trycloudflare.com/mcp?project=prj_abc123" --header "Authorization: Bearer colatex_agt_secret"',
+      "claude mcp remove colatex 2>/dev/null || true; claude mcp add --transport http colatex 'https://warm-sky-123.trycloudflare.com/mcp?project=prj_abc123' --header 'Authorization: Bearer colatex_agt_secret'",
     );
   });
 
@@ -72,7 +72,7 @@ describe('AGENTS.md Templates, Personal Default Storage & Claude MCP Reconnect C
 
     const agyCmd = buildAntigravityMcpCommand(origin, projectId, token);
     expect(agyCmd).toBe(
-      'agy mcp add --type http --header "Authorization: Bearer colatex_agt_secret" colatex "https://warm-sky-123.trycloudflare.com/mcp?project=prj_abc123"',
+      "agy mcp add --type http --header 'Authorization: Bearer colatex_agt_secret' colatex 'https://warm-sky-123.trycloudflare.com/mcp?project=prj_abc123'",
     );
     expect(agyCmd).not.toContain('--transport');
     expect(agyCmd.indexOf('--type http')).toBeLessThan(agyCmd.indexOf(' colatex '));
@@ -81,7 +81,7 @@ describe('AGENTS.md Templates, Personal Default Storage & Claude MCP Reconnect C
 
     const codexCmd = buildCodexMcpCommand(origin, projectId, token);
     expect(codexCmd).toBe(
-      'export COLATEX_AGENT_TOKEN="colatex_agt_secret"; codex mcp remove colatex 2>/dev/null || true; codex mcp add colatex --url "https://warm-sky-123.trycloudflare.com/mcp?project=prj_abc123" --bearer-token-env-var COLATEX_AGENT_TOKEN',
+      "export COLATEX_AGENT_TOKEN='colatex_agt_secret'; codex mcp remove colatex 2>/dev/null || true; codex mcp add colatex --url 'https://warm-sky-123.trycloudflare.com/mcp?project=prj_abc123' --bearer-token-env-var COLATEX_AGENT_TOKEN",
     );
 
     const agyCfg = getHarnessMcpCliConfig('antigravity', origin, projectId, token);

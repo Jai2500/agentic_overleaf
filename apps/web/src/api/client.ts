@@ -158,6 +158,8 @@ export interface ProposalFileDetail {
 
 export interface ProposalConflictReport {
   proposal_id: string;
+  proposal_revision?: number;
+  proposal_head_commit_oid?: string;
   mergeability: Proposal['mergeability'];
   conflicts: ConflictHunk[];
   clash_groups?: ClashGroup[];

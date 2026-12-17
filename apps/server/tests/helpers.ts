@@ -24,6 +24,7 @@ export async function startTestServer(opts?: {
   publicOrigin?: string;
   accessSecret?: string;
   inviteOnly?: boolean;
+  trustProxy?: boolean | string | string[];
   rateLimitEnabled?: boolean;
   maxYjsDocStateBytes?: number;
   maxYjsGlobalConnections?: number;
@@ -46,6 +47,7 @@ export async function startTestServer(opts?: {
     publicOrigin: opts?.publicOrigin,
     accessSecret: opts?.accessSecret,
     inviteOnly: opts?.inviteOnly,
+    trustProxy: opts?.trustProxy,
     rateLimitEnabled: opts?.rateLimitEnabled,
     maxYjsDocStateBytes: opts?.maxYjsDocStateBytes,
     maxYjsGlobalConnections: opts?.maxYjsGlobalConnections,

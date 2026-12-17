@@ -37,6 +37,7 @@ export interface HubFileResponse {
   content: string;
   revId?: string;
   etag?: string;
+  notModified?: boolean;
 }
 
 export type HubProposalFileEntry =
@@ -95,12 +96,23 @@ function extractProposedFileContent(
 
 export const SAFE_ENTITY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 export const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+const PATH_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WINDOWS_TRAILING_DOT_OR_SPACE_RE = /[. ]$/;
 export const FORBIDDEN_PROJECT_BASENAMES = new Set([
   '.latexmkrc',
   'latexmkrc',
   'texmf.cnf',
   '_colatex_draft_entry.tex',
   '.git',
+  '.colatex',
+  '.claude',
+  '.cursor',
+  '.codex',
+  '.vscode',
+  '.mcp.json',
+  'claude.md',
+  '.envrc',
+  '.aider.conf.yml',
 ]);
 
 /**
@@ -126,13 +138,20 @@ export function assertValidSha256(sha256: string): string {
 
 /**
  * Check whether a relative project file path targets a dangerous TeX/latexmk config file
- * (`.latexmkrc`, `latexmkrc`, `texmf.cnf`) that could execute Perl or weaken TeX sandboxing.
+ * (`.latexmkrc`, `latexmkrc`, `texmf.cnf`), reserved harness/editor config directory or file
+ * (`.colatex`, `.claude`, `.cursor`, `.codex`, `.vscode`, `.mcp.json`, `CLAUDE.md`, `.envrc`,
+ * `.aider.conf.yml`), or contains ASCII control characters. Project `AGENTS.md` remains allowed.
  */
 export function isForbiddenProjectFilePath(relativePath: string): boolean {
+  if (PATH_CONTROL_CHAR_RE.test(relativePath)) return true;
   const cleaned = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
   if (!cleaned) return false;
   const parts = cleaned.split('/').filter(Boolean);
-  return parts.some((segment) => FORBIDDEN_PROJECT_BASENAMES.has(segment.toLowerCase()));
+  return parts.some(
+    (segment) =>
+      FORBIDDEN_PROJECT_BASENAMES.has(segment.toLowerCase()) ||
+      WINDOWS_TRAILING_DOT_OR_SPACE_RE.test(segment),
+  );
 }
 
 /**
@@ -190,7 +209,7 @@ export function resolveSafeProjectPath(baseDir: string, relativePath: string): s
   const cleaned = relativePath.replace(/\\/g, '/');
   if (
     !cleaned ||
-    cleaned.includes('\0') ||
+    PATH_CONTROL_CHAR_RE.test(cleaned) ||
     cleaned.startsWith('/') ||
     /^[a-zA-Z]:/.test(cleaned)
   ) {
@@ -304,7 +323,7 @@ export class HubClient {
 
   async getFile(
     relativePath: string,
-    opts?: { rev?: string; proposalId?: string },
+    opts?: { rev?: string; proposalId?: string; ifNoneMatch?: string },
   ): Promise<HubFileResponse> {
     const encodedPath = relativePath
       .replace(/^\/+/, '')
@@ -315,10 +334,20 @@ export class HubClient {
     if (opts?.rev) url.searchParams.set('rev', opts.rev);
     if (opts?.proposalId) url.searchParams.set('proposal_id', opts.proposalId);
 
+    const extraHeaders = opts?.ifNoneMatch ? { 'If-None-Match': opts.ifNoneMatch } : undefined;
     const res = await this.fetchImpl(url.toString(), {
       method: 'GET',
-      headers: this.buildHeaders(),
+      headers: this.buildHeaders(extraHeaders),
     });
+    if (res.status === 304) {
+      return {
+        path: relativePath,
+        content: '',
+        revId: res.headers.get('x-rev-id') ?? undefined,
+        etag: res.headers.get('etag') ?? opts?.ifNoneMatch,
+        notModified: true,
+      };
+    }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       throw new Error(`Hub API GET file "${relativePath}" failed (${res.status}): ${text}`);
@@ -581,6 +610,34 @@ export function resolveProjectCachePaths(
   };
 }
 
+const MIRROR_SYNC_CONCURRENCY = 6;
+
+/**
+ * Run an async worker over `items` with a bounded concurrency pool while preserving result order.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  const runWorker = async (): Promise<void> => {
+    while (true) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx], idx);
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
+}
+
 export interface SerializedDiskWriterHandle {
   schedule: () => Promise<void>;
   stop: () => void;
@@ -727,19 +784,17 @@ export class ProjectMirror {
       }
     }
 
-    await Promise.all(
-      activeFiles.map(async (file) => {
-        if (file.kind === 'binary' && file.blob_sha256) {
-          const sha = assertValidSha256(file.blob_sha256);
-          await this.ensureHardlinkedBlob(sha, this.paths.workDir, file.path);
-          this.workBinaryShaByPath.set(file.path, sha);
-        } else if (file.kind === 'text') {
-          const fetched = await this.hub.getFile(file.path);
-          const targetPath = resolveSafeProjectPath(this.paths.workDir, file.path);
-          await atomicWriteFile(targetPath, fetched.content, { baseDir: this.paths.workDir });
-        }
-      }),
-    );
+    await mapWithConcurrency(activeFiles, MIRROR_SYNC_CONCURRENCY, async (file) => {
+      if (file.kind === 'binary' && file.blob_sha256) {
+        const sha = assertValidSha256(file.blob_sha256);
+        await this.ensureHardlinkedBlob(sha, this.paths.workDir, file.path);
+        this.workBinaryShaByPath.set(file.path, sha);
+      } else if (file.kind === 'text') {
+        const fetched = await this.hub.getFile(file.path);
+        const targetPath = resolveSafeProjectPath(this.paths.workDir, file.path);
+        await atomicWriteFile(targetPath, fetched.content, { baseDir: this.paths.workDir });
+      }
+    });
 
     return manifest;
   }
@@ -767,37 +822,35 @@ export class ProjectMirror {
       }
     }
 
-    await Promise.all(
-      activeFiles.map(async (file) => {
-        if (file.kind === 'binary' && file.blob_sha256) {
-          const sha = assertValidSha256(file.blob_sha256);
-          const destPath = resolveSafeProjectPath(this.paths.workDir, file.path);
-          let existsOnDisk = false;
-          try {
-            await fs.access(destPath);
-            existsOnDisk = true;
-          } catch {
-            existsOnDisk = false;
-          }
-
-          if (!existsOnDisk || this.workBinaryShaByPath.get(file.path) !== sha) {
-            await this.ensureHardlinkedBlob(sha, this.paths.workDir, file.path);
-            this.workBinaryShaByPath.set(file.path, sha);
-          }
-        } else if (file.kind === 'text' && !prevIds.has(file.id)) {
-          try {
-            const fetched = await this.hub.getFile(file.path);
-            const targetPath = resolveSafeProjectPath(this.paths.workDir, file.path);
-            await atomicWriteFile(targetPath, fetched.content, { baseDir: this.paths.workDir });
-          } catch (err) {
-            this.onSyncError?.(err instanceof Error ? err : new Error(String(err)));
-          }
-          if (this.connectYjs && this.wsClient) {
-            this.attachFileYjsDoc(file);
-          }
+    await mapWithConcurrency(activeFiles, MIRROR_SYNC_CONCURRENCY, async (file) => {
+      if (file.kind === 'binary' && file.blob_sha256) {
+        const sha = assertValidSha256(file.blob_sha256);
+        const destPath = resolveSafeProjectPath(this.paths.workDir, file.path);
+        let existsOnDisk = false;
+        try {
+          await fs.access(destPath);
+          existsOnDisk = true;
+        } catch {
+          existsOnDisk = false;
         }
-      }),
-    );
+
+        if (!existsOnDisk || this.workBinaryShaByPath.get(file.path) !== sha) {
+          await this.ensureHardlinkedBlob(sha, this.paths.workDir, file.path);
+          this.workBinaryShaByPath.set(file.path, sha);
+        }
+      } else if (file.kind === 'text' && !prevIds.has(file.id)) {
+        try {
+          const fetched = await this.hub.getFile(file.path);
+          const targetPath = resolveSafeProjectPath(this.paths.workDir, file.path);
+          await atomicWriteFile(targetPath, fetched.content, { baseDir: this.paths.workDir });
+        } catch (err) {
+          this.onSyncError?.(err instanceof Error ? err : new Error(String(err)));
+        }
+        if (this.connectYjs && this.wsClient) {
+          this.attachFileYjsDoc(file);
+        }
+      }
+    });
 
     return manifest;
   }

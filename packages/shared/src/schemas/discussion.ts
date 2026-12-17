@@ -60,20 +60,20 @@ export const EndorsementSchema = z.object({
 export type Endorsement = z.infer<typeof EndorsementSchema>;
 
 export const SynthesisOptionSchema = z.object({
-  label: z.string().min(1),
-  summary: z.string().min(1),
-  linked_proposal_id: z.string().nullable().optional(),
+  label: z.string().min(1).max(2000),
+  summary: z.string().min(1).max(2000),
+  linked_proposal_id: z.string().max(128).nullable().optional(),
 });
 export type SynthesisOption = z.infer<typeof SynthesisOptionSchema>;
 
 export const SynthesisCardSchema = z.object({
   generated_at: z.string().datetime(),
-  generated_by_principal_id: z.string().nullable().optional(),
-  consensus: z.array(z.string()).default([]),
-  unresolved_tradeoffs: z.array(z.string()).default([]),
-  options: z.array(SynthesisOptionSchema).default([]),
-  open_human_questions: z.array(z.string()).default([]),
-  linked_proposal_ids: z.array(z.string()).default([]),
+  generated_by_principal_id: z.string().max(128).nullable().optional(),
+  consensus: z.array(z.string().max(2000)).max(50).default([]),
+  unresolved_tradeoffs: z.array(z.string().max(2000)).max(50).default([]),
+  options: z.array(SynthesisOptionSchema).max(50).default([]),
+  open_human_questions: z.array(z.string().max(2000)).max(50).default([]),
+  linked_proposal_ids: z.array(z.string().max(128)).max(50).default([]),
 });
 export type SynthesisCard = z.infer<typeof SynthesisCardSchema>;
 
@@ -83,11 +83,11 @@ export const DiscussionMessageSchema = z.object({
   in_reply_to_id: z.string().nullable().default(null),
   author_principal_id: z.string().min(1),
   message_type: DiscussionMessageTypeSchema.default('comment'),
-  body_md: z.string().trim().min(1).max(6000),
+  body_md: z.string().trim().min(1).max(64_000),
   blind_round_hidden: z.boolean().default(false),
   endorsements: z.array(EndorsementSchema).default([]),
-  mentions: z.array(z.string()).default([]),
-  referenced_hunk_ids: z.array(z.string()).default([]),
+  mentions: z.array(z.string().max(80)).max(50).default([]),
+  referenced_hunk_ids: z.array(z.string().max(128)).max(100).default([]),
   created_at: z.string().datetime(),
 });
 export type DiscussionMessage = z.infer<typeof DiscussionMessageSchema>;
@@ -96,9 +96,9 @@ export const DiscussionThreadSchema = z.object({
   id: z.string().min(1),
   project_id: z.string().min(1),
   scope_type: DiscussionScopeTypeSchema.default('project'),
-  scope_ref: z.string().nullable().default(null),
+  scope_ref: z.string().max(500).nullable().default(null),
   title: z.string().min(1).max(200),
-  topics: z.array(z.string()).default([]),
+  topics: z.array(z.string().max(80)).max(50).default([]),
   status: DiscussionThreadStatusSchema.default('open'),
   stage: DiscussionStageSchema.default('open_qa'),
   blind_round_deadline: z.string().datetime().nullable().default(null),
@@ -115,7 +115,7 @@ export const DiscussionThreadSchema = z.object({
     .min(1)
     .default(DEFAULT_MAX_TURNS_PER_AGENT_PER_ROUND),
   agent_turns_since_human: z.number().int().min(0).default(0),
-  linked_proposal_ids: z.array(z.string()).default([]),
+  linked_proposal_ids: z.array(z.string().max(128)).max(200).default([]),
   created_by_principal_id: z.string().min(1),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),

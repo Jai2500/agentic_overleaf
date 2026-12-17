@@ -15,6 +15,7 @@ describe('Role-Based Sharing & Human Permission Flags', () => {
       canComment: true,
       canManageMembers: true,
       canManageInvites: true,
+      canManagePolicy: true,
       canManageAgents: true,
       canPauseAgents: true,
       roleLabel: 'Owner',
@@ -27,8 +28,9 @@ describe('Role-Based Sharing & Human Permission Flags', () => {
       canComment: true,
       canManageMembers: false,
       canManageInvites: false,
+      canManagePolicy: false,
       canManageAgents: true,
-      canPauseAgents: true,
+      canPauseAgents: false,
       roleLabel: 'Editor',
     });
 
@@ -39,6 +41,7 @@ describe('Role-Based Sharing & Human Permission Flags', () => {
       canComment: true,
       canManageMembers: false,
       canManageInvites: false,
+      canManagePolicy: false,
       canManageAgents: false,
       canPauseAgents: false,
       roleLabel: 'Reviewer',
@@ -51,14 +54,17 @@ describe('Role-Based Sharing & Human Permission Flags', () => {
       canComment: false,
       canManageMembers: false,
       canManageInvites: false,
+      canManagePolicy: false,
       canManageAgents: false,
       canPauseAgents: false,
       roleLabel: 'Viewer',
     });
 
-    // Backward-compatible default when role is omitted
-    expect(getRoleCapabilities(undefined).role).toBe('owner');
-    expect(getRoleCapabilities(null).isOwner).toBe(true);
+    // Fail-closed default when role is omitted
+    expect(getRoleCapabilities(undefined).role).toBe('viewer');
+    expect(getRoleCapabilities(undefined).canEdit).toBe(false);
+    expect(getRoleCapabilities(null).isOwner).toBe(false);
+    expect(getRoleCapabilities(null).canComment).toBe(false);
   });
 
   it('generates clean role-scoped 1-click invite URLs per invite role', () => {

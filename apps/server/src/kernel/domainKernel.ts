@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import path from 'node:path';
 import {
   checkLatexSyntax,
   parseLatexOutline,
@@ -11,6 +12,7 @@ import {
   COMPILE_ERROR_STORM_DELAY_MS,
   DEFAULT_PROPOSAL_VISIBILITY,
   ProjectPolicySchema,
+  capabilityAtLeast,
   createPrefixedId,
   fileDocKey,
   proposalGitRef,
@@ -211,6 +213,15 @@ export interface CompareProposalsResult {
   clash_groups: ClashGroup[];
 }
 
+const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
+const BLOCKED_RESERVED_DIR_SEGMENTS = new Set([
+  '.git',
+  '.colatex',
+  '.claude',
+  '.cursor',
+  '.codex',
+  '.vscode',
+]);
 const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
   '.latexmkrc',
   'latexmkrc',
@@ -218,10 +229,39 @@ const BLOCKED_TEX_CONFIG_BASENAMES = new Set([
   '.colatex-manifest.json',
   '.colatex-materialized.json',
   '_colatex_draft_entry.tex',
+  '.mcp.json',
+  'claude.md',
+  '.envrc',
+  '.aider.conf.yml',
 ]);
+const ALLOWED_AGENT_BINARY_EXTS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.svg',
+  '.eps',
+  '.pdf',
+]);
+const BLOCKED_BINARY_TEX_CONFIG_EXTS = new Set([
+  '.tex',
+  '.sty',
+  '.cls',
+  '.bib',
+  '.bst',
+  '.def',
+  '.cfg',
+  '.clo',
+  '.fd',
+  '.ltx',
+  '.txt',
+  '.md',
+]);
+const MAX_COMPILE_REPORT_DIAGNOSTICS = 500;
 
 export function normalizeRelativePath(raw: string): string {
-  if (raw.includes('\0')) {
+  if (ASCII_CONTROL_RE.test(raw)) {
     throw new AppError(400, 'invalid_file_path', `Invalid relative file path: ${raw}`);
   }
   const cleaned = raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
@@ -236,7 +276,8 @@ export function normalizeRelativePath(raw: string): string {
         seg === '.' ||
         seg === '..' ||
         seg.startsWith('-') ||
-        seg.toLowerCase() === '.git',
+        /[. ]$/.test(seg) ||
+        BLOCKED_RESERVED_DIR_SEGMENTS.has(seg.toLowerCase()),
     )
   ) {
     throw new AppError(400, 'invalid_file_path', `Invalid relative file path: ${raw}`);
@@ -245,7 +286,7 @@ export function normalizeRelativePath(raw: string): string {
     throw new AppError(
       400,
       'invalid_file_path',
-      `Blocked TeX configuration filename '${segments[segments.length - 1]}' is not permitted`,
+      `Blocked configuration filename '${segments[segments.length - 1]}' is not permitted`,
     );
   }
   return cleaned;
@@ -408,6 +449,8 @@ export class DomainKernel {
   readonly diagnosticStormDelayMs: number;
   private onProposalClosed?: (projectId: string, proposalId: string) => Promise<void> | void;
   private onPrincipalRevoked?: (principalId: string, projectId?: string) => void;
+  private readonly outlineCacheBySha256 = new Map<string, LatexSection[]>();
+  private static readonly MAX_OUTLINE_CACHE_ENTRIES = 256;
 
   constructor(deps: {
     sqlite: SqliteStore;
@@ -943,6 +986,15 @@ export class DomainKernel {
     if (isDowngrade) {
       this.crdt.disconnectProjectPrincipal(projectId, targetPrincipalId, 'Role downgraded');
       this.onPrincipalRevoked?.(targetPrincipalId, projectId);
+      // If downgraded below editor, also disconnect live streams of project agents owned by this member
+      if (roleRank[nextRole] < roleRank.editor) {
+        for (const agent of this.sqlite.listProjectAgents(projectId)) {
+          if (agent.owner_user_id === targetPrincipalId && agent.status !== 'revoked') {
+            this.crdt.disconnectProjectPrincipal(projectId, agent.id, 'Owner role downgraded');
+            this.onPrincipalRevoked?.(agent.id, projectId);
+          }
+        }
+      }
     }
 
     const members = this.sqlite.listProjectMembersDetailed(projectId);
@@ -1189,9 +1241,11 @@ export class DomainKernel {
     const cleanPath = normalizeRelativePath(req.path);
     const isBinary = req.kind === 'binary';
 
-    // Binary figure/asset registration is permitted for `proposer+` (strictly path-scoped);
-    // text file creation remains human-only (`co-editor`) so agents never mutate text outside Proposals.
-    this.middleware.authorize(ctx, projectId, {
+    // Binary figure/asset registration is permitted for `proposer+` (strictly path-scoped,
+    // safe asset extensions only, brand-new files only); text file creation & overwriting any
+    // existing canonical file remain human-only (`co-editor`) so agents never mutate canonical
+    // sources or figures outside Proposals.
+    const access = this.middleware.authorize(ctx, projectId, {
       requiredCapability: isBinary ? 'proposer' : 'co-editor',
       humanOnly: !isBinary,
       isWrite: true,
@@ -1200,27 +1254,71 @@ export class DomainKernel {
       targetType: 'file',
       targetId: cleanPath,
     });
+    const isHumanCoEditor =
+      ctx.principal.kind === 'human' && capabilityAtLeast(access.effectiveCapability, 'co-editor');
 
     const now = new Date().toISOString();
-    if (isBinary && req.blob_sha256) {
-      const normalizedBlobSha = req.blob_sha256.toLowerCase();
-      if (!this.sqlite.hasProjectBlob(projectId, normalizedBlobSha)) {
+    let normalizedBlobSha: string | null = null;
+    let verifiedBlobSize: number | null = null;
+    if (isBinary) {
+      const extLower = path.posix.extname(cleanPath).toLowerCase();
+      if (BLOCKED_BINARY_TEX_CONFIG_EXTS.has(extLower)) {
         throw new AppError(
-          404,
-          'blob_not_found',
-          `Blob ${normalizedBlobSha} not found in project ${projectId}`,
+          403,
+          'disallowed_binary_extension',
+          `TeX or text source extension '${extLower}' cannot be registered as a binary file`,
         );
+      }
+      if (!isHumanCoEditor && !ALLOWED_AGENT_BINARY_EXTS.has(extLower)) {
+        throw new AppError(
+          403,
+          'disallowed_binary_extension',
+          `Agents may only register binary assets with safe extensions (${Array.from(ALLOWED_AGENT_BINARY_EXTS).join(', ')}); got '${extLower || '(none)'}'`,
+        );
+      }
+      if (!req.blob_sha256 || !req.blob_sha256.trim()) {
+        if (!isHumanCoEditor) {
+          throw new AppError(
+            400,
+            'blob_required',
+            'Binary file registration by an agent requires a verified blob_sha256 uploaded to this project',
+          );
+        }
+      } else {
+        normalizedBlobSha = req.blob_sha256.trim().toLowerCase();
+        if (!this.sqlite.hasProjectBlob(projectId, normalizedBlobSha)) {
+          throw new AppError(
+            404,
+            'blob_not_found',
+            `Blob ${normalizedBlobSha} not found in project ${projectId}`,
+          );
+        }
+        verifiedBlobSize = await this.blobs.statSize(normalizedBlobSha);
+        if (verifiedBlobSize === null) {
+          throw new AppError(
+            404,
+            'blob_not_found',
+            `Blob ${normalizedBlobSha} not found in storage`,
+          );
+        }
       }
     }
     const existing = this.sqlite.getActiveDocumentFileByPath(projectId, cleanPath);
     if (existing) {
-      // Allow smooth re-upload/update of an existing binary figure (e.g. re-running a plotting script),
-      // while never allowing a binary upload to clobber a text file.
+      // Only human co-editors may overwrite an existing canonical binary figure in-place;
+      // agents must submit a proposal with updated assets instead of silently mutating canonical files.
       if (isBinary && existing.kind === 'binary') {
+        if (!isHumanCoEditor) {
+          throw new AppError(
+            403,
+            'human_only_action',
+            `Overwriting existing canonical file '${cleanPath}' requires a human co-editor; submit a proposal with updated assets instead.`,
+          );
+        }
         const updated = this.sqlite.updateDocumentFile(projectId, existing.id, {
           mime_type: req.mime_type,
-          blob_sha256: req.blob_sha256 ?? existing.blob_sha256,
-          size_bytes: req.size_bytes ?? existing.size_bytes,
+          blob_sha256: normalizedBlobSha ?? existing.blob_sha256,
+          size_bytes: verifiedBlobSize ?? existing.size_bytes,
           updated_at: now,
         })!;
         this.crdt.syncManifestDoc(projectId);
@@ -1257,9 +1355,9 @@ export class DomainKernel {
       kind: req.kind,
       mime_type: req.mime_type,
       yjs_doc_key: isBinary ? null : fileDocKey(projectId, fileId),
-      blob_sha256: isBinary ? (req.blob_sha256 ?? null) : null,
+      blob_sha256: isBinary ? normalizedBlobSha : null,
       size_bytes: isBinary
-        ? (req.size_bytes ?? 0)
+        ? (verifiedBlobSize ?? 0)
         : Buffer.byteLength(initialContent, 'utf8'),
       deleted_at: null,
       updated_at: now,
@@ -1346,6 +1444,7 @@ export class DomainKernel {
 
     const now = new Date().toISOString();
     this.sqlite.updateDocumentFile(projectId, fileId, { deleted_at: now, updated_at: now });
+    this.crdt.evictDocStateSizeCache(fileDocKey(projectId, fileId));
     this.crdt.syncManifestDoc(projectId);
 
     this.middleware.logAudit(ctx, projectId, 'file.delete', 'file', fileId, {
@@ -1412,19 +1511,22 @@ export class DomainKernel {
 
         // Ensure the returned `rev_id` genuinely matches the live CRDT text byte-for-byte
         // so agents passing `base_revision_id: rev_id` never diff against a stale pre-edit commit.
-        const headRev = project.head_revision_id
-          ? this.sqlite.getRevisionById(projectId, project.head_revision_id)
-          : null;
-        const gitContent = headRev
-          ? await this.git.readFileAtCommit(projectId, headRev.git_commit_oid, cleanPath)
-          : null;
-        if (!headRev || gitContent !== content) {
-          const freshRev = await this.crdt.snapshotToGit(projectId, {
-            kind: 'auto',
-            summary: 'Auto-snapshot live CRDT state on read',
-            authorPrincipal: this.resolveAutoSnapshotAuthor(ctx, projectId),
-          });
-          revId = freshRev.id;
+        // Fast-path when CRDT canonical state is clean at `project.head_revision_id` (zero git spawns!).
+        if (!this.crdt.isProjectCleanAtRevision(projectId, project.head_revision_id)) {
+          const headRev = project.head_revision_id
+            ? this.sqlite.getRevisionById(projectId, project.head_revision_id)
+            : null;
+          const gitContent = headRev
+            ? await this.git.readFileAtCommit(projectId, headRev.git_commit_oid, cleanPath)
+            : null;
+          if (!headRev || gitContent !== content) {
+            const freshRev = await this.crdt.snapshotToGit(projectId, {
+              kind: 'auto',
+              summary: 'Auto-snapshot live CRDT state on read',
+              authorPrincipal: this.resolveAutoSnapshotAuthor(ctx, projectId),
+            });
+            revId = freshRev.id;
+          }
         }
       } else {
         const headOid = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
@@ -1448,8 +1550,9 @@ export class DomainKernel {
       : sliced.join('\n');
 
     const etag = `"${createHash('sha256').update(content).digest('hex').slice(0, 16)}"`;
-    const openProposals = this.listProposals(ctx, projectId, { status: 'open' })
-      .filter((p) => p.files_touched.includes(cleanPath))
+    const openProposals = this.sqlite
+      .listOpenProposalsTouchingPath(projectId, cleanPath)
+      .filter((p) => this.isProposalVisibleToPrincipal(ctx.principal.id, p))
       .map((p) => p.id);
     const activeLeases = this.sqlite.listActiveSoftLeases(projectId, cleanPath);
 
@@ -1504,7 +1607,7 @@ export class DomainKernel {
     };
   }
 
-  async downloadBlob(ctx: AuthContext, projectId: string, sha256: string): Promise<Buffer> {
+  assertProjectBlobAccess(ctx: AuthContext, projectId: string, sha256: string): string {
     this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'observer',
       action: 'blob.download',
@@ -1515,6 +1618,11 @@ export class DomainKernel {
     if (!this.sqlite.hasProjectBlob(projectId, normalizedSha)) {
       throw new AppError(404, 'blob_not_found', `Blob ${sha256} not found`);
     }
+    return normalizedSha;
+  }
+
+  async downloadBlob(ctx: AuthContext, projectId: string, sha256: string): Promise<Buffer> {
+    const normalizedSha = this.assertProjectBlobAccess(ctx, projectId, sha256);
     const data = await this.blobs.get(normalizedSha);
     if (!data) {
       throw new AppError(404, 'blob_not_found', `Blob ${sha256} not found`);
@@ -1534,6 +1642,26 @@ export class DomainKernel {
     return this.crdt.listTrackChanges(projectId, filePath);
   }
 
+  private getCachedLatexOutline(filePath: string, content: string): LatexSection[] {
+    const cacheKey = `${filePath}:${sha256Hex(content)}`;
+    const cached = this.outlineCacheBySha256.get(cacheKey);
+    if (cached) {
+      // Refresh LRU order
+      this.outlineCacheBySha256.delete(cacheKey);
+      this.outlineCacheBySha256.set(cacheKey, cached);
+      return cached;
+    }
+    const parsed = parseLatexOutline(content, filePath);
+    if (this.outlineCacheBySha256.size >= DomainKernel.MAX_OUTLINE_CACHE_ENTRIES) {
+      const oldestKey = this.outlineCacheBySha256.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.outlineCacheBySha256.delete(oldestKey);
+      }
+    }
+    this.outlineCacheBySha256.set(cacheKey, parsed);
+    return parsed;
+  }
+
   listSections(
     ctx: AuthContext,
     projectId: string,
@@ -1549,28 +1677,69 @@ export class DomainKernel {
       .filter((f) => f.kind === 'text' && f.path.toLowerCase().endsWith('.tex'))
       .filter((f) => (!filePath ? true : f.path === normalizeRelativePath(filePath)));
 
+    // Strictly caller-filtered lists (never cache cross-principal counts)
     const openProposals = this.listProposals(ctx, projectId, { status: 'open' });
     const openComments = this.listCommentThreads(ctx, projectId, { status: 'open' });
+
+    // Index proposal hunk spans by file_path and comment threads by file_id: O(P + C + S)
+    const proposalHunksByPath = new Map<
+      string,
+      Array<{ proposalId: string; startLine: number; endLine: number }>
+    >();
+    for (const p of openProposals) {
+      for (const h of p.hunks ?? []) {
+        let list = proposalHunksByPath.get(h.file_path);
+        if (!list) {
+          list = [];
+          proposalHunksByPath.set(h.file_path, list);
+        }
+        const startLine = h.start_line ?? 1;
+        list.push({
+          proposalId: p.id,
+          startLine,
+          endLine: h.end_line ?? startLine,
+        });
+      }
+    }
+
+    const commentsByFileId = new Map<string, Array<{ startLine: number; endLine: number }>>();
+    for (const c of openComments) {
+      let list = commentsByFileId.get(c.file_id);
+      if (!list) {
+        list = [];
+        commentsByFileId.set(c.file_id, list);
+      }
+      const startLine = c.fallback_start_line ?? 1;
+      list.push({
+        startLine,
+        endLine: c.fallback_end_line ?? startLine,
+      });
+    }
 
     const sections: Array<LatexSection & { open_proposals: number; open_comments: number }> = [];
     for (const f of files) {
       const content = this.crdt.getFileText(projectId, f.id);
-      const parsed = parseLatexOutline(content, f.path);
+      const parsed = this.getCachedLatexOutline(f.path, content);
+      const fileHunks = proposalHunksByPath.get(f.path) ?? [];
+      const fileComments = commentsByFileId.get(f.id) ?? [];
+
       for (const sec of parsed) {
-        const propCount = openProposals.filter((p) =>
-          (p.hunks ?? []).some(
-            (h) =>
-              h.file_path === f.path &&
-              (h.start_line ?? 1) <= sec.end_line &&
-              (h.end_line ?? h.start_line ?? 1) >= sec.start_line,
-          ),
-        ).length;
-        const cmtCount = openComments.filter(
-          (c) =>
-            c.file_id === f.id &&
-            (c.fallback_start_line ?? 1) <= sec.end_line &&
-            (c.fallback_end_line ?? c.fallback_start_line ?? 1) >= sec.start_line,
-        ).length;
+        let propCount = 0;
+        if (fileHunks.length > 0) {
+          const matchedPropIds = new Set<string>();
+          for (const h of fileHunks) {
+            if (h.startLine <= sec.end_line && h.endLine >= sec.start_line) {
+              matchedPropIds.add(h.proposalId);
+            }
+          }
+          propCount = matchedPropIds.size;
+        }
+        let cmtCount = 0;
+        for (const c of fileComments) {
+          if (c.startLine <= sec.end_line && c.endLine >= sec.start_line) {
+            cmtCount += 1;
+          }
+        }
         sections.push({
           ...sec,
           open_proposals: propCount,
@@ -2056,7 +2225,7 @@ export class DomainKernel {
     let threadTurnsRemaining: number | undefined;
     if (threadId) {
       const thread = this.sqlite.getDiscussionThreadById(projectId, threadId);
-      if (thread) {
+      if (thread && this.isDiscussionVisibleTo(ctx, projectId, thread)) {
         threadTurnsRemaining = Math.max(
           0,
           thread.max_agent_turns_without_human - thread.agent_turns_since_human,
@@ -2150,7 +2319,10 @@ export class DomainKernel {
   // Proposals & Two-Stage Merge
   // =========================================================================
 
-  private isProposalVisibleToPrincipal(principalId: string, proposal: ProposalInternal): boolean {
+  private isProposalVisibleToPrincipal(
+    principalId: string,
+    proposal: Pick<ProposalInternal, 'visibility' | 'owner_user_id' | 'author_principal_id'>,
+  ): boolean {
     if (proposal.visibility === 'team_visible') return true;
     return principalId === proposal.owner_user_id || principalId === proposal.author_principal_id;
   }
@@ -2162,7 +2334,9 @@ export class DomainKernel {
     throw new AppError(404, 'proposal_not_found', `Proposal ${proposal.id} not found`);
   }
 
-  private getProposalVisibilityScope(proposal: ProposalInternal): string[] | undefined {
+  private getProposalVisibilityScope(
+    proposal: Pick<ProposalInternal, 'visibility' | 'owner_user_id' | 'author_principal_id'>,
+  ): string[] | undefined {
     if (proposal.visibility !== 'owner_staged') return undefined;
     return Array.from(new Set([proposal.owner_user_id, proposal.author_principal_id]));
   }
@@ -2170,12 +2344,23 @@ export class DomainKernel {
   private getDiscussionVisibilityScope(
     projectId: string,
     thread: DiscussionThreadInternal,
+    proposalMeta?: Map<
+      string,
+      {
+        id: string;
+        visibility: Proposal['visibility'];
+        owner_user_id: string;
+        author_principal_id: string;
+      }
+    >,
   ): string[] | undefined {
     // Derive discussion visibility strictly from its primary scoped proposal (`scope_type === 'proposal'`),
     // never from arbitrary `linked_proposal_ids`, so linking a private proposal never locks teams out of
     // public discussions or locks an agent out of its own synthesis thread.
     if (thread.scope_type !== 'proposal' || !thread.scope_ref) return undefined;
-    const primary = this.sqlite.getProposalById(projectId, thread.scope_ref);
+    const primary = proposalMeta
+      ? proposalMeta.get(thread.scope_ref)
+      : this.sqlite.getProposalById(projectId, thread.scope_ref);
     if (!primary || primary.visibility !== 'owner_staged') return undefined;
     return this.getProposalVisibilityScope(primary);
   }
@@ -2184,19 +2369,105 @@ export class DomainKernel {
     ctx: AuthContext,
     projectId: string,
     proposalIds: string[],
+    proposalMeta?: Map<
+      string,
+      {
+        id: string;
+        visibility: Proposal['visibility'];
+        owner_user_id: string;
+        author_principal_id: string;
+      }
+    >,
   ): string[] {
     if (!proposalIds || proposalIds.length === 0) return [];
     return proposalIds.filter((pid) => {
-      const prop = this.sqlite.getProposalById(projectId, pid);
+      const prop = proposalMeta ? proposalMeta.get(pid) : this.sqlite.getProposalById(projectId, pid);
       if (!prop) return true;
       return this.isProposalVisibleToPrincipal(ctx.principal.id, prop);
     });
+  }
+
+  private sanitizeSynthesisCardForCaller(
+    ctx: AuthContext,
+    projectId: string,
+    card: DiscussionThreadInternal['synthesis_card'],
+    proposalMeta?: Map<
+      string,
+      {
+        id: string;
+        visibility: Proposal['visibility'];
+        owner_user_id: string;
+        author_principal_id: string;
+      }
+    >,
+  ): DiscussionThreadInternal['synthesis_card'] {
+    if (!card) return card;
+    const isVisible = (pid: string): boolean => {
+      const prop = proposalMeta ? proposalMeta.get(pid) : this.sqlite.getProposalById(projectId, pid);
+      if (!prop) return true;
+      return this.isProposalVisibleToPrincipal(ctx.principal.id, prop);
+    };
+    return {
+      ...card,
+      linked_proposal_ids: (card.linked_proposal_ids ?? []).filter(isVisible),
+      options: (card.options ?? []).map((opt) => ({
+        ...opt,
+        linked_proposal_id:
+          opt.linked_proposal_id && isVisible(opt.linked_proposal_id)
+            ? opt.linked_proposal_id
+            : null,
+      })),
+    };
+  }
+
+  private sanitizeSynthesisCardForThreadScope(
+    projectId: string,
+    thread: DiscussionThreadInternal,
+    card: DiscussionThreadInternal['synthesis_card'],
+  ): DiscussionThreadInternal['synthesis_card'] {
+    if (!card) return card;
+    const allowed = (pid: string): boolean =>
+      this.isProposalScopeAllowedInThread(projectId, thread, pid);
+    return {
+      ...card,
+      linked_proposal_ids: (card.linked_proposal_ids ?? []).filter(allowed),
+      options: (card.options ?? []).map((opt) => ({
+        ...opt,
+        linked_proposal_id:
+          opt.linked_proposal_id && allowed(opt.linked_proposal_id)
+            ? opt.linked_proposal_id
+            : null,
+      })),
+    };
+  }
+
+  private isProposalScopeAllowedInThread(
+    projectId: string,
+    thread: DiscussionThreadInternal,
+    proposalId: string,
+  ): boolean {
+    const prop = this.sqlite.getProposalById(projectId, proposalId);
+    if (!prop) return true;
+    return this.canLinkProposalScopeToThread(
+      projectId,
+      this.getProposalVisibilityScope(prop),
+      thread,
+    );
   }
 
   private sanitizeDiscussionForCaller(
     ctx: AuthContext,
     projectId: string,
     thread: DiscussionThreadInternal,
+    proposalMeta?: Map<
+      string,
+      {
+        id: string;
+        visibility: Proposal['visibility'];
+        owner_user_id: string;
+        author_principal_id: string;
+      }
+    >,
   ): DiscussionThreadInternal {
     return {
       ...thread,
@@ -2204,6 +2475,13 @@ export class DomainKernel {
         ctx,
         projectId,
         thread.linked_proposal_ids ?? [],
+        proposalMeta,
+      ),
+      synthesis_card: this.sanitizeSynthesisCardForCaller(
+        ctx,
+        projectId,
+        thread.synthesis_card,
+        proposalMeta,
       ),
     };
   }
@@ -2212,6 +2490,15 @@ export class DomainKernel {
     ctx: AuthContext,
     projectId: string,
     message: DiscussionMessageInternal,
+    proposalMeta?: Map<
+      string,
+      {
+        id: string;
+        visibility: Proposal['visibility'];
+        owner_user_id: string;
+        author_principal_id: string;
+      }
+    >,
   ): DiscussionMessageInternal {
     return {
       ...message,
@@ -2219,6 +2506,7 @@ export class DomainKernel {
         ctx,
         projectId,
         message.linked_proposal_ids ?? [],
+        proposalMeta,
       ),
     };
   }
@@ -2227,8 +2515,17 @@ export class DomainKernel {
     ctx: AuthContext,
     projectId: string,
     thread: DiscussionThreadInternal,
+    proposalMeta?: Map<
+      string,
+      {
+        id: string;
+        visibility: Proposal['visibility'];
+        owner_user_id: string;
+        author_principal_id: string;
+      }
+    >,
   ): boolean {
-    const allowed = this.getDiscussionVisibilityScope(projectId, thread);
+    const allowed = this.getDiscussionVisibilityScope(projectId, thread, proposalMeta);
     return !allowed || allowed.includes(ctx.principal.id);
   }
 
@@ -2246,10 +2543,21 @@ export class DomainKernel {
     ctx: AuthContext,
     projectId: string,
     thread: Pick<CommentThread, 'proposal_id' | 'linked_proposal_id'>,
+    proposalMeta?: Map<
+      string,
+      {
+        id: string;
+        visibility: Proposal['visibility'];
+        owner_user_id: string;
+        author_principal_id: string;
+      }
+    >,
   ): boolean {
     const propId = thread.proposal_id ?? thread.linked_proposal_id;
     if (!propId) return true;
-    const prop = this.sqlite.getProposalById(projectId, propId);
+    const prop = proposalMeta
+      ? proposalMeta.get(propId)
+      : this.sqlite.getProposalById(projectId, propId);
     if (!prop) return true;
     return this.isProposalVisibleToPrincipal(ctx.principal.id, prop);
   }
@@ -2271,9 +2579,9 @@ export class DomainKernel {
       action: 'audit.list',
     });
 
-    const proposals = this.sqlite.listProposals(projectId);
+    const proposalMeta = this.sqlite.listProposalVisibilityMeta(projectId);
     const invisibleProposalIds = new Set<string>();
-    for (const p of proposals) {
+    for (const p of proposalMeta.values()) {
       if (!this.isProposalVisibleToPrincipal(ctx.principal.id, p)) {
         invisibleProposalIds.add(p.id);
       }
@@ -2282,26 +2590,39 @@ export class DomainKernel {
     const events = this.sqlite.listAuditEvents(projectId, limit);
     if (invisibleProposalIds.size === 0) return events;
 
+    const needsDiscussionScan = events.some(
+      (ev) => ev.target_type === 'discussion' || ev.target_type === 'discussion_message',
+    );
     const invisibleDiscussionIds = new Set<string>();
-    for (const d of this.sqlite.listDiscussionThreads(projectId)) {
-      if (!this.isDiscussionVisibleTo(ctx, projectId, d)) {
-        invisibleDiscussionIds.add(d.id);
+    if (needsDiscussionScan) {
+      for (const d of this.sqlite.listDiscussionThreads(projectId)) {
+        if (!this.isDiscussionVisibleTo(ctx, projectId, d, proposalMeta)) {
+          invisibleDiscussionIds.add(d.id);
+        }
       }
     }
+
+    const needsCommentScan = events.some((ev) => ev.target_type === 'comment_thread');
     const invisibleCommentIds = new Set<string>();
-    for (const c of this.sqlite.listCommentThreads(projectId)) {
-      if (!this.isCommentThreadVisibleTo(ctx, projectId, c)) {
-        invisibleCommentIds.add(c.thread_id);
+    if (needsCommentScan) {
+      for (const c of this.sqlite.listCommentThreads(projectId)) {
+        if (!this.isCommentThreadVisibleTo(ctx, projectId, c, proposalMeta)) {
+          invisibleCommentIds.add(c.thread_id);
+        }
       }
     }
+
+    const needsBuildScan = events.some((ev) => ev.target_type === 'compile_report');
     const invisibleBuildIds = new Set<string>();
-    for (const rep of this.sqlite.listCompileReports(projectId, 200)) {
-      if (
-        rep.target.kind === 'proposal' &&
-        rep.target.proposal_id &&
-        invisibleProposalIds.has(rep.target.proposal_id)
-      ) {
-        invisibleBuildIds.add(rep.build_id);
+    if (needsBuildScan) {
+      for (const rep of this.sqlite.listCompileReports(projectId, 200)) {
+        if (
+          rep.target.kind === 'proposal' &&
+          rep.target.proposal_id &&
+          invisibleProposalIds.has(rep.target.proposal_id)
+        ) {
+          invisibleBuildIds.add(rep.build_id);
+        }
       }
     }
 
@@ -2349,16 +2670,33 @@ export class DomainKernel {
     });
   }
 
+  private canLinkProposalScopeToThread(
+    projectId: string,
+    proposalVisibilityScope: string[] | undefined,
+    thread: DiscussionThreadInternal,
+  ): boolean {
+    if (!proposalVisibilityScope) return true;
+    // Never link a private `owner_staged` proposal into a team-visible discussion (or wider scope)
+    const threadScope = this.getDiscussionVisibilityScope(projectId, thread);
+    if (!threadScope) return false;
+    return threadScope.every((id) => proposalVisibilityScope.includes(id));
+  }
+
   getVisibleProposal(
     ctx: AuthContext,
     projectId: string,
     proposalId: string,
   ): ProposalInternal {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'proposal.read',
+      targetType: 'proposal',
+      targetId: proposalId,
+    });
     const proposal = this.sqlite.getProposalById(projectId, proposalId);
     if (!proposal) {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
-    this.assertProposalVisibleTo(ctx, proposal);
     this.assertProposalVisibleTo(ctx, proposal);
     return proposal;
   }
@@ -2422,10 +2760,13 @@ export class DomainKernel {
     let conflicts: ConflictHunk[] = [];
     let resolvedFiles: Record<string, string> = {};
     let mergedHashes: Record<string, string> = {};
-    let liveHeadOid: string | null = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
-    let liveHeadVector: Record<string, string> = this.crdt.getProjectStateVectors(projectId);
+    let liveHeadOid: string | null = null;
+    let liveHeadVector: Record<string, string> = {};
     let mergeWarnings: MergeWarning[] = [];
     let trackChangeOverlaps: TrackChangeOverlap[] = [];
+    let evalBaseFiles: Record<string, string> | null = null;
+    let evalProposedFiles: Record<string, string> | null = null;
+    let evalLiveFiles: Record<string, string> | null = null;
 
     if (proposal.status === 'open' || proposal.status === 'draft') {
       const evaluation = await this.mergeEngine.evaluateProposal(projectId, proposalId, ctx.principal);
@@ -2436,10 +2777,16 @@ export class DomainKernel {
       liveHeadVector = evaluation.liveHeadVector;
       mergeWarnings = evaluation.warnings;
       trackChangeOverlaps = evaluation.trackChangeOverlaps;
+      evalBaseFiles = evaluation.baseFiles;
+      evalProposedFiles = evaluation.proposedFiles;
+      evalLiveFiles = evaluation.liveFiles;
+    } else {
+      liveHeadOid = await this.git.resolveRef(projectId, CANONICAL_MAIN_REF);
+      liveHeadVector = this.crdt.getProjectStateVectors(projectId);
     }
 
     const refreshed = this.sqlite.getProposalById(projectId, proposalId) ?? proposal;
-    const currentFiles = this.crdt.readAllCanonicalTextFiles(projectId);
+    const currentFiles = evalLiveFiles ?? this.crdt.readAllCanonicalTextFiles(projectId);
     const assetPaths = new Set((refreshed.proposed_assets ?? []).map((a) => a.path));
     const binaryPaths = new Set(
       this.sqlite
@@ -2455,9 +2802,14 @@ export class DomainKernel {
 
     for (const filePath of refreshed.files_touched) {
       if (assetPaths.has(filePath) || binaryPaths.has(filePath)) continue;
-      const base = (await this.git.readFileAtCommit(projectId, refreshed.base_commit_oid, filePath)) ?? '';
+      const base =
+        evalBaseFiles !== null
+          ? (evalBaseFiles[filePath] ?? '')
+          : ((await this.git.readFileAtCommit(projectId, refreshed.base_commit_oid, filePath)) ?? '');
       const proposed =
-        (await this.git.readFileAtCommit(projectId, refreshed.head_commit_oid, filePath)) ?? '';
+        evalProposedFiles !== null
+          ? (evalProposedFiles[filePath] ?? '')
+          : ((await this.git.readFileAtCommit(projectId, refreshed.head_commit_oid, filePath)) ?? '');
       const current = currentFiles[filePath] ?? base;
       const merged = resolvedFiles[filePath] ?? proposed;
       const mergedHash = mergedHashes[filePath] ?? sha256Hex(merged);
@@ -2490,13 +2842,40 @@ export class DomainKernel {
   private async normalizeAndValidateProposedAssets(
     projectId: string,
     rawAssets: ProposalAsset[] | undefined,
+    opts?: { isHumanCoEditor?: boolean },
   ): Promise<{ assets: ProposalAsset[]; buffers: Map<string, Buffer> }> {
     const byPath = new Map<string, ProposalAsset>();
     const buffers = new Map<string, Buffer>();
+    const isHumanCoEditor = Boolean(opts?.isHumanCoEditor);
 
     for (const asset of rawAssets ?? []) {
       const cleanPath = normalizeRelativePath(asset.path);
+      const extLower = path.posix.extname(cleanPath).toLowerCase();
+      if (BLOCKED_BINARY_TEX_CONFIG_EXTS.has(extLower)) {
+        throw new AppError(
+          403,
+          'disallowed_binary_extension',
+          `TeX or text source extension '${extLower}' cannot be proposed as a binary asset`,
+        );
+      }
+      if (!isHumanCoEditor && !ALLOWED_AGENT_BINARY_EXTS.has(extLower)) {
+        throw new AppError(
+          403,
+          'disallowed_binary_extension',
+          `Agents may only propose binary assets with safe extensions (${Array.from(ALLOWED_AGENT_BINARY_EXTS).join(', ')}); got '${extLower || '(none)'}'`,
+        );
+      }
       const action = asset.action ?? 'upsert';
+      if (action === 'delete') {
+        const existingCanonical = this.sqlite.getActiveDocumentFileByPath(projectId, cleanPath);
+        if (existingCanonical && existingCanonical.kind !== 'binary') {
+          throw new AppError(
+            403,
+            'disallowed_binary_extension',
+            `Cannot delete non-binary canonical file '${cleanPath}' via proposed binary assets`,
+          );
+        }
+      }
       const normalized: ProposalAsset = {
         path: cleanPath,
         blob_sha256: asset.blob_sha256.toLowerCase(),
@@ -2568,20 +2947,23 @@ export class DomainKernel {
     const assetTouchedPaths = rawAssets.map((a) => normalizeRelativePath(a.path));
     const allTouchedPaths = Array.from(new Set([...textTouchedPaths, ...assetTouchedPaths]));
 
-    const { project } = this.middleware.authorize(ctx, projectId, {
+    const access = this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'proposer',
       isWrite: true,
       paths: allTouchedPaths,
       action: 'proposal.create',
       targetType: 'proposal',
     });
+    const { project } = access;
+    const isHumanCoEditor =
+      ctx.principal.kind === 'human' && capabilityAtLeast(access.effectiveCapability, 'co-editor');
 
     // Enforce max_open_proposals cap (default 5 per agent)
     this.middleware.assertOpenProposalCap(ctx, project);
 
     // Validate all proposed binary asset blobs exist in BlobStore and belong to this project before committing proposal ref
     const { assets: proposedAssets, buffers: assetBuffers } =
-      await this.normalizeAndValidateProposedAssets(projectId, rawAssets);
+      await this.normalizeAndValidateProposedAssets(projectId, rawAssets, { isHumanCoEditor });
     const assetPathSet = new Set(proposedAssets.map((a) => a.path));
 
     // Ensure canonical live CRDT is materialized in Git before branching
@@ -2636,6 +3018,14 @@ export class DomainKernel {
       }
     }
 
+    const ownerUserId =
+      ctx.principal.kind === 'agent' ? ctx.principal.owner_user_id! : ctx.principal.id;
+    const visibility = req.visibility ?? project.policy.default_proposal_visibility;
+    const privateProposalScope =
+      visibility === 'owner_staged'
+        ? Array.from(new Set([ownerUserId, ctx.principal.id]))
+        : undefined;
+
     const explicitLinkedDiscussionId = req.linked_discussion_id?.trim() || null;
     if (explicitLinkedDiscussionId) {
       const linkedThread = this.sqlite.getDiscussionThreadById(
@@ -2650,6 +3040,13 @@ export class DomainKernel {
         );
       }
       this.assertDiscussionVisibleTo(ctx, projectId, linkedThread);
+      if (!this.canLinkProposalScopeToThread(projectId, privateProposalScope, linkedThread)) {
+        throw new AppError(
+          403,
+          'private_proposal_link_forbidden',
+          'Cannot link a private owner_staged proposal into a team-visible discussion; share the proposal first.',
+        );
+      }
     }
 
     let baseRev = liveHeadRev;
@@ -2843,9 +3240,6 @@ export class DomainKernel {
 
     const badges = computeVerificationBadges(baseFiles, proposedFiles, null);
     const now = new Date().toISOString();
-    const ownerUserId =
-      ctx.principal.kind === 'agent' ? ctx.principal.owner_user_id! : ctx.principal.id;
-    const visibility = req.visibility ?? project.policy.default_proposal_visibility;
 
     const isSameOwnerRevokedPredecessor = (old: ProposalInternal): boolean => {
       if (ctx.principal.kind !== 'agent') return false;
@@ -2855,16 +3249,23 @@ export class DomainKernel {
     };
 
     // Resolve & normalize `supersedes_proposal_ids` (supporting unique >=10-char short prefixes)
+    // Strictly enforce visibility on BOTH exact-ID and prefix matches so callers can never probe
+    // or inherit metadata from another user's private `owner_staged` proposal.
     const rawSupersedes = req.supersedes_proposal_ids ?? [];
     const normalizedSupersedesIds: string[] = [];
     let cachedProjectProposals: ProposalInternal[] | null = null;
     for (const rawId of rawSupersedes) {
       const trimmed = rawId.trim();
       if (!trimmed || trimmed === proposalId) continue;
-      let resolvedId = trimmed;
+      let resolvedId: string | null = null;
       const exact = this.sqlite.getProposalById(projectId, trimmed);
       if (exact) {
-        resolvedId = exact.id;
+        if (
+          this.isProposalVisibleToPrincipal(ctx.principal.id, exact) ||
+          isSameOwnerRevokedPredecessor(exact)
+        ) {
+          resolvedId = exact.id;
+        }
       } else if (trimmed.length >= 10) {
         if (!cachedProjectProposals) {
           cachedProjectProposals = this.sqlite.listProposals(projectId);
@@ -2884,10 +3285,15 @@ export class DomainKernel {
           }
         }
       }
-      if (!normalizedSupersedesIds.includes(resolvedId)) {
+      if (resolvedId && !normalizedSupersedesIds.includes(resolvedId)) {
         normalizedSupersedesIds.push(resolvedId);
       }
     }
+
+    const canAutoLinkThread = (thread: DiscussionThreadInternal): boolean => {
+      if (!this.isDiscussionVisibleTo(ctx, projectId, thread)) return false;
+      return this.canLinkProposalScopeToThread(projectId, privateProposalScope, thread);
+    };
 
     // Resolve effective linked_discussion_id:
     // (a) explicit param, (b) inherited from superseded proposals, (c) GitHub-style `dsc_...`
@@ -2901,7 +3307,7 @@ export class DomainKernel {
           (old.linked_discussion_id
             ? this.sqlite.getDiscussionThreadById(projectId, old.linked_discussion_id)
             : null) ?? this.sqlite.findDiscussionThreadForProposal(projectId, old.id);
-        if (candidateThread && this.isDiscussionVisibleTo(ctx, projectId, candidateThread)) {
+        if (candidateThread && canAutoLinkThread(candidateThread)) {
           effectiveLinkedDiscussionId = candidateThread.id;
           break;
         }
@@ -2913,21 +3319,6 @@ export class DomainKernel {
         `${req.rationale}\n${req.description_md ?? ''}`,
       );
       if (referencedCandidates.length > 0) {
-        const privateProposalScope =
-          visibility === 'owner_staged'
-            ? Array.from(new Set([ownerUserId, ctx.principal.id]))
-            : undefined;
-        const canAutoLinkThread = (thread: DiscussionThreadInternal): boolean => {
-          if (!this.isDiscussionVisibleTo(ctx, projectId, thread)) return false;
-          if (privateProposalScope) {
-            // Never auto-link a private `owner_staged` proposal into a team-visible discussion
-            const threadScope = this.getDiscussionVisibilityScope(projectId, thread);
-            if (!threadScope) return false;
-            return threadScope.every((id) => privateProposalScope.includes(id));
-          }
-          return true;
-        };
-
         let cachedProjectThreads: DiscussionThreadInternal[] | null = null;
         const resolvedThreads: DiscussionThreadInternal[] = [];
         const seenResolvedIds = new Set<string>();
@@ -3295,7 +3686,7 @@ export class DomainKernel {
       // Re-authorize across existing.files_touched ∪ touchedPaths so tightened deny_paths
       // cannot be bypassed via `rebase_to_latest` or `base_revision_id` carry-forward.
       const combinedMutationPaths = Array.from(new Set([...existing.files_touched, ...touchedPaths]));
-      this.middleware.authorize(ctx, projectId, {
+      const updateAccess = this.middleware.authorize(ctx, projectId, {
         requiredCapability: 'proposer',
         isWrite: true,
         paths: combinedMutationPaths,
@@ -3303,10 +3694,15 @@ export class DomainKernel {
         targetType: 'proposal',
         targetId: proposalId,
       });
+      const isHumanCoEditor =
+        ctx.principal.kind === 'human' &&
+        capabilityAtLeast(updateAccess.effectiveCapability, 'co-editor');
 
       const mergedAssetList = [...nextProposedAssets, ...(req.assets ?? [])];
       const { assets: validatedAssets, buffers: assetBuffers } =
-        await this.normalizeAndValidateProposedAssets(projectId, mergedAssetList);
+        await this.normalizeAndValidateProposedAssets(projectId, mergedAssetList, {
+          isHumanCoEditor,
+        });
       nextProposedAssets = validatedAssets;
       const assetPathSet = new Set(nextProposedAssets.map((a) => a.path));
 
@@ -3736,6 +4132,8 @@ export class DomainKernel {
     proposalId: string,
   ): Promise<{
     proposal_id: string;
+    proposal_revision: number;
+    proposal_head_commit_oid: string;
     mergeability: Proposal['mergeability'];
     clean_auto_rebase: boolean;
     head_rev: string;
@@ -3764,6 +4162,8 @@ export class DomainKernel {
     const evaluation = await this.mergeEngine.evaluateProposal(projectId, proposalId, ctx.principal);
     return {
       proposal_id: proposalId,
+      proposal_revision: proposal.revision_number,
+      proposal_head_commit_oid: proposal.head_commit_oid,
       mergeability: evaluation.mergeability,
       clean_auto_rebase:
         evaluation.conflicts.length === 0 &&
@@ -3798,7 +4198,8 @@ export class DomainKernel {
       action: 'proposal.compare',
     });
 
-    const proposals = proposalIds.map((pid) => {
+    const uniqueProposalIds = Array.from(new Set(proposalIds)).slice(0, 20);
+    const proposals = uniqueProposalIds.map((pid) => {
       const p = this.sqlite.getProposalById(projectId, pid);
       if (!p) throw new AppError(404, 'proposal_not_found', `Proposal ${pid} not found`);
       this.assertProposalVisibleTo(ctx, p);
@@ -3947,6 +4348,8 @@ export class DomainKernel {
       }
     }
 
+    let effectiveProposalId: string | null = req.proposal_id ?? null;
+
     if (threadId) {
       const existingThread = this.sqlite.getCommentThreadById(projectId, threadId);
       if (!existingThread) {
@@ -3965,6 +4368,9 @@ export class DomainKernel {
         );
       }
 
+      // Always inherit the parent thread's proposal_id on replies so private proposal IDs can
+      // never be attached to a public canonical comment thread.
+      effectiveProposalId = existingThread.proposal_id;
       startRelPos = existingThread.anchor_start_relpos;
       endRelPos = existingThread.anchor_end_relpos;
       quoteSelector = existingThread.quote_selector;
@@ -4001,7 +4407,7 @@ export class DomainKernel {
         project_id: projectId,
         file_id: file.id,
         file_path: file.path,
-        proposal_id: req.proposal_id ?? null,
+        proposal_id: effectiveProposalId,
         anchor_start_relpos: startRelPos,
         anchor_end_relpos: endRelPos,
         quote_selector: quoteSelector,
@@ -4010,7 +4416,7 @@ export class DomainKernel {
         base_revision_id: baseRevisionId,
         status: 'open',
         promoted_to_discussion_id: null,
-        linked_proposal_id: req.proposal_id ?? null,
+        linked_proposal_id: effectiveProposalId,
         agent_turns_since_human: ctx.principal.kind === 'agent' ? 1 : 0,
         comments: [],
         created_at: now,
@@ -4024,7 +4430,7 @@ export class DomainKernel {
       project_id: projectId,
       file_id: file.id,
       file_path: file.path,
-      proposal_id: req.proposal_id ?? null,
+      proposal_id: effectiveProposalId,
       anchor_start_relpos: startRelPos,
       anchor_end_relpos: endRelPos,
       quote_selector: quoteSelector,
@@ -4187,20 +4593,45 @@ export class DomainKernel {
   // Structured Discussion Board (5-Stage SOP + Blind Round-1 + Guardrails)
   // =========================================================================
 
+  getDiscussion(
+    ctx: AuthContext,
+    projectId: string,
+    threadId: string,
+  ): DiscussionThreadInternal {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
+      action: 'discussion.read',
+      targetType: 'discussion',
+      targetId: threadId,
+    });
+    const thread = this.sqlite.getDiscussionThreadById(projectId, threadId);
+    if (!thread) {
+      throw new AppError(404, 'discussion_not_found', `Discussion thread ${threadId} not found`);
+    }
+    this.assertDiscussionVisibleTo(ctx, projectId, thread);
+    return this.sanitizeDiscussionForCaller(
+      ctx,
+      projectId,
+      this.checkAndRevealBlindRoundIfReady(projectId, thread),
+    );
+  }
+
   listDiscussions(ctx: AuthContext, projectId: string): DiscussionThreadInternal[] {
     this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'observer',
       action: 'discussion.list',
     });
+    const proposalMeta = this.sqlite.listProposalVisibilityMeta(projectId);
     const threads = this.sqlite
       .listDiscussionThreads(projectId)
-      .filter((t) => this.isDiscussionVisibleTo(ctx, projectId, t));
+      .filter((t) => this.isDiscussionVisibleTo(ctx, projectId, t, proposalMeta));
     // Lazily reveal any expired blind_propose rounds and filter linked_proposal_ids by caller visibility
     return threads.map((t) =>
       this.sanitizeDiscussionForCaller(
         ctx,
         projectId,
         this.checkAndRevealBlindRoundIfReady(projectId, t),
+        proposalMeta,
       ),
     );
   }
@@ -4222,12 +4653,43 @@ export class DomainKernel {
       if (cached) return cached;
     }
 
-    const { project } = this.middleware.authorize(ctx, projectId, {
+    const access = this.middleware.authorize(ctx, projectId, {
       requiredCapability: 'reviewer',
       isWrite: true,
       action: 'discussion.create',
       targetType: 'discussion',
     });
+    const { project } = access;
+    const isHumanCoEditor =
+      ctx.principal.kind === 'human' && capabilityAtLeast(access.effectiveCapability, 'co-editor');
+    const canMutateProposalLink = (prop: ProposalInternal): boolean => {
+      if (isHumanCoEditor) return true;
+      const isTerminal =
+        prop.status === 'merged' ||
+        prop.status === 'rejected' ||
+        prop.status === 'superseded' ||
+        prop.status === 'withdrawn';
+      if (isTerminal) return false;
+      return (
+        capabilityAtLeast(access.effectiveCapability, 'proposer') &&
+        (ctx.principal.id === prop.author_principal_id ||
+          ctx.principal.id === prop.owner_user_id)
+      );
+    };
+
+    const requestedStage = req.stage ?? 'open_qa';
+    if (
+      !isHumanCoEditor &&
+      requestedStage !== 'open_qa' &&
+      requestedStage !== 'framing' &&
+      requestedStage !== 'blind_propose'
+    ) {
+      throw new AppError(
+        403,
+        'insufficient_permissions',
+        `Only a project editor/owner may create a discussion in stage '${requestedStage}'.`,
+      );
+    }
 
     const now = new Date().toISOString();
     const threadId = createPrefixedId('dsc');
@@ -4251,7 +4713,15 @@ export class DomainKernel {
         });
         if (existing && this.isDiscussionVisibleTo(ctx, projectId, existing)) {
           const existingVisibleTo = this.getDiscussionVisibilityScope(projectId, existing);
-          if (linkedProposal && !linkedProposal.linked_discussion_id) {
+          const allowProposalBacklink =
+            linkedProposal !== null &&
+            canMutateProposalLink(linkedProposal) &&
+            this.canLinkProposalScopeToThread(
+              projectId,
+              this.getProposalVisibilityScope(linkedProposal),
+              existing,
+            );
+          if (linkedProposal && !linkedProposal.linked_discussion_id && allowProposalBacklink) {
             const proposalVisibleTo = this.getProposalVisibilityScope(linkedProposal);
             this.sqlite.setProposalLinkedDiscussionId(projectId, linkedProposal.id, existing.id);
             this.eventBus.publish({
@@ -4265,11 +4735,28 @@ export class DomainKernel {
               },
             });
           }
-          if (!existing.linked_proposal_ids.includes(scopeRef)) {
+          if (
+            !existing.linked_proposal_ids.includes(scopeRef) &&
+            (!linkedProposal || allowProposalBacklink)
+          ) {
             this.sqlite.addLinkedProposalToDiscussion(projectId, existing.id, scopeRef);
           }
           if (req.initial_message) {
             if (existing.status !== 'open' || existing.stage === 'closed') {
+              if (!isHumanCoEditor) {
+                if (ctx.principal.kind === 'agent') {
+                  throw new AppError(
+                    429,
+                    'thread_human_gate_reached',
+                    `Thread ${existing.id} is closed and waiting for human input`,
+                  );
+                }
+                throw new AppError(
+                  403,
+                  'insufficient_permissions',
+                  'Only a project editor/owner may reopen a closed discussion thread.',
+                );
+              }
               this.sqlite.updateDiscussionThread(projectId, existing.id, {
                 status: 'open',
                 stage: 'open_qa',
@@ -4320,7 +4807,7 @@ export class DomainKernel {
       title: req.title,
       topics: req.topics ?? [],
       status: 'open',
-      stage: req.stage ?? 'open_qa',
+      stage: requestedStage,
       blind_round_deadline: req.blind_round_deadline ?? null,
       invited_handles: invitedHandles,
       synthesis_card: null,
@@ -4338,7 +4825,11 @@ export class DomainKernel {
     this.sqlite.insertDiscussionThread(thread);
 
     const threadVisibleTo = this.getDiscussionVisibilityScope(projectId, thread);
-    if (linkedProposal && !linkedProposal.linked_discussion_id) {
+    if (
+      linkedProposal &&
+      !linkedProposal.linked_discussion_id &&
+      canMutateProposalLink(linkedProposal)
+    ) {
       const proposalVisibleTo = this.getProposalVisibilityScope(linkedProposal);
       this.sqlite.setProposalLinkedDiscussionId(projectId, linkedProposal.id, threadId);
       this.eventBus.publish({
@@ -4399,8 +4890,8 @@ export class DomainKernel {
     threadId: string,
     proposalId: string,
   ): { discussion: DiscussionThreadInternal; proposal: ProposalInternal } {
-    this.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'reviewer',
+    const access = this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'observer',
       isWrite: true,
       action: 'discussion.link_proposal',
       targetType: 'discussion',
@@ -4418,6 +4909,42 @@ export class DomainKernel {
       throw new AppError(404, 'proposal_not_found', `Proposal ${proposalId} not found`);
     }
     this.assertProposalVisibleTo(ctx, proposal);
+
+    const isHumanCoEditor =
+      ctx.principal.kind === 'human' && capabilityAtLeast(access.effectiveCapability, 'co-editor');
+    const isOwnProposer =
+      capabilityAtLeast(access.effectiveCapability, 'proposer') &&
+      (ctx.principal.id === proposal.author_principal_id ||
+        ctx.principal.id === proposal.owner_user_id);
+    if (!isHumanCoEditor && !isOwnProposer) {
+      throw new AppError(
+        403,
+        'insufficient_permissions',
+        'Only a project editor/owner or the proposal author/owner with proposer permissions may link this proposal to a discussion.',
+      );
+    }
+
+    const isTerminal =
+      proposal.status === 'merged' ||
+      proposal.status === 'rejected' ||
+      proposal.status === 'superseded' ||
+      proposal.status === 'withdrawn';
+    if (isTerminal && !isHumanCoEditor) {
+      throw new AppError(
+        403,
+        'terminal_proposal_link_forbidden',
+        `Cannot link terminal (${proposal.status}) proposal to a discussion without editor permissions.`,
+      );
+    }
+
+    const proposalScope = this.getProposalVisibilityScope(proposal);
+    if (!this.canLinkProposalScopeToThread(projectId, proposalScope, thread)) {
+      throw new AppError(
+        403,
+        'private_proposal_link_forbidden',
+        'Cannot link a private owner_staged proposal into a team-visible discussion; share the proposal first.',
+      );
+    }
 
     this.sqlite.setProposalLinkedDiscussionId(projectId, proposal.id, thread.id);
     this.sqlite.addLinkedProposalToDiscussion(projectId, thread.id, proposal.id);
@@ -4577,7 +5104,7 @@ export class DomainKernel {
 
     const isDecision = req.message_type === 'decision';
     this.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'reviewer',
+      requiredCapability: isDecision ? 'co-editor' : 'reviewer',
       humanOnly: isDecision,
       isWrite: true,
       action: isDecision ? 'discussion.decision' : 'discussion.post',
@@ -4606,6 +5133,19 @@ export class DomainKernel {
       const linkedProp = this.sqlite.getProposalById(projectId, pid);
       if (linkedProp) {
         this.assertProposalVisibleTo(ctx, linkedProp);
+        if (
+          !this.canLinkProposalScopeToThread(
+            projectId,
+            this.getProposalVisibilityScope(linkedProp),
+            thread,
+          )
+        ) {
+          throw new AppError(
+            403,
+            'private_proposal_link_forbidden',
+            'Cannot reference a private owner_staged proposal in a team-visible discussion; share the proposal first.',
+          );
+        }
       }
     }
     const referencedHunkIds = req.referenced_hunk_ids ?? [];
@@ -4649,6 +5189,7 @@ export class DomainKernel {
           principalsById,
           null,
           `Agent turn budget (${thread.max_agent_turns_without_human}) exhausted — human review required.`,
+          (pid) => this.isProposalScopeAllowedInThread(projectId, thread, pid),
         );
         this.sqlite.updateDiscussionThread(projectId, threadId, {
           stage: 'awaiting_human',
@@ -4774,6 +5315,8 @@ export class DomainKernel {
           allMessages,
           principalsById,
           ctx.principal.id,
+          undefined,
+          (pid) => this.isProposalScopeAllowedInThread(projectId, thread, pid),
         );
         synthesisCardPinned = true;
       } else if (this.middleware.detectPingPongImpasse(allMessages, principalsById)) {
@@ -4786,6 +5329,7 @@ export class DomainKernel {
           principalsById,
           null,
           'Impasse detected: agents alternated without new proposal diff — human guidance needed.',
+          (pid) => this.isProposalScopeAllowedInThread(projectId, thread, pid),
         );
         synthesisCardPinned = true;
         const impasseVisibleTo = this.getDiscussionVisibilityScope(projectId, thread);
@@ -4808,6 +5352,7 @@ export class DomainKernel {
           principalsById,
           null,
           `Agent turn budget (${thread.max_agent_turns_without_human}) reached — ready for human decision.`,
+          (pid) => this.isProposalScopeAllowedInThread(projectId, thread, pid),
         );
         synthesisCardPinned = true;
       }
@@ -4866,9 +5411,10 @@ export class DomainKernel {
       mentions,
     });
 
+    const rawMessage = this.sqlite.getDiscussionMessageById(threadId, message.id) ?? message;
     const result = {
-      message: this.sqlite.getDiscussionMessageById(threadId, message.id) ?? message,
-      thread: updatedThread,
+      message: this.sanitizeDiscussionMessageForCaller(ctx, projectId, rawMessage),
+      thread: this.sanitizeDiscussionForCaller(ctx, projectId, updatedThread),
       synthesis_card_pinned: synthesisCardPinned,
       cancelled_pending_wakeups: cancelledPendingWakeups,
     };
@@ -4968,7 +5514,7 @@ export class DomainKernel {
     req: UpdateDiscussionStageRequest,
   ): DiscussionThreadInternal {
     this.middleware.authorize(ctx, projectId, {
-      requiredCapability: 'reviewer',
+      requiredCapability: 'co-editor',
       humanOnly: true,
       isWrite: true,
       action: 'discussion.update_stage',
@@ -4987,7 +5533,10 @@ export class DomainKernel {
       this.sqlite.revealBlindMessages(threadId);
     }
 
-    let synthesisCard = req.synthesis_card !== undefined ? req.synthesis_card : thread.synthesis_card;
+    let synthesisCard =
+      req.synthesis_card !== undefined
+        ? this.sanitizeSynthesisCardForThreadScope(projectId, thread, req.synthesis_card)
+        : thread.synthesis_card;
     if (req.stage === 'awaiting_human' && !synthesisCard) {
       const messages = this.sqlite.listDiscussionMessages(threadId);
       const principalsById = new Map(
@@ -4998,6 +5547,8 @@ export class DomainKernel {
         messages,
         principalsById,
         ctx.principal.id,
+        undefined,
+        (pid) => this.isProposalScopeAllowedInThread(projectId, thread, pid),
       );
     }
 
@@ -5030,7 +5581,7 @@ export class DomainKernel {
         ...(stageVisibleTo ? { visible_to_principal_ids: stageVisibleTo } : {}),
       },
     });
-    return updated;
+    return this.sanitizeDiscussionForCaller(ctx, projectId, updated);
   }
 
   // =========================================================================
@@ -5043,27 +5594,77 @@ export class DomainKernel {
     req: PublishCompileReportRequest,
     opts?: { autoNotifyAgents?: boolean; internalServerCompile?: boolean },
   ): CompileReport {
-    if (opts?.internalServerCompile) {
+    const isInternal = Boolean(opts?.internalServerCompile);
+    let targetProposal: ProposalInternal | null = null;
+
+    if (isInternal) {
       this.middleware.authorize(ctx, projectId, {
         requiredCapability: 'observer',
         action: 'diagnostics.server_publish',
         targetType: 'compile_report',
         targetId: req.build_id,
       });
-    } else {
+      if (req.target.kind === 'proposal') {
+        targetProposal = this.sqlite.getProposalById(projectId, req.target.proposal_id);
+        if (targetProposal) {
+          this.assertProposalVisibleTo(ctx, targetProposal);
+        }
+      }
+    } else if (req.target.kind === 'canonical') {
       this.middleware.authorize(ctx, projectId, {
-        requiredCapability: 'reviewer',
+        requiredCapability: 'co-editor',
         isWrite: true,
         action: 'diagnostics.publish',
         targetType: 'compile_report',
         targetId: req.build_id,
       });
+    } else {
+      const access = this.middleware.authorize(ctx, projectId, {
+        requiredCapability: 'proposer',
+        isWrite: true,
+        action: 'diagnostics.publish',
+        targetType: 'compile_report',
+        targetId: req.build_id,
+      });
+      targetProposal = this.sqlite.getProposalById(projectId, req.target.proposal_id);
+      if (!targetProposal) {
+        throw new AppError(404, 'proposal_not_found', `Proposal ${req.target.proposal_id} not found`);
+      }
+      this.assertProposalVisibleTo(ctx, targetProposal);
+      const isHumanCoEditor =
+        ctx.principal.kind === 'human' && capabilityAtLeast(access.effectiveCapability, 'co-editor');
+      const isOwnProposal =
+        ctx.principal.id === targetProposal.author_principal_id ||
+        ctx.principal.id === targetProposal.owner_user_id;
+      if (!isHumanCoEditor && !isOwnProposal) {
+        throw new AppError(
+          403,
+          'insufficient_permissions',
+          'Only a project editor/owner or the proposal author/owner may publish compile diagnostics for this proposal.',
+        );
+      }
     }
 
+    const { pdf_url: reqPdfUrl, compiled_by_principal_id: _ignoredCompiler, ...safeReq } = req;
+    const boundedDiagnostics = Array.isArray(safeReq.diagnostics)
+      ? safeReq.diagnostics.slice(0, MAX_COMPILE_REPORT_DIAGNOSTICS).map((d) => ({
+          ...d,
+          id: typeof d.id === 'string' ? d.id.slice(0, 128) : d.id,
+          path: typeof d.path === 'string' ? d.path.slice(0, 1024) : d.path,
+          ...(typeof d.code === 'string' ? { code: d.code.slice(0, 128) } : {}),
+          message: typeof d.message === 'string' ? d.message.slice(0, 4000) : d.message,
+          ...(typeof d.raw_excerpt === 'string'
+            ? { raw_excerpt: d.raw_excerpt.slice(0, 8000) }
+            : {}),
+          ...(typeof d.hint === 'string' ? { hint: d.hint.slice(0, 2000) } : {}),
+        }))
+      : [];
     const report: CompileReport = {
-      ...req,
+      ...safeReq,
+      diagnostics: boundedDiagnostics,
+      ...(isInternal && reqPdfUrl ? { pdf_url: reqPdfUrl } : {}),
       project_id: projectId,
-      compiled_by_principal_id: req.compiled_by_principal_id ?? ctx.principal.id,
+      compiled_by_principal_id: ctx.principal.id,
       created_at: req.created_at ?? new Date().toISOString(),
     };
 
@@ -5075,14 +5676,6 @@ export class DomainKernel {
             .digest('hex')
             .slice(0, 16)
         : null;
-
-    const targetProposal =
-      report.target.kind === 'proposal'
-        ? this.sqlite.getProposalById(projectId, report.target.proposal_id)
-        : null;
-    if (targetProposal) {
-      this.assertProposalVisibleTo(ctx, targetProposal);
-    }
 
     this.sqlite.insertCompileReport(report, signature);
 
@@ -5137,7 +5730,7 @@ export class DomainKernel {
         error_count: errorDiags.length,
         page_count: report.page_count,
         page_count_delta: report.page_count_delta ?? null,
-        has_pdf: Boolean(report.pdf_url),
+        has_pdf: Boolean(isInternal && report.pdf_url),
         duration_ms: report.duration_ms,
         engine: report.engine,
         ...(reportVisibleTo ? { visible_to_principal_ids: reportVisibleTo } : {}),

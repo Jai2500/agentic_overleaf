@@ -1,7 +1,9 @@
 import type { CompileDiagnostic, CompileDiagnosticSeverity } from '@colatex/shared';
+import { MAX_COMPILE_DIAGNOSTICS, MAX_LOG_INPUT_CHARS } from './limits.js';
 import { type ParseBlgLogOptions, parseBlgLog } from './parseBlgLog.js';
 import { type ParseTexLogOptions, parseTexLog } from './parseTexLog.js';
 
+export { MAX_COMPILE_DIAGNOSTICS, MAX_LOG_INPUT_CHARS };
 export { unwrapTexLog, type UnwrapOptions } from './unwrap.js';
 export { TexFileStack, normalizeTexPath } from './fileStack.js';
 export { classifyTexDiagnostic, hashDiagnosticId } from './hints.js';
@@ -55,5 +57,5 @@ export function parseCompileLogs(input: ParseCompileLogsInput): CompileDiagnosti
     return (a.line ?? Number.MAX_SAFE_INTEGER) - (b.line ?? Number.MAX_SAFE_INTEGER);
   });
 
-  return combined;
+  return combined.slice(0, MAX_COMPILE_DIAGNOSTICS);
 }

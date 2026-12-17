@@ -25,6 +25,7 @@ import {
   isDefaultHarnessAvatarUrl,
   type PrincipalWithAvatar,
 } from './PrincipalBadge';
+import { shellQuote } from '../utils/security';
 
 interface ConnectAgentModalProps {
   projectId: string;
@@ -46,18 +47,21 @@ export function buildGitCloneCommand(
 ): string {
   const trimmedOrigin = origin.trim() || 'http://127.0.0.1:8443';
   const safeProjectId = encodeURIComponent(projectId.trim());
-  const cleanToken = token.trim();
+  const safeToken = encodeURIComponent(token.trim());
+  let cloneUrl: string;
   try {
     const parsed = new URL(trimmedOrigin);
-    return `git clone ${parsed.protocol}//colatex:${cleanToken}@${parsed.host}/git/${safeProjectId}.git`;
+    cloneUrl = `${parsed.protocol}//colatex:${safeToken}@${parsed.host}/git/${safeProjectId}.git`;
   } catch {
     const normalized = trimmedOrigin.replace(/\/+$/, '');
     const match = /^(https?:)\/\/(.+)$/i.exec(normalized);
     if (match) {
-      return `git clone ${match[1]}//colatex:${cleanToken}@${match[2]}/git/${safeProjectId}.git`;
+      cloneUrl = `${match[1]}//colatex:${safeToken}@${match[2]}/git/${safeProjectId}.git`;
+    } else {
+      cloneUrl = `http://colatex:${safeToken}@${normalized}/git/${safeProjectId}.git`;
     }
-    return `git clone http://colatex:${cleanToken}@${normalized}/git/${safeProjectId}.git`;
   }
+  return `git clone ${shellQuote(cloneUrl)}`;
 }
 
 export type McpCliHarness = 'claude-code' | 'antigravity' | 'codex';
@@ -67,7 +71,8 @@ export function buildClaudeCodeMcpCommand(
   projectId: string,
   token: string,
 ): string {
-  return `claude mcp remove colatex 2>/dev/null || true; claude mcp add --transport http colatex "${origin}/mcp?project=${projectId}" --header "Authorization: Bearer ${token}"`;
+  const mcpUrl = `${origin}/mcp?project=${encodeURIComponent(projectId)}`;
+  return `claude mcp remove colatex 2>/dev/null || true; claude mcp add --transport http colatex ${shellQuote(mcpUrl)} --header ${shellQuote(`Authorization: Bearer ${token}`)}`;
 }
 
 export function buildAntigravityMcpCommand(
@@ -75,7 +80,8 @@ export function buildAntigravityMcpCommand(
   projectId: string,
   token: string,
 ): string {
-  return `agy mcp add --type http --header "Authorization: Bearer ${token}" colatex "${origin}/mcp?project=${projectId}"`;
+  const mcpUrl = `${origin}/mcp?project=${encodeURIComponent(projectId)}`;
+  return `agy mcp add --type http --header ${shellQuote(`Authorization: Bearer ${token}`)} colatex ${shellQuote(mcpUrl)}`;
 }
 
 export function buildCodexMcpCommand(
@@ -83,7 +89,8 @@ export function buildCodexMcpCommand(
   projectId: string,
   token: string,
 ): string {
-  return `export COLATEX_AGENT_TOKEN="${token}"; codex mcp remove colatex 2>/dev/null || true; codex mcp add colatex --url "${origin}/mcp?project=${projectId}" --bearer-token-env-var COLATEX_AGENT_TOKEN`;
+  const mcpUrl = `${origin}/mcp?project=${encodeURIComponent(projectId)}`;
+  return `export COLATEX_AGENT_TOKEN=${shellQuote(token)}; codex mcp remove colatex 2>/dev/null || true; codex mcp add colatex --url ${shellQuote(mcpUrl)} --bearer-token-env-var COLATEX_AGENT_TOKEN`;
 }
 
 export function normalizeMcpCliHarness(harnessHint?: string | null): McpCliHarness {
@@ -205,12 +212,13 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
     typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8443';
   const tokenDisplay = minted?.agent_token ?? 'colatex_agt_<MINT_TOKEN_ABOVE>';
 
+  const encodedProjectId = encodeURIComponent(projectId);
   const mcpJson = JSON.stringify(
     {
       mcpServers: {
         colatex: {
           type: 'http',
-          url: `${origin}/mcp?project=${projectId}`,
+          url: `${origin}/mcp?project=${encodedProjectId}`,
           headers: {
             Authorization: `Bearer ${tokenDisplay}`,
           },
@@ -229,13 +237,13 @@ export const ConnectAgentModal: React.FC<ConnectAgentModalProps> = ({
   );
   const cliCmd = activeCliConfig.command;
 
-  const mcpStdioCmd = `npm run colatex -- mcp-stdio --hub ${origin} --project ${projectId} --token ${tokenDisplay}`;
+  const mcpStdioCmd = `npm run colatex -- mcp-stdio --hub ${shellQuote(origin)} --project ${shellQuote(projectId)} --token ${shellQuote(tokenDisplay)}`;
 
   const gitCloneCmd = buildGitCloneCommand(origin, projectId, tokenDisplay);
 
-  const cliWorktreeCmd = `npm run colatex -- workspace open --hub ${origin} --project ${projectId} --token ${tokenDisplay} --dir ./colatex-work\ncd ./colatex-work\n# Launch any agent (claude, codex, opencode, aider) — .colatex/HARNESS.md, CLAUDE.md, and .mcp.json are ready (project AGENTS.md is tracked & versioned)!`;
+  const cliWorktreeCmd = `npm run colatex -- workspace open --hub ${shellQuote(origin)} --project ${shellQuote(projectId)} --token ${shellQuote(tokenDisplay)} --dir ./colatex-work\ncd ./colatex-work\n# Launch any agent (claude, codex, opencode, aider) — .colatex/HARNESS.md, CLAUDE.md, and .mcp.json are ready (project AGENTS.md is tracked & versioned)!`;
 
-  const restSnippet = `# Subscribe to live events (SSE)\ncurl -N -H "Authorization: Bearer ${tokenDisplay}" \\\n  "${origin}/api/v1/projects/${projectId}/events/sse"\n\n# Submit an isolated Proposal (REST)\ncurl -X POST -H "Authorization: Bearer ${tokenDisplay}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"title":"Clarify Eq. 1","rationale":"Define variable N explicitly","edits":[{"path":"main.tex","hunks":[{"start_line":10,"end_line":10,"expected_text":"...","replacement_text":"..."}]}]}' \\\n  "${origin}/api/v1/projects/${projectId}/proposals"`;
+  const restSnippet = `# Subscribe to live events (SSE)\ncurl -N -H ${shellQuote(`Authorization: Bearer ${tokenDisplay}`)} \\\n  ${shellQuote(`${origin}/api/v1/projects/${encodedProjectId}/events/sse`)}\n\n# Submit an isolated Proposal (REST)\ncurl -X POST -H ${shellQuote(`Authorization: Bearer ${tokenDisplay}`)} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"title":"Clarify Eq. 1","rationale":"Define variable N explicitly","edits":[{"path":"main.tex","hunks":[{"start_line":10,"end_line":10,"expected_text":"...","replacement_text":"..."}]}]}' \\\n  ${shellQuote(`${origin}/api/v1/projects/${encodedProjectId}/proposals`)}`;
 
   const handleMint = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -905,7 +905,7 @@ export function createBoundMcpServer(
     'Compare 2+ proposals pairwise to inspect overlapping line ranges, ClashGroups, and side-by-side hunks.',
     {
       project_id: z.string().optional(),
-      proposal_ids: z.array(z.string().min(1)).min(1),
+      proposal_ids: z.array(z.string().min(1).max(128)).min(1).max(20),
     },
     async (args) => {
       try {
@@ -1055,9 +1055,8 @@ export function createBoundMcpServer(
       try {
         const pid = resolveProjectId(defaultProjectId, args.project_id);
         if (args.thread_id) {
+          const thread = kernel.getDiscussion(ctx, pid, args.thread_id);
           const messages = kernel.listDiscussionMessages(ctx, pid, args.thread_id);
-          const threads = kernel.listDiscussions(ctx, pid);
-          const thread = threads.find((t) => t.id === args.thread_id) ?? null;
           return jsonToolResult({
             thread,
             messages,
@@ -1379,31 +1378,55 @@ export function createBoundMcpServer(
           pattern = args.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         }
 
-        const filesMap: Record<string, string> = {
-          ...kernel.crdt.readAllCanonicalTextFiles(pid),
-        };
-        if (args.proposal_id) {
-          const proposal = kernel.getVisibleProposal(ctx, pid, args.proposal_id);
-          const assetPaths = new Set((proposal.proposed_assets ?? []).map((a) => a.path));
-          for (const touched of proposal.files_touched) {
-            if (assetPaths.has(touched)) continue;
-            const proposedText = await kernel.git.readFileAtCommit(
-              pid,
-              proposal.head_commit_oid,
-              touched,
-            );
-            if (proposedText === null) {
-              delete filesMap[touched];
-            } else {
-              filesMap[touched] = proposedText;
+        const filterPath = args.path ? validateSafeRelativeAssetPath(args.path) : null;
+        const filesMap: Record<string, string> = {};
+
+        if (filterPath) {
+          // Short-circuit: read ONLY `filterPath` instead of scanning the entire project
+          let resolved = false;
+          if (args.proposal_id) {
+            const proposal = kernel.getVisibleProposal(ctx, pid, args.proposal_id);
+            const assetPaths = new Set((proposal.proposed_assets ?? []).map((a) => a.path));
+            if (proposal.files_touched.includes(filterPath) && !assetPaths.has(filterPath)) {
+              const proposedText = await kernel.git.readFileAtCommit(
+                pid,
+                proposal.head_commit_oid,
+                filterPath,
+              );
+              if (proposedText !== null) {
+                filesMap[filterPath] = proposedText;
+              }
+              resolved = true;
+            }
+          }
+          if (!resolved) {
+            const activeFile = kernel.sqlite.getActiveDocumentFileByPath(pid, filterPath);
+            if (activeFile && activeFile.kind === 'text') {
+              filesMap[filterPath] = kernel.crdt.getFileText(pid, activeFile.id);
+            }
+          }
+        } else {
+          Object.assign(filesMap, kernel.crdt.readAllCanonicalTextFiles(pid));
+          if (args.proposal_id) {
+            const proposal = kernel.getVisibleProposal(ctx, pid, args.proposal_id);
+            const assetPaths = new Set((proposal.proposed_assets ?? []).map((a) => a.path));
+            for (const touched of proposal.files_touched) {
+              if (assetPaths.has(touched)) continue;
+              const proposedText = await kernel.git.readFileAtCommit(
+                pid,
+                proposal.head_commit_oid,
+                touched,
+              );
+              if (proposedText === null) {
+                delete filesMap[touched];
+              } else {
+                filesMap[touched] = proposedText;
+              }
             }
           }
         }
 
-        const filterPath = args.path ? validateSafeRelativeAssetPath(args.path) : null;
-        const targetPaths = Object.keys(filesMap)
-          .sort()
-          .filter((p) => (!filterPath ? true : p === filterPath));
+        const targetPaths = Object.keys(filesMap).sort();
 
         const searchResult = runRegexSearchInVm({
           pattern,
@@ -1443,7 +1466,7 @@ export function createBoundMcpServer(
         });
 
         let buildId: string | null = null;
-        let report = serverCompiler ? serverCompiler.getStatus(ctx, pid).latest_report : null;
+        let report = null;
         if (serverCompiler) {
           const status = serverCompiler.getStatus(ctx, pid);
           buildId = status.active_build_id;

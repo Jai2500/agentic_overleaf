@@ -6,21 +6,31 @@ import {
   DEFAULT_MAX_TURNS_PER_AGENT_PER_ROUND,
   DEFAULT_PROPOSAL_VISIBILITY,
   DEFAULT_SERVER_PORT,
+  AddProjectMemberRequestSchema,
+  CompileReportSchema,
   ConflictPolicySchema,
+  CreateCommentRequestSchema,
+  CreateFileRequestSchema,
   CreateProposalRequestSchema,
   DiscussionThreadSchema,
   MergeProposalRequestSchema,
   MergeWarningKindSchema,
   MergeWarningSchema,
+  PostDiscussionMessageRequestSchema,
   PrincipalSchema,
   ProjectInviteRoleSchema,
   ProjectManifestSchema,
   ProjectMemberInfoSchema,
   ProjectMemberRoleSchema,
+  ProjectPolicySchema,
   ProposalAssetSchema,
+  ProposalEditHunkInputSchema,
   ProposalSchema,
+  PublishCompileReportRequestSchema,
+  RegisterHumanRequestSchema,
   RoleInviteCodesSchema,
   RotateInviteLinkRequestSchema,
+  SynthesisCardSchema,
   TrackChangeOverlapSchema,
   UpdateMemberRoleRequestSchema,
   UpdateProposalRequestSchema,
@@ -32,6 +42,7 @@ import {
   manifestDocKey,
   parseProposalGitRef,
   proposalGitRef,
+  safeRecordSchema,
   uuidv7,
 } from './index.js';
 
@@ -257,12 +268,26 @@ describe('@colatex/shared schemas & permissions', () => {
     const mergeReq = MergeProposalRequestSchema.parse({
       expected_live_head_vector: { fil_1: 'base64vec==' },
       expected_merged_hashes: { 'sections/intro.tex': 'deadbeef' },
+      expected_proposal_revision: 3,
+      expected_head_commit_oid: 'a'.repeat(40),
       acknowledge_warnings: true,
       track_change_policy: 'mark_stale',
     });
     expect(mergeReq.expected_merged_hashes?.['sections/intro.tex']).toBe('deadbeef');
+    expect(mergeReq.expected_proposal_revision).toBe(3);
+    expect(mergeReq.expected_head_commit_oid).toBe('a'.repeat(40));
     expect(mergeReq.acknowledge_warnings).toBe(true);
     expect(mergeReq.track_change_policy).toBe('mark_stale');
+
+    expect(
+      MergeProposalRequestSchema.safeParse({ expected_proposal_revision: 0 }).success,
+    ).toBe(false);
+    expect(
+      MergeProposalRequestSchema.safeParse({ expected_proposal_revision: 1_000_001 }).success,
+    ).toBe(false);
+    expect(
+      MergeProposalRequestSchema.safeParse({ expected_head_commit_oid: 'not-a-sha' }).success,
+    ).toBe(false);
   });
 
   it('validates role-based sharing, member info, invite rotation, and extended manifest schemas', () => {
@@ -315,5 +340,231 @@ describe('@colatex/shared schemas & permissions', () => {
     expect(manifest.current_user_role).toBe('viewer');
     expect(manifest.members).toHaveLength(1);
     expect(manifest.role_invites).toBeNull();
+  });
+
+  it('enforces CompileReport & PublishCompileReportRequest build_id, pdf_url, numeric, and diagnostics bounds (R4-H6)', () => {
+    const now = new Date().toISOString();
+    const baseReport = {
+      build_id: 'bld_019test001',
+      project_id: 'prj_001',
+      target: { kind: 'canonical' as const },
+      engine: 'pdflatex' as const,
+      status: 'success' as const,
+      duration_ms: 1200,
+      page_count: 10,
+      compiled_by_principal_id: 'usr_alice',
+      created_at: now,
+    };
+
+    expect(CompileReportSchema.safeParse(baseReport).success).toBe(true);
+    expect(
+      CompileReportSchema.safeParse({
+        ...baseReport,
+        pdf_url: '/api/v1/projects/prj_001/compile/builds/bld_019test001/output.pdf',
+      }).success,
+    ).toBe(true);
+    expect(
+      CompileReportSchema.safeParse({
+        ...baseReport,
+        pdf_url: 'https://cdn.example.edu/papers/out.pdf',
+      }).success,
+    ).toBe(true);
+
+    // Invalid build_ids rejected
+    for (const badBuildId of ['ab', '../evil', 'bld/123', 'bld with space', 'a'.repeat(81)]) {
+      expect(
+        CompileReportSchema.safeParse({ ...baseReport, build_id: badBuildId }).success,
+      ).toBe(false);
+      expect(
+        PublishCompileReportRequestSchema.safeParse({ ...baseReport, build_id: badBuildId })
+          .success,
+      ).toBe(false);
+    }
+
+    // Dangerous pdf_url schemes, traversal, encoded traversal, control bytes, userinfo, and malformed URLs rejected
+    for (const badUrl of [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'http://evil.example/out.pdf',
+      '//evil.example/out.pdf',
+      '/api/v1/projects/../secret',
+      '/api/v1/%2e%2e/%2e%2e/secret',
+      '/api/v1/projects/p1%5csecret',
+      '/api/v1/projects/p1/compile/builds/bld_1/output.pdf\u0000evil',
+      '/api/v1/projects/p1/compile/builds/bld_1/output.pdf\u001b[31m',
+      '/api/v1/projects/p1/other',
+      'https://user:pass@evil.example/out.pdf',
+      'https://[invalid',
+      'https://cdn.example.edu/out.pdf\u0000',
+      'https://cdn.example.edu/%2e%2e/secret.pdf',
+    ]) {
+      expect(CompileReportSchema.safeParse({ ...baseReport, pdf_url: badUrl }).success).toBe(false);
+      expect(
+        PublishCompileReportRequestSchema.safeParse({ ...baseReport, pdf_url: badUrl }).success,
+      ).toBe(false);
+    }
+
+    // Client publish DTO allows safe /api/v1/ path only (rejects external https://)
+    expect(
+      PublishCompileReportRequestSchema.safeParse({
+        ...baseReport,
+        pdf_url: '/api/v1/projects/prj_001/compile/builds/bld_019test001/output.pdf',
+      }).success,
+    ).toBe(true);
+    expect(
+      PublishCompileReportRequestSchema.safeParse({
+        ...baseReport,
+        pdf_url: 'https://evil.example/out.pdf',
+      }).success,
+    ).toBe(false);
+
+    // Numeric & diagnostics bounds
+    expect(CompileReportSchema.safeParse({ ...baseReport, page_count: 999_999 }).success).toBe(
+      false,
+    );
+    expect(CompileReportSchema.safeParse({ ...baseReport, duration_ms: 9_999_999 }).success).toBe(
+      false,
+    );
+    expect(
+      CompileReportSchema.safeParse({ ...baseReport, page_count_delta: 60_000 }).success,
+    ).toBe(false);
+
+    const tooManyDiagnostics = Array.from({ length: 501 }, (_, i) => ({
+      id: `d_${i}`,
+      severity: 'warning' as const,
+      source: 'tex' as const,
+      path: 'main.tex',
+      message: 'Overfull hbox',
+    }));
+    expect(
+      CompileReportSchema.safeParse({ ...baseReport, diagnostics: tooManyDiagnostics }).success,
+    ).toBe(false);
+  });
+
+  it('rejects oversized arrays and prototype-pollution keys in client-writable schemas (R4-M10)', () => {
+    const now = new Date().toISOString();
+
+    // safeRecordSchema directly rejects __proto__, constructor, prototype, and > maxEntries
+    const recSchema = safeRecordSchema(CreateCommentRequestSchema.shape.file_id, 2);
+    expect(recSchema.safeParse({ a: 'fil_1', b: 'fil_2' }).success).toBe(true);
+    expect(recSchema.safeParse({ a: 'fil_1', b: 'fil_2', c: 'fil_3' }).success).toBe(false);
+    expect(recSchema.safeParse(JSON.parse('{"__proto__":"fil_1"}')).success).toBe(false);
+    expect(recSchema.safeParse(JSON.parse('{"constructor":"fil_1"}')).success).toBe(false);
+    expect(recSchema.safeParse(JSON.parse('{"prototype":"fil_1"}')).success).toBe(false);
+
+    // DTO record fields reject __proto__ / constructor / >500 entries
+    expect(
+      CreateProposalRequestSchema.safeParse({
+        title: 'Valid title',
+        rationale: 'Valid rationale',
+        base_etags: JSON.parse('{"__proto__":"etag1"}'),
+        edits: [{ path: 'main.tex', new_content: 'hello' }],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      MergeProposalRequestSchema.safeParse({
+        expected_live_head_vector: JSON.parse('{"constructor":"vec1"}'),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      MergeProposalRequestSchema.safeParse({
+        expected_merged_hashes: JSON.parse('{"prototype":"abc"}'),
+      }).success,
+    ).toBe(false);
+
+    const tooManyResolutions: Record<string, { kind: 'accept_incoming' }> = {};
+    for (let i = 0; i < 501; i++) {
+      tooManyResolutions[`hnk_${i}`] = { kind: 'accept_incoming' };
+    }
+    expect(
+      MergeProposalRequestSchema.safeParse({
+        hunk_resolutions: tooManyResolutions,
+      }).success,
+    ).toBe(false);
+
+    // Oversized array rejections across DTOs
+    expect(
+      CreateCommentRequestSchema.safeParse({
+        file_id: 'fil_1',
+        quote_selector: { exact: 'hello' },
+        body_md: 'comment',
+        mentions: Array.from({ length: 51 }, (_, i) => `user_${i}`),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      PostDiscussionMessageRequestSchema.safeParse({
+        body_md: 'message',
+        referenced_hunk_ids: Array.from({ length: 101 }, (_, i) => `hnk_${i}`),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SynthesisCardSchema.safeParse({
+        generated_at: now,
+        consensus: Array.from({ length: 51 }, (_, i) => `point ${i}`),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      CreateProposalRequestSchema.safeParse({
+        title: 'Bulk edit',
+        rationale: 'Too many files',
+        edits: Array.from({ length: 201 }, (_, i) => ({
+          path: `sections/s${i}.tex`,
+          new_content: 'x',
+        })),
+      }).success,
+    ).toBe(false);
+
+    // Scalar bounds (page_budget_limit, invite_code, principal_id, size_bytes, hunk line ranges)
+    expect(ProjectPolicySchema.safeParse({ page_budget_limit: 12 }).success).toBe(true);
+    expect(ProjectPolicySchema.safeParse({ page_budget_limit: null }).success).toBe(true);
+    expect(ProjectPolicySchema.safeParse({ page_budget_limit: 1e308 }).success).toBe(false);
+    expect(ProjectPolicySchema.safeParse({ page_budget_limit: 50_001 }).success).toBe(false);
+    expect(ProjectPolicySchema.safeParse({ page_budget_limit: Infinity }).success).toBe(false);
+
+    expect(
+      RegisterHumanRequestSchema.safeParse({
+        handle: 'alice',
+        display_name: 'Alice',
+        invite_code: 'x'.repeat(129),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      AddProjectMemberRequestSchema.safeParse({
+        principal_id: 'u'.repeat(129),
+        role: 'editor',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      CreateFileRequestSchema.safeParse({
+        path: 'figures/big.bin',
+        kind: 'binary',
+        size_bytes: 100_000_001,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ProposalEditHunkInputSchema.safeParse({
+        start_line: 10,
+        end_line: 5,
+        expected_text: 'a',
+        replacement_text: 'b',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ProposalEditHunkInputSchema.safeParse({
+        start_line: 10_000_001,
+        end_line: 10_000_002,
+        expected_text: 'a',
+        replacement_text: 'b',
+      }).success,
+    ).toBe(false);
   });
 });

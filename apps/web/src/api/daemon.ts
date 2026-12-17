@@ -18,6 +18,7 @@ import {
   type DaemonStatus,
   type LocalDaemonState,
 } from '../stores/workspaceStore';
+import { shellQuote } from '../utils/security';
 
 export interface DaemonHealthResponse {
   ok?: boolean;
@@ -95,7 +96,7 @@ export function buildDaemonLaunchCommand(
       ? pairingToken
       : useWorkspaceStore.getState().daemon.pairingToken;
   const pairingValue = effectivePairing.trim() || '<GENERATE_SECRET_TOKEN>';
-  return `npm run colatex -- daemon --hub ${hubOrigin} --project ${projectId} --token ${token} --pairing-token ${pairingValue}`;
+  return `npm run colatex -- daemon --hub ${shellQuote(hubOrigin)} --project ${shellQuote(projectId)} --token ${shellQuote(token)} --pairing-token ${shellQuote(pairingValue)}`;
 }
 
 export function buildDaemonTerminalLaunchCommand(
@@ -111,7 +112,7 @@ export function buildDaemonTerminalLaunchCommand(
       ? pairingToken
       : useWorkspaceStore.getState().daemon.pairingToken;
   const pairingValue = effectivePairing.trim() || '<GENERATE_SECRET_TOKEN>';
-  return `npm run colatex -- daemon --hub ${hubOrigin} --project ${projectId} --token ${token} --pairing-token ${pairingValue} --enable-terminal --terminal-cwd ./claude-work`;
+  return `npm run colatex -- daemon --hub ${shellQuote(hubOrigin)} --project ${shellQuote(projectId)} --token ${shellQuote(token)} --pairing-token ${shellQuote(pairingValue)} --enable-terminal --terminal-cwd ./claude-work`;
 }
 
 export function buildDaemonTerminalWsUrl(
