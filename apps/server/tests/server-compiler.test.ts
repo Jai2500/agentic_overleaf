@@ -735,4 +735,100 @@ describe('ServerCompiler performance, fairness & secure cache directory', () => 
       compile_timeout_ms: 180_000,
     });
   });
+
+  it('clears stale .fdb_latexmk and .log before spawning compile runner while preserving .aux/.bbl and returns empty pdf_url when no PDF is saved', async () => {
+    const baseDir = await makeTempDir('colatex-stale-fdb-');
+    const dataDir = path.join(baseDir, 'data');
+    let runCount = 0;
+    let secondRunObserved: {
+      fdbExists: boolean;
+      logExists: boolean;
+      auxExists: boolean;
+      bblExists: boolean;
+    } | null = null;
+
+    const server = await createServer({
+      port: 0,
+      dataDir,
+      serverCompile: 'auto',
+      logger: false,
+      compileRunner: async ({ outDir }) => {
+        runCount += 1;
+        if (runCount === 1) {
+          // Simulate a failed latexmk run that left behind .fdb_latexmk, .log, .aux, and .bbl (no PDF)
+          await fs.writeFile(path.join(outDir, 'main.fdb_latexmk'), 'stale latexmk db\n', 'utf8');
+          await fs.writeFile(
+            path.join(outDir, 'main.log'),
+            '! Undefined control sequence.\nl.7 \\pp\nOutput written on main.pdf (73 pages, 12345 bytes).\n',
+            'utf8',
+          );
+          await fs.writeFile(path.join(outDir, 'main.aux'), '\\relax\n', 'utf8');
+          await fs.writeFile(path.join(outDir, 'main.bbl'), '\\begin{thebibliography}{1}\\end{thebibliography}\n', 'utf8');
+          return {
+            exitCode: 1,
+            timedOut: false,
+            stdout: '',
+            stderr: 'Latexmk: errors, so I did not complete making targets',
+            pdfPath: null,
+            logPath: path.join(outDir, 'main.log'),
+            blgPath: null,
+            synctexPath: null,
+          };
+        }
+
+        // On second run, verify stale .fdb_latexmk and .log were cleared while .aux and .bbl stayed intact
+        secondRunObserved = {
+          fdbExists: existsSync(path.join(outDir, 'main.fdb_latexmk')),
+          logExists: existsSync(path.join(outDir, 'main.log')),
+          auxExists: existsSync(path.join(outDir, 'main.aux')),
+          bblExists: existsSync(path.join(outDir, 'main.bbl')),
+        };
+        return {
+          exitCode: 1,
+          timedOut: false,
+          stdout: '',
+          stderr: 'Fresh TeX failure without PDF',
+          pdfPath: null,
+          logPath: path.join(outDir, 'main.log'),
+          blgPath: null,
+          synctexPath: null,
+        };
+      },
+    });
+    servers.push(server);
+
+    const sessionRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/session',
+      payload: { handle: 'fdb-author', display_name: 'Fdb Author' },
+    });
+    const { token } = sessionRes.json<{ token: string }>();
+    const projRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: { Authorization: `Bearer ${token}` },
+      payload: { name: 'Stale FDB Regression' },
+    });
+    const { project } = projRes.json<{ project: { id: string } }>();
+    const ctx = server.auth.authenticateToken(token, 'web');
+
+    const res1 = await server.serverCompiler.compileCanonical(ctx, project.id);
+    expect(res1.report.status).toBe('failed');
+    expect(res1.pdf_url).toBe('');
+    expect(res1.report.pdf_url).toBeUndefined();
+
+    const res2 = await server.serverCompiler.compileCanonical(ctx, project.id);
+    expect(runCount).toBe(2);
+    expect(secondRunObserved).toEqual({
+      fdbExists: false,
+      logExists: false,
+      auxExists: true,
+      bblExists: true,
+    });
+    expect(res2.report.status).toBe('failed');
+    expect(res2.pdf_url).toBe('');
+    expect(res2.report.pdf_url).toBeUndefined();
+    // Stale 73-page count from Run 1's cleared main.log MUST NOT bleed into Run 2
+    expect(res2.report.page_count).toBeNull();
+  });
 });

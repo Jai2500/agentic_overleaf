@@ -61,6 +61,11 @@ import {
 import { buildProposalPreview } from '../api/daemon';
 import { PrincipalAvatar, getPrincipalAvatarUrl } from '../components/PrincipalBadge';
 import {
+  ProposalCompileDiagnosticsPanel,
+  formatProposalCompileFailureMessage,
+  hasCompileReportPdf,
+} from '../components/ProposalCompileDiagnosticsPanel';
+import {
   acceptTrackedChange,
   buildProposedTextFromTrackedChanges,
   rejectTrackedChange,
@@ -257,13 +262,34 @@ function hasNotableVerificationBadges(badges: VerificationBadges): boolean {
   return showCompile || showRefs || showPageDelta;
 }
 
+function formatRefsTooltip(badges: VerificationBadges, fallback: string): string {
+  const parts: string[] = [];
+  const missingRefs = badges.missing_refs ?? [];
+  const missingCites = badges.missing_cites ?? [];
+  if (missingRefs.length > 0) {
+    const shown = missingRefs.slice(0, 5).join(', ');
+    const extra = missingRefs.length > 5 ? ` (+${missingRefs.length - 5} more)` : '';
+    parts.push(`Missing refs: ${shown}${extra}`);
+  }
+  if (missingCites.length > 0) {
+    const shown = missingCites.slice(0, 5).join(', ');
+    const extra = missingCites.length > 5 ? ` (+${missingCites.length - 5} more)` : '';
+    parts.push(`Missing cites: ${shown}${extra}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : fallback;
+}
+
 /**
  * Renders ONLY notable verification signals inline on a proposal card.
  * Routine states (`Compile: unchecked`, `Compile: pass`, `Refs: ok`, `Refs: unchecked`, `0p`)
  * and novel-claim notices stay quiet so cards remain calm and scannable; full status is
  * surfaced via hover tooltips.
  */
-const NotableVerificationPills: React.FC<{ badges: VerificationBadges }> = ({ badges }) => {
+const NotableVerificationPills: React.FC<{
+  badges: VerificationBadges;
+  compileExpanded?: boolean;
+  onToggleCompile?: () => void;
+}> = ({ badges, compileExpanded = false, onToggleCompile }) => {
   const showCompile = badges.compile_status === 'fail' || badges.compile_status === 'warn';
   const showRefs =
     badges.ref_integrity !== 'ok' && badges.ref_integrity !== 'unchecked';
@@ -275,17 +301,21 @@ const NotableVerificationPills: React.FC<{ badges: VerificationBadges }> = ({ ba
   }
 
   const fullSummary = formatVerificationSummary(badges);
+  const refsTooltip = formatRefsTooltip(badges, fullSummary);
 
   return (
     <>
       {showCompile && (
-        <span
-          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+        <button
+          type="button"
+          aria-expanded={compileExpanded}
+          onClick={onToggleCompile}
+          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer ${
             badges.compile_status === 'fail'
-              ? 'bg-red-50 text-red-700 border-red-200'
-              : 'bg-amber-50 text-amber-800 border-amber-200'
-          }`}
-          title={fullSummary}
+              ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+              : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+          } ${compileExpanded ? 'ring-1 ring-indigo-300' : ''}`}
+          title="Click to view compile errors/warnings"
         >
           {badges.compile_status === 'fail' ? (
             <XCircle className="w-2.5 h-2.5 shrink-0" />
@@ -293,13 +323,13 @@ const NotableVerificationPills: React.FC<{ badges: VerificationBadges }> = ({ ba
             <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
           )}
           Compile: {badges.compile_status}
-        </span>
+        </button>
       )}
 
       {showRefs && (
         <span
           className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium bg-red-50 text-red-700 border-red-200"
-          title={fullSummary}
+          title={refsTooltip}
         >
           <XCircle className="w-2.5 h-2.5 shrink-0" />
           Refs: {badges.ref_integrity.replace(/_/g, ' ')}
@@ -1045,6 +1075,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
     nonce: number;
   } | null>(null);
   const [expandedSupersedesId, setExpandedSupersedesId] = useState<string | null>(null);
+  const [expandedCompileDiagId, setExpandedCompileDiagId] = useState<string | null>(null);
   const [expandedNestedDiffId, setExpandedNestedDiffId] = useState<string | null>(null);
   const [expandedRationaleIds, setExpandedRationaleIds] = useState<Record<string, boolean>>({});
   const [expandedFilesByProposalId, setExpandedFilesByProposalId] = useState<
@@ -1596,6 +1627,13 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
         stateDaemon.pairingToken,
         projectId,
       );
+      qc.setQueryData(queryKeys.proposalCompileReport(projectId, proposalId), report);
+      void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
+      if (!hasCompileReportPdf(report)) {
+        setExpandedCompileDiagId(proposalId);
+        setActionError(formatProposalCompileFailureMessage(report));
+        return;
+      }
       setProposalPreview(proposalId, report.page_count_delta ?? null, report.build_id, mode);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'PDF preview build failed');
@@ -1925,7 +1963,13 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
               </button>
             )}
 
-            <NotableVerificationPills badges={proposal.verification_badges} />
+            <NotableVerificationPills
+              badges={proposal.verification_badges}
+              compileExpanded={expandedCompileDiagId === proposal.id}
+              onToggleCompile={() =>
+                setExpandedCompileDiagId((cur) => (cur === proposal.id ? null : proposal.id))
+              }
+            />
 
             {hasSupersedes && proposal.supersedes_proposal_ids && (
               <button
@@ -1942,6 +1986,17 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
               </button>
             )}
           </div>
+        )}
+
+        {/* Expandable Compile Diagnostics */}
+        {expandedCompileDiagId === proposal.id && (
+          <ProposalCompileDiagnosticsPanel
+            projectId={projectId}
+            proposalId={proposal.id}
+            compact
+            onJumpToLine={(path, line) => jumpToEditorLine(path, line, 1)}
+            onClose={() => setExpandedCompileDiagId(null)}
+          />
         )}
 
         {/* Expandable Superseded History Preview */}

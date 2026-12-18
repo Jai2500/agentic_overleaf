@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import {
   DEFAULT_DAEMON_URL,
+  type CompileDiagnostic,
   type CompileReport,
   type SyncTeXForwardResult,
   type SyncTeXInverseResult,
@@ -327,6 +328,24 @@ export async function setDaemonAutoCompile(
   return { auto_compile: typeof data.auto_compile === 'boolean' ? data.auto_compile : autoCompile };
 }
 
+function hasProducedPdf(
+  report?: Pick<CompileReport, 'pdf_url'> | null,
+  topLevelPdfUrl?: string | null,
+): boolean {
+  const url = (report?.pdf_url || topLevelPdfUrl || '').trim();
+  return url.length > 0;
+}
+
+function formatFirstCompileError(diagnostics?: readonly CompileDiagnostic[] | null): string | null {
+  if (!diagnostics || diagnostics.length === 0) return null;
+  const firstErr = diagnostics.find((d) => d.severity === 'error') ?? diagnostics[0];
+  if (!firstErr) return null;
+  const loc = firstErr.path
+    ? `${firstErr.path}${firstErr.line !== null ? `:${firstErr.line}` : ''} — `
+    : '';
+  return `${loc}${firstErr.message}`;
+}
+
 /**
  * Triggers a compile using current Zustand compiler state (`local_daemon` OR `hub_server`).
  * Used by Ctrl+S / Cmd+S, the Recompile button (Shift+Click for `force: true`), Fast Draft toggle,
@@ -335,6 +354,7 @@ export async function setDaemonAutoCompile(
 export async function triggerLocalCompileFromStore(opts?: {
   force?: boolean;
   fastDraft?: boolean;
+  fetchImpl?: typeof fetch;
 }): Promise<void> {
   const store = useWorkspaceStore.getState();
   const { daemon, updateDaemon, activeProjectId } = store;
@@ -347,6 +367,7 @@ export async function triggerLocalCompileFromStore(opts?: {
   const compileOpts: CompileTriggerOptions = {
     force: effectiveForce,
     fastDraft: effectiveFastDraft,
+    fetchImpl: opts?.fetchImpl,
   };
   updateDaemon({
     status: 'compiling',
@@ -367,56 +388,87 @@ export async function triggerLocalCompileFromStore(opts?: {
         compileOpts,
       );
       const latest = useWorkspaceStore.getState().daemon;
+      const hasPdf = hasProducedPdf(report);
       updateDaemon({
         status: 'connected',
         lastCompileStatus: report.status,
         lastCompileMs: report.duration_ms,
         lastCompileCached: Boolean(report.cached),
-        pageCount: report.page_count,
-        proposalPreviewBuildId: report.build_id || String(Date.now()),
-        proposalPreviewPageDelta: report.page_count_delta ?? null,
-        pdfReloadNonce: (latest.pdfReloadNonce ?? 0) + 1,
+        ...(hasPdf
+          ? {
+              pageCount: report.page_count,
+              proposalPreviewBuildId: report.build_id || String(Date.now()),
+              proposalPreviewPageDelta: report.page_count_delta ?? null,
+              pdfReloadNonce: (latest.pdfReloadNonce ?? 0) + 1,
+              lastError: null,
+            }
+          : {
+              lastError:
+                formatFirstCompileError(report.diagnostics) ??
+                'Proposal compile failed without producing a PDF',
+            }),
         diagnostics: report.diagnostics,
         stageLabel: null,
-        lastError: null,
       });
     } else if (isHub) {
       if (!activeProjectId) {
         throw new Error('No active project selected');
       }
-      const res = await apiClient.triggerHubCompile(activeProjectId, {
-        force: effectiveForce,
-        fastDraft: effectiveFastDraft,
-      });
+      const res = await apiClient.triggerHubCompile(
+        activeProjectId,
+        {
+          force: effectiveForce,
+          fastDraft: effectiveFastDraft,
+        },
+        opts?.fetchImpl,
+      );
       const latest = useWorkspaceStore.getState().daemon;
+      const hasPdf = hasProducedPdf(res.report, res.pdf_url);
       updateDaemon({
         status: 'connected',
         compileBackend: 'hub_server',
-        activeBuildId: res.build_id || res.report?.build_id || latest.activeBuildId,
-        pdfReloadNonce: (latest.pdfReloadNonce ?? 0) + 1,
-        lastCompileStatus: res.report?.status ?? 'success',
+        ...(hasPdf
+          ? {
+              activeBuildId: res.build_id || res.report?.build_id || latest.activeBuildId,
+              pdfReloadNonce: (latest.pdfReloadNonce ?? 0) + 1,
+              pageCount: res.report?.page_count ?? latest.pageCount,
+              lastError: null,
+            }
+          : {
+              lastError:
+                formatFirstCompileError(res.report?.diagnostics) ??
+                'Compile failed without producing a PDF',
+            }),
+        lastCompileStatus: res.report?.status ?? (hasPdf ? 'success' : 'failed'),
         lastCompileMs: res.report?.duration_ms ?? latest.lastCompileMs,
         lastCompileCached: Boolean(res.cached),
-        pageCount: res.report?.page_count ?? latest.pageCount,
         diagnostics: res.report?.diagnostics ?? latest.diagnostics,
         stageLabel: null,
-        lastError: null,
       });
     } else {
       const res = await triggerDaemonBuild(daemon.daemonUrl, daemon.pairingToken, compileOpts);
       const latest = useWorkspaceStore.getState().daemon;
+      const hasPdf = res.report ? hasProducedPdf(res.report) : Boolean(res.build_id);
       updateDaemon({
         status: 'connected',
         compileBackend: 'local_daemon',
-        activeBuildId: res.build_id ?? res.report?.build_id ?? latest.activeBuildId,
-        pdfReloadNonce: (latest.pdfReloadNonce ?? 0) + 1,
-        lastCompileStatus: res.report?.status ?? 'success',
+        ...(hasPdf
+          ? {
+              activeBuildId: res.build_id ?? res.report?.build_id ?? latest.activeBuildId,
+              pdfReloadNonce: (latest.pdfReloadNonce ?? 0) + 1,
+              pageCount: res.report?.page_count ?? latest.pageCount,
+              lastError: null,
+            }
+          : {
+              lastError:
+                formatFirstCompileError(res.report?.diagnostics) ??
+                'Compile failed without producing a PDF',
+            }),
+        lastCompileStatus: res.report?.status ?? (hasPdf ? 'success' : 'failed'),
         lastCompileMs: res.report?.duration_ms ?? latest.lastCompileMs,
         lastCompileCached: Boolean(res.cached),
-        pageCount: res.report?.page_count ?? latest.pageCount,
         diagnostics: res.report?.diagnostics ?? latest.diagnostics,
         stageLabel: null,
-        lastError: null,
       });
     }
   } catch (err) {
@@ -608,9 +660,11 @@ export async function buildProposalPreview(
       },
       opts?.fetchImpl,
     );
+    const normalizedPdfUrl = (res.report.pdf_url || res.pdf_url || '').trim();
     return {
       ...res.report,
       build_id: res.build_id || res.report.build_id,
+      ...(normalizedPdfUrl ? { pdf_url: normalizedPdfUrl } : { pdf_url: undefined }),
       cached: Boolean(res.cached),
     };
   }
@@ -754,22 +808,36 @@ function applyDaemonEventMessage(
   ) {
     const report = msg.report ?? null;
     const isCanonical = !report || report.target.kind === 'canonical';
+    const isFailed =
+      report?.status === 'failed' ||
+      msg.type === 'build.failed' ||
+      msg.status === 'failed' ||
+      msg.status === 'cancelled';
+    const hasPdf = report ? hasProducedPdf(report) : !isFailed && Boolean(msg.build_id);
     const currentDaemon = useWorkspaceStore.getState().daemon;
     updateDaemon({
       status: 'connected',
       lastCompileStatus:
         report?.status ??
         (msg.type === 'build.failed' || msg.status === 'failed' ? 'failed' : 'success'),
-      activeBuildId: isCanonical
-        ? (report?.build_id ?? msg.build_id ?? currentDaemon.activeBuildId)
-        : currentDaemon.activeBuildId,
+      activeBuildId:
+        isCanonical && hasPdf
+          ? (report?.build_id ?? msg.build_id ?? currentDaemon.activeBuildId)
+          : currentDaemon.activeBuildId,
       lastCompileMs: report?.duration_ms ?? null,
       lastCompileCached:
         typeof msg.cached === 'boolean' ? msg.cached : currentDaemon.lastCompileCached,
-      pageCount: isCanonical ? (report?.page_count ?? null) : currentDaemon.pageCount,
+      pageCount:
+        isCanonical && hasPdf
+          ? (report?.page_count ?? currentDaemon.pageCount)
+          : currentDaemon.pageCount,
       diagnostics: report?.diagnostics ?? [],
       stageLabel: null,
-      lastError: msg.error ?? null,
+      lastError:
+        msg.error ??
+        (!hasPdf && isFailed
+          ? (formatFirstCompileError(report?.diagnostics) ?? 'Compile failed without producing a PDF')
+          : null),
     });
   }
 }

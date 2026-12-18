@@ -1160,15 +1160,28 @@ export const apiClient = {
     return unwrapObject<Principal>(res, 'principal', 'agent');
   },
 
-  async getLatestDiagnostics(projectId: string): Promise<CompileReport | null> {
+  async getLatestCompileReport(
+    projectId: string,
+    opts?: { proposalId?: string; severity?: 'error' | 'warning' | 'all' },
+    fetchImpl?: typeof fetch,
+  ): Promise<CompileReport | null> {
+    const params = new URLSearchParams();
+    if (opts?.proposalId) params.set('proposal_id', opts.proposalId);
+    if (opts?.severity) params.set('severity', opts.severity);
+    const qs = params.toString();
+    const path = qs ? `/diagnostics/latest?${qs}` : '/diagnostics/latest';
     try {
-      const res = await apiRequest<unknown>(buildProjectUrl(projectId, '/diagnostics/latest'));
+      const res = await apiRequest<unknown>(buildProjectUrl(projectId, path), { fetchImpl });
       if (!res) return null;
       return unwrapObject<CompileReport>(res, 'report', 'compile_report');
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 404) return null;
       throw err;
     }
+  },
+
+  async getLatestDiagnostics(projectId: string): Promise<CompileReport | null> {
+    return this.getLatestCompileReport(projectId);
   },
 
   // Hub-Side Fallback Compiler

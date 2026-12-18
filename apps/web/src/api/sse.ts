@@ -181,7 +181,23 @@ export function handleProjectEvent(
   } else if (type.startsWith('compile.')) {
     invalidate(queryKeys.diagnostics(projectId));
     if (type === 'compile.report_published') {
-      const target = event.payload.target as { kind?: unknown } | null | undefined;
+      const target = event.payload.target as
+        | { kind?: unknown; proposal_id?: unknown; ref?: unknown }
+        | null
+        | undefined;
+      if (target?.kind === 'proposal') {
+        const targetProposalId =
+          typeof target.proposal_id === 'string' && target.proposal_id.length > 0
+            ? target.proposal_id
+            : typeof target.ref === 'string' && target.ref.length > 0
+              ? target.ref
+              : null;
+        if (targetProposalId) {
+          invalidate(queryKeys.proposalCompileReport(projectId, targetProposalId));
+          invalidate(queryKeys.proposals(projectId));
+          invalidate(queryKeys.proposal(projectId, targetProposalId));
+        }
+      }
       const buildId = event.payload.build_id;
       const status = event.payload.status;
       const hasPdf = event.payload.has_pdf;
@@ -335,6 +351,9 @@ export function useProjectEventsSse(
           });
           void queryClient.invalidateQueries({
             queryKey: ['project', projectId, 'proposal-revision-diff'],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: ['project', projectId, 'proposal-compile-report'],
           });
           void queryClient.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.comments(projectId) });

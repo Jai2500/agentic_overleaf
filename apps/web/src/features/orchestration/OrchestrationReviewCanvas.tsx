@@ -70,6 +70,11 @@ import {
   rejectTrackedChange,
 } from '../../editor/trackChanges';
 import { PrincipalBadge } from '../../components/PrincipalBadge';
+import {
+  ProposalCompileDiagnosticsPanel,
+  formatProposalCompileFailureMessage,
+  hasCompileReportPdf,
+} from '../../components/ProposalCompileDiagnosticsPanel';
 import { MentionTextarea } from '../../components/MentionTextarea';
 import { LinkedMarkdownMessage, LinkedMessageText } from '../../components/LinkedMessageText';
 import {
@@ -974,6 +979,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
     overlaps: TrackChangeOverlap[];
   } | null>(null);
   const [refsExpanded, setRefsExpanded] = useState(false);
+  const [compileDiagExpanded, setCompileDiagExpanded] = useState(false);
   const [showFullContext, setShowFullContext] = useState(false);
   const [previewBuilding, setPreviewBuilding] = useState(false);
   const [copiedDiagPrompt, setCopiedDiagPrompt] = useState(false);
@@ -996,6 +1002,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
     setRejectReason('');
     setOverlapPrompt(null);
     setRefsExpanded(false);
+    setCompileDiagExpanded(false);
     setShowFullContext(false);
     setComparePrevVersion(false);
     setCommentLineTarget(null);
@@ -1306,6 +1313,13 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
         stateDaemon.pairingToken,
         project.id,
       );
+      qc.setQueryData(queryKeys.proposalCompileReport(project.id, proposalId), report);
+      void qc.invalidateQueries({ queryKey: queryKeys.proposals(project.id) });
+      if (!hasCompileReportPdf(report)) {
+        setCompileDiagExpanded(true);
+        setActionError(formatProposalCompileFailureMessage(report));
+        return;
+      }
       setProposalPreview(proposalId, report.page_count_delta ?? null, report.build_id, mode);
       onSwitchCompanionTab('pdf');
     } catch (err) {
@@ -2094,26 +2108,41 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
           </span>
 
           {/* Compile Badge + 1-Click Compile Preview */}
-          <span
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-medium ${
-              badges.compile_status === 'pass'
-                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                : badges.compile_status === 'fail'
-                  ? 'bg-red-50 text-red-700 border-red-200'
-                  : badges.compile_status === 'warn'
-                    ? 'bg-amber-50 text-amber-800 border-amber-200'
-                    : 'bg-gray-50 text-gray-600 border-gray-200'
-            }`}
-          >
-            {badges.compile_status === 'pass' ? (
-              <CheckCircle2 className="w-3 h-3" />
-            ) : badges.compile_status === 'fail' ? (
-              <XCircle className="w-3 h-3" />
-            ) : (
-              <AlertTriangle className="w-3 h-3" />
-            )}
-            Compile: {badges.compile_status}
-          </span>
+          {badges.compile_status === 'fail' || badges.compile_status === 'warn' ? (
+            <button
+              type="button"
+              aria-expanded={compileDiagExpanded}
+              onClick={() => setCompileDiagExpanded((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-medium transition-colors cursor-pointer ${
+                badges.compile_status === 'fail'
+                  ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                  : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+              } ${compileDiagExpanded ? 'ring-1 ring-indigo-300' : ''}`}
+              title="Click to view compile errors/warnings"
+            >
+              {badges.compile_status === 'fail' ? (
+                <XCircle className="w-3 h-3" />
+              ) : (
+                <AlertTriangle className="w-3 h-3" />
+              )}
+              Compile: {badges.compile_status}
+            </button>
+          ) : (
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-medium ${
+                badges.compile_status === 'pass'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-gray-50 text-gray-600 border-gray-200'
+              }`}
+            >
+              {badges.compile_status === 'pass' ? (
+                <CheckCircle2 className="w-3 h-3" />
+              ) : (
+                <AlertTriangle className="w-3 h-3" />
+              )}
+              Compile: {badges.compile_status}
+            </span>
+          )}
 
           <button
             type="button"
@@ -2172,6 +2201,16 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
             </span>
           )}
         </div>
+
+        {/* Expanded Proposal Compile Diagnostics */}
+        {compileDiagExpanded && (
+          <ProposalCompileDiagnosticsPanel
+            projectId={project.id}
+            proposalId={proposal.id}
+            onJumpToLine={(path, line) => onJumpToEditor(path, line, false)}
+            onClose={() => setCompileDiagExpanded(false)}
+          />
+        )}
 
         {/* Expanded Missing Refs/Cites */}
         {refsExpanded && (missingCites.length > 0 || missingRefs.length > 0) && (

@@ -1639,15 +1639,20 @@ export const defaultServerCompileRunner: ServerCompileRunner = async (input) => 
     LANG: process.env.LANG || 'C.UTF-8',
   };
 
-  // Clear stale PDF & SyncTeX outputs before spawning TeX so a failed run cannot reuse stale artifacts
+  // Clear stale PDF, SyncTeX, latexmk dependency database, and TeX log before spawning TeX so a
+  // failed run cannot reuse stale outputs or cause latexmk to short-circuit without running pdflatex,
+  // while keeping .aux/.bbl/.toc/.out intact for fast incremental cross-ref/BibTeX caching.
   const stem = rootTexStem(entryTex);
   const candidatePdf = path.join(outDir, `${stem}.pdf`);
+  const candidateFdbLatexmk = path.join(outDir, `${stem}.fdb_latexmk`);
   const candidateLog = path.join(outDir, `${stem}.log`);
   const candidateBlg = path.join(outDir, `${stem}.blg`);
   const candidateSynctexGz = path.join(outDir, `${stem}.synctex.gz`);
   const candidateSynctexRaw = path.join(outDir, `${stem}.synctex`);
   await Promise.all([
     fs.rm(candidatePdf, { force: true }).catch(() => {}),
+    fs.rm(candidateFdbLatexmk, { force: true }).catch(() => {}),
+    fs.rm(candidateLog, { force: true }).catch(() => {}),
     fs.rm(candidateSynctexGz, { force: true }).catch(() => {}),
     fs.rm(candidateSynctexRaw, { force: true }).catch(() => {}),
   ]);
@@ -2712,10 +2717,14 @@ export class ServerCompiler {
     const buildId = createPrefixedId('bld');
     const startedAt = Date.now();
 
-    // Clear stale PDF & SyncTeX in sibling outDir before invoking custom or default compile runner
+    // Clear stale PDF, SyncTeX, latexmk .fdb_latexmk, and .log in sibling outDir before invoking
+    // custom or default compile runner (keeping .aux/.bbl/.toc/.out intact when !force so incremental
+    // BibTeX/cross-ref caching stays fast while ensuring latexmk never short-circuits on a cleared PDF).
     const entryStem = rootTexStem(fastDraft ? DRAFT_ENTRY_FILENAME : rootTex);
     await Promise.all([
       fs.rm(path.join(outDir, `${entryStem}.pdf`), { force: true }).catch(() => {}),
+      fs.rm(path.join(outDir, `${entryStem}.fdb_latexmk`), { force: true }).catch(() => {}),
+      fs.rm(path.join(outDir, `${entryStem}.log`), { force: true }).catch(() => {}),
       fs.rm(path.join(outDir, `${entryStem}.synctex.gz`), { force: true }).catch(() => {}),
       fs.rm(path.join(outDir, `${entryStem}.synctex`), { force: true }).catch(() => {}),
       ...(force ? [purgeTransientTexAuxFiles(outDir)] : []),
@@ -2890,7 +2899,7 @@ export class ServerCompiler {
     return {
       build_id: buildId,
       report,
-      pdf_url: pdfUrl,
+      pdf_url: pdfSaved ? pdfUrl : '',
       cached: false,
     };
   }

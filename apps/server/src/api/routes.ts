@@ -1198,6 +1198,7 @@ export function registerApiRoutes(
     Querystring: { proposal_id?: string; severity?: 'error' | 'warning' | 'all' };
   }>(`${API_BASE_PATH}/projects/:projectId/diagnostics/latest`, async (req, reply) => {
     const ctx = authenticate(req);
+    reply.header('Cache-Control', 'private, no-cache');
     const report = kernel.getLatestCompileReport(ctx, req.params.projectId, {
       proposalId: req.query.proposal_id,
       severity: req.query.severity,
@@ -1212,8 +1213,9 @@ export function registerApiRoutes(
 
   app.get<{ Params: { projectId: string } }>(
     `${API_BASE_PATH}/projects/:projectId/diagnostics`,
-    async (req) => {
+    async (req, reply) => {
       const ctx = authenticate(req);
+      reply.header('Cache-Control', 'private, no-cache');
       const reports = kernel.listCompileReports(ctx, req.params.projectId);
       return { reports };
     },

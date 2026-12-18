@@ -60,6 +60,8 @@ export const queryKeys = {
     ['project', projectId, 'revision-diff', fromId, toId] as const,
   provenance: (projectId: string) => ['project', projectId, 'provenance'] as const,
   diagnostics: (projectId: string) => ['project', projectId, 'diagnostics'] as const,
+  proposalCompileReport: (projectId: string, proposalId: string) =>
+    ['project', projectId, 'proposal-compile-report', proposalId] as const,
 };
 
 export function useCurrentPrincipal() {
@@ -261,6 +263,27 @@ export function useLatestDiagnostics(projectId: string | null) {
     queryKey: projectId ? queryKeys.diagnostics(projectId) : ['project', 'none', 'diagnostics'],
     queryFn: () => apiClient.getLatestDiagnostics(projectId!),
     enabled: Boolean(projectId),
+    retry: false,
+  });
+}
+
+export function useProposalCompileReport(
+  projectId: string | null,
+  proposalId: string | null,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey:
+      projectId && proposalId
+        ? queryKeys.proposalCompileReport(projectId, proposalId)
+        : ['project', 'none', 'proposal-compile-report', 'none'],
+    queryFn: () =>
+      apiClient.getLatestCompileReport(projectId!, {
+        proposalId: proposalId!,
+        severity: 'all',
+      }),
+    enabled: Boolean(projectId && proposalId && enabled),
+    staleTime: 15_000,
     retry: false,
   });
 }

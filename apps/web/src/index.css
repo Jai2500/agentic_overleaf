@@ -226,7 +226,8 @@ body,
 [data-appearance='dark'] .bg-amber-100\/80 {
   background-color: rgba(217, 119, 6, 0.16) !important;
 }
-[data-appearance='dark'] .hover\:bg-amber-50\/80:hover {
+[data-appearance='dark'] .hover\:bg-amber-50\/80:hover,
+[data-appearance='dark'] .hover\:bg-amber-100:hover {
   background-color: rgba(217, 119, 6, 0.24) !important;
 }
 [data-appearance='dark'] .text-amber-900,
@@ -270,8 +271,9 @@ body,
 [data-appearance='dark'] .bg-red-50\/40 {
   background-color: rgba(239, 68, 68, 0.14) !important;
 }
-[data-appearance='dark'] .hover\:bg-red-50:hover {
-  background-color: rgba(239, 68, 68, 0.2) !important;
+[data-appearance='dark'] .hover\:bg-red-50:hover,
+[data-appearance='dark'] .hover\:bg-red-100:hover {
+  background-color: rgba(239, 68, 68, 0.22) !important;
 }
 [data-appearance='dark'] .text-red-900,
 [data-appearance='dark'] .text-red-700,

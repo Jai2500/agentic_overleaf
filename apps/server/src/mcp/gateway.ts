@@ -1328,7 +1328,7 @@ export function createBoundMcpServer(
           page_count: res.report.page_count,
           page_count_delta: res.report.page_count_delta ?? null,
           diagnostics: res.report.diagnostics,
-          pdf_url: res.pdf_url,
+          pdf_url: res.pdf_url || null,
           cached: res.cached,
           compiler: serverCompiler.getCompilerEnvironment(),
         });
