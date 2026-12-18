@@ -1,12 +1,35 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Compartment, EditorState, Prec, type Extension } from '@codemirror/state';
-import { EditorView, keymap } from '@codemirror/view';
-import { indentWithTab } from '@codemirror/commands';
-import { basicSetup } from 'codemirror';
+import {
+  EditorView,
+  crosshairCursor,
+  drawSelection,
+  dropCursor,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  highlightSpecialChars,
+  keymap,
+  lineNumbers,
+  rectangularSelection,
+} from '@codemirror/view';
+import { defaultKeymap, indentWithTab } from '@codemirror/commands';
+import {
+  bracketMatching,
+  defaultHighlightStyle,
+  foldGutter,
+  foldKeymap,
+  indentOnInput,
+  syntaxHighlighting,
+} from '@codemirror/language';
+import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
+import { lintKeymap } from '@codemirror/lint';
 import {
   acceptCompletion,
   autocompletion,
+  closeBrackets,
+  closeBracketsKeymap,
   closeCompletion,
+  completionKeymap,
   moveCompletionSelection,
   nextSnippetField,
   prevSnippetField,
@@ -57,6 +80,7 @@ import {
   type VersionedSourceText,
 } from './latexLanguage';
 import { buildMarkdownLivePreviewExtension } from './markdownLivePreview';
+import { createFormattingShortcutsExtension } from './formattingShortcuts';
 import {
   buildAnchoredOverlayHunks,
   classifyProposalFileChanges,
@@ -125,6 +149,39 @@ const editorThemeCompartment = new Compartment();
 const autocompleteCompartment = new Compartment();
 const readOnlyCompartment = new Compartment();
 const markdownPreviewCompartment = new Compartment();
+
+/**
+ * Matches CodeMirror's `basicSetup` EXCEPT strictly omitting `history()` and
+ * `historyKeymap` so local CM6 history never records initial Hocuspocus Yjs
+ * document hydration (which caused `Cmd+Z` to wipe the file in Yjs).
+ * All undo/redo is delegated cleanly to Yjs `undoManager` / `trackChangesUndoManager`.
+ */
+const colatexBaseSetup: Extension = [
+  lineNumbers(),
+  highlightActiveLineGutter(),
+  highlightSpecialChars(),
+  foldGutter(),
+  drawSelection(),
+  dropCursor(),
+  EditorState.allowMultipleSelections.of(true),
+  indentOnInput(),
+  syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+  bracketMatching(),
+  closeBrackets(),
+  autocompletion(),
+  rectangularSelection(),
+  crosshairCursor(),
+  highlightActiveLine(),
+  highlightSelectionMatches(),
+  keymap.of([
+    ...closeBracketsKeymap,
+    ...defaultKeymap,
+    ...searchKeymap,
+    ...foldKeymap,
+    ...completionKeymap,
+    ...lintKeymap,
+  ]),
+];
 
 export type ProposalGutterClickAction =
   | { type: 'open_clash'; proposalId: string }
@@ -649,10 +706,53 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
       },
     ]);
 
+    const runModeAwareUndo = (view: EditorView): boolean => {
+      if (view.state.readOnly || !canEditRef.current) return true;
+      if (useWorkspaceStore.getState().editingMode === 'suggesting') {
+        managed.trackChangesUndoManager.undo();
+        return true;
+      }
+      managed.undoManager.undo();
+      return true;
+    };
+
+    const runModeAwareRedo = (view: EditorView): boolean => {
+      if (view.state.readOnly || !canEditRef.current) return true;
+      if (useWorkspaceStore.getState().editingMode === 'suggesting') {
+        managed.trackChangesUndoManager.redo();
+        return true;
+      }
+      managed.undoManager.redo();
+      return true;
+    };
+
+    const undoRedoKeymap = Prec.high(
+      keymap.of([
+        { key: 'Mod-z', run: runModeAwareUndo, preventDefault: true },
+        { key: 'Mod-Shift-z', run: runModeAwareRedo, preventDefault: true },
+        { key: 'Mod-y', mac: 'Mod-Shift-z', run: runModeAwareRedo, preventDefault: true },
+      ]),
+    );
+
+    const historyBeforeInputHandler = Prec.high(
+      EditorView.domEventHandlers({
+        beforeinput(event, view) {
+          if (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo') {
+            return false;
+          }
+          event.preventDefault();
+          if (event.inputType === 'historyUndo') {
+            return runModeAwareUndo(view);
+          }
+          return runModeAwareRedo(view);
+        },
+      }),
+    );
+
     const state = EditorState.create({
       doc: managed.ytext.toString(),
       extensions: [
-        basicSetup,
+        colatexBaseSetup,
         activeFileIsMarkdown ? [] : latexLanguageSupport,
         activeFileIsMarkdown
           ? []
@@ -678,6 +778,8 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
           EditorState.readOnly.of(!canEditRef.current),
           EditorView.editable.of(canEditRef.current),
         ]),
+        undoRedoKeymap,
+        historyBeforeInputHandler,
         yCollab(managed.ytext, managed.provider.awareness, {
           undoManager: managed.undoManager,
         }),
@@ -709,6 +811,9 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
         ),
         createCompileDiagnosticsLinter(() => activeFileDiagnosticsRef.current),
         createActiveTypingShieldExtension(() => handleTypingKeystroke()),
+        activeFileIsBib
+          ? []
+          : createFormattingShortcutsExtension(activeFileIsMarkdown ? 'markdown' : 'latex'),
         editorKeymap,
         EditorView.lineWrapping,
         EditorView.updateListener.of((update) => {

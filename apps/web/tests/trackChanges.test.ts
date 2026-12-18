@@ -1,10 +1,13 @@
+import { EditorSelection, EditorState, Transaction } from '@codemirror/state';
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import {
+  LOCAL_TRACK_CHANGE_ORIGIN,
   acceptAllTrackedChanges,
   acceptTrackedChange,
   buildProposedTextFromTrackedChanges,
   computeBackwardTrimmedText,
+  createTrackChangesUndoManager,
   getTrackChangesMap,
   listResolvedTrackedChanges,
   recordTrackedDeletion,
@@ -16,6 +19,9 @@ import {
   resolveTrackedChangePositions,
   trimTrackedInsertionBackward,
 } from '../src/editor/trackChanges';
+import { createSuggestingTransactionFilter } from '../src/editor/trackChangesExtension';
+import { toggleInlineWrap } from '../src/editor/formattingShortcuts';
+import type { ManagedFileDoc } from '../src/stores/yjsManager';
 
 const ALICE = {
   principalId: 'usr_alice',
@@ -418,5 +424,222 @@ describe('CRDT Human Track Changes (Suggesting Mode)', () => {
     expect(built.appliedIds).toContain(repB.id);
     expect(built.appliedIds).not.toContain(repA.id);
     expect(built.proposedText).toBe('Alpha fresh BeBETA_B.');
+  });
+
+  it('never deletes hydrated document content when Y.UndoManager uses empty initial trackedOrigins', () => {
+    const ydoc = new Y.Doc();
+    const ytext = ydoc.getText('content');
+    const undoManager = new Y.UndoManager(ytext, { trackedOrigins: new Set() });
+
+    // Simulate initial Hocuspocus / IndexedDB hydration with null & remote origins
+    ytext.insert(0, '\\section{Intro}\nImportant paper content.');
+    ydoc.transact(() => {
+      ytext.insert(ytext.length, '\nRemote co-author line.');
+    }, 'remote');
+
+    const hydrated = ytext.toString();
+    expect(undoManager.undoStack).toHaveLength(0);
+    undoManager.undo();
+    undoManager.undo();
+    expect(ytext.toString()).toBe(hydrated);
+
+    // Local editor origin edits CAN be undone without ever wiping hydrated text
+    const localEditorOrigin = { kind: 'cm6-local' };
+    undoManager.addTrackedOrigin(localEditorOrigin);
+    ydoc.transact(() => {
+      ytext.insert(ytext.length, '\nLocal edit.');
+    }, localEditorOrigin);
+    expect(ytext.toString()).toBe(`${hydrated}\nLocal edit.`);
+
+    undoManager.undo();
+    expect(ytext.toString()).toBe(hydrated);
+
+    // Extra undo after stack is empty still leaves hydrated document 100% intact
+    undoManager.undo();
+    expect(ytext.toString()).toBe(hydrated);
+
+    undoManager.destroy();
+    ydoc.destroy();
+  });
+
+  it('undoes and redoes local Suggesting Mode suggestions via trackChangesUndoManager without touching canonical Y.Text', () => {
+    const { ydoc, ytext } = createDoc('Canonical theorem statement.');
+    const map = getTrackChangesMap(ydoc);
+    const trackChangesUndoManager = new Y.UndoManager(map, {
+      trackedOrigins: new Set([LOCAL_TRACK_CHANGE_ORIGIN]),
+      captureTimeout: 0,
+    });
+
+    // Remote suggestion must NOT be captured in local undo stack
+    ydoc.transact(() => {
+      map.set('tc_remote', {
+        id: 'tc_remote',
+        kind: 'insert',
+        fileId: FILE_META.fileId,
+        filePath: FILE_META.filePath,
+        fromRelPosJson: JSON.stringify(Y.createRelativePositionFromTypeIndex(ytext, 0)),
+        toRelPosJson: JSON.stringify(Y.createRelativePositionFromTypeIndex(ytext, 0)),
+        deletedText: '',
+        insertedText: '% Remote note\n',
+        authorPrincipalId: BOB.principalId,
+        authorName: BOB.name,
+        authorColor: BOB.color,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+    }, 'remote');
+    expect(trackChangesUndoManager.undoStack).toHaveLength(0);
+
+    // Local suggestion #1: insertion
+    recordTrackedInsertion(ydoc, ytext, 9, ' verified', ALICE, FILE_META);
+    // Local suggestion #2: deletion
+    recordTrackedDeletion(ydoc, ytext, 10, 17, ALICE, FILE_META);
+    expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(3);
+    expect(ytext.toString()).toBe('Canonical theorem statement.');
+
+    // Undo suggestion #2
+    trackChangesUndoManager.undo();
+    expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(2);
+    expect(ytext.toString()).toBe('Canonical theorem statement.');
+
+    // Undo suggestion #1 (remote suggestion remains untouched!)
+    trackChangesUndoManager.undo();
+    expect(listResolvedTrackedChanges(ydoc, ytext).map((c) => c.id)).toEqual(['tc_remote']);
+    expect(ytext.toString()).toBe('Canonical theorem statement.');
+
+    // Extra undo does nothing & never touches canonical text
+    trackChangesUndoManager.undo();
+    expect(listResolvedTrackedChanges(ydoc, ytext).map((c) => c.id)).toEqual(['tc_remote']);
+    expect(ytext.toString()).toBe('Canonical theorem statement.');
+
+    // Redo restores both local suggestions cleanly
+    trackChangesUndoManager.redo();
+    trackChangesUndoManager.redo();
+    expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(3);
+    expect(ytext.toString()).toBe('Canonical theorem statement.');
+
+    trackChangesUndoManager.destroy();
+    ydoc.destroy();
+  });
+
+  it('createSuggestingTransactionFilter blocks undo/redo from mutating canonical text and intercepts input.format shortcuts', () => {
+    const { ydoc, ytext } = createDoc('Hello world.');
+    const undoManager = new Y.UndoManager(ytext, { trackedOrigins: new Set() });
+    const trackChangesUndoManager = new Y.UndoManager(getTrackChangesMap(ydoc), {
+      trackedOrigins: new Set([LOCAL_TRACK_CHANGE_ORIGIN]),
+      captureTimeout: 0,
+    });
+    const managed = {
+      docKey: 'prj_1:file:file_main',
+      fileId: FILE_META.fileId,
+      ydoc,
+      ytext,
+      undoManager,
+      trackChangesUndoManager,
+    } as ManagedFileDoc;
+
+    const filterExt = createSuggestingTransactionFilter(() => ({
+      enabled: true,
+      managed,
+      filePath: FILE_META.filePath,
+      author: ALICE,
+    }));
+
+    const state = EditorState.create({
+      doc: ytext.toString(),
+      selection: EditorSelection.range(6, 11), // "world"
+      extensions: [filterExt],
+    });
+
+    // 1. Undo user event attempting to wipe the entire document is blocked cleanly
+    const afterUndo = state.update({
+      changes: { from: 0, to: state.doc.length, insert: '' },
+      annotations: Transaction.userEvent.of('undo'),
+    }).state;
+    expect(afterUndo.doc.toString()).toBe('Hello world.');
+    expect(ytext.toString()).toBe('Hello world.');
+
+    // 2. Redo user event attempting to mutate canonical text is also blocked cleanly
+    const afterRedo = state.update({
+      changes: { from: 0, to: 5, insert: 'Goodbye' },
+      annotations: Transaction.userEvent.of('redo'),
+    }).state;
+    expect(afterRedo.doc.toString()).toBe('Hello world.');
+    expect(ytext.toString()).toBe('Hello world.');
+
+    // 3. Formatting shortcut (`input.format`) is intercepted into tracked changes, never mutating canonical text
+    const formatSpec = toggleInlineWrap(state, '\\textbf{', '}');
+    expect(formatSpec).not.toBeNull();
+    const afterFormat = state.update(formatSpec!).state;
+    expect(afterFormat.doc.toString()).toBe('Hello world.');
+    expect(ytext.toString()).toBe('Hello world.');
+    const built = buildProposedTextFromTrackedChanges(ytext.toString(), ydoc, ytext);
+    expect(built.proposedText).toBe('Hello \\textbf{world}.');
+
+    trackChangesUndoManager.destroy();
+    undoManager.destroy();
+    ydoc.destroy();
+  });
+
+  it('prevents trackChangesUndoManager from resurrecting accepted or rejected tracked changes across multi-step edits', () => {
+    const { ydoc, ytext } = createDoc('Start end.');
+    const { undoManager: tcUndo, destroy: destroyTcUndo } = createTrackChangesUndoManager(ydoc, {
+      captureTimeout: 0,
+    });
+
+    // 1. Two-step local insertion -> accept -> undo & redo must NOT resurrect the accepted suggestion
+    const ins1 = recordTrackedInsertion(ydoc, ytext, 6, 'he', ALICE, FILE_META)!;
+    recordTrackedInsertion(ydoc, ytext, 6, 'llo ', ALICE, FILE_META);
+    expect(tcUndo.undoStack.length).toBeGreaterThanOrEqual(2);
+
+    expect(acceptTrackedChange(ydoc, ytext, ins1.id)).toEqual({ ok: true });
+    expect(ytext.toString()).toBe('Start hello end.');
+    expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(0);
+    expect(tcUndo.undoStack).toHaveLength(0);
+
+    tcUndo.undo();
+    tcUndo.redo();
+    expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(0);
+    expect(ytext.toString()).toBe('Start hello end.');
+
+    // 2. Two-step local insertion -> reject -> undo & redo must NOT resurrect the rejected suggestion
+    const ins2 = recordTrackedInsertion(ydoc, ytext, 0, 'A', ALICE, FILE_META)!;
+    recordTrackedInsertion(ydoc, ytext, 0, 'B', ALICE, FILE_META);
+    expect(rejectTrackedChange(ydoc, ins2.id)).toBe(true);
+    expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(0);
+
+    tcUndo.undo();
+    tcUndo.redo();
+    expect(listResolvedTrackedChanges(ydoc, ytext)).toHaveLength(0);
+
+    // 3. Remote collaborator adding an unrelated suggestion does NOT wipe Alice's local undo stack
+    recordTrackedInsertion(ydoc, ytext, 0, 'Local ', ALICE, FILE_META);
+    expect(tcUndo.undoStack).toHaveLength(1);
+    const map = getTrackChangesMap(ydoc);
+    ydoc.transact(() => {
+      map.set('tc_remote_unrelated', {
+        id: 'tc_remote_unrelated',
+        kind: 'insert',
+        fileId: FILE_META.fileId,
+        filePath: FILE_META.filePath,
+        fromRelPosJson: JSON.stringify(Y.createRelativePositionFromTypeIndex(ytext, 5)),
+        toRelPosJson: JSON.stringify(Y.createRelativePositionFromTypeIndex(ytext, 5)),
+        deletedText: '',
+        insertedText: 'remote',
+        authorPrincipalId: BOB.principalId,
+        authorName: BOB.name,
+        authorColor: BOB.color,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+    }, 'remote');
+    expect(tcUndo.undoStack).toHaveLength(1);
+    tcUndo.undo();
+    expect(listResolvedTrackedChanges(ydoc, ytext).map((c) => c.id)).toEqual([
+      'tc_remote_unrelated',
+    ]);
+
+    destroyTcUndo();
+    ydoc.destroy();
   });
 });

@@ -638,6 +638,15 @@ claude --mcp-config ./mcp-reviewer.json`}
                   {
                     keys: (
                       <>
+                        <Kbd>Cmd/Ctrl</Kbd> + <Kbd>B</Kbd> / <Kbd>I</Kbd> / <Kbd>U</Kbd> /{' '}
+                        <Kbd>E</Kbd> / <Kbd>Shift+X</Kbd>
+                      </>
+                    ),
+                    desc: 'Format text (Bold, Italic, Underline, Emphasis/Code, Strikethrough)',
+                  },
+                  {
+                    keys: (
+                      <>
                         <Kbd>Tab</Kbd> / <Kbd>Shift+Tab</Kbd>
                       </>
                     ),

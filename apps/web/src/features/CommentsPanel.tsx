@@ -13,6 +13,8 @@ import {
   List,
   Check,
   X,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import type {
   CommentThread,
@@ -122,9 +124,14 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
   const [promoteStage, setPromoteStage] = useState<'open_qa' | 'framing' | 'blind_propose'>('open_qa');
   const [linkingThreadId, setLinkingThreadId] = useState<string | null>(null);
   const [linkErrorByThreadId, setLinkErrorByThreadId] = useState<Record<string, string>>({});
+  const [collapsedThreadIds, setCollapsedThreadIds] = useState<Record<string, boolean>>({});
   const [pendingScrollThreadId, setPendingScrollThreadId] = useState<string | null>(null);
   const panelContainerRef = useRef<HTMLDivElement | null>(null);
   const lastHandledJumpNonceRef = useRef<number>(0);
+
+  useEffect(() => {
+    setCollapsedThreadIds({});
+  }, [projectId]);
 
   const filesById = useMemo(() => new Map(files.map((f) => [f.id, f])), [files]);
   const activeFile = activeFileId ? filesById.get(activeFileId) ?? null : null;
@@ -168,6 +175,12 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     if (reviewAlignmentMode === 'aligned' && !inActiveFile) {
       setReviewAlignmentMode('list_all');
     }
+    setCollapsedThreadIds((prev) => {
+      if (!prev[target.thread_id]) return prev;
+      const next = { ...prev };
+      delete next[target.thread_id];
+      return next;
+    });
     setPendingScrollThreadId(target.thread_id);
   }, [
     isVisible,
@@ -287,10 +300,13 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     }
     for (const thread of activeFileComments) {
       const msgLines = thread.comments.length;
+      const isCollapsed = Boolean(collapsedThreadIds[thread.thread_id]);
       layoutItems.push({
         id: `cmt:${thread.thread_id}`,
         line: thread.fallback_start_line ?? 1,
-        estimatedHeight: 148 + Math.min(3, Math.max(0, msgLines - 1)) * 44,
+        estimatedHeight: isCollapsed
+          ? 68
+          : 148 + Math.min(3, Math.max(0, msgLines - 1)) * 44,
       });
     }
     return computeAlignedCardPositions(
@@ -303,6 +319,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     reviewAlignmentMode,
     visibleTrackedChanges,
     activeFileComments,
+    collapsedThreadIds,
     editorLineOffsets,
     editorViewportHeight,
   ]);
@@ -415,15 +432,38 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     const file = filesById.get(thread.file_id);
     const filePath = thread.file_path ?? file?.path ?? 'main.tex';
     const isSelected = activeCommentThreadId === thread.thread_id;
+    const isCollapsed = Boolean(collapsedThreadIds[thread.thread_id]);
     const linkedDiscussions = resolveLinkedDiscussionsForComment(thread, discussions);
     const linkedProposals = resolveLinkedProposalsForComment(thread, proposals);
     const linkError = linkErrorByThreadId[thread.thread_id] ?? null;
+    const firstCommentBody = thread.comments[0]?.body_md?.trim() ?? '';
+
+    const toggleCollapsed = (e: React.MouseEvent) => {
+      e.stopPropagation();
+      setCollapsedThreadIds((prev) => ({
+        ...prev,
+        [thread.thread_id]: !prev[thread.thread_id],
+      }));
+    };
+
+    const expandThread = (e: React.MouseEvent) => {
+      e.stopPropagation();
+      setCollapsedThreadIds((prev) => {
+        if (!prev[thread.thread_id]) return prev;
+        const next = { ...prev };
+        delete next[thread.thread_id];
+        return next;
+      });
+      setActiveCommentThreadId(thread.thread_id);
+    };
 
     return (
       <div
         data-comment-thread-id={thread.thread_id}
         onClick={() => setActiveCommentThreadId(thread.thread_id)}
-        className={`relative rounded-xl border bg-white p-3 space-y-2.5 transition-colors ${
+        className={`relative rounded-xl border bg-white transition-colors ${
+          isCollapsed ? 'p-2.5 space-y-1.5' : 'p-3 space-y-2.5'
+        } ${
           isSelected ? 'border-amber-400 ring-1 ring-amber-200/70 shadow-sm' : 'border-gray-200'
         }`}
       >
@@ -436,37 +476,79 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
 
         {/* Quote Anchor Header */}
         <div className="flex items-start justify-between gap-2">
-          <button
-            type="button"
-            onClick={() =>
-              jumpToEditorLine(filePath, thread.fallback_start_line ?? 1, 1)
-            }
-            className="text-left min-w-0 group"
-          >
-            <div className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-800 group-hover:underline">
-              <MapPin className="w-3 h-3" />
-              {reviewAlignmentMode === 'aligned'
-                ? `Ln ${thread.fallback_start_line ?? 1}`
-                : `${filePath}${thread.fallback_start_line ? `:L${thread.fallback_start_line}` : ''}`}
+          <div className="flex items-start gap-1 min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={toggleCollapsed}
+              aria-expanded={!isCollapsed}
+              aria-label={isCollapsed ? 'Expand comment' : 'Collapse comment'}
+              title={isCollapsed ? 'Expand comment' : 'Collapse comment'}
+              className="p-0.5 mt-0.5 rounded hover:bg-gray-100 text-gray-500 hover:text-gray-800 shrink-0 transition-colors"
+            >
+              {isCollapsed ? (
+                <ChevronRight className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    jumpToEditorLine(filePath, thread.fallback_start_line ?? 1, 1);
+                  }}
+                  className="text-left min-w-0 group"
+                >
+                  <div className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-800 group-hover:underline truncate">
+                    <MapPin className="w-3 h-3 shrink-0" />
+                    <span className="truncate">
+                      {reviewAlignmentMode === 'aligned'
+                        ? `Ln ${thread.fallback_start_line ?? 1}`
+                        : `${filePath}${thread.fallback_start_line ? `:L${thread.fallback_start_line}` : ''}`}
+                    </span>
+                  </div>
+                </button>
+                <span
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-gray-100 text-[10px] font-medium text-gray-600 shrink-0"
+                  title={`${thread.comments.length} message${thread.comments.length === 1 ? '' : 's'}`}
+                >
+                  <MessageSquare className="w-2.5 h-2.5" />
+                  {thread.comments.length}
+                </span>
+              </div>
+
+              {!isCollapsed && thread.quote_selector.exact && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    jumpToEditorLine(filePath, thread.fallback_start_line ?? 1, 1);
+                  }}
+                  className="block text-left w-full"
+                >
+                  <blockquote className="mt-1 pl-2 border-l-2 border-amber-300 text-[11px] italic text-gray-600 line-clamp-2">
+                    &ldquo;{thread.quote_selector.exact}&rdquo;
+                  </blockquote>
+                </button>
+              )}
             </div>
-            {thread.quote_selector.exact && (
-              <blockquote className="mt-1 pl-2 border-l-2 border-amber-300 text-[11px] italic text-gray-600 line-clamp-2">
-                &ldquo;{thread.quote_selector.exact}&rdquo;
-              </blockquote>
-            )}
-          </button>
+          </div>
 
           {canComment && (
             <div className="flex items-center gap-1 shrink-0">
               {thread.status !== 'resolved' ? (
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={(e) => {
+                    e.stopPropagation();
                     void updateStatus.mutateAsync({
                       threadId: thread.thread_id,
                       input: { status: 'resolved' },
-                    })
-                  }
+                    });
+                  }}
                   className="p-1 rounded hover:bg-emerald-50 text-gray-500 hover:text-emerald-700"
                   title="Resolve thread"
                 >
@@ -475,12 +557,13 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
               ) : (
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={(e) => {
+                    e.stopPropagation();
                     void updateStatus.mutateAsync({
                       threadId: thread.thread_id,
                       input: { status: 'open' },
-                    })
-                  }
+                    });
+                  }}
                   className="p-1 rounded hover:bg-gray-100 text-gray-500 hover:text-gray-800"
                   title="Reopen thread"
                 >
@@ -491,7 +574,18 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
           )}
         </div>
 
-        {/* Thread Messages */}
+        {isCollapsed ? (
+          <button
+            type="button"
+            onClick={expandThread}
+            className="block w-full text-left pl-5 text-[11.5px] text-gray-600 hover:text-gray-900 truncate transition-colors"
+            title={firstCommentBody || 'Expand comment'}
+          >
+            {firstCommentBody || '(empty comment)'}
+          </button>
+        ) : (
+          <>
+            {/* Thread Messages */}
         <div className="space-y-2 divide-y divide-gray-100">
           {thread.comments.map((msg) => {
             const author = principalsById.get(msg.author_principal_id);
@@ -804,6 +898,8 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
               <Send className="w-3 h-3" />
             </button>
           </div>
+        )}
+          </>
         )}
       </div>
     );

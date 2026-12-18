@@ -168,7 +168,9 @@ export interface SuggestingFilterContext {
  * routing them into `Y.Map('trackChanges')` instead of mutating `Y.Text('content')`.
  * Also handles `Backspace`, `Option/Ctrl+Backspace`, and `Cmd+Backspace` (including at offset 0)
  * so backward deletion trims the author's own open insertion cleanly before touching canonical text.
- * Remote Yjs sync transactions, undo/redo, and programmatic accept/reject pass through untouched.
+ * Blocks `undo`/`redo` from mutating canonical `Y.Text` while Suggesting Mode is active (routing
+ * browser `historyUndo`/`historyRedo` `beforeinput` events to `trackChangesUndoManager`), while
+ * remote Yjs sync transactions and programmatic accept/reject pass through untouched.
  */
 export function createSuggestingTransactionFilter(
   getContext: () => SuggestingFilterContext,
@@ -204,6 +206,21 @@ export function createSuggestingTransactionFilter(
         }
         return false;
       },
+      beforeinput(event, view) {
+        if (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo') {
+          return false;
+        }
+        const ctx = getContext();
+        if (!ctx.enabled || !ctx.managed) return false;
+        event.preventDefault();
+        if (view.state.readOnly) return true;
+        if (event.inputType === 'historyUndo') {
+          ctx.managed.trackChangesUndoManager.undo();
+        } else {
+          ctx.managed.trackChangesUndoManager.redo();
+        }
+        return true;
+      },
     }),
   );
 
@@ -212,9 +229,9 @@ export function createSuggestingTransactionFilter(
     const ctx = getContext();
     if (!ctx.enabled || !ctx.managed) return tr;
 
-    // Never intercept undo/redo or non-user (remote Yjs sync / programmatic) edits
+    // Never allow undo/redo to mutate canonical ytext while Suggesting Mode is active
     if (tr.isUserEvent('undo') || tr.isUserEvent('redo')) {
-      return tr;
+      return [];
     }
     const isLocalUserEdit =
       tr.isUserEvent('input') || tr.isUserEvent('delete') || tr.isUserEvent('move');

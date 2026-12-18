@@ -1,6 +1,7 @@
 import * as Y from 'yjs';
 
 export const TRACK_CHANGES_MAP_NAME = 'trackChanges';
+export const LOCAL_TRACK_CHANGE_ORIGIN = 'colatex:local-track-change';
 
 export interface StaleAfterMergeInfo {
   proposalId: string;
@@ -96,6 +97,52 @@ export function offsetToLineNumber(text: string, offset: number): number {
 
 export function getTrackChangesMap(ydoc: Y.Doc): Y.Map<TrackedChangeRecord> {
   return ydoc.getMap<TrackedChangeRecord>(TRACK_CHANGES_MAP_NAME);
+}
+
+/**
+ * Creates a `Y.UndoManager` scoped to local Suggesting Mode edits on
+ * `Y.Map('trackChanges')` that automatically clears its undo/redo stacks whenever
+ * an accept, reject, promote, or remote transaction deletes or marks a tracked
+ * change stale — preventing `Cmd+Z` / `Cmd+Shift+Z` from resurrecting
+ * already-accepted or rejected suggestions.
+ */
+export function createTrackChangesUndoManager(
+  ydoc: Y.Doc,
+  options?: { captureTimeout?: number },
+): { undoManager: Y.UndoManager; destroy: () => void } {
+  const trackChangesMap = getTrackChangesMap(ydoc);
+  const undoManager = new Y.UndoManager(trackChangesMap, {
+    trackedOrigins: new Set([LOCAL_TRACK_CHANGE_ORIGIN]),
+    ...(options?.captureTimeout !== undefined ? { captureTimeout: options.captureTimeout } : {}),
+  });
+
+  const onAfterTransaction = (tr: Y.Transaction) => {
+    if (tr.origin === LOCAL_TRACK_CHANGE_ORIGIN || tr.origin === undoManager) {
+      return;
+    }
+    const changedKeys = (tr.changed as Map<unknown, Set<string | null>>).get(trackChangesMap);
+    if (!changedKeys || changedKeys.size === 0) return;
+
+    for (const key of changedKeys) {
+      if (
+        key !== null &&
+        (!trackChangesMap.has(key) || Boolean(trackChangesMap.get(key)?.staleAfterMerge))
+      ) {
+        undoManager.clear();
+        return;
+      }
+    }
+  };
+
+  ydoc.on('afterTransaction', onAfterTransaction);
+
+  return {
+    undoManager,
+    destroy: () => {
+      ydoc.off('afterTransaction', onAfterTransaction);
+      undoManager.destroy();
+    },
+  };
 }
 
 export function resolveTrackedChangePositions(
@@ -220,7 +267,7 @@ export function recordTrackedInsertion(
     };
     map.set(created.id, created);
     result = created;
-  }, 'track-changes-record');
+  }, LOCAL_TRACK_CHANGE_ORIGIN);
 
   return result;
 }
@@ -338,7 +385,7 @@ export function trimTrackedInsertionBackward(
     };
     map.set(updated.id, updated);
     outcome = { record: updated, trimmedOwnInsertion: true };
-  }, 'track-changes-record');
+  }, LOCAL_TRACK_CHANGE_ORIGIN);
 
   return outcome;
 }
@@ -464,7 +511,7 @@ export function recordTrackedDeletion(
     };
     map.set(created.id, created);
     outcome = { record: created, trimmedOwnInsertion: false };
-  }, 'track-changes-record');
+  }, LOCAL_TRACK_CHANGE_ORIGIN);
 
   return outcome;
 }
@@ -543,7 +590,7 @@ export function recordTrackedReplacement(
     };
     map.set(created.id, created);
     result = created;
-  }, 'track-changes-record');
+  }, LOCAL_TRACK_CHANGE_ORIGIN);
 
   return result;
 }

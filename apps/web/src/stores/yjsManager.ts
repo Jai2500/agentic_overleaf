@@ -9,6 +9,7 @@ import {
   type TextQuoteSelector,
 } from '@colatex/shared';
 import { getAuthToken } from '../api/client';
+import { createTrackChangesUndoManager } from '../editor/trackChanges';
 
 export interface AwarenessPresenceUser {
   clientId: number;
@@ -98,6 +99,7 @@ export interface ManagedFileDoc {
   ydoc: Y.Doc;
   ytext: Y.Text;
   undoManager: Y.UndoManager;
+  trackChangesUndoManager: Y.UndoManager;
   provider: HocuspocusProvider;
   idb: IndexeddbPersistence | null;
 }
@@ -225,6 +227,7 @@ export class ProjectYjsManager {
   private manifestProvider: HocuspocusProvider;
   private manifestIdb: IndexeddbPersistence | null = null;
   private fileDocs = new Map<string, ManagedFileDoc>();
+  private trackChangesUndoDestroyers = new Map<string, () => void>();
   private connectionListeners = new Set<(state: SyncConnectionState) => void>();
   private presenceListeners = new Set<(users: AwarenessPresenceUser[]) => void>();
   private connectionState: SyncConnectionState = 'connecting';
@@ -413,7 +416,12 @@ export class ProjectYjsManager {
     const docKey = fileDocKey(this.projectId, fileId);
     const ydoc = new Y.Doc();
     const ytext = ydoc.getText('content');
-    const undoManager = new Y.UndoManager(ytext);
+    const undoManager = new Y.UndoManager(ytext, { trackedOrigins: new Set() });
+    const {
+      undoManager: trackChangesUndoManager,
+      destroy: destroyTrackChangesUndoManager,
+    } = createTrackChangesUndoManager(ydoc);
+    this.trackChangesUndoDestroyers.set(fileId, destroyTrackChangesUndoManager);
 
     let idb: IndexeddbPersistence | null = null;
     if (typeof indexedDB !== 'undefined') {
@@ -455,6 +463,7 @@ export class ProjectYjsManager {
       ydoc,
       ytext,
       undoManager,
+      trackChangesUndoManager,
       provider,
       idb,
     };
@@ -518,12 +527,19 @@ export class ProjectYjsManager {
     const idbClosures: Promise<unknown>[] = [];
     for (const managed of this.fileDocs.values()) {
       managed.undoManager.destroy();
+      const destroyTcUndo = this.trackChangesUndoDestroyers.get(managed.fileId);
+      if (destroyTcUndo) {
+        destroyTcUndo();
+      } else {
+        managed.trackChangesUndoManager.destroy();
+      }
       managed.provider.destroy();
       if (managed.idb) {
         idbClosures.push(Promise.resolve(managed.idb.destroy()).catch(() => {}));
       }
       managed.ydoc.destroy();
     }
+    this.trackChangesUndoDestroyers.clear();
     this.fileDocs.clear();
     this.manifestProvider.destroy();
     if (this.manifestIdb) {
