@@ -75,7 +75,7 @@ function renderInlineNodes(
         return (
           <code
             key={idx}
-            className="font-mono text-[0.9em] px-1 py-0.25 rounded bg-gray-100 text-gray-800 border border-gray-200/70"
+            className="font-mono text-[0.9em] px-1 py-0.25 rounded bg-gray-100 text-gray-800 border border-gray-200/70 whitespace-pre-wrap break-words"
           >
             {node.value}
           </code>
@@ -303,7 +303,7 @@ export const LinkedMarkdownMessage: React.FC<LinkedMarkdownMessageProps> = React
                       {block.lang}
                     </div>
                   )}
-                  <pre className="p-2 overflow-x-auto text-[11px] font-mono leading-snug text-gray-800 whitespace-pre">
+                  <pre className="p-2 max-h-64 overflow-y-auto overflow-x-hidden text-[11px] font-mono leading-relaxed text-gray-800 whitespace-pre-wrap break-words">
                     <code>{block.code}</code>
                   </pre>
                 </div>
