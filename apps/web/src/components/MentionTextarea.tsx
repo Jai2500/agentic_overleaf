@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Principal } from '@colatex/shared';
 import { PrincipalBadge } from './PrincipalBadge';
 
@@ -85,6 +85,8 @@ export interface MentionTextareaProps {
   principalsById: Map<string, Principal>;
   popupPlacement?: 'top' | 'bottom';
   rows?: number;
+  /** When set, auto-expands vertically up to `autoGrowMaxRows` lines and then scrolls vertically. */
+  autoGrowMaxRows?: number;
   placeholder?: string;
   className?: string;
   style?: React.CSSProperties;
@@ -100,6 +102,7 @@ export const MentionTextarea: React.FC<MentionTextareaProps> = ({
   principalsById,
   popupPlacement = 'top',
   rows = 2,
+  autoGrowMaxRows,
   placeholder,
   className = '',
   style,
@@ -130,6 +133,35 @@ export const MentionTextarea: React.FC<MentionTextareaProps> = ({
   useEffect(() => {
     setHighlightedIndex(0);
   }, [activeMatch?.start, activeMatch?.query]);
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el || !autoGrowMaxRows || autoGrowMaxRows < 1) return;
+    const computed =
+      typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+        ? window.getComputedStyle(el)
+        : null;
+    const fontSize = computed ? Number.parseFloat(computed.fontSize) || 12 : 12;
+    const lineHeight = computed
+      ? Number.parseFloat(computed.lineHeight) || fontSize * 1.4
+      : fontSize * 1.4;
+    const padY = computed
+      ? (Number.parseFloat(computed.paddingTop) || 0) +
+        (Number.parseFloat(computed.paddingBottom) || 0)
+      : 0;
+    const borderY = computed
+      ? (Number.parseFloat(computed.borderTopWidth) || 0) +
+        (Number.parseFloat(computed.borderBottomWidth) || 0)
+      : 0;
+    const isBorderBox = !computed || computed.boxSizing === 'border-box';
+    const maxHeight = Math.ceil(lineHeight * autoGrowMaxRows + padY + (isBorderBox ? borderY : 0));
+
+    el.style.height = 'auto';
+    const contentHeight = el.scrollHeight + (isBorderBox ? borderY : 0);
+    const nextHeight = Math.min(contentHeight, maxHeight);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = contentHeight > maxHeight + 1 ? 'auto' : 'hidden';
+  }, [value, autoGrowMaxRows, rows]);
 
   const selectCandidate = (principal: Principal) => {
     if (!activeMatch) return;

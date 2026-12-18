@@ -1707,13 +1707,14 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
             principalsById={effectivePrincipalsById}
             popupPlacement="bottom"
             placeholder="Write a comment (use @handle to mention a co-author or agent)..."
-            rows={2}
+            rows={1}
+            autoGrowMaxRows={3}
             style={{
               backgroundColor: 'var(--cx-surface)',
               borderColor: 'var(--cx-border-strong)',
               color: 'var(--cx-text)',
             }}
-            className="w-full rounded-md border px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-500/60"
+            className="block w-full rounded-md border px-2.5 py-1.5 text-xs leading-4 focus:outline-none focus:ring-2 focus:ring-amber-500/60 resize-none"
             autoFocus
           />
           <div className="flex justify-end gap-2">

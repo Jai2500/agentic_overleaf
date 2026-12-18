@@ -450,14 +450,15 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
               principalsById={principalsById}
               popupPlacement="top"
               rows={1}
+              autoGrowMaxRows={3}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
                   void handleReply(thread);
                 }
               }}
-              placeholder="Reply (@handle to mention)..."
-              className="w-full rounded-md border border-gray-200 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-amber-400 resize-none"
+              placeholder="Reply (@handle to mention · Shift+Enter for newline)..."
+              className="block w-full rounded-md border border-gray-200 px-2.5 py-1 text-xs leading-4 focus:outline-none focus:ring-2 focus:ring-amber-400 resize-none"
             />
             <button
               type="button"
