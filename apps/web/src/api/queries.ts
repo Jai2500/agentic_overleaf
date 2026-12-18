@@ -9,6 +9,7 @@ import type {
   CreateRevisionRequest,
   DiscussionThread,
   EndorseMessageRequest,
+  LinkCommentRequest,
   MergeProposalRequest,
   PostDiscussionMessageRequest,
   ProjectInviteRole,
@@ -461,6 +462,19 @@ export function usePromoteComment(projectId: string) {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
       void qc.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+    },
+  });
+}
+
+export function useLinkComment(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ threadId, input }: { threadId: string; input: LinkCommentRequest }) =>
+      apiClient.linkComment(projectId, threadId, input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.proposals(projectId) });
     },
   });
 }

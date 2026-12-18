@@ -57,6 +57,7 @@ export class RealtimeEventBus {
       | 'agent.updated'
       | 'member.updated'
       | 'project.updated'
+      | 'comment.updated'
       | 'discussion.updated';
     actorPrincipalId: string;
     payload: Record<string, unknown>;

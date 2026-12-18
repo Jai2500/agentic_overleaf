@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  MessageSquare,
   MessagesSquare,
   Pin,
   ThumbsUp,
@@ -15,8 +16,10 @@ import {
   Code2,
 } from 'lucide-react';
 import type {
+  CommentThread,
   DiscussionMessageType,
   DiscussionThread,
+  DocumentFile,
   Principal,
   Project,
   ProjectMemberRole,
@@ -31,6 +34,10 @@ import {
   useUpdateDiscussionStage,
 } from '../../api/queries';
 import { extractInlineMentions, isDiscussionMessageUnreadMention } from '../discussionMentions';
+import {
+  resolveCommentLocation,
+  resolveLinkedCommentsForDiscussion,
+} from '../commentLinkage';
 import { getRoleCapabilities } from '../../stores/permissions';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import { PrincipalBadge } from '../../components/PrincipalBadge';
@@ -51,9 +58,14 @@ interface OrchestrationDiscussionCompanionProps {
   currentUserRole?: ProjectMemberRole;
   principalsById: Map<string, Principal>;
   proposals: Proposal[];
+  discussions?: DiscussionThread[];
+  comments?: CommentThread[];
+  files?: DocumentFile[];
   selectedItem: TriageQueueItem | null;
   focusComposerNonce: number;
   onSelectProposalById: (proposalId: string) => void;
+  onSelectDiscussionById?: (discussionId: string) => void;
+  onSelectComment?: (threadId: string, filePath?: string, line?: number) => void;
   onSwitchCompanionTab: (tab: 'discussion' | 'pdf' | 'editor') => void;
 }
 
@@ -63,7 +75,12 @@ const CoupledThreadBody: React.FC<{
   thread: DiscussionThread;
   linkedProposal?: Proposal | null;
   proposals: Proposal[];
+  discussions: DiscussionThread[];
+  comments: CommentThread[];
+  filesById: Map<string, DocumentFile>;
   onSelectProposalById: (proposalId: string) => void;
+  onSelectDiscussionById?: (discussionId: string) => void;
+  onSelectComment?: (threadId: string, filePath?: string, line?: number) => void;
   canEdit: boolean;
   canComment: boolean;
   principalsById: Map<string, Principal>;
@@ -75,7 +92,12 @@ const CoupledThreadBody: React.FC<{
   thread,
   linkedProposal,
   proposals,
+  discussions,
+  comments,
+  filesById,
   onSelectProposalById,
+  onSelectDiscussionById,
+  onSelectComment,
   canEdit,
   canComment,
   principalsById,
@@ -212,6 +234,30 @@ const CoupledThreadBody: React.FC<{
             Agent turn limit reached — awaiting human input
           </div>
         )}
+
+        {(() => {
+          const linkedComments = resolveLinkedCommentsForDiscussion(thread, comments);
+          if (linkedComments.length === 0) return null;
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {linkedComments.map((c) => {
+                const loc = resolveCommentLocation(c, filesById);
+                return (
+                  <button
+                    key={c.thread_id}
+                    type="button"
+                    onClick={() => onSelectComment?.(c.thread_id, loc.filePath, loc.line)}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100 font-mono text-[10px] font-medium transition-colors"
+                    title={`Jump to linked comment at ${loc.filePath}:L${loc.line}`}
+                  >
+                    <MessageSquare className="w-2.5 h-2.5 shrink-0" />
+                    <span>{loc.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Messages + Pinned Thread Summary (Expanded by Default!) */}
@@ -264,7 +310,11 @@ const CoupledThreadBody: React.FC<{
                           <LinkedMessageText
                             text={c}
                             proposals={proposals}
+                            discussions={discussions}
+                            comments={comments}
                             onOpenProposal={onSelectProposalById}
+                            onOpenDiscussion={onSelectDiscussionById}
+                            onOpenComment={onSelectComment}
                             highlightHandle={currentPrincipal?.handle}
                             enableInlineMarkdown
                           />
@@ -284,7 +334,11 @@ const CoupledThreadBody: React.FC<{
                           <LinkedMessageText
                             text={t}
                             proposals={proposals}
+                            discussions={discussions}
+                            comments={comments}
                             onOpenProposal={onSelectProposalById}
+                            onOpenDiscussion={onSelectDiscussionById}
+                            onOpenComment={onSelectComment}
                             highlightHandle={currentPrincipal?.handle}
                             enableInlineMarkdown
                           />
@@ -305,7 +359,11 @@ const CoupledThreadBody: React.FC<{
                             <LinkedMessageText
                               text={q}
                               proposals={proposals}
+                              discussions={discussions}
+                              comments={comments}
                               onOpenProposal={onSelectProposalById}
+                              onOpenDiscussion={onSelectDiscussionById}
+                              onOpenComment={onSelectComment}
                               highlightHandle={currentPrincipal?.handle}
                               enableInlineMarkdown
                             />
@@ -384,7 +442,11 @@ const CoupledThreadBody: React.FC<{
                   <LinkedMarkdownMessage
                     text={msg.body_md}
                     proposals={proposals}
+                    discussions={discussions}
+                    comments={comments}
                     onOpenProposal={onSelectProposalById}
+                    onOpenDiscussion={onSelectDiscussionById}
+                    onOpenComment={onSelectComment}
                     highlightHandle={currentPrincipal?.handle}
                     highlightAllMention={author?.kind !== 'agent'}
                   />
@@ -464,12 +526,18 @@ export const OrchestrationDiscussionCompanion: React.FC<
   currentUserRole,
   principalsById,
   proposals,
+  discussions = [],
+  comments = [],
+  files = [],
   selectedItem,
   focusComposerNonce,
   onSelectProposalById,
+  onSelectDiscussionById,
+  onSelectComment,
   onSwitchCompanionTab,
 }) => {
   const { canEdit, canComment } = getRoleCapabilities(currentUserRole);
+  const filesById = useMemo(() => new Map(files.map((f) => [f.id, f])), [files]);
   const createDiscussion = useCreateDiscussion(project.id);
   const [starterBody, setStarterBody] = useState('');
   const [starterError, setStarterError] = useState<string | null>(null);
@@ -514,7 +582,12 @@ export const OrchestrationDiscussionCompanion: React.FC<
           thread={selectedItem.linkedDiscussion}
           linkedProposal={proposal}
           proposals={proposals}
+          discussions={discussions}
+          comments={comments}
+          filesById={filesById}
           onSelectProposalById={onSelectProposalById}
+          onSelectDiscussionById={onSelectDiscussionById}
+          onSelectComment={onSelectComment}
           canEdit={canEdit}
           canComment={canComment}
           principalsById={principalsById}

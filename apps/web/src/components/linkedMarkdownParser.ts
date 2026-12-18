@@ -1,4 +1,4 @@
-import type { Proposal } from '@colatex/shared';
+import type { CommentThread, DiscussionThread, Proposal } from '@colatex/shared';
 import {
   DISCUSSION_MENTION_RE,
   normalizeMentionToken,
@@ -22,12 +22,18 @@ export type TextMentionSegment =
 export type LinkedMessageSegment =
   | TextMentionSegment
   | { kind: 'proposal'; rawId: string; proposal: Proposal }
-  | { kind: 'unknown_proposal'; rawId: string };
+  | { kind: 'unknown_proposal'; rawId: string }
+  | { kind: 'discussion'; rawId: string; discussion: DiscussionThread }
+  | { kind: 'unknown_discussion'; rawId: string }
+  | { kind: 'comment'; rawId: string; comment: CommentThread }
+  | { kind: 'unknown_comment'; rawId: string };
 
 export interface MentionHighlightOptions {
   highlightHandle?: string;
   /** Whether `@all` should render as a self-directed amber highlight (true for human authors, false for agent authors). Defaults to true. */
   highlightAllMention?: boolean;
+  discussions?: readonly DiscussionThread[] | ReadonlyMap<string, DiscussionThread>;
+  comments?: readonly CommentThread[] | ReadonlyMap<string, CommentThread>;
 }
 
 export type InlineMarkdownNode =
@@ -39,7 +45,11 @@ export type InlineMarkdownNode =
   | { kind: 'link'; label: InlineMarkdownNode[]; href: string }
   | { kind: 'mention'; raw: string; handle: string; isSelf: boolean }
   | { kind: 'proposal'; rawId: string; proposal: Proposal }
-  | { kind: 'unknown_proposal'; rawId: string };
+  | { kind: 'unknown_proposal'; rawId: string }
+  | { kind: 'discussion'; rawId: string; discussion: DiscussionThread }
+  | { kind: 'unknown_discussion'; rawId: string }
+  | { kind: 'comment'; rawId: string; comment: CommentThread }
+  | { kind: 'unknown_comment'; rawId: string };
 
 export interface MarkdownListItem {
   text: string;
@@ -61,7 +71,10 @@ export type MarkdownBlock =
 const PROPOSAL_REF_RE =
   /`(prp_[a-zA-Z0-9_-]{6,64})`|(?<![a-zA-Z0-9_-])(prp_[a-zA-Z0-9_-]{6,64})(?![a-zA-Z0-9_-])/g;
 
-const EXACT_PROPOSAL_ID_RE = /^prp_[a-zA-Z0-9_-]{6,64}$/;
+const ENTITY_REF_RE =
+  /`((?:prp|dsc|thr)_[a-zA-Z0-9_-]{6,64})`|(?<![a-zA-Z0-9_-])((?:prp|dsc|thr)_[a-zA-Z0-9_-]{6,64})(?![a-zA-Z0-9_-])/g;
+
+const EXACT_ENTITY_ID_RE = /^(?:prp|dsc|thr)_[a-zA-Z0-9_-]{6,64}$/;
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
 const HEADING_RE = /^[ ]{0,3}(#{1,6})[ \t]+(.+)$/;
 const BLOCKQUOTE_RE = /^[ ]{0,3}>(?: ?(.*))?$/;
@@ -71,6 +84,14 @@ const UNORDERED_LIST_PREFIX_RE = /^[-*+][ \t]+(.*)$/;
 const CONTROL_OR_SPACE_RE = /[\u0000-\u001f\u007f\s\\]/;
 
 const EMPTY_PROPOSAL_MAP: ReadonlyMap<string, Proposal> = new Map();
+const EMPTY_DISCUSSION_MAP: ReadonlyMap<string, DiscussionThread> = new Map();
+const EMPTY_COMMENT_MAP: ReadonlyMap<string, CommentThread> = new Map();
+
+interface EntityMaps {
+  proposalsById: ReadonlyMap<string, Proposal>;
+  discussionsById: ReadonlyMap<string, DiscussionThread>;
+  commentsById: ReadonlyMap<string, CommentThread>;
+}
 
 function toProposalMap(
   proposals?: readonly Proposal[] | ReadonlyMap<string, Proposal>,
@@ -84,22 +105,89 @@ function toProposalMap(
   return proposals as ReadonlyMap<string, Proposal>;
 }
 
+function toDiscussionMap(
+  discussions?: readonly DiscussionThread[] | ReadonlyMap<string, DiscussionThread>,
+): ReadonlyMap<string, DiscussionThread> {
+  if (!discussions) return EMPTY_DISCUSSION_MAP;
+  if (Array.isArray(discussions)) {
+    return discussions.length === 0
+      ? EMPTY_DISCUSSION_MAP
+      : new Map(discussions.map((d) => [d.id, d]));
+  }
+  return discussions as ReadonlyMap<string, DiscussionThread>;
+}
+
+function toCommentMap(
+  comments?: readonly CommentThread[] | ReadonlyMap<string, CommentThread>,
+): ReadonlyMap<string, CommentThread> {
+  if (!comments) return EMPTY_COMMENT_MAP;
+  if (Array.isArray(comments)) {
+    return comments.length === 0
+      ? EMPTY_COMMENT_MAP
+      : new Map(comments.map((c) => [c.thread_id, c]));
+  }
+  return comments as ReadonlyMap<string, CommentThread>;
+}
+
+function toEntityMaps(
+  proposals?: readonly Proposal[] | ReadonlyMap<string, Proposal>,
+  options?: MentionHighlightOptions,
+): EntityMaps {
+  return {
+    proposalsById: toProposalMap(proposals),
+    discussionsById: toDiscussionMap(options?.discussions),
+    commentsById: toCommentMap(options?.comments),
+  };
+}
+
+function resolveEntityByPrefix<T>(rawId: string, byId: ReadonlyMap<string, T>): T | null {
+  const exact = byId.get(rawId);
+  if (exact) return exact;
+  if (rawId.length < 8) return null;
+
+  let match: T | null = null;
+  for (const [id, value] of byId.entries()) {
+    if (id.startsWith(rawId)) {
+      if (match) return null; // ambiguous prefix
+      match = value;
+    }
+  }
+  return match;
+}
+
+function resolveEntitySegment(
+  rawId: string,
+  entities: EntityMaps,
+):
+  | { kind: 'proposal'; rawId: string; proposal: Proposal }
+  | { kind: 'unknown_proposal'; rawId: string }
+  | { kind: 'discussion'; rawId: string; discussion: DiscussionThread }
+  | { kind: 'unknown_discussion'; rawId: string }
+  | { kind: 'comment'; rawId: string; comment: CommentThread }
+  | { kind: 'unknown_comment'; rawId: string } {
+  if (rawId.startsWith('dsc_')) {
+    const discussion = resolveEntityByPrefix(rawId, entities.discussionsById);
+    return discussion
+      ? { kind: 'discussion', rawId, discussion }
+      : { kind: 'unknown_discussion', rawId };
+  }
+  if (rawId.startsWith('thr_')) {
+    const comment = resolveEntityByPrefix(rawId, entities.commentsById);
+    return comment
+      ? { kind: 'comment', rawId, comment }
+      : { kind: 'unknown_comment', rawId };
+  }
+  const proposal = resolveEntityByPrefix(rawId, entities.proposalsById);
+  return proposal
+    ? { kind: 'proposal', rawId, proposal }
+    : { kind: 'unknown_proposal', rawId };
+}
+
 function resolveProposalRef(
   rawId: string,
   proposalsById: ReadonlyMap<string, Proposal>,
 ): Proposal | null {
-  const exact = proposalsById.get(rawId);
-  if (exact) return exact;
-  if (rawId.length < 8) return null;
-
-  let match: Proposal | null = null;
-  for (const prop of proposalsById.values()) {
-    if (prop.id.startsWith(rawId)) {
-      if (match) return null; // ambiguous prefix
-      match = prop;
-    }
-  }
-  return match;
+  return resolveEntityByPrefix(rawId, proposalsById);
 }
 
 export function parseProposalReferenceSegments(
@@ -201,20 +289,54 @@ export function splitMentionSegments(
   return segments;
 }
 
+function parseEntityReferenceSegmentsWithMaps(
+  text: string,
+  entities: EntityMaps,
+): LinkedMessageSegment[] {
+  if (!text) return [];
+  if (!text.includes('prp_') && !text.includes('dsc_') && !text.includes('thr_')) {
+    return [{ kind: 'text', value: text }];
+  }
+
+  const segments: LinkedMessageSegment[] = [];
+  let cursor = 0;
+  ENTITY_REF_RE.lastIndex = 0;
+
+  let m: RegExpExecArray | null;
+  while ((m = ENTITY_REF_RE.exec(text)) !== null) {
+    const matchStart = m.index;
+    const matchEnd = matchStart + m[0].length;
+    const rawId = m[1] ?? m[2];
+    if (!rawId) continue;
+
+    if (matchStart > cursor) {
+      segments.push({ kind: 'text', value: text.slice(cursor, matchStart) });
+    }
+    segments.push(resolveEntitySegment(rawId, entities));
+    cursor = matchEnd;
+  }
+
+  if (cursor < text.length) {
+    segments.push({ kind: 'text', value: text.slice(cursor) });
+  }
+
+  return segments;
+}
+
 export function parseLinkedMessageSegments(
   text: string,
   proposals?: readonly Proposal[] | ReadonlyMap<string, Proposal>,
   options?: MentionHighlightOptions,
 ): LinkedMessageSegment[] {
-  return parseLinkedMessageSegmentsWithMap(text, toProposalMap(proposals), options);
+  return parseLinkedMessageSegmentsWithMaps(text, toEntityMaps(proposals, options), options);
 }
 
-function parseLinkedMessageSegmentsWithMap(
+function parseLinkedMessageSegmentsWithMaps(
   text: string,
-  proposalsById: ReadonlyMap<string, Proposal>,
+  entities: EntityMaps,
   options?: MentionHighlightOptions,
 ): LinkedMessageSegment[] {
-  const refSegments = parseProposalReferenceSegmentsWithMap(text, proposalsById);
+  const refSegments = parseEntityReferenceSegmentsWithMaps(text, entities);
   if (refSegments.length === 0) return [];
   if (!text.includes('@')) return refSegments;
 
@@ -538,7 +660,7 @@ function findClosingSingleStar(text: string, from: number): number {
 
 function parseInlineMarkdownInternal(
   text: string,
-  proposalsById: ReadonlyMap<string, Proposal>,
+  entities: EntityMaps,
   options: MentionHighlightOptions | undefined,
   depth: number,
 ): InlineMarkdownNode[] {
@@ -547,7 +669,7 @@ function parseInlineMarkdownInternal(
     return [{ kind: 'text', value: text }];
   }
   if (depth >= MAX_INLINE_DEPTH) {
-    return parseLinkedMessageSegmentsWithMap(text, proposalsById, options);
+    return parseLinkedMessageSegmentsWithMaps(text, entities, options);
   }
 
   const nodes: InlineMarkdownNode[] = [];
@@ -567,7 +689,7 @@ function parseInlineMarkdownInternal(
 
   const flushPlain = () => {
     if (!plainBuf) return;
-    const linked = parseLinkedMessageSegmentsWithMap(plainBuf, proposalsById, options);
+    const linked = parseLinkedMessageSegmentsWithMaps(plainBuf, entities, options);
     for (const seg of linked) {
       nodes.push(seg);
     }
@@ -577,7 +699,7 @@ function parseInlineMarkdownInternal(
   while (pos < text.length) {
     const ch = text[pos];
 
-    // 1. Inline code (`...` or ``...``) — preserving `prp_...` proposal pills!
+    // 1. Inline code (`...` or ``...``) — preserving `prp_...`, `dsc_...`, `thr_...` pills!
     if (ch === '`') {
       const isDouble = text[pos + 1] === '`' && text[pos + 2] !== '`';
       const delim = isDouble ? '``' : '`';
@@ -591,13 +713,8 @@ function parseInlineMarkdownInternal(
         } else if (closeIdx > pos + delimLen) {
           const inner = text.slice(pos + delimLen, closeIdx);
           flushPlain();
-          if (delimLen === 1 && EXACT_PROPOSAL_ID_RE.test(inner)) {
-            const resolved = resolveProposalRef(inner, proposalsById);
-            if (resolved) {
-              nodes.push({ kind: 'proposal', rawId: inner, proposal: resolved });
-            } else {
-              nodes.push({ kind: 'unknown_proposal', rawId: inner });
-            }
+          if (delimLen === 1 && EXACT_ENTITY_ID_RE.test(inner)) {
+            nodes.push(resolveEntitySegment(inner, entities));
           } else {
             nodes.push({ kind: 'code', value: inner });
           }
@@ -640,7 +757,7 @@ function parseInlineMarkdownInternal(
               flushPlain();
               nodes.push({
                 kind: 'link',
-                label: parseInlineMarkdownInternal(labelText, proposalsById, options, depth + 1),
+                label: parseInlineMarkdownInternal(labelText, entities, options, depth + 1),
                 href: safeHref,
               });
             } else {
@@ -673,7 +790,7 @@ function parseInlineMarkdownInternal(
           const inner = text.slice(pos + 2, closeIdx);
           nodes.push({
             kind: 'bold',
-            children: parseInlineMarkdownInternal(inner, proposalsById, options, depth + 1),
+            children: parseInlineMarkdownInternal(inner, entities, options, depth + 1),
           });
           pos = closeIdx + 2;
           continue;
@@ -700,7 +817,7 @@ function parseInlineMarkdownInternal(
           const inner = text.slice(pos + 2, closeIdx);
           nodes.push({
             kind: 'strike',
-            children: parseInlineMarkdownInternal(inner, proposalsById, options, depth + 1),
+            children: parseInlineMarkdownInternal(inner, entities, options, depth + 1),
           });
           pos = closeIdx + 2;
           continue;
@@ -725,7 +842,7 @@ function parseInlineMarkdownInternal(
           const inner = text.slice(pos + 1, closeIdx);
           nodes.push({
             kind: 'italic',
-            children: parseInlineMarkdownInternal(inner, proposalsById, options, depth + 1),
+            children: parseInlineMarkdownInternal(inner, entities, options, depth + 1),
           });
           pos = closeIdx + 1;
           continue;
@@ -749,5 +866,5 @@ export function parseInlineMarkdown(
   proposals?: readonly Proposal[] | ReadonlyMap<string, Proposal>,
   options?: MentionHighlightOptions,
 ): InlineMarkdownNode[] {
-  return parseInlineMarkdownInternal(text, toProposalMap(proposals), options, 0);
+  return parseInlineMarkdownInternal(text, toEntityMaps(proposals, options), options, 0);
 }

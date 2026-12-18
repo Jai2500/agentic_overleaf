@@ -12,6 +12,7 @@ import {
   CreateProposalRequestSchema,
   CreateRevisionRequestSchema,
   EndorseMessageRequestSchema,
+  LinkCommentRequestSchema,
   ListProposalsQuerySchema,
   PostDiscussionMessageRequestSchema,
   PromoteCommentRequestSchema,
@@ -1070,6 +1071,21 @@ export function registerApiRoutes(
         body,
       );
       return reply.code(201).send({ discussion });
+    },
+  );
+
+  app.post<{ Params: { projectId: string; threadId: string } }>(
+    `${API_BASE_PATH}/projects/:projectId/comments/:threadId/link`,
+    async (req) => {
+      const ctx = authenticate(req);
+      const body = parseBody(LinkCommentRequestSchema, req.body);
+      const thread = kernel.linkCommentThread(
+        ctx,
+        req.params.projectId,
+        req.params.threadId,
+        body,
+      );
+      return { thread };
     },
   );
 

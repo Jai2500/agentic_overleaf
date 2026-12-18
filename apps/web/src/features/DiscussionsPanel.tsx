@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIsFetching, useQueryClient } from '@tanstack/react-query';
 import {
+  MessageSquare,
   MessagesSquare,
   Plus,
   ThumbsUp,
@@ -24,6 +25,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import type {
+  CommentThread,
   DiscussionMessage,
   DiscussionMessageType,
   DiscussionStage,
@@ -54,6 +56,10 @@ import {
   isDiscussionMessageUnreadMention,
   sortDiscussionsWithUnreadMentionsFirst,
 } from './discussionMentions';
+import {
+  resolveCommentLocation,
+  resolveLinkedCommentsForDiscussion,
+} from './commentLinkage';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { getRoleCapabilities } from '../stores/permissions';
 import {
@@ -73,6 +79,7 @@ interface DiscussionsPanelProps {
   principalsById: Map<string, Principal>;
   discussions: DiscussionThread[];
   proposals?: Proposal[];
+  comments?: CommentThread[];
   isVisible?: boolean;
 }
 
@@ -228,8 +235,13 @@ const ThreadDetailView: React.FC<{
   linkedProposalId: string | null;
   linkedProposalIds: string[];
   proposalsById: Map<string, Proposal>;
+  discussionsById: Map<string, DiscussionThread>;
+  comments: CommentThread[];
+  commentsById: Map<string, CommentThread>;
+  filesById: Map<string, DocumentFile>;
   principalsById: Map<string, Principal>;
   isVisible: boolean;
+  onSelectDiscussion: (discussionId: string) => void;
   onBack: () => void;
 }> = ({
   project,
@@ -244,14 +256,20 @@ const ThreadDetailView: React.FC<{
   linkedProposalId,
   linkedProposalIds,
   proposalsById,
+  discussionsById,
+  comments,
+  commentsById,
+  filesById,
   principalsById,
   isVisible,
+  onSelectDiscussion,
   onBack,
 }) => {
   const collapseAgentChatter = useWorkspaceStore((s) => s.collapseAgentChatter);
   const setCollapseAgentChatter = useWorkspaceStore((s) => s.setCollapseAgentChatter);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
   const openProposalInDrawer = useWorkspaceStore((s) => s.openProposalInDrawer);
+  const openCommentThreadInDrawer = useWorkspaceStore((s) => s.openCommentThreadInDrawer);
 
   const queryClient = useQueryClient();
   const viewedBaselineReadAt = useDiscussionReadTracker(project.id, thread, isVisible);
@@ -560,20 +578,25 @@ const ThreadDetailView: React.FC<{
           {thread.title}
         </h3>
 
-        {linkedProposalIds.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(() => {
-              const orderedIds = linkedProposalId
-                ? [
-                    linkedProposalId,
-                    ...linkedProposalIds.filter((id) => id !== linkedProposalId).reverse(),
-                  ]
-                : [...linkedProposalIds].reverse();
-              const hasMultiple = orderedIds.length > 1;
-              return orderedIds.map((pid, idx) => {
-                const prop = proposalsById.get(pid) ?? (pid === linkedProposalId ? linkedProposal : null);
+        {(() => {
+          const linkedComments = resolveLinkedCommentsForDiscussion(thread, comments);
+          if (linkedProposalIds.length === 0 && linkedComments.length === 0) return null;
+          const orderedIds = linkedProposalId
+            ? [
+                linkedProposalId,
+                ...linkedProposalIds.filter((id) => id !== linkedProposalId).reverse(),
+              ]
+            : [...linkedProposalIds].reverse();
+          const hasMultiple = orderedIds.length > 1;
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {orderedIds.map((pid, idx) => {
+                const prop =
+                  proposalsById.get(pid) ?? (pid === linkedProposalId ? linkedProposal : null);
                 const isPrimary = idx === 0;
-                const isPropOpen = prop ? prop.status === 'open' || prop.status === 'draft' : isPrimary;
+                const isPropOpen = prop
+                  ? prop.status === 'open' || prop.status === 'draft'
+                  : isPrimary;
                 return (
                   <button
                     key={pid}
@@ -595,10 +618,25 @@ const ThreadDetailView: React.FC<{
                     )}
                   </button>
                 );
-              });
-            })()}
-          </div>
-        )}
+              })}
+              {linkedComments.map((c) => {
+                const loc = resolveCommentLocation(c, filesById);
+                return (
+                  <button
+                    key={c.thread_id}
+                    type="button"
+                    onClick={() => openCommentThreadInDrawer(c.thread_id, loc.filePath, loc.line)}
+                    className="inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-md border border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100 text-[11px] font-medium transition-colors"
+                    title={`Jump to linked comment at ${loc.filePath}:L${loc.line}`}
+                  >
+                    <MessageSquare className="w-3 h-3 shrink-0" />
+                    <span className="truncate font-mono text-[10.5px]">{loc.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })()}
 
         {(agentsPaused || budgetPct >= 100) && (
           <div className="flex flex-wrap items-center gap-1.5">
@@ -712,7 +750,11 @@ const ThreadDetailView: React.FC<{
                             <LinkedMessageText
                               text={c}
                               proposals={proposalsById}
+                              discussions={discussionsById}
+                              comments={commentsById}
                               onOpenProposal={openProposalInDrawer}
+                              onOpenDiscussion={onSelectDiscussion}
+                              onOpenComment={openCommentThreadInDrawer}
                               highlightHandle={currentPrincipal?.handle}
                               enableInlineMarkdown
                             />
@@ -733,7 +775,11 @@ const ThreadDetailView: React.FC<{
                             <LinkedMessageText
                               text={t}
                               proposals={proposalsById}
+                              discussions={discussionsById}
+                              comments={commentsById}
                               onOpenProposal={openProposalInDrawer}
+                              onOpenDiscussion={onSelectDiscussion}
+                              onOpenComment={openCommentThreadInDrawer}
                               highlightHandle={currentPrincipal?.handle}
                               enableInlineMarkdown
                             />
@@ -757,7 +803,11 @@ const ThreadDetailView: React.FC<{
                           <LinkedMessageText
                             text={opt.summary}
                             proposals={proposalsById}
+                            discussions={discussionsById}
+                            comments={commentsById}
                             onOpenProposal={openProposalInDrawer}
+                            onOpenDiscussion={onSelectDiscussion}
+                            onOpenComment={openCommentThreadInDrawer}
                             highlightHandle={currentPrincipal?.handle}
                             enableInlineMarkdown
                           />
@@ -777,7 +827,11 @@ const ThreadDetailView: React.FC<{
                             <LinkedMessageText
                               text={q}
                               proposals={proposalsById}
+                              discussions={discussionsById}
+                              comments={commentsById}
                               onOpenProposal={openProposalInDrawer}
+                              onOpenDiscussion={onSelectDiscussion}
+                              onOpenComment={openCommentThreadInDrawer}
                               highlightHandle={currentPrincipal?.handle}
                               enableInlineMarkdown
                             />
@@ -861,7 +915,11 @@ const ThreadDetailView: React.FC<{
                 <LinkedMarkdownMessage
                   text={msg.body_md}
                   proposals={proposalsById}
+                  discussions={discussionsById}
+                  comments={commentsById}
                   onOpenProposal={openProposalInDrawer}
+                  onOpenDiscussion={onSelectDiscussion}
+                  onOpenComment={openCommentThreadInDrawer}
                   highlightHandle={currentPrincipal?.handle}
                   highlightAllMention={author?.kind !== 'agent'}
                 />
@@ -1087,6 +1145,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
   principalsById,
   discussions,
   proposals = [],
+  comments = [],
   isVisible = true,
 }) => {
   const { canManagePolicy, canEdit, canComment } = getRoleCapabilities(currentUserRole);
@@ -1097,6 +1156,7 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
   const selectedDiscussionId = useWorkspaceStore((s) => s.selectedDiscussionId);
   const setSelectedDiscussionId = useWorkspaceStore((s) => s.setSelectedDiscussionId);
   const openProposalInDrawer = useWorkspaceStore((s) => s.openProposalInDrawer);
+  const openCommentThreadInDrawer = useWorkspaceStore((s) => s.openCommentThreadInDrawer);
   const [statusFilter, setStatusFilter] = useState<'open' | 'closed'>('open');
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
@@ -1120,6 +1180,15 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
     () => new Map(proposals.map((p) => [p.id, p])),
     [proposals],
   );
+  const discussionsById = useMemo(
+    () => new Map(discussions.map((d) => [d.id, d])),
+    [discussions],
+  );
+  const commentsById = useMemo(
+    () => new Map(comments.map((c) => [c.thread_id, c])),
+    [comments],
+  );
+  const filesById = useMemo(() => new Map(files.map((f) => [f.id, f])), [files]);
 
   const openDiscussions = useMemo(
     () =>
@@ -1162,8 +1231,13 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
         linkedProposalId={linkedProposalId}
         linkedProposalIds={linkedProposalIds}
         proposalsById={proposalsById}
+        discussionsById={discussionsById}
+        comments={comments}
+        commentsById={commentsById}
+        filesById={filesById}
         principalsById={principalsById}
         isVisible={isVisible}
+        onSelectDiscussion={setSelectedDiscussionId}
         onBack={() => setSelectedDiscussionId(null)}
       />
     );
@@ -1405,6 +1479,24 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
                       )}
                     </button>
                   )}
+                  {resolveLinkedCommentsForDiscussion(thread, comments).map((c) => {
+                    const loc = resolveCommentLocation(c, filesById);
+                    return (
+                      <button
+                        key={c.thread_id}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openCommentThreadInDrawer(c.thread_id, loc.filePath, loc.line);
+                        }}
+                        className="inline-flex items-center gap-1 max-w-full px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-[10px] font-mono font-medium text-amber-900 hover:bg-amber-100 transition-colors"
+                        title={`Jump to linked comment at ${loc.filePath}:L${loc.line}`}
+                      >
+                        <MessageSquare className="w-2.5 h-2.5 shrink-0" />
+                        <span className="truncate">{loc.label}</span>
+                      </button>
+                    );
+                  })}
                   {thread.synthesis_card && (
                     <div className="inline-flex items-center gap-1 text-[10px] text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
                       <Pin className="w-2.5 h-2.5" />

@@ -13,6 +13,7 @@ import {
   CreateFileRequestSchema,
   CreateProposalRequestSchema,
   DiscussionThreadSchema,
+  LinkCommentRequestSchema,
   MarkDiscussionReadResponseSchema,
   MergeProposalRequestSchema,
   MergeWarningKindSchema,
@@ -677,5 +678,25 @@ describe('@colatex/shared schemas & permissions', () => {
       compared_from_revision: null,
     });
     expect(baseDiffRes.compared_from_revision).toBeNull();
+  });
+
+  it('validates LinkCommentRequestSchema for linking/unlinking discussions and proposals', () => {
+    expect(LinkCommentRequestSchema.parse({ discussion_id: 'dsc_001' })).toEqual({
+      discussion_id: 'dsc_001',
+    });
+    expect(LinkCommentRequestSchema.parse({ proposal_id: 'prp_001' })).toEqual({
+      proposal_id: 'prp_001',
+    });
+    expect(
+      LinkCommentRequestSchema.parse({ discussion_id: null, proposal_id: null }),
+    ).toEqual({
+      discussion_id: null,
+      proposal_id: null,
+    });
+    expect(LinkCommentRequestSchema.safeParse({}).success).toBe(false);
+    expect(LinkCommentRequestSchema.safeParse({ discussion_id: '' }).success).toBe(false);
+    expect(LinkCommentRequestSchema.safeParse({ proposal_id: 'x'.repeat(129) }).success).toBe(
+      false,
+    );
   });
 });

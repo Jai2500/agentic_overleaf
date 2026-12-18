@@ -17,6 +17,7 @@ import {
   type DiscussionThread,
   type DocumentFile,
   type EndorseMessageRequest,
+  type LinkCommentRequest,
   type MarkDiscussionReadResponse,
   type MergeProposalRequest,
   type MergeWarning,
@@ -968,6 +969,21 @@ export const apiClient = {
       },
     );
     return unwrapObject<DiscussionThread>(res, 'discussion', 'thread');
+  },
+
+  async linkComment(
+    projectId: string,
+    threadId: string,
+    input: LinkCommentRequest,
+  ): Promise<CommentThread> {
+    const res = await apiRequest<unknown>(
+      buildProjectUrl(projectId, `/comments/${encodeURIComponent(threadId)}/link`),
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
+    return unwrapObject<CommentThread>(res, 'thread', 'comment');
   },
 
   // Structured Discussion Board

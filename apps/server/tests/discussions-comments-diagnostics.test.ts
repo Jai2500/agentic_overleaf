@@ -1901,4 +1901,421 @@ describe('Inline Comments, Discussion Board SOP, Anti-Chaos Guardrails, Diagnost
     }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
     expect(aliceAfterDot.data.discussions.find((d) => d.id === threadId)!.unread_mention_count).toBe(1);
   });
+
+  it('supports bidirectional comment-to-discussion and comment-to-proposal linking, createProposal auto-backlink, and owner_staged isolation', async () => {
+    const { pid, mainFileId, aliceToken, agentA, agentB } = await setupDeliberationEnv();
+
+    // Add Bob as co-editor to test unauthorized 404 isolation
+    const inviteRes = await apiJson<{
+      role_invites: { editor: string };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/invites/rotate`, {
+      method: 'POST',
+      token: aliceToken,
+      body: { role: 'viewer' },
+    });
+    expect(inviteRes.status).toBe(200);
+
+    const bob = await apiJson<{ principal: { id: string }; token: string }>(
+      harness.baseUrl,
+      '/api/v1/auth/session',
+      {
+        method: 'POST',
+        body: {
+          handle: 'bob-link',
+          display_name: 'Bob Link',
+          invite_code: inviteRes.data.role_invites.editor,
+        },
+      },
+    );
+    expect(bob.status).toBe(200);
+
+    const revs = await apiJson<{ revisions: Array<{ id: string }> }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/revisions`,
+      { token: aliceToken },
+    );
+    const baseRevId = revs.data.revisions[0].id;
+
+    // Create a canonical inline comment thread, a team-visible discussion, and a team-visible proposal
+    const cRes = await apiJson<{
+      thread: { thread_id: string; promoted_to_discussion_id: string | null; linked_proposal_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments`, {
+      method: 'POST',
+      token: aliceToken,
+      body: {
+        file_id: mainFileId,
+        quote_selector: { exact: 'Our formulation balances accuracy and clarity.' },
+        body_md: 'Let us link this comment to a discussion and a proposal.',
+        category: 'suggestion',
+      },
+    });
+    expect(cRes.status).toBe(201);
+    const commentThreadId = cRes.data.thread.thread_id;
+
+    const dRes = await apiJson<{ discussion: { id: string; promoted_from_comment_thread_id: string | null } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: {
+          title: 'Formulation clarity discussion',
+          stage: 'open_qa',
+        },
+      },
+    );
+    expect(dRes.status).toBe(201);
+    const discId = dRes.data.discussion.id;
+
+    const pRes = await apiJson<{ proposal: { id: string; linked_comment_id: string | null } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Clarify formulation sentence',
+          rationale: 'Tighten wording in main.tex',
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content:
+                '\\documentclass{article}\n\\begin{document}\n\\section{Method}\nOur formulation balances precision and clarity.\n\\end{document}\n',
+            },
+          ],
+        },
+      },
+    );
+    expect(pRes.status).toBe(201);
+    const propId = pRes.data.proposal.id;
+
+    // 1. Empty payload rejected with 400
+    const emptyLink = await apiJson(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments/${commentThreadId}/link`,
+      { method: 'POST', token: aliceToken, body: {} },
+    );
+    expect(emptyLink.status).toBe(400);
+
+    // 2. Link comment -> existing discussion (verifies bidirectional promoted_to / promoted_from)
+    const linkDisc = await apiJson<{
+      thread: { thread_id: string; promoted_to_discussion_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments/${commentThreadId}/link`, {
+      method: 'POST',
+      token: aliceToken,
+      body: { discussion_id: discId },
+    });
+    expect(linkDisc.status).toBe(200);
+    expect(linkDisc.data.thread.promoted_to_discussion_id).toBe(discId);
+
+    const discAfterLink = await apiJson<{
+      discussions: Array<{ id: string; promoted_from_comment_thread_id: string | null }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+    expect(
+      discAfterLink.data.discussions.find((d) => d.id === discId)!.promoted_from_comment_thread_id,
+    ).toBe(commentThreadId);
+
+    // Unlink discussion -> clears both sides cleanly
+    const unlinkDisc = await apiJson<{
+      thread: { promoted_to_discussion_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments/${commentThreadId}/link`, {
+      method: 'POST',
+      token: aliceToken,
+      body: { discussion_id: null },
+    });
+    expect(unlinkDisc.status).toBe(200);
+    expect(unlinkDisc.data.thread.promoted_to_discussion_id).toBeNull();
+
+    const discAfterUnlink = await apiJson<{
+      discussions: Array<{ id: string; promoted_from_comment_thread_id: string | null }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/discussions`, { token: aliceToken });
+    expect(
+      discAfterUnlink.data.discussions.find((d) => d.id === discId)!.promoted_from_comment_thread_id,
+    ).toBeNull();
+
+    // 3. Link comment -> existing proposal (verifies bidirectional linked_proposal_id / linked_comment_id)
+    const linkProp = await apiJson<{
+      thread: { linked_proposal_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments/${commentThreadId}/link`, {
+      method: 'POST',
+      token: aliceToken,
+      body: { proposal_id: propId },
+    });
+    expect(linkProp.status).toBe(200);
+    expect(linkProp.data.thread.linked_proposal_id).toBe(propId);
+
+    const propAfterLink = await apiJson<{
+      proposal: { id: string; linked_comment_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${propId}`, { token: aliceToken });
+    expect(propAfterLink.status).toBe(200);
+    expect(propAfterLink.data.proposal.linked_comment_id).toBe(commentThreadId);
+
+    // Unlink proposal -> clears linked_proposal_id on canonical comment and linked_comment_id on proposal
+    const unlinkProp = await apiJson<{
+      thread: { linked_proposal_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments/${commentThreadId}/link`, {
+      method: 'POST',
+      token: aliceToken,
+      body: { proposal_id: null },
+    });
+    expect(unlinkProp.status).toBe(200);
+    expect(unlinkProp.data.thread.linked_proposal_id).toBeNull();
+
+    const propAfterUnlink = await apiJson<{
+      proposal: { linked_comment_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals/${propId}`, { token: aliceToken });
+    expect(propAfterUnlink.data.proposal.linked_comment_id).toBeNull();
+
+    // 4. Auto-backlink from createProposal({ linked_comment_id })
+    const missingCommentProp = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Invalid linked_comment_id test',
+          rationale: 'Should fail 404 for unknown comment thread',
+          linked_comment_id: 'thr_nonexistent_1234',
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: '\\documentclass{article}\n\\begin{document}\nNope.\n\\end{document}\n',
+            },
+          ],
+        },
+      },
+    );
+    expect(missingCommentProp.status).toBe(404);
+    expect(missingCommentProp.data.error.code).toBe('comment_thread_not_found');
+
+    const autoBacklinkProp = await apiJson<{
+      proposal: { id: string; linked_comment_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/proposals`, {
+      method: 'POST',
+      token: agentA.token,
+      body: {
+        title: 'Proposal addressing inline comment',
+        rationale: 'Directly addresses inline comment feedback',
+        linked_comment_id: commentThreadId,
+        base_revision_id: baseRevId,
+        edits: [
+          {
+            path: 'main.tex',
+            new_content:
+              '\\documentclass{article}\n\\begin{document}\n\\section{Method}\nUpdated for comment.\n\\end{document}\n',
+          },
+        ],
+      },
+    });
+    expect(autoBacklinkProp.status).toBe(201);
+    expect(autoBacklinkProp.data.proposal.linked_comment_id).toBe(commentThreadId);
+
+    const commentsAfterAuto = await apiJson<{
+      threads: Array<{ thread_id: string; linked_proposal_id: string | null }>;
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments`, { token: aliceToken });
+    expect(
+      commentsAfterAuto.data.threads.find((t) => t.thread_id === commentThreadId)!.linked_proposal_id,
+    ).toBe(autoBacklinkProp.data.proposal.id);
+
+    // 5. owner_staged isolation: private proposal & private discussion cannot leak across team boundaries
+    const stagedProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Private staged draft for comment link isolation',
+          rationale: 'Private exploration',
+          visibility: 'owner_staged',
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: '\\documentclass{article}\n\\begin{document}\nPrivate.\n\\end{document}\n',
+            },
+          ],
+        },
+      },
+    );
+    expect(stagedProp.status).toBe(201);
+    const stagedPropId = stagedProp.data.proposal.id;
+
+    const stagedDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: agentA.token,
+        body: {
+          title: 'Private staged discussion',
+          scope_type: 'proposal',
+          scope_ref: stagedPropId,
+          stage: 'open_qa',
+        },
+      },
+    );
+    expect(stagedDisc.status).toBe(201);
+    const stagedDiscId = stagedDisc.data.discussion.id;
+
+    // Linking a private owner_staged proposal onto a team-visible comment -> 403
+    const linkPrivateToPublic = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments/${commentThreadId}/link`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { proposal_id: stagedPropId },
+      },
+    );
+    expect(linkPrivateToPublic.status).toBe(403);
+    expect(linkPrivateToPublic.data.error.code).toBe('private_proposal_link_forbidden');
+
+    // Linking a team-visible comment onto a private owner_staged discussion -> 403
+    const linkPublicCommentToPrivateDisc = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments/${commentThreadId}/link`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { discussion_id: stagedDiscId },
+      },
+    );
+    expect(linkPublicCommentToPrivateDisc.status).toBe(403);
+    expect(linkPublicCommentToPrivateDisc.data.error.code).toBe('private_proposal_link_forbidden');
+
+    // Comment created on the private owner_staged proposal itself
+    const privateCommentRes = await apiJson<{
+      thread: { thread_id: string; proposal_id: string | null; linked_proposal_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments`, {
+      method: 'POST',
+      token: aliceToken,
+      body: {
+        file_id: mainFileId,
+        proposal_id: stagedPropId,
+        quote_selector: { exact: 'Our formulation balances accuracy and clarity.' },
+        body_md: 'Private review note on staged proposal.',
+        category: 'question',
+      },
+    });
+    expect(privateCommentRes.status).toBe(201);
+    const privateCommentId = privateCommentRes.data.thread.thread_id;
+
+    // Unauthorized Bob gets 404 trying to link on private comment thread
+    const bobLinkPrivate = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments/${privateCommentId}/link`,
+      {
+        method: 'POST',
+        token: bob.data.token,
+        body: { discussion_id: discId },
+      },
+    );
+    expect(bobLinkPrivate.status).toBe(404);
+
+    // Owner Alice cannot link private comment onto team-visible discussion -> 403
+    const privateCommentToPublicDisc = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments/${privateCommentId}/link`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { discussion_id: discId },
+      },
+    );
+    expect(privateCommentToPublicDisc.status).toBe(403);
+    expect(privateCommentToPublicDisc.data.error.code).toBe('private_proposal_link_forbidden');
+
+    // Owner Alice CAN link private comment onto the same-owner private staged discussion -> 200
+    const privateToPrivate = await apiJson<{
+      thread: { promoted_to_discussion_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments/${privateCommentId}/link`, {
+      method: 'POST',
+      token: aliceToken,
+      body: { discussion_id: stagedDiscId },
+    });
+    expect(privateToPrivate.status).toBe(200);
+    expect(privateToPrivate.data.thread.promoted_to_discussion_id).toBe(stagedDiscId);
+
+    // Unlinking proposal_id: null on a proposal-anchored comment preserves thread.proposal_id
+    const unlinkAnchored = await apiJson<{
+      thread: { proposal_id: string | null; linked_proposal_id: string | null };
+    }>(harness.baseUrl, `/api/v1/projects/${pid}/comments/${privateCommentId}/link`, {
+      method: 'POST',
+      token: aliceToken,
+      body: { proposal_id: null },
+    });
+    expect(unlinkAnchored.status).toBe(200);
+    expect(unlinkAnchored.data.thread.proposal_id).toBe(stagedPropId);
+    expect(unlinkAnchored.data.thread.linked_proposal_id).toBe(stagedPropId);
+
+    // 6. Cross-agent owner_staged isolation under the SAME human owner (Alice):
+    //    Agent B's private proposal/discussion ([Alice, Agent B]) MUST NOT cross-link with
+    //    Agent A's private comment ([Alice, Agent A]) -> 403 private_proposal_link_forbidden!
+    const agentBStagedProp = await apiJson<{ proposal: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/proposals`,
+      {
+        method: 'POST',
+        token: agentB.token,
+        body: {
+          title: 'Agent B private staged draft',
+          rationale: 'Private agent B staging',
+          visibility: 'owner_staged',
+          base_revision_id: baseRevId,
+          edits: [
+            {
+              path: 'main.tex',
+              new_content: '\\documentclass{article}\n\\begin{document}\nAgent B Private.\n\\end{document}\n',
+            },
+          ],
+        },
+      },
+    );
+    expect(agentBStagedProp.status).toBe(201);
+    const agentBStagedPropId = agentBStagedProp.data.proposal.id;
+
+    const agentBStagedDisc = await apiJson<{ discussion: { id: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/discussions`,
+      {
+        method: 'POST',
+        token: agentB.token,
+        body: {
+          title: 'Agent B private discussion',
+          scope_type: 'proposal',
+          scope_ref: agentBStagedPropId,
+          stage: 'open_qa',
+        },
+      },
+    );
+    expect(agentBStagedDisc.status).toBe(201);
+
+    const crossAgentPropLink = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments/${privateCommentId}/link`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { proposal_id: agentBStagedPropId },
+      },
+    );
+    expect(crossAgentPropLink.status).toBe(403);
+    expect(crossAgentPropLink.data.error.code).toBe('private_proposal_link_forbidden');
+
+    const crossAgentDiscLink = await apiJson<{ error: { code: string } }>(
+      harness.baseUrl,
+      `/api/v1/projects/${pid}/comments/${privateCommentId}/link`,
+      {
+        method: 'POST',
+        token: aliceToken,
+        body: { discussion_id: agentBStagedDisc.data.discussion.id },
+      },
+    );
+    expect(crossAgentDiscLink.status).toBe(403);
+    expect(crossAgentDiscLink.data.error.code).toBe('private_proposal_link_forbidden');
+  });
 });

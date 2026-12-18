@@ -285,6 +285,7 @@ export interface WorkspaceStoreState {
   proposalJumpNonce: number;
   clashResolverProposalId: string | null;
   activeCommentThreadId: string | null;
+  commentJumpNonce: number;
   selectedDiscussionId: string | null;
   connectAgentModalOpen: boolean;
   provenanceModalOpen: boolean;
@@ -363,6 +364,7 @@ export interface WorkspaceStoreState {
   setSelectedDiscussionId: (threadId: string | null) => void;
   openDiscussionThread: (threadId: string) => void;
   openProposalInDrawer: (proposalId: string) => void;
+  openCommentThreadInDrawer: (threadId: string, filePath?: string, line?: number) => void;
   setConnectAgentModalOpen: (open: boolean) => void;
   setProvenanceModalOpen: (open: boolean) => void;
 
@@ -488,6 +490,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       proposalJumpNonce: 0,
       clashResolverProposalId: null,
       activeCommentThreadId: null,
+      commentJumpNonce: 0,
       selectedDiscussionId: null,
       connectAgentModalOpen: false,
       provenanceModalOpen: false,
@@ -531,6 +534,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       proposalJumpNonce: 0,
           clashResolverProposalId: null,
           activeCommentThreadId: null,
+          commentJumpNonce: 0,
           selectedDiscussionId: null,
           digestItems: [],
           selectedOrchestrationItemId: null,
@@ -710,6 +714,26 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           proposalJumpNonce: state.proposalJumpNonce + 1,
           activeDrawerTab: 'proposals',
           drawerOpen: true,
+        })),
+      openCommentThreadInDrawer: (threadId, filePath, line) =>
+        set((state) => ({
+          activeCommentThreadId: threadId,
+          commentJumpNonce: state.commentJumpNonce + 1,
+          activeDrawerTab: 'comments',
+          drawerOpen: true,
+          ...(filePath
+            ? {
+                pendingEditorJump: {
+                  filePath,
+                  line: line ?? 1,
+                  column: 1,
+                  nonce: state.pendingEditorJump ? state.pendingEditorJump.nonce + 1 : 1,
+                },
+                ...(state.viewMode === 'pdf_only'
+                  ? { viewMode: 'split' as const, pdfPaneOpen: true }
+                  : {}),
+              }
+            : {}),
         })),
       setConnectAgentModalOpen: (open) => set({ connectAgentModalOpen: open }),
       setProvenanceModalOpen: (open) => set({ provenanceModalOpen: open }),

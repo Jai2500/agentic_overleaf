@@ -1,6 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   MessageSquare,
+  MessagesSquare,
+  GitPullRequest,
+  Link2,
   CheckCircle2,
   RotateCcw,
   ArrowUpRight,
@@ -13,6 +16,7 @@ import {
 } from 'lucide-react';
 import type {
   CommentThread,
+  DiscussionThread,
   DocumentFile,
   Principal,
   ProjectMemberRole,
@@ -20,6 +24,7 @@ import type {
 } from '@colatex/shared';
 import {
   useCreateComment,
+  useLinkComment,
   usePromoteComment,
   useUpdateCommentStatus,
 } from '../api/queries';
@@ -30,6 +35,10 @@ import { PrincipalBadge } from '../components/PrincipalBadge';
 import { MentionTextarea } from '../components/MentionTextarea';
 import { LinkedMarkdownMessage } from '../components/LinkedMessageText';
 import { extractInlineMentions } from './discussionMentions';
+import {
+  resolveLinkedDiscussionsForComment,
+  resolveLinkedProposalsForComment,
+} from './commentLinkage';
 import {
   acceptAllTrackedChanges,
   acceptTrackedChange,
@@ -51,6 +60,7 @@ interface CommentsPanelProps {
   principalsById: Map<string, Principal>;
   comments: CommentThread[];
   proposals?: Proposal[];
+  discussions?: DiscussionThread[];
   isVisible?: boolean;
 }
 
@@ -62,12 +72,14 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
   yjsManager,
   principalsById,
   comments,
-  proposals,
+  proposals = [],
+  discussions = [],
   isVisible = true,
 }) => {
   const { canEdit, canComment } = getRoleCapabilities(currentUserRole);
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const activeCommentThreadId = useWorkspaceStore((s) => s.activeCommentThreadId);
+  const commentJumpNonce = useWorkspaceStore((s) => s.commentJumpNonce);
   const setActiveCommentThreadId = useWorkspaceStore((s) => s.setActiveCommentThreadId);
   const reviewAlignmentMode = useWorkspaceStore((s) => s.reviewAlignmentMode);
   const setReviewAlignmentMode = useWorkspaceStore((s) => s.setReviewAlignmentMode);
@@ -82,25 +94,145 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     subscribeAlignedMetrics ? s.editorViewportHeight : 600,
   );
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
-  const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
+  const openDiscussionThread = useWorkspaceStore((s) => s.openDiscussionThread);
   const openProposalInDrawer = useWorkspaceStore((s) => s.openProposalInDrawer);
+  const openCommentThreadInDrawer = useWorkspaceStore((s) => s.openCommentThreadInDrawer);
   const proposalsById = useMemo(
-    () => new Map((proposals ?? []).map((p) => [p.id, p])),
+    () => new Map(proposals.map((p) => [p.id, p])),
     [proposals],
+  );
+  const discussionsById = useMemo(
+    () => new Map(discussions.map((d) => [d.id, d])),
+    [discussions],
+  );
+  const commentsById = useMemo(
+    () => new Map(comments.map((c) => [c.thread_id, c])),
+    [comments],
   );
 
   const createComment = useCreateComment(projectId);
   const updateStatus = useUpdateCommentStatus(projectId);
   const promoteComment = usePromoteComment(projectId);
+  const linkComment = useLinkComment(projectId);
 
   const [statusFilter, setStatusFilter] = useState<'open' | 'resolved'>('open');
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [promotingId, setPromotingId] = useState<string | null>(null);
   const [promoteTitle, setPromoteTitle] = useState('');
   const [promoteStage, setPromoteStage] = useState<'open_qa' | 'framing' | 'blind_propose'>('open_qa');
+  const [linkingThreadId, setLinkingThreadId] = useState<string | null>(null);
+  const [linkErrorByThreadId, setLinkErrorByThreadId] = useState<Record<string, string>>({});
+  const [pendingScrollThreadId, setPendingScrollThreadId] = useState<string | null>(null);
+  const panelContainerRef = useRef<HTMLDivElement | null>(null);
+  const lastHandledJumpNonceRef = useRef<number>(0);
 
   const filesById = useMemo(() => new Map(files.map((f) => [f.id, f])), [files]);
   const activeFile = activeFileId ? filesById.get(activeFileId) ?? null : null;
+
+  useEffect(() => {
+    if (!linkingThreadId) return;
+    const handleMouseDown = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest('[data-comment-link-menu]')) return;
+      setLinkingThreadId(null);
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setLinkingThreadId(null);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [linkingThreadId]);
+
+  useEffect(() => {
+    if (
+      !isVisible ||
+      !activeCommentThreadId ||
+      commentJumpNonce <= lastHandledJumpNonceRef.current
+    ) {
+      return;
+    }
+    const target = comments.find((c) => c.thread_id === activeCommentThreadId);
+    if (!target) return;
+    lastHandledJumpNonceRef.current = commentJumpNonce;
+
+    const targetStatus = target.status === 'resolved' ? 'resolved' : 'open';
+    if (statusFilter !== targetStatus) {
+      setStatusFilter(targetStatus);
+    }
+    const inActiveFile =
+      !activeFile || target.file_id === activeFile.id || target.file_path === activeFile.path;
+    if (reviewAlignmentMode === 'aligned' && !inActiveFile) {
+      setReviewAlignmentMode('list_all');
+    }
+    setPendingScrollThreadId(target.thread_id);
+  }, [
+    isVisible,
+    activeCommentThreadId,
+    commentJumpNonce,
+    comments,
+    statusFilter,
+    activeFile,
+    reviewAlignmentMode,
+    setReviewAlignmentMode,
+  ]);
+
+  useEffect(() => {
+    if (!isVisible || !pendingScrollThreadId) return;
+    const target = comments.find((c) => c.thread_id === pendingScrollThreadId);
+    if (!target) {
+      setPendingScrollThreadId(null);
+      return;
+    }
+    const targetStatus = target.status === 'resolved' ? 'resolved' : 'open';
+    const inActiveFile =
+      !activeFile || target.file_id === activeFile.id || target.file_path === activeFile.path;
+    if (statusFilter !== targetStatus) return;
+    if (reviewAlignmentMode === 'aligned' && !inActiveFile) return;
+
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        const container = panelContainerRef.current;
+        if (!container) return;
+        const escapedId =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(pendingScrollThreadId)
+            : pendingScrollThreadId.replace(/"/g, '\\"');
+        const el = container.querySelector<HTMLElement>(
+          `[data-comment-thread-id="${escapedId}"]`,
+        );
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          setPendingScrollThreadId(null);
+        }
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [
+    isVisible,
+    pendingScrollThreadId,
+    comments,
+    statusFilter,
+    activeFile,
+    reviewAlignmentMode,
+  ]);
+
+  const linkableDiscussions = useMemo(
+    () => discussions.filter((d) => d.status === 'open' && d.stage !== 'closed'),
+    [discussions],
+  );
+  const linkableProposals = useMemo(
+    () => proposals.filter((p) => p.status === 'open' || p.status === 'draft'),
+    [proposals],
+  );
 
   const filtered = useMemo(
     () =>
@@ -244,7 +376,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
 
   const handlePromote = async (thread: CommentThread) => {
     const title = promoteTitle.trim() || `Discuss: ${thread.quote_selector.exact.slice(0, 60)}`;
-    await promoteComment.mutateAsync({
+    const created = await promoteComment.mutateAsync({
       threadId: thread.thread_id,
       input: {
         title,
@@ -255,16 +387,41 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     });
     setPromotingId(null);
     setPromoteTitle('');
-    openDrawerTab('discussions');
+    openDiscussionThread(created.id);
+  };
+
+  const handleLinkComment = async (
+    threadId: string,
+    input: { discussion_id?: string | null; proposal_id?: string | null },
+  ) => {
+    setLinkErrorByThreadId((prev) => {
+      if (!(threadId in prev)) return prev;
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
+    try {
+      await linkComment.mutateAsync({ threadId, input });
+      setLinkingThreadId(null);
+    } catch (err) {
+      setLinkErrorByThreadId((prev) => ({
+        ...prev,
+        [threadId]: err instanceof Error ? err.message : 'Failed to update link',
+      }));
+    }
   };
 
   const renderCommentCard = (thread: CommentThread, showConnector: boolean) => {
     const file = filesById.get(thread.file_id);
     const filePath = thread.file_path ?? file?.path ?? 'main.tex';
     const isSelected = activeCommentThreadId === thread.thread_id;
+    const linkedDiscussions = resolveLinkedDiscussionsForComment(thread, discussions);
+    const linkedProposals = resolveLinkedProposalsForComment(thread, proposals);
+    const linkError = linkErrorByThreadId[thread.thread_id] ?? null;
 
     return (
       <div
+        data-comment-thread-id={thread.thread_id}
         onClick={() => setActiveCommentThreadId(thread.thread_id)}
         className={`relative rounded-xl border bg-white p-3 space-y-2.5 transition-colors ${
           isSelected ? 'border-amber-400 ring-1 ring-amber-200/70 shadow-sm' : 'border-gray-200'
@@ -358,7 +515,11 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
                   <LinkedMarkdownMessage
                     text={msg.body_md}
                     proposals={proposalsById}
+                    discussions={discussionsById}
+                    comments={commentsById}
                     onOpenProposal={openProposalInDrawer}
+                    onOpenDiscussion={openDiscussionThread}
+                    onOpenComment={openCommentThreadInDrawer}
                     highlightHandle={currentPrincipal?.handle}
                     highlightAllMention={author?.kind !== 'agent'}
                   />
@@ -368,19 +529,69 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
           })}
         </div>
 
-        {/* Promote to Board */}
-        {thread.promoted_to_discussion_id ? (
+        {/* Linked Discussions & Proposals Pills */}
+        {(linkedDiscussions.length > 0 || linkedProposals.length > 0) && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {linkedDiscussions.map((disc) => (
+              <button
+                key={disc.id}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openDiscussionThread(disc.id);
+                }}
+                className="inline-flex items-center gap-1 max-w-full px-1.5 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-[10.5px] font-medium text-indigo-800 hover:bg-indigo-100 transition-colors cursor-pointer"
+                title={`Open linked discussion: ${disc.title}`}
+              >
+                <MessagesSquare className="w-3 h-3 shrink-0" />
+                <span className="truncate max-w-[190px]">{disc.title}</span>
+              </button>
+            ))}
+            {linkedProposals.map((prop) => (
+              <button
+                key={prop.id}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openProposalInDrawer(prop.id);
+                }}
+                className="inline-flex items-center gap-1 max-w-full px-1.5 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-[10.5px] font-medium text-indigo-800 hover:bg-indigo-100 transition-colors cursor-pointer"
+                title={`Open linked proposal: ${prop.title} (${prop.status})`}
+              >
+                <GitPullRequest className="w-3 h-3 shrink-0" />
+                <span className="truncate max-w-[180px]">{prop.title}</span>
+                <span className="text-[9px] uppercase opacity-75 shrink-0">· {prop.status}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {linkError && (
+          <div className="rounded-md bg-red-50 border border-red-200 px-2 py-1 text-[10.5px] text-red-700">
+            {linkError}
+          </div>
+        )}
+
+        {/* Promote to Board & Link Popover */}
+        {thread.promoted_to_discussion_id && linkedDiscussions.length === 0 && (
           <div className="text-[11px] text-indigo-700 bg-indigo-50 border border-indigo-100 rounded-md px-2 py-1 flex items-center justify-between">
             <span>Promoted to Discussion Board</span>
             <button
               type="button"
-              onClick={() => openDrawerTab('discussions')}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (thread.promoted_to_discussion_id) {
+                  openDiscussionThread(thread.promoted_to_discussion_id);
+                }
+              }}
               className="font-medium underline"
             >
               Open
             </button>
           </div>
-        ) : promotingId === thread.thread_id ? (
+        )}
+
+        {promotingId === thread.thread_id ? (
           <div className="p-2 rounded-lg bg-indigo-50/70 border border-indigo-200 space-y-2">
             <input
               value={promoteTitle}
@@ -419,20 +630,144 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
             </div>
           </div>
         ) : canComment ? (
-          <div className="flex items-center justify-between pt-1 border-t border-gray-100">
-            <button
-              type="button"
-              onClick={() => {
-                setPromotingId(thread.thread_id);
-                setPromoteTitle(
-                  `Discuss: ${thread.quote_selector.exact.slice(0, 50) || filePath}`,
-                );
-              }}
-              className="inline-flex items-center gap-1 text-[11px] text-indigo-700 hover:underline font-medium"
-            >
-              <ArrowUpRight className="w-3 h-3" />
-              Promote to Board
-            </button>
+          <div className="flex items-center justify-between gap-2 pt-1 border-t border-gray-100">
+            {!thread.promoted_to_discussion_id ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLinkingThreadId(null);
+                  setPromotingId(thread.thread_id);
+                  setPromoteTitle(
+                    `Discuss: ${thread.quote_selector.exact.slice(0, 50) || filePath}`,
+                  );
+                }}
+                className="inline-flex items-center gap-1 text-[11px] text-indigo-700 hover:underline font-medium"
+              >
+                <ArrowUpRight className="w-3 h-3" />
+                Promote to Board
+              </button>
+            ) : (
+              <span />
+            )}
+
+            <div className="relative" data-comment-link-menu>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLinkingThreadId((cur) => (cur === thread.thread_id ? null : thread.thread_id));
+                }}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-gray-200 bg-gray-50 text-[10.5px] font-medium text-gray-700 hover:bg-indigo-50 hover:border-indigo-200 hover:text-indigo-800 transition-colors"
+                title="Link this comment to an existing Discussion or Proposal"
+                aria-expanded={linkingThreadId === thread.thread_id}
+              >
+                <Link2 className="w-3 h-3" />
+                Link
+              </button>
+
+              {linkingThreadId === thread.thread_id && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute right-0 top-full mt-1 z-30 w-64 max-h-64 overflow-y-auto rounded-xl border border-gray-200 bg-white shadow-lg p-2 space-y-2 text-[11px]"
+                >
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-500 px-1">
+                      Link to Discussion
+                    </div>
+                    {thread.promoted_to_discussion_id && (
+                      <button
+                        type="button"
+                        disabled={linkComment.isPending}
+                        onClick={() =>
+                          void handleLinkComment(thread.thread_id, { discussion_id: null })
+                        }
+                        className="w-full text-left px-2 py-1 rounded text-red-700 hover:bg-red-50 flex items-center justify-between gap-1 disabled:opacity-50"
+                      >
+                        <span>Unlink current discussion</span>
+                        <X className="w-3 h-3 shrink-0" />
+                      </button>
+                    )}
+                    {linkableDiscussions.length === 0 ? (
+                      <div className="px-2 py-1 text-[10.5px] text-gray-400">
+                        No open discussions
+                      </div>
+                    ) : (
+                      linkableDiscussions.map((disc) => {
+                        const isLinked = thread.promoted_to_discussion_id === disc.id;
+                        return (
+                          <button
+                            key={disc.id}
+                            type="button"
+                            disabled={linkComment.isPending}
+                            onClick={() =>
+                              void handleLinkComment(thread.thread_id, {
+                                discussion_id: isLinked ? null : disc.id,
+                              })
+                            }
+                            className={`w-full text-left px-2 py-1 rounded flex items-center justify-between gap-1.5 transition-colors disabled:opacity-50 ${
+                              isLinked
+                                ? 'bg-indigo-50 text-indigo-800 font-medium'
+                                : 'text-gray-700 hover:bg-gray-50'
+                            }`}
+                          >
+                            <span className="truncate">{disc.title}</span>
+                            {isLinked && <Check className="w-3 h-3 shrink-0 text-indigo-600" />}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="border-t border-gray-100 pt-1.5 space-y-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-500 px-1">
+                      Link to Proposal
+                    </div>
+                    {thread.linked_proposal_id &&
+                      thread.linked_proposal_id !== thread.proposal_id && (
+                        <button
+                          type="button"
+                          disabled={linkComment.isPending}
+                          onClick={() =>
+                            void handleLinkComment(thread.thread_id, { proposal_id: null })
+                          }
+                          className="w-full text-left px-2 py-1 rounded text-red-700 hover:bg-red-50 flex items-center justify-between gap-1 disabled:opacity-50"
+                        >
+                          <span>Unlink current proposal</span>
+                          <X className="w-3 h-3 shrink-0" />
+                        </button>
+                      )}
+                    {linkableProposals.length === 0 ? (
+                      <div className="px-2 py-1 text-[10.5px] text-gray-400">No open proposals</div>
+                    ) : (
+                      linkableProposals.map((prop) => {
+                        const isLinked = thread.linked_proposal_id === prop.id;
+                        return (
+                          <button
+                            key={prop.id}
+                            type="button"
+                            disabled={linkComment.isPending}
+                            onClick={() =>
+                              void handleLinkComment(thread.thread_id, {
+                                proposal_id: isLinked ? null : prop.id,
+                              })
+                            }
+                            className={`w-full text-left px-2 py-1 rounded flex items-center justify-between gap-1.5 transition-colors disabled:opacity-50 ${
+                              isLinked
+                                ? 'bg-indigo-50 text-indigo-800 font-medium'
+                                : 'text-gray-700 hover:bg-gray-50'
+                            }`}
+                          >
+                            <span className="truncate">{prop.title}</span>
+                            {isLinked && <Check className="w-3 h-3 shrink-0 text-indigo-600" />}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         ) : null}
 
@@ -477,7 +812,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
   const hasAnyAlignedItems = visibleTrackedChanges.length > 0 || activeFileComments.length > 0;
 
   return (
-    <div className="flex flex-col h-full">
+    <div ref={panelContainerRef} className="flex flex-col h-full">
       {/* Header: Status Filter + Aligned / List All Switcher */}
       <div className="px-3 py-2 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="inline-flex rounded-lg bg-gray-100 p-0.5 text-[11px]">

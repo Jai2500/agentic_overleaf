@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
-import { GitPullRequest } from 'lucide-react';
-import type { Proposal } from '@colatex/shared';
+import { GitPullRequest, MessageSquare, MessagesSquare } from 'lucide-react';
+import type { CommentThread, DiscussionThread, Proposal } from '@colatex/shared';
 import {
   MAX_INLINE_DEPTH,
   MAX_INLINE_LINE_LEN,
@@ -60,6 +60,8 @@ function getProposalPillClasses(status: Proposal['status']): string {
 
 interface InlineRenderContext {
   onOpenProposal?: (proposalId: string) => void;
+  onOpenDiscussion?: (discussionId: string) => void;
+  onOpenComment?: (threadId: string, filePath?: string, line?: number) => void;
   insideLink?: boolean;
 }
 
@@ -133,6 +135,8 @@ function renderInlineNodes(
           </span>
         );
       case 'unknown_proposal':
+      case 'unknown_discussion':
+      case 'unknown_comment':
         return (
           <code
             key={idx}
@@ -141,6 +145,71 @@ function renderInlineNodes(
             {node.rawId}
           </code>
         );
+      case 'discussion': {
+        if (!ctx.onOpenDiscussion || ctx.insideLink) {
+          return (
+            <code
+              key={idx}
+              className="font-mono text-[0.92em] px-1 py-0.25 rounded bg-gray-100 text-gray-700"
+            >
+              {node.rawId}
+            </code>
+          );
+        }
+        const { discussion } = node;
+        const label = discussion.title?.trim() || discussion.id;
+        return (
+          <button
+            key={idx}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              ctx.onOpenDiscussion?.(discussion.id);
+            }}
+            className="inline-flex items-center gap-1 align-baseline max-w-full px-1.5 py-0.5 mx-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 text-[11px] font-medium leading-tight transition-colors cursor-pointer"
+            title={`${label} (${discussion.id}) — Click to open discussion`}
+          >
+            <MessagesSquare className="w-3 h-3 shrink-0" />
+            <span className="truncate max-w-[200px]">{label}</span>
+          </button>
+        );
+      }
+      case 'comment': {
+        if (!ctx.onOpenComment || ctx.insideLink) {
+          return (
+            <code
+              key={idx}
+              className="font-mono text-[0.92em] px-1 py-0.25 rounded bg-gray-100 text-gray-700"
+            >
+              {node.rawId}
+            </code>
+          );
+        }
+        const { comment } = node;
+        const shortFile = comment.file_path ? comment.file_path.split('/').pop() || comment.file_path : null;
+        const label = shortFile
+          ? `${shortFile}${comment.fallback_start_line ? `:L${comment.fallback_start_line}` : ''}`
+          : comment.quote_selector.exact?.trim().slice(0, 32) || comment.thread_id;
+        return (
+          <button
+            key={idx}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              ctx.onOpenComment?.(
+                comment.thread_id,
+                comment.file_path,
+                comment.fallback_start_line,
+              );
+            }}
+            className="inline-flex items-center gap-1 align-baseline max-w-full px-1.5 py-0.5 mx-0.5 rounded-md border border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100 text-[11px] font-medium leading-tight transition-colors cursor-pointer"
+            title={`Comment ${comment.thread_id}${comment.file_path ? ` · ${comment.file_path}` : ''} — Click to jump to comment`}
+          >
+            <MessageSquare className="w-3 h-3 shrink-0" />
+            <span className="truncate max-w-[180px]">{label}</span>
+          </button>
+        );
+      }
       case 'proposal': {
         if (!ctx.onOpenProposal || ctx.insideLink) {
           return (
@@ -180,11 +249,15 @@ function renderInlineNodes(
 export interface LinkedMessageTextProps {
   text: string;
   proposals?: readonly Proposal[] | ReadonlyMap<string, Proposal>;
+  discussions?: readonly DiscussionThread[] | ReadonlyMap<string, DiscussionThread>;
+  comments?: readonly CommentThread[] | ReadonlyMap<string, CommentThread>;
   onOpenProposal?: (proposalId: string) => void;
+  onOpenDiscussion?: (discussionId: string) => void;
+  onOpenComment?: (threadId: string, filePath?: string, line?: number) => void;
   highlightHandle?: string;
   /** Whether `@all` receives the self-directed amber highlight (pass `author?.kind !== 'agent'`). Defaults to true. */
   highlightAllMention?: boolean;
-  /** Enables inline Markdown (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, safe `[label](url)`) alongside `prp_...` and `@username` pills. */
+  /** Enables inline Markdown (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, safe `[label](url)`) alongside `prp_...`, `dsc_...`, `thr_...`, and `@username` pills. */
   enableInlineMarkdown?: boolean;
 }
 
@@ -192,25 +265,50 @@ export const LinkedMessageText: React.FC<LinkedMessageTextProps> = React.memo(
   ({
     text,
     proposals,
+    discussions,
+    comments,
     onOpenProposal,
+    onOpenDiscussion,
+    onOpenComment,
     highlightHandle,
     highlightAllMention = true,
     enableInlineMarkdown = false,
   }) => {
     const nodes = useMemo<InlineMarkdownNode[]>(() => {
-      const options: MentionHighlightOptions = { highlightHandle, highlightAllMention };
+      const options: MentionHighlightOptions = {
+        highlightHandle,
+        highlightAllMention,
+        discussions,
+        comments,
+      };
       if (enableInlineMarkdown) {
         return parseInlineMarkdown(text, proposals, options);
       }
       return parseLinkedMessageSegments(text, proposals, options);
-    }, [text, proposals, highlightHandle, highlightAllMention, enableInlineMarkdown]);
+    }, [
+      text,
+      proposals,
+      discussions,
+      comments,
+      highlightHandle,
+      highlightAllMention,
+      enableInlineMarkdown,
+    ]);
 
     if (nodes.length === 0) return null;
     if (nodes.length === 1 && nodes[0].kind === 'text') {
       return <>{nodes[0].value}</>;
     }
 
-    return <>{renderInlineNodes(nodes, { onOpenProposal })}</>;
+    return (
+      <>
+        {renderInlineNodes(nodes, {
+          onOpenProposal,
+          onOpenDiscussion,
+          onOpenComment,
+        })}
+      </>
+    );
   },
 );
 
@@ -219,7 +317,11 @@ LinkedMessageText.displayName = 'LinkedMessageText';
 export interface LinkedMarkdownMessageProps {
   text: string;
   proposals?: readonly Proposal[] | ReadonlyMap<string, Proposal>;
+  discussions?: readonly DiscussionThread[] | ReadonlyMap<string, DiscussionThread>;
+  comments?: readonly CommentThread[] | ReadonlyMap<string, CommentThread>;
   onOpenProposal?: (proposalId: string) => void;
+  onOpenDiscussion?: (discussionId: string) => void;
+  onOpenComment?: (threadId: string, filePath?: string, line?: number) => void;
   highlightHandle?: string;
   /** Whether `@all` receives the self-directed amber highlight (pass `author?.kind !== 'agent'`). Defaults to true. */
   highlightAllMention?: boolean;
@@ -241,7 +343,11 @@ export const LinkedMarkdownMessage: React.FC<LinkedMarkdownMessageProps> = React
   ({
     text,
     proposals,
+    discussions,
+    comments,
     onOpenProposal,
+    onOpenDiscussion,
+    onOpenComment,
     highlightHandle,
     highlightAllMention = true,
     className = '',
@@ -254,13 +360,32 @@ export const LinkedMarkdownMessage: React.FC<LinkedMarkdownMessageProps> = React
       }
       return proposals as ReadonlyMap<string, Proposal>;
     }, [proposals]);
+    const discussionLookupMap = useMemo<ReadonlyMap<string, DiscussionThread> | undefined>(() => {
+      if (!discussions) return undefined;
+      if (Array.isArray(discussions)) {
+        return new Map(discussions.map((d) => [d.id, d]));
+      }
+      return discussions as ReadonlyMap<string, DiscussionThread>;
+    }, [discussions]);
+    const commentLookupMap = useMemo<ReadonlyMap<string, CommentThread> | undefined>(() => {
+      if (!comments) return undefined;
+      if (Array.isArray(comments)) {
+        return new Map(comments.map((c) => [c.thread_id, c]));
+      }
+      return comments as ReadonlyMap<string, CommentThread>;
+    }, [comments]);
     const mentionOptions = useMemo<MentionHighlightOptions>(
-      () => ({ highlightHandle, highlightAllMention }),
-      [highlightHandle, highlightAllMention],
+      () => ({
+        highlightHandle,
+        highlightAllMention,
+        discussions: discussionLookupMap,
+        comments: commentLookupMap,
+      }),
+      [highlightHandle, highlightAllMention, discussionLookupMap, commentLookupMap],
     );
     const renderCtx = useMemo<InlineRenderContext>(
-      () => ({ onOpenProposal }),
-      [onOpenProposal],
+      () => ({ onOpenProposal, onOpenDiscussion, onOpenComment }),
+      [onOpenProposal, onOpenDiscussion, onOpenComment],
     );
 
     if (blocks.length === 0) return null;

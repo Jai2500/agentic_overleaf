@@ -294,6 +294,17 @@ export const PromoteCommentRequestSchema = z.object({
 });
 export type PromoteCommentRequest = z.infer<typeof PromoteCommentRequestSchema>;
 
+export const LinkCommentRequestSchema = z
+  .object({
+    discussion_id: z.string().min(1).max(128).nullable().optional(),
+    proposal_id: z.string().min(1).max(128).nullable().optional(),
+  })
+  .refine(
+    (data) => data.discussion_id !== undefined || data.proposal_id !== undefined,
+    { message: 'Provide at least one of discussion_id or proposal_id' },
+  );
+export type LinkCommentRequest = z.infer<typeof LinkCommentRequestSchema>;
+
 // ---- Discussion DTOs ----
 
 export const CreateDiscussionRequestSchema = z.object({

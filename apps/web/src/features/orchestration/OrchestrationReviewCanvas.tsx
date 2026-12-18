@@ -8,6 +8,7 @@ import {
   Zap,
   AlertTriangle,
   AlertCircle,
+  MessageSquare,
   MessagesSquare,
   Share2,
   ArrowUpRight,
@@ -33,6 +34,7 @@ import {
   History,
 } from 'lucide-react';
 import type {
+  CommentThread,
   DiscussionMessageType,
   DiscussionThread,
   DocumentFile,
@@ -107,6 +109,10 @@ import {
 } from '../DiscussionsPanel';
 import { extractInlineMentions, isDiscussionMessageUnreadMention } from '../discussionMentions';
 import {
+  resolveCommentLocation,
+  resolveLinkedCommentsForDiscussion,
+} from '../commentLinkage';
+import {
   buildDiagnosticAgentPrompt,
   getProposalReviewedFileKey,
   requiresAcceptConfirmation,
@@ -124,6 +130,8 @@ interface OrchestrationReviewCanvasProps {
   files: DocumentFile[];
   yjsManager: ProjectYjsManager | null;
   proposals: ProposalWithWarningCounts[];
+  discussions?: DiscussionThread[];
+  comments?: CommentThread[];
   sections: SectionActivityEntry[];
   selectedItem: TriageQueueItem | null;
   activeFileIndex: number;
@@ -133,6 +141,8 @@ interface OrchestrationReviewCanvasProps {
   onChangeActiveFileIndex: (idx: number) => void;
   onChangeLensOverride: (lens: ProposalDiffLens | null) => void;
   onSelectProposalById: (proposalId: string) => void;
+  onSelectDiscussionById?: (discussionId: string) => void;
+  onSelectComment?: (threadId: string, filePath?: string, line?: number) => void;
   onFocusDiscussionComposer: () => void;
   onAdvanceQueue: () => void;
   onJumpToEditor: (filePath: string, line: number, exitToCoWriting?: boolean) => void;
@@ -192,7 +202,12 @@ const WideDiscussionView: React.FC<{
   canComment: boolean;
   principalsById: Map<string, Principal>;
   proposals: Proposal[];
+  discussions: DiscussionThread[];
+  comments: CommentThread[];
+  filesById: Map<string, DocumentFile>;
   onSelectProposalById: (proposalId: string) => void;
+  onSelectDiscussionById?: (discussionId: string) => void;
+  onSelectComment?: (threadId: string, filePath?: string, line?: number) => void;
 }> = ({
   project,
   currentPrincipal,
@@ -201,7 +216,12 @@ const WideDiscussionView: React.FC<{
   canComment,
   principalsById,
   proposals,
+  discussions,
+  comments,
+  filesById,
   onSelectProposalById,
+  onSelectDiscussionById,
+  onSelectComment,
 }) => {
   const collapseAgentChatter = useWorkspaceStore((s) => s.collapseAgentChatter);
   const setCollapseAgentChatter = useWorkspaceStore((s) => s.setCollapseAgentChatter);
@@ -322,25 +342,46 @@ const WideDiscussionView: React.FC<{
           </div>
         </div>
 
-        {linkedIds.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 pt-1">
-            {linkedIds.map((pid) => {
-              const prop = proposalsById.get(pid);
-              return (
-                <button
-                  key={pid}
-                  type="button"
-                  onClick={() => onSelectProposalById(pid)}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100"
-                >
-                  <GitPullRequest className="w-3 h-3" />
-                  <span>{prop ? prop.title : pid}</span>
-                  {prop && <span className="text-[9.5px] uppercase opacity-75">· {prop.status}</span>}
-                </button>
-              );
-            })}
-          </div>
-        )}
+        {(() => {
+          const linkedComments = resolveLinkedCommentsForDiscussion(thread, comments);
+          if (linkedIds.length === 0 && linkedComments.length === 0) return null;
+          return (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              {linkedIds.map((pid) => {
+                const prop = proposalsById.get(pid);
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    onClick={() => onSelectProposalById(pid)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100"
+                  >
+                    <GitPullRequest className="w-3 h-3" />
+                    <span>{prop ? prop.title : pid}</span>
+                    {prop && (
+                      <span className="text-[9.5px] uppercase opacity-75">· {prop.status}</span>
+                    )}
+                  </button>
+                );
+              })}
+              {linkedComments.map((c) => {
+                const loc = resolveCommentLocation(c, filesById);
+                return (
+                  <button
+                    key={c.thread_id}
+                    type="button"
+                    onClick={() => onSelectComment?.(c.thread_id, loc.filePath, loc.line)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-200 bg-amber-50 text-[11px] font-mono font-medium text-amber-900 hover:bg-amber-100"
+                    title={`Jump to linked comment at ${loc.filePath}:L${loc.line}`}
+                  >
+                    <MessageSquare className="w-3 h-3" />
+                    <span>{loc.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })()}
       </div>
 
       <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3 max-w-4xl w-full mx-auto">
@@ -382,7 +423,11 @@ const WideDiscussionView: React.FC<{
                         <LinkedMessageText
                           text={c}
                           proposals={proposals}
+                          discussions={discussions}
+                          comments={comments}
                           onOpenProposal={onSelectProposalById}
+                          onOpenDiscussion={onSelectDiscussionById}
+                          onOpenComment={onSelectComment}
                           highlightHandle={currentPrincipal?.handle}
                           enableInlineMarkdown
                         />
@@ -402,7 +447,11 @@ const WideDiscussionView: React.FC<{
                         <LinkedMessageText
                           text={t}
                           proposals={proposals}
+                          discussions={discussions}
+                          comments={comments}
                           onOpenProposal={onSelectProposalById}
+                          onOpenDiscussion={onSelectDiscussionById}
+                          onOpenComment={onSelectComment}
                           highlightHandle={currentPrincipal?.handle}
                           enableInlineMarkdown
                         />
@@ -423,7 +472,11 @@ const WideDiscussionView: React.FC<{
                           <LinkedMessageText
                             text={q}
                             proposals={proposals}
+                            discussions={discussions}
+                            comments={comments}
                             onOpenProposal={onSelectProposalById}
+                            onOpenDiscussion={onSelectDiscussionById}
+                            onOpenComment={onSelectComment}
                             highlightHandle={currentPrincipal?.handle}
                             enableInlineMarkdown
                           />
@@ -486,7 +539,11 @@ const WideDiscussionView: React.FC<{
                 <LinkedMarkdownMessage
                   text={msg.body_md}
                   proposals={proposals}
+                  discussions={discussions}
+                  comments={comments}
                   onOpenProposal={onSelectProposalById}
+                  onOpenDiscussion={onSelectDiscussionById}
+                  onOpenComment={onSelectComment}
                   highlightHandle={currentPrincipal?.handle}
                   highlightAllMention={author?.kind !== 'agent'}
                 />
@@ -868,6 +925,8 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
   files,
   yjsManager,
   proposals,
+  discussions = [],
+  comments = [],
   sections,
   selectedItem,
   activeFileIndex,
@@ -877,6 +936,8 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
   onChangeActiveFileIndex,
   onChangeLensOverride,
   onSelectProposalById,
+  onSelectDiscussionById,
+  onSelectComment,
   onFocusDiscussionComposer,
   onAdvanceQueue,
   onJumpToEditor,
@@ -1038,6 +1099,7 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
     () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
     [files],
   );
+  const filesById = useMemo(() => new Map(files.map((f) => [f.id, f])), [files]);
 
   const selectedProposalFileChanges = useMemo(
     () =>
@@ -1445,7 +1507,12 @@ export const OrchestrationReviewCanvas: React.FC<OrchestrationReviewCanvasProps>
         canComment={canComment}
         principalsById={principalsById}
         proposals={proposals}
+        discussions={discussions}
+        comments={comments}
+        filesById={filesById}
         onSelectProposalById={onSelectProposalById}
+        onSelectDiscussionById={onSelectDiscussionById}
+        onSelectComment={onSelectComment}
       />
     );
   }

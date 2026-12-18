@@ -22,6 +22,7 @@ import {
   List,
   MapPin,
   RefreshCw,
+  MessageSquare,
   MessagesSquare,
   GitMerge,
   MoreHorizontal,
@@ -29,6 +30,7 @@ import {
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import type {
+  CommentThread,
   DiscussionThread,
   DocumentFile,
   Principal,
@@ -74,6 +76,10 @@ import {
 } from '../editor/trackChanges';
 import { computeAlignedCardPositions } from './alignedLayout';
 import { TrackedChangeCard } from './TrackedChangeCard';
+import {
+  resolveCommentLocation,
+  resolveLinkedCommentsForProposal,
+} from './commentLinkage';
 import {
   buildSideBySideRows,
   classifyProposalFileChanges,
@@ -154,6 +160,7 @@ interface ProposalsPanelProps {
   yjsManager?: ProjectYjsManager | null;
   proposals: Proposal[];
   discussions?: DiscussionThread[];
+  comments?: CommentThread[];
   loading?: boolean;
   fetching?: boolean;
   loadError?: string | null;
@@ -1028,6 +1035,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
   yjsManager = null,
   proposals,
   discussions = [],
+  comments = [],
   loading = false,
   fetching = false,
   loadError = null,
@@ -1045,6 +1053,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
   const openProposalFileTab = useWorkspaceStore((s) => s.openProposalFileTab);
   const closeProposalTabsForProposal = useWorkspaceStore((s) => s.closeProposalTabsForProposal);
   const openDiscussionThread = useWorkspaceStore((s) => s.openDiscussionThread);
+  const openCommentThreadInDrawer = useWorkspaceStore((s) => s.openCommentThreadInDrawer);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
   const reviewAlignmentMode = useWorkspaceStore((s) => s.reviewAlignmentMode);
   const setReviewAlignmentMode = useWorkspaceStore((s) => s.setReviewAlignmentMode);
@@ -1123,6 +1132,7 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
     () => new Set(files.filter((f) => !f.deleted_at).map((f) => f.path)),
     [files],
   );
+  const filesById = useMemo(() => new Map(files.map((f) => [f.id, f])), [files]);
   const existingPathsKey = useMemo(
     () => Array.from(existingFilePaths).sort().join('\0'),
     [existingFilePaths],
@@ -1861,11 +1871,21 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
           </div>
         )}
 
-        {/* Compact Files, Anchor Line, Supersedes & Notable Verification Badges Row */}
-        {(fileChanges.length > 0 ||
-          (anchorLine !== null && activeFile) ||
-          hasSupersedes ||
-          hasNotableVerificationBadges(proposal.verification_badges)) && (
+        {/* Compact Files, Anchor Line, Linked Comments, Supersedes & Notable Verification Badges Row */}
+        {(() => {
+          const linkedComments = resolveLinkedCommentsForProposal(proposal, comments);
+          if (
+            !(
+              fileChanges.length > 0 ||
+              (anchorLine !== null && activeFile) ||
+              linkedComments.length > 0 ||
+              hasSupersedes ||
+              hasNotableVerificationBadges(proposal.verification_badges)
+            )
+          ) {
+            return null;
+          }
+          return (
           <div
             className="flex flex-wrap items-center gap-1.5 text-[10px]"
             title={verificationSummary}
@@ -1985,8 +2005,25 @@ export const ProposalsPanel: React.FC<ProposalsPanelProps> = React.memo(({
                 {proposal.supersedes_proposal_ids.length === 1 ? 'version' : 'versions'}
               </button>
             )}
+
+            {linkedComments.map((c) => {
+              const loc = resolveCommentLocation(c, filesById);
+              return (
+                <button
+                  key={c.thread_id}
+                  type="button"
+                  onClick={() => openCommentThreadInDrawer(c.thread_id, loc.filePath, loc.line)}
+                  className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100 transition-colors shrink-0"
+                  title={`Jump to linked comment at ${loc.filePath}:L${loc.line}`}
+                >
+                  <MessageSquare className="w-2.5 h-2.5 shrink-0" />
+                  <span>{loc.label}</span>
+                </button>
+              );
+            })}
           </div>
-        )}
+          );
+        })()}
 
         {/* Expandable Compile Diagnostics */}
         {expandedCompileDiagId === proposal.id && (

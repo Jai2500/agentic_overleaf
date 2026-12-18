@@ -1462,6 +1462,7 @@ export class SqliteStore {
         | 'superseded_by_proposal_id'
         | 'merged_revision_id'
         | 'merged_by_principal_id'
+        | 'linked_comment_id'
         | 'files_touched'
         | 'proposed_assets'
         | 'content_hash'
@@ -1478,8 +1479,8 @@ export class SqliteStore {
            base_revision_id = ?, base_commit_oid = ?, head_commit_oid = ?,
            visibility = ?, status = ?, mergeability = ?, verification_badges_json = ?,
            evaluated_against_head_oid = ?, superseded_by_proposal_id = ?,
-           merged_revision_id = ?, merged_by_principal_id = ?, files_touched_json = ?,
-           proposed_assets_json = ?, content_hash = ?, updated_at = ?
+           merged_revision_id = ?, merged_by_principal_id = ?, linked_comment_id = ?,
+           files_touched_json = ?, proposed_assets_json = ?, content_hash = ?, updated_at = ?
          WHERE project_id = ? AND id = ?`,
       )
       .run(
@@ -1506,6 +1507,9 @@ export class SqliteStore {
         patch.merged_by_principal_id !== undefined
           ? patch.merged_by_principal_id
           : existing.merged_by_principal_id,
+        patch.linked_comment_id !== undefined
+          ? patch.linked_comment_id
+          : (existing.linked_comment_id ?? null),
         JSON.stringify(patch.files_touched ?? existing.files_touched),
         JSON.stringify(patch.proposed_assets ?? existing.proposed_assets ?? []),
         patch.content_hash !== undefined ? patch.content_hash : existing.content_hash,
@@ -1840,6 +1844,7 @@ export class SqliteStore {
     patch: {
       status?: CommentThread['status'];
       promoted_to_discussion_id?: string | null;
+      linked_proposal_id?: string | null;
       agent_turns_since_human?: number;
       updated_at?: string;
     },
@@ -1850,7 +1855,7 @@ export class SqliteStore {
     const nextStatus = patch.status ?? existing.status;
     this.db
       .prepare(
-        `UPDATE comment_threads SET status = ?, promoted_to_discussion_id = ?, agent_turns_since_human = ?, updated_at = ?
+        `UPDATE comment_threads SET status = ?, promoted_to_discussion_id = ?, linked_proposal_id = ?, agent_turns_since_human = ?, updated_at = ?
          WHERE project_id = ? AND thread_id = ?`,
       )
       .run(
@@ -1858,6 +1863,9 @@ export class SqliteStore {
         patch.promoted_to_discussion_id !== undefined
           ? patch.promoted_to_discussion_id
           : existing.promoted_to_discussion_id,
+        patch.linked_proposal_id !== undefined
+          ? patch.linked_proposal_id
+          : existing.linked_proposal_id,
         patch.agent_turns_since_human !== undefined
           ? patch.agent_turns_since_human
           : existing.agent_turns_since_human,
@@ -2036,6 +2044,7 @@ export class SqliteStore {
         | 'blind_round_deadline'
         | 'invited_handles'
         | 'synthesis_card'
+        | 'promoted_from_comment_thread_id'
         | 'agent_turns_since_human'
         | 'impasse_detected'
         | 'linked_proposal_ids'
@@ -2049,8 +2058,8 @@ export class SqliteStore {
       .prepare(
         `UPDATE discussion_threads SET
            status = ?, stage = ?, blind_round_deadline = ?, invited_handles_json = ?,
-           synthesis_card_json = ?, agent_turns_since_human = ?, impasse_detected = ?,
-           linked_proposal_ids_json = ?, updated_at = ?
+           synthesis_card_json = ?, promoted_from_comment_thread_id = ?, agent_turns_since_human = ?,
+           impasse_detected = ?, linked_proposal_ids_json = ?, updated_at = ?
          WHERE project_id = ? AND id = ?`,
       )
       .run(
@@ -2067,6 +2076,9 @@ export class SqliteStore {
           : existing.synthesis_card
             ? JSON.stringify(existing.synthesis_card)
             : null,
+        patch.promoted_from_comment_thread_id !== undefined
+          ? patch.promoted_from_comment_thread_id
+          : existing.promoted_from_comment_thread_id,
         patch.agent_turns_since_human !== undefined
           ? patch.agent_turns_since_human
           : existing.agent_turns_since_human,

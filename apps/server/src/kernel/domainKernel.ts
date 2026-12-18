@@ -34,6 +34,7 @@ import {
   type DocumentFile,
   type EndorseMessageRequest,
   type HumanProjectRole,
+  type LinkCommentRequest,
   type MarkDiscussionReadResponse,
   type MergeWarning,
   type PostDiscussionMessageRequest,
@@ -2568,6 +2569,17 @@ export class DomainKernel {
     return this.isProposalVisibleToPrincipal(ctx.principal.id, prop);
   }
 
+  private scopesEqual(a: string[] | undefined, b: string[] | undefined): boolean {
+    if (a === undefined || b === undefined) return a === b;
+    const setA = new Set(a);
+    const setB = new Set(b);
+    if (setA.size !== setB.size) return false;
+    for (const id of setA) {
+      if (!setB.has(id)) return false;
+    }
+    return true;
+  }
+
   private getCommentThreadVisibilityScope(
     projectId: string,
     thread: Pick<CommentThread, 'proposal_id' | 'linked_proposal_id'>,
@@ -3246,6 +3258,28 @@ export class DomainKernel {
       }
     }
 
+    const explicitLinkedCommentId = req.linked_comment_id?.trim() || null;
+    let linkedCommentThread: CommentThread | null = null;
+    if (explicitLinkedCommentId) {
+      const foundComment = this.sqlite.getCommentThreadById(projectId, explicitLinkedCommentId);
+      if (!foundComment || !this.isCommentThreadVisibleTo(ctx, projectId, foundComment)) {
+        throw new AppError(
+          404,
+          'comment_thread_not_found',
+          `Comment thread ${explicitLinkedCommentId} not found`,
+        );
+      }
+      const commentScope = this.getCommentThreadVisibilityScope(projectId, foundComment);
+      if (visibility === 'team_visible' && commentScope !== undefined) {
+        throw new AppError(
+          403,
+          'private_proposal_link_forbidden',
+          'Cannot link a team-visible proposal to a private owner_staged comment thread; share the private proposal first.',
+        );
+      }
+      linkedCommentThread = foundComment;
+    }
+
     let baseRev = liveHeadRev;
     if (req.base_revision_id) {
       const found =
@@ -3582,7 +3616,7 @@ export class DomainKernel {
       merged_revision_id: null,
       merged_by_principal_id: null,
       linked_discussion_id: effectiveLinkedDiscussionId,
-      linked_comment_id: req.linked_comment_id ?? null,
+      linked_comment_id: explicitLinkedCommentId,
       files_touched: allTouchedPaths,
       proposed_assets: proposedAssets,
       content_hash: contentHash,
@@ -3591,6 +3625,31 @@ export class DomainKernel {
     };
 
     this.sqlite.insertProposal(proposal);
+
+    if (linkedCommentThread && !linkedCommentThread.linked_proposal_id) {
+      const commentScope = this.getCommentThreadVisibilityScope(projectId, linkedCommentThread);
+      const proposalScope = this.getProposalVisibilityScope(proposal);
+      if (this.scopesEqual(commentScope, proposalScope)) {
+        this.sqlite.updateCommentThread(projectId, linkedCommentThread.thread_id, {
+          linked_proposal_id: proposalId,
+          updated_at: now,
+        });
+        const commentVisibleTo = this.getCommentThreadVisibilityScope(projectId, {
+          proposal_id: linkedCommentThread.proposal_id,
+          linked_proposal_id: proposalId,
+        });
+        this.eventBus.publish({
+          projectId,
+          type: 'comment.updated',
+          actorPrincipalId: ctx.principal.id,
+          payload: {
+            thread_id: linkedCommentThread.thread_id,
+            linked_proposal_id: proposalId,
+            ...(commentVisibleTo ? { visible_to_principal_ids: commentVisibleTo } : {}),
+          },
+        });
+      }
+    }
 
     // Immediately mark superseded open/draft proposals by the same author, by a human superseding
     // their own / owned-agent proposal, or by a newly registered agent replacing a revoked
@@ -4804,6 +4863,190 @@ export class DomainKernel {
     });
 
     return discussion;
+  }
+
+  linkCommentThread(
+    ctx: AuthContext,
+    projectId: string,
+    threadId: string,
+    req: LinkCommentRequest,
+  ): CommentThread {
+    this.middleware.authorize(ctx, projectId, {
+      requiredCapability: 'reviewer',
+      isWrite: true,
+      action: 'comment.link',
+      targetType: 'comment_thread',
+      targetId: threadId,
+    });
+
+    const thread = this.sqlite.getCommentThreadById(projectId, threadId);
+    if (!thread || !this.isCommentThreadVisibleTo(ctx, projectId, thread)) {
+      throw new AppError(404, 'comment_thread_not_found', `Comment thread ${threadId} not found`);
+    }
+
+    const commentScope = this.getCommentThreadVisibilityScope(projectId, thread);
+
+    // Phase 1: Validate all requested targets & exact principal-scope equality BEFORE writing anything
+    let nextLinkedProposalId: string | null | undefined = undefined;
+    let targetProp: ProposalInternal | null = null;
+    if (req.proposal_id !== undefined) {
+      if (req.proposal_id === null) {
+        nextLinkedProposalId = thread.proposal_id ?? null;
+      } else {
+        targetProp = this.getVisibleProposal(ctx, projectId, req.proposal_id);
+        const targetPropScope = this.getProposalVisibilityScope(targetProp);
+        if (!this.scopesEqual(commentScope, targetPropScope)) {
+          throw new AppError(
+            403,
+            'private_proposal_link_forbidden',
+            'Cannot link across incompatible owner_staged visibility scopes; share the proposal first.',
+          );
+        }
+        nextLinkedProposalId = targetProp.id;
+      }
+    }
+
+    let nextPromotedDiscussionId: string | null | undefined = undefined;
+    let targetDisc: DiscussionThreadInternal | null = null;
+    if (req.discussion_id !== undefined) {
+      if (req.discussion_id === null) {
+        nextPromotedDiscussionId = null;
+      } else {
+        targetDisc = this.sqlite.getDiscussionThreadById(projectId, req.discussion_id);
+        if (!targetDisc) {
+          throw new AppError(
+            404,
+            'discussion_not_found',
+            `Discussion thread ${req.discussion_id} not found`,
+          );
+        }
+        this.assertDiscussionVisibleTo(ctx, projectId, targetDisc);
+        const discScope = this.getDiscussionVisibilityScope(projectId, targetDisc);
+        if (!this.scopesEqual(commentScope, discScope)) {
+          throw new AppError(
+            403,
+            'private_proposal_link_forbidden',
+            'Cannot link across incompatible owner_staged visibility scopes; share the proposal first.',
+          );
+        }
+        nextPromotedDiscussionId = targetDisc.id;
+      }
+    }
+
+    // Phase 2: Persist updates & bidirectional backlinks
+    const now = new Date().toISOString();
+    const updated = this.sqlite.updateCommentThread(projectId, threadId, {
+      ...(nextLinkedProposalId !== undefined ? { linked_proposal_id: nextLinkedProposalId } : {}),
+      ...(nextPromotedDiscussionId !== undefined
+        ? { promoted_to_discussion_id: nextPromotedDiscussionId }
+        : {}),
+      updated_at: now,
+    })!;
+
+    if (
+      req.proposal_id !== undefined &&
+      thread.linked_proposal_id &&
+      thread.linked_proposal_id !== nextLinkedProposalId &&
+      thread.linked_proposal_id !== thread.proposal_id
+    ) {
+      const oldProp = this.sqlite.getProposalById(projectId, thread.linked_proposal_id);
+      if (oldProp && oldProp.linked_comment_id === thread.thread_id) {
+        this.sqlite.updateProposal(projectId, oldProp.id, {
+          linked_comment_id: null,
+          updated_at: now,
+        });
+        const oldPropScope = this.getProposalVisibilityScope(oldProp);
+        this.eventBus.publish({
+          projectId,
+          type: 'proposal.updated',
+          actorPrincipalId: ctx.principal.id,
+          payload: {
+            proposal_id: oldProp.id,
+            linked_comment_id: null,
+            ...(oldPropScope ? { visible_to_principal_ids: oldPropScope } : {}),
+          },
+        });
+      }
+    }
+    if (targetProp && !targetProp.linked_comment_id) {
+      this.sqlite.updateProposal(projectId, targetProp.id, {
+        linked_comment_id: thread.thread_id,
+        updated_at: now,
+      });
+      const targetPropScope = this.getProposalVisibilityScope(targetProp);
+      this.eventBus.publish({
+        projectId,
+        type: 'proposal.updated',
+        actorPrincipalId: ctx.principal.id,
+        payload: {
+          proposal_id: targetProp.id,
+          linked_comment_id: thread.thread_id,
+          ...(targetPropScope ? { visible_to_principal_ids: targetPropScope } : {}),
+        },
+      });
+    }
+
+    if (
+      req.discussion_id !== undefined &&
+      thread.promoted_to_discussion_id &&
+      thread.promoted_to_discussion_id !== nextPromotedDiscussionId
+    ) {
+      const oldDisc = this.sqlite.getDiscussionThreadById(projectId, thread.promoted_to_discussion_id);
+      if (oldDisc && oldDisc.promoted_from_comment_thread_id === thread.thread_id) {
+        this.sqlite.updateDiscussionThread(projectId, oldDisc.id, {
+          promoted_from_comment_thread_id: null,
+          updated_at: now,
+        });
+        const oldDiscScope = this.getDiscussionVisibilityScope(projectId, oldDisc);
+        this.eventBus.publish({
+          projectId,
+          type: 'discussion.updated',
+          actorPrincipalId: ctx.principal.id,
+          payload: {
+            thread_id: oldDisc.id,
+            promoted_from_comment_thread_id: null,
+            ...(oldDiscScope ? { visible_to_principal_ids: oldDiscScope } : {}),
+          },
+        });
+      }
+    }
+    if (targetDisc && !targetDisc.promoted_from_comment_thread_id) {
+      this.sqlite.updateDiscussionThread(projectId, targetDisc.id, {
+        promoted_from_comment_thread_id: thread.thread_id,
+        updated_at: now,
+      });
+      const targetDiscScope = this.getDiscussionVisibilityScope(projectId, targetDisc);
+      this.eventBus.publish({
+        projectId,
+        type: 'discussion.updated',
+        actorPrincipalId: ctx.principal.id,
+        payload: {
+          thread_id: targetDisc.id,
+          promoted_from_comment_thread_id: thread.thread_id,
+          ...(targetDiscScope ? { visible_to_principal_ids: targetDiscScope } : {}),
+        },
+      });
+    }
+
+    this.middleware.logAudit(ctx, projectId, 'comment.link', 'comment_thread', threadId, {
+      linked_proposal_id: updated.linked_proposal_id,
+      promoted_to_discussion_id: updated.promoted_to_discussion_id,
+    });
+
+    const updatedVisibleTo = this.getCommentThreadVisibilityScope(projectId, updated);
+    this.eventBus.publish({
+      projectId,
+      type: 'comment.updated',
+      actorPrincipalId: ctx.principal.id,
+      payload: {
+        thread_id: threadId,
+        linked_proposal_id: updated.linked_proposal_id,
+        promoted_to_discussion_id: updated.promoted_to_discussion_id,
+        ...(updatedVisibleTo ? { visible_to_principal_ids: updatedVisibleTo } : {}),
+      },
+    });
+
+    return updated;
   }
 
   // =========================================================================

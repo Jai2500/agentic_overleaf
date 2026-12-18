@@ -574,6 +574,58 @@ const ProjectWorkspace: React.FC<{
     setSelectedOrchestrationItemId(id);
   };
 
+  const handleSelectDiscussionById = (discussionId: string) => {
+    const id = `dsc:${discussionId}`;
+    const clearFilters = () => {
+      const store = useWorkspaceStore.getState();
+      store.setOrchestrationSectionFilter(null);
+      store.setOrchestrationAgentFilter(null);
+    };
+    if (triageQueue.historyItems.some((i) => i.id === id)) {
+      setOrchestrationQueueMode('history');
+      clearFilters();
+      setSelectedOrchestrationItemId(id);
+      return;
+    }
+    if (triageQueue.activeItems.some((i) => i.id === id)) {
+      setOrchestrationQueueMode('open');
+      if (!visibleOrchestrationItems.some((i) => i.id === id)) {
+        clearFilters();
+      }
+      setSelectedOrchestrationItemId(id);
+      return;
+    }
+    // Coupled proposal discussion -> select its parent proposal & open Discussion companion
+    const coupledProposal = triageQueue.activeItems.find(
+      (i) => i.kind === 'proposal' && i.linkedDiscussion?.id === discussionId,
+    );
+    if (coupledProposal) {
+      setOrchestrationQueueMode('open');
+      setSelectedOrchestrationItemId(coupledProposal.id);
+      setOrchestrationCompanionTab('discussion', true);
+      setOrchestrationCompanionOpen(true);
+      return;
+    }
+    useWorkspaceStore.getState().openDiscussionThread(discussionId);
+  };
+
+  const handleSelectCommentInOrchestration = (
+    threadId: string,
+    filePath?: string,
+    line?: number,
+  ) => {
+    const matchedComment = comments.find((c) => c.thread_id === threadId);
+    const resolvedFilePath =
+      filePath ??
+      matchedComment?.file_path ??
+      (matchedComment ? files.find((f) => f.id === matchedComment.file_id)?.path : undefined);
+    const resolvedLine = line ?? matchedComment?.fallback_start_line ?? 1;
+    if (resolvedFilePath) {
+      handleOrchestrationJumpToEditor(resolvedFilePath, resolvedLine, false);
+    }
+    useWorkspaceStore.getState().setActiveCommentThreadId(threadId);
+  };
+
   const handleAdvanceOrchestrationQueue = () => {
     if (visibleOrchestrationItems.length <= 1) {
       setSelectedOrchestrationItemId(null);
@@ -1021,6 +1073,8 @@ const ProjectWorkspace: React.FC<{
                     files={files}
                     yjsManager={yjsManager}
                     proposals={proposals as ProposalWithWarningCounts[]}
+                    discussions={discussions}
+                    comments={comments}
                     sections={sectionActivities}
                     selectedItem={selectedOrchestrationItem}
                     activeFileIndex={orchestrationFileIdx}
@@ -1030,6 +1084,8 @@ const ProjectWorkspace: React.FC<{
                     onChangeActiveFileIndex={setOrchestrationFileIdx}
                     onChangeLensOverride={setOrchestrationLensOverride}
                     onSelectProposalById={handleSelectProposalById}
+                    onSelectDiscussionById={handleSelectDiscussionById}
+                    onSelectComment={handleSelectCommentInOrchestration}
                     onFocusDiscussionComposer={() => {
                       setOrchestrationCompanionTab('discussion', true);
                       setOrchestrationCompanionOpen(true);
@@ -1157,9 +1213,14 @@ const ProjectWorkspace: React.FC<{
                       currentUserRole={currentUserRole}
                       principalsById={principalsById}
                       proposals={proposals}
+                      discussions={discussions}
+                      comments={comments}
+                      files={files}
                       selectedItem={selectedOrchestrationItem}
                       focusComposerNonce={focusDiscussionNonce}
                       onSelectProposalById={handleSelectProposalById}
+                      onSelectDiscussionById={handleSelectDiscussionById}
+                      onSelectComment={handleSelectCommentInOrchestration}
                       onSwitchCompanionTab={(tab) => {
                         setOrchestrationCompanionTab(tab, true);
                         setOrchestrationCompanionOpen(true);

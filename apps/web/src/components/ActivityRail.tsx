@@ -191,6 +191,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
                   yjsManager={yjsManager}
                   proposals={proposals}
                   discussions={discussions}
+                  comments={comments}
                   loading={proposalsLoading}
                   fetching={proposalsFetching}
                   loadError={proposalsError}
@@ -210,6 +211,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
                   principalsById={principalsById}
                   comments={comments}
                   proposals={proposals}
+                  discussions={discussions}
                   isVisible={drawerOpen && activeDrawerTab === 'comments'}
                 />
               </div>
@@ -224,6 +226,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
                   principalsById={principalsById}
                   discussions={discussions}
                   proposals={proposals}
+                  comments={comments}
                   isVisible={drawerOpen && activeDrawerTab === 'discussions'}
                 />
               </div>
