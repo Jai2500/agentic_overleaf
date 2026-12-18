@@ -11,7 +11,13 @@ import {
   Check,
   X,
 } from 'lucide-react';
-import type { CommentThread, DocumentFile, Principal, ProjectMemberRole } from '@colatex/shared';
+import type {
+  CommentThread,
+  DocumentFile,
+  Principal,
+  ProjectMemberRole,
+  Proposal,
+} from '@colatex/shared';
 import {
   useCreateComment,
   usePromoteComment,
@@ -22,6 +28,8 @@ import { useWorkspaceStore } from '../stores/workspaceStore';
 import { getRoleCapabilities } from '../stores/permissions';
 import { PrincipalBadge } from '../components/PrincipalBadge';
 import { MentionTextarea } from '../components/MentionTextarea';
+import { LinkedMarkdownMessage } from '../components/LinkedMessageText';
+import { extractInlineMentions } from './discussionMentions';
 import {
   acceptAllTrackedChanges,
   acceptTrackedChange,
@@ -36,21 +44,25 @@ const EMPTY_LINE_OFFSETS: Record<number, number> = {};
 
 interface CommentsPanelProps {
   projectId: string;
+  currentPrincipal?: Principal;
   currentUserRole?: ProjectMemberRole;
   files: DocumentFile[];
   yjsManager: ProjectYjsManager | null;
   principalsById: Map<string, Principal>;
   comments: CommentThread[];
+  proposals?: Proposal[];
   isVisible?: boolean;
 }
 
 export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
   projectId,
+  currentPrincipal,
   currentUserRole,
   files,
   yjsManager,
   principalsById,
   comments,
+  proposals,
   isVisible = true,
 }) => {
   const { canEdit, canComment } = getRoleCapabilities(currentUserRole);
@@ -71,6 +83,11 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
   );
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
+  const openProposalInDrawer = useWorkspaceStore((s) => s.openProposalInDrawer);
+  const proposalsById = useMemo(
+    () => new Map((proposals ?? []).map((p) => [p.id, p])),
+    [proposals],
+  );
 
   const createComment = useCreateComment(projectId);
   const updateStatus = useUpdateCommentStatus(projectId);
@@ -209,7 +226,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
   const handleReply = async (thread: CommentThread) => {
     const body = (replyDrafts[thread.thread_id] ?? '').trim();
     if (!body) return;
-    const mentions = Array.from(body.matchAll(/@([a-z0-9._-]+)/gi)).map((m) => m[1]);
+    const mentions = extractInlineMentions(body);
     await createComment.mutateAsync({
       file_id: thread.file_id,
       thread_id: thread.thread_id,
@@ -319,27 +336,36 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
 
         {/* Thread Messages */}
         <div className="space-y-2 divide-y divide-gray-100">
-          {thread.comments.map((msg) => (
-            <div key={msg.id} className="pt-2 first:pt-0 space-y-1">
-              <div className="flex items-center justify-between">
-                <PrincipalBadge
-                  principal={principalsById.get(msg.author_principal_id)}
-                  principalsById={principalsById}
-                  fallbackId={msg.author_principal_id}
-                  size="xs"
-                />
-                <span className="text-[10px] text-gray-400">
-                  {new Date(msg.created_at).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
-                </span>
+          {thread.comments.map((msg) => {
+            const author = principalsById.get(msg.author_principal_id);
+            return (
+              <div key={msg.id} className="pt-2 first:pt-0 space-y-1">
+                <div className="flex items-center justify-between">
+                  <PrincipalBadge
+                    principal={author}
+                    principalsById={principalsById}
+                    fallbackId={msg.author_principal_id}
+                    size="xs"
+                  />
+                  <span className="text-[10px] text-gray-400">
+                    {new Date(msg.created_at).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+                <div className="text-xs text-gray-800 break-words leading-relaxed">
+                  <LinkedMarkdownMessage
+                    text={msg.body_md}
+                    proposals={proposalsById}
+                    onOpenProposal={openProposalInDrawer}
+                    highlightHandle={currentPrincipal?.handle}
+                    highlightAllMention={author?.kind !== 'agent'}
+                  />
+                </div>
               </div>
-              <p className="text-xs text-gray-800 whitespace-pre-wrap leading-relaxed">
-                {msg.body_md}
-              </p>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* Promote to Board */}

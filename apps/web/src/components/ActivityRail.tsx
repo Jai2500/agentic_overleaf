@@ -203,11 +203,13 @@ export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
               <div className={activeDrawerTab === 'comments' ? 'h-full' : 'hidden'}>
                 <CommentsPanel
                   projectId={project.id}
+                  currentPrincipal={currentPrincipal}
                   currentUserRole={currentUserRole}
                   files={files}
                   yjsManager={yjsManager}
                   principalsById={principalsById}
                   comments={comments}
+                  proposals={proposals}
                   isVisible={drawerOpen && activeDrawerTab === 'comments'}
                 />
               </div>
