@@ -27,6 +27,27 @@ import type {
 import { apiClient } from './client';
 import { isProjectSseConnected } from './sse';
 import { applyMarkDiscussionReadToThreads } from '../features/discussionMentions';
+import {
+  sanitizeSyncPollIntervalMs,
+  useWorkspaceStore,
+} from '../stores/workspaceStore';
+
+/**
+ * Resolves the effective collaboration polling interval for proposals,
+ * discussions, discussion messages, and comments:
+ * - Configured positive interval (`5s`, `10s`, `15s`, `30s`): always poll on
+ *   that cadence in foreground tabs (reliable even if an SSE tunnel silently stalls).
+ * - `0` (`SSE`-only mode): quiet 5-minute safety poll while SSE is connected,
+ *   tightening to a 15-second fallback when SSE is disconnected.
+ */
+export function resolveCollabPollIntervalMs(
+  configuredMs: number,
+  sseConnected: boolean,
+): number | false {
+  const safeMs = sanitizeSyncPollIntervalMs(configuredMs);
+  if (safeMs > 0) return safeMs;
+  return sseConnected ? 300_000 : 15_000;
+}
 
 export const queryKeys = {
   me: ['auth', 'me'] as const,
@@ -90,13 +111,15 @@ export function useProjectManifest(projectId: string | null) {
 }
 
 export function useProposals(projectId: string | null) {
+  const syncPollIntervalMs = useWorkspaceStore((s) => s.syncPollIntervalMs);
   return useQuery({
     queryKey: projectId ? queryKeys.proposals(projectId) : ['project', 'none', 'proposals'],
     queryFn: () => apiClient.listProposals(projectId!),
     enabled: Boolean(projectId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-    refetchInterval: () => (isProjectSseConnected(projectId) ? 300_000 : 60_000),
+    staleTime: 5_000,
+    refetchOnWindowFocus: true,
+    refetchInterval: () =>
+      resolveCollabPollIntervalMs(syncPollIntervalMs, isProjectSseConnected(projectId)),
     refetchIntervalInBackground: false,
   });
 }
@@ -208,29 +231,35 @@ export function useProjectLeases(projectId: string | null, enabled = true) {
 }
 
 export function useComments(projectId: string | null) {
+  const syncPollIntervalMs = useWorkspaceStore((s) => s.syncPollIntervalMs);
   return useQuery({
     queryKey: projectId ? queryKeys.comments(projectId) : ['project', 'none', 'comments'],
     queryFn: () => apiClient.listComments(projectId!),
     enabled: Boolean(projectId),
-    refetchOnWindowFocus: false,
-    refetchInterval: () => (isProjectSseConnected(projectId) ? 300_000 : 60_000),
+    staleTime: 5_000,
+    refetchOnWindowFocus: true,
+    refetchInterval: () =>
+      resolveCollabPollIntervalMs(syncPollIntervalMs, isProjectSseConnected(projectId)),
     refetchIntervalInBackground: false,
   });
 }
 
 export function useDiscussions(projectId: string | null) {
+  const syncPollIntervalMs = useWorkspaceStore((s) => s.syncPollIntervalMs);
   return useQuery({
     queryKey: projectId ? queryKeys.discussions(projectId) : ['project', 'none', 'discussions'],
     queryFn: () => apiClient.listDiscussions(projectId!),
     enabled: Boolean(projectId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-    refetchInterval: () => (isProjectSseConnected(projectId) ? 300_000 : 60_000),
+    staleTime: 5_000,
+    refetchOnWindowFocus: true,
+    refetchInterval: () =>
+      resolveCollabPollIntervalMs(syncPollIntervalMs, isProjectSseConnected(projectId)),
     refetchIntervalInBackground: false,
   });
 }
 
 export function useDiscussionMessages(projectId: string | null, threadId: string | null) {
+  const syncPollIntervalMs = useWorkspaceStore((s) => s.syncPollIntervalMs);
   return useQuery({
     queryKey:
       projectId && threadId
@@ -238,7 +267,11 @@ export function useDiscussionMessages(projectId: string | null, threadId: string
         : ['project', 'none', 'discussion', 'messages'],
     queryFn: () => apiClient.listDiscussionMessages(projectId!, threadId!),
     enabled: Boolean(projectId && threadId),
-    staleTime: 30_000,
+    staleTime: 5_000,
+    refetchOnWindowFocus: true,
+    refetchInterval: () =>
+      resolveCollabPollIntervalMs(syncPollIntervalMs, isProjectSseConnected(projectId)),
+    refetchIntervalInBackground: false,
   });
 }
 

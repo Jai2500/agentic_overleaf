@@ -76,6 +76,30 @@ export const TERMINAL_FONT_MIN = 9;
 export const TERMINAL_FONT_MAX = 24;
 export const TERMINAL_FONT_DEFAULT = 13;
 
+export const DEFAULT_SYNC_POLL_INTERVAL_MS = 10_000;
+export const SYNC_POLL_INTERVAL_OPTIONS = [
+  { ms: 5_000, label: '5s' },
+  { ms: 10_000, label: '10s' },
+  { ms: 15_000, label: '15s' },
+  { ms: 30_000, label: '30s' },
+  { ms: 0, label: 'SSE' },
+] as const;
+
+const VALID_SYNC_POLL_INTERVALS: ReadonlySet<number> = new Set(
+  SYNC_POLL_INTERVAL_OPTIONS.map((opt) => opt.ms),
+);
+
+export function sanitizeSyncPollIntervalMs(value: unknown): number {
+  if (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    VALID_SYNC_POLL_INTERVALS.has(value)
+  ) {
+    return value;
+  }
+  return DEFAULT_SYNC_POLL_INTERVAL_MS;
+}
+
 export function clampLeftPaneWidth(px: number): number {
   if (!Number.isFinite(px)) return LEFT_PANE_DEFAULT;
   return Math.round(Math.max(LEFT_PANE_MIN, Math.min(LEFT_PANE_MAX, px)));
@@ -298,6 +322,7 @@ export interface WorkspaceStoreState {
 
   // Editor preferences
   autocompleteAcceptKey: AutocompleteAcceptKey;
+  syncPollIntervalMs: number;
 
   // Actions
   setActiveProjectId: (projectId: string | null) => void;
@@ -380,6 +405,7 @@ export interface WorkspaceStoreState {
   setCustomTheme: (theme: ThemeDefinition) => void;
   resetTheme: () => void;
   setAutocompleteAcceptKey: (key: AutocompleteAcceptKey) => void;
+  setSyncPollIntervalMs: (ms: number) => void;
 }
 
 const initialDaemonState: LocalDaemonState = {
@@ -492,6 +518,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       daemon: initialDaemonState,
       theme: DEFAULT_THEME_CONFIG,
       autocompleteAcceptKey: 'tab_and_enter',
+      syncPollIntervalMs: DEFAULT_SYNC_POLL_INTERVAL_MS,
 
       setActiveProjectId: (projectId) =>
         set({
@@ -798,6 +825,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         }),
 
       setAutocompleteAcceptKey: (autocompleteAcceptKey) => set({ autocompleteAcceptKey }),
+      setSyncPollIntervalMs: (ms) =>
+        set({ syncPollIntervalMs: sanitizeSyncPollIntervalMs(ms) }),
     }),
     {
       name: 'colatex-workspace-v1',
@@ -832,6 +861,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         collapseAgentChatter: state.collapseAgentChatter,
         theme: state.theme,
         autocompleteAcceptKey: state.autocompleteAcceptKey,
+        syncPollIntervalMs: state.syncPollIntervalMs,
         orchestrationDiffLayout: state.orchestrationDiffLayout,
         orchestrationCompanionWidth: state.orchestrationCompanionWidth,
         daemon: {
@@ -896,6 +926,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
             p.terminalFontSize ?? current.terminalFontSize,
           ),
           theme: sanitizeThemeConfig(p.theme, current.theme),
+          syncPollIntervalMs: sanitizeSyncPollIntervalMs(
+            p.syncPollIntervalMs ?? current.syncPollIntervalMs,
+          ),
           daemon: {
             ...current.daemon,
             ...(p.daemon ?? {}),

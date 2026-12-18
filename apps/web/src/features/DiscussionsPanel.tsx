@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useIsFetching, useQueryClient } from '@tanstack/react-query';
 import {
   MessagesSquare,
   Plus,
@@ -21,6 +21,7 @@ import {
   Check,
   CheckCircle2,
   RotateCcw,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   DiscussionMessage,
@@ -252,8 +253,18 @@ const ThreadDetailView: React.FC<{
   const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
   const openProposalInDrawer = useWorkspaceStore((s) => s.openProposalInDrawer);
 
+  const queryClient = useQueryClient();
   const viewedBaselineReadAt = useDiscussionReadTracker(project.id, thread, isVisible);
   const messagesQuery = useDiscussionMessages(project.id, thread.id);
+  const isFetchingDiscussions =
+    useIsFetching({ queryKey: queryKeys.discussions(project.id) }) > 0;
+  const isRefreshingThread = messagesQuery.isFetching || isFetchingDiscussions;
+  const handleRefreshThread = () => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(project.id) });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.discussionMessages(project.id, thread.id),
+    });
+  };
   const postMessage = usePostDiscussionMessage(project.id, thread.id);
   const endorseMessage = useEndorseMessage(project.id, thread.id);
   const updateStage = useUpdateDiscussionStage(project.id, thread.id);
@@ -414,6 +425,18 @@ const ThreadDetailView: React.FC<{
             >
               {copiedPrompt ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
               {copiedPrompt ? 'Copied!' : 'Copy Prompt'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRefreshThread}
+              aria-label="Refresh discussion"
+              title="Refresh discussion messages"
+              className="inline-flex items-center justify-center p-1 rounded-md border border-gray-200 bg-gray-50 text-gray-600 hover:text-gray-900 hover:bg-gray-100 transition-colors shrink-0"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${isRefreshingThread ? 'animate-spin' : ''}`}
+              />
             </button>
 
             <div ref={menuRef} className="relative shrink-0">
@@ -1068,6 +1091,8 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
 }) => {
   const { canManagePolicy, canEdit, canComment } = getRoleCapabilities(currentUserRole);
   const queryClient = useQueryClient();
+  const isFetchingDiscussions =
+    useIsFetching({ queryKey: queryKeys.discussions(project.id) }) > 0;
   const createDiscussion = useCreateDiscussion(project.id);
   const selectedDiscussionId = useWorkspaceStore((s) => s.selectedDiscussionId);
   const setSelectedDiscussionId = useWorkspaceStore((s) => s.setSelectedDiscussionId);
@@ -1204,16 +1229,31 @@ export const DiscussionsPanel: React.FC<DiscussionsPanelProps> = React.memo(({
             )}
           </button>
         </div>
-        {canComment && (
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => setCreating((v) => !v)}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700"
+            onClick={() =>
+              void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(project.id) })
+            }
+            aria-label="Refresh discussions"
+            title="Refresh discussions"
+            className="inline-flex items-center justify-center p-1 rounded-md border border-gray-200 bg-gray-50 text-gray-600 hover:text-gray-900 hover:bg-gray-100 transition-colors"
           >
-            <Plus className="w-3 h-3" />
-            New Topic
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${isFetchingDiscussions ? 'animate-spin' : ''}`}
+            />
           </button>
-        )}
+          {canComment && (
+            <button
+              type="button"
+              onClick={() => setCreating((v) => !v)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700"
+            >
+              <Plus className="w-3 h-3" />
+              New Topic
+            </button>
+          )}
+        </div>
       </div>
 
       {canComment && creating && (

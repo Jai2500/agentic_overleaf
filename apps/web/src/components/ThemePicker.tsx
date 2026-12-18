@@ -24,7 +24,11 @@ import {
   type ThemePreferenceId,
 } from '../stores/themes';
 import { useResolvedTheme } from '../stores/useResolvedTheme';
-import { useWorkspaceStore, type AutocompleteAcceptKey } from '../stores/workspaceStore';
+import {
+  SYNC_POLL_INTERVAL_OPTIONS,
+  useWorkspaceStore,
+  type AutocompleteAcceptKey,
+} from '../stores/workspaceStore';
 
 export const ThemePicker: React.FC = () => {
   const { activeTheme, config } = useResolvedTheme();
@@ -36,6 +40,8 @@ export const ThemePicker: React.FC = () => {
   const resetTheme = useWorkspaceStore((s) => s.resetTheme);
   const autocompleteAcceptKey = useWorkspaceStore((s) => s.autocompleteAcceptKey);
   const setAutocompleteAcceptKey = useWorkspaceStore((s) => s.setAutocompleteAcceptKey);
+  const syncPollIntervalMs = useWorkspaceStore((s) => s.syncPollIntervalMs);
+  const setSyncPollIntervalMs = useWorkspaceStore((s) => s.setSyncPollIntervalMs);
 
   const [open, setOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -247,6 +253,34 @@ export const ThemePicker: React.FC = () => {
                   onClick={() => setAutocompleteAcceptKey(opt.id)}
                   className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
                     autocompleteAcceptKey === opt.id
+                      ? 'bg-white text-gray-900 shadow-xs'
+                      : 'text-gray-500 hover:text-gray-800'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Collaboration Sync Refresh Interval */}
+          <div
+            className="flex items-center justify-between gap-2 pt-1 border-t border-gray-100"
+            title="SSE pushes changes live. This interval controls background/fallback refresh for proposals, discussions, and comments (paused in background tabs)."
+          >
+            <span className="text-gray-700 font-medium">Sync Refresh</span>
+            <div
+              className="inline-flex rounded-md bg-gray-100 p-0.5 border border-gray-200"
+              role="group"
+              aria-label="Collaboration sync refresh interval"
+            >
+              {SYNC_POLL_INTERVAL_OPTIONS.map((opt) => (
+                <button
+                  key={opt.ms}
+                  type="button"
+                  onClick={() => setSyncPollIntervalMs(opt.ms)}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                    syncPollIntervalMs === opt.ms
                       ? 'bg-white text-gray-900 shadow-xs'
                       : 'text-gray-500 hover:text-gray-800'
                   }`}

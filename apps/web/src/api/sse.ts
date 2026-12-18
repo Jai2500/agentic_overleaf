@@ -358,6 +358,7 @@ export function useProjectEventsSse(
           void queryClient.invalidateQueries({ queryKey: queryKeys.clashGroups(projectId) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.comments(projectId) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.discussions(projectId) });
+          void queryClient.invalidateQueries({ queryKey: ['project', projectId, 'discussion'] });
           void queryClient.invalidateQueries({ queryKey: queryKeys.manifest(projectId) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.sections(projectId) });
         }
