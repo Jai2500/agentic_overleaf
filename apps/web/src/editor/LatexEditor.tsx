@@ -81,6 +81,7 @@ import {
 } from './latexLanguage';
 import { buildMarkdownLivePreviewExtension } from './markdownLivePreview';
 import { createFormattingShortcutsExtension } from './formattingShortcuts';
+import { scheduleHydrationAwareEditorJump } from './editorJump';
 import {
   buildAnchoredOverlayHunks,
   classifyProposalFileChanges,
@@ -342,6 +343,8 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
   );
   const cacheProjectIdRef = useRef<string>(projectId);
   const shieldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recenterRafRef = useRef<number | null>(null);
   const hasSelectionDraftRef = useRef(false);
   const [shieldActive, setShieldActive] = useState(false);
 
@@ -362,6 +365,14 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
       if (shieldTimerRef.current !== null) {
         clearTimeout(shieldTimerRef.current);
         shieldTimerRef.current = null;
+      }
+      if (flashTimerRef.current !== null) {
+        clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = null;
+      }
+      if (recenterRafRef.current !== null) {
+        cancelAnimationFrame(recenterRafRef.current);
+        recenterRafRef.current = null;
       }
       projectFileTextCacheRef.current.clear();
     };
@@ -919,6 +930,14 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
       if (tcRafId !== null) cancelAnimationFrame(tcRafId);
       if (metricsRafId !== null) cancelAnimationFrame(metricsRafId);
       if (outlineTimerId !== null) clearTimeout(outlineTimerId);
+      if (flashTimerRef.current !== null) {
+        clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = null;
+      }
+      if (recenterRafRef.current !== null) {
+        cancelAnimationFrame(recenterRafRef.current);
+        recenterRafRef.current = null;
+      }
       view.destroy();
       viewRef.current = null;
     };
@@ -1064,10 +1083,11 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
     view.dispatch({ effects: setCommentHighlightsEffect.of(ranges) });
   }, [comments, activeFile, activeCommentThreadId, caps.showCommentMarks]);
 
-  // Handle SyncTeX / Outline / Diagnostic jump requests
+  // Handle SyncTeX / Outline / Diagnostic / Presence / Comment jump requests
   useEffect(() => {
     if (!pendingEditorJump) return;
 
+    const jumpNonce = pendingEditorJump.nonce;
     const targetFile = files.find(
       (f) =>
         !f.deleted_at &&
@@ -1076,43 +1096,76 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
           pendingEditorJump.filePath.endsWith(`/${f.path}`)),
     );
     if (!targetFile || targetFile.kind !== 'text') {
-      clearEditorJump();
+      clearEditorJump(jumpNonce);
       return;
     }
-    if (targetFile.id !== activeFileId) {
+    if (targetFile.id !== activeFileId || activeProposalTabId !== null) {
       openFile(targetFile.id);
       return;
     }
 
     const view = viewRef.current;
-    if (!view) return;
-    const rawLine =
-      typeof pendingEditorJump.line === 'number' && Number.isFinite(pendingEditorJump.line)
-        ? Math.floor(pendingEditorJump.line)
-        : 1;
-    const rawColumn =
-      typeof pendingEditorJump.column === 'number' && Number.isFinite(pendingEditorJump.column)
-        ? Math.floor(pendingEditorJump.column)
-        : 1;
-    const lineNum = Math.max(1, Math.min(rawLine, view.state.doc.lines));
-    const line = view.state.doc.line(lineNum);
-    const pos = Math.min(line.to, line.from + Math.max(0, rawColumn - 1));
+    const managed = managedDocRef.current;
+    if (!view || !managed || managed.fileId !== targetFile.id) return;
 
-    view.dispatch({
-      selection: { anchor: pos },
-      effects: [
-        EditorView.scrollIntoView(pos, { y: 'center' }),
-        flashSyncTeXLineEffect.of(lineNum),
-      ],
+    return scheduleHydrationAwareEditorJump({
+      line: pendingEditorJump.line,
+      column: pendingEditorJump.column,
+      getDoc: () => (viewRef.current === view ? view.state.doc : null),
+      isStillValid: () =>
+        viewRef.current === view &&
+        managedDocRef.current?.fileId === targetFile.id &&
+        useWorkspaceStore.getState().pendingEditorJump?.nonce === jumpNonce,
+      provider: managed.provider,
+      ytext: managed.ytext,
+      idb: managed.idb,
+      onExecute: ({ lineNum, pos }) => {
+        view.dispatch({
+          selection: { anchor: pos },
+          effects: [
+            EditorView.scrollIntoView(pos, { y: 'center' }),
+            flashSyncTeXLineEffect.of(lineNum),
+          ],
+        });
+        view.focus();
+
+        // Re-center once on the next animation frame after CM6 finishes measuring wrapped line heights
+        if (recenterRafRef.current !== null) {
+          cancelAnimationFrame(recenterRafRef.current);
+          recenterRafRef.current = null;
+        }
+        recenterRafRef.current = requestAnimationFrame(() => {
+          recenterRafRef.current = null;
+          if (viewRef.current !== view) return;
+          if (view.state.selection.main.head !== pos) return;
+          view.dispatch({
+            effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+          });
+        });
+
+        // Clear highlight after 1.5s via ref so clearEditorJump() never cancels it
+        if (flashTimerRef.current !== null) {
+          clearTimeout(flashTimerRef.current);
+        }
+        flashTimerRef.current = setTimeout(() => {
+          flashTimerRef.current = null;
+          if (viewRef.current === view) {
+            view.dispatch({ effects: flashSyncTeXLineEffect.of(null) });
+          }
+        }, 1500);
+
+        clearEditorJump(jumpNonce);
+      },
     });
-    view.focus();
-    clearEditorJump();
-
-    const timer = setTimeout(() => {
-      viewRef.current?.dispatch({ effects: flashSyncTeXLineEffect.of(null) });
-    }, 1500);
-    return () => clearTimeout(timer);
-  }, [pendingEditorJump, activeFileId, files, openFile, clearEditorJump]);
+  }, [
+    pendingEditorJump,
+    activeFileId,
+    activeProposalTabId,
+    files,
+    yjsManager,
+    openFile,
+    clearEditorJump,
+  ]);
 
   const handleSubmitSelectionComment = async (e: React.FormEvent) => {
     e.preventDefault();

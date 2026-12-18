@@ -289,46 +289,66 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-white">
+    <div className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden bg-white">
       {/* Crisp Read-Only Proposal Header Bar */}
-      <div className="px-3 py-2 border-b border-gray-200 bg-[#FBFBFC] flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
+      <div className="px-3 py-2 border-b border-gray-200 bg-[#FBFBFC] flex flex-col gap-1.5 text-xs shrink-0 min-w-0 w-full">
+        {/* Top Metadata Row (truncates cleanly at any pane width; Close X stays anchored right) */}
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 w-full">
           <span
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold tracking-wide shrink-0 ${badge.cls}`}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold tracking-wide shrink-0 whitespace-nowrap ${badge.cls}`}
           >
-            <BadgeIcon className="w-3 h-3" />
+            <BadgeIcon className="w-3 h-3 shrink-0" />
             {badge.label}
           </span>
-          <span className="font-mono font-semibold text-gray-900 truncate">
+          <span
+            className="font-mono font-semibold text-gray-900 truncate min-w-0 max-w-[200px] shrink"
+            title={tab.filePath}
+          >
             {tab.filePath}
           </span>
-          <span className="text-[11px] text-gray-500 truncate hidden md:inline">
+          <span
+            className="min-w-0 flex-1 basis-[120px] truncate text-[11px] text-gray-500"
+            title={tab.proposalTitle}
+          >
             · {tab.proposalTitle}
           </span>
-          <span className="inline-flex items-center gap-1 text-[10px] text-gray-500 bg-gray-100 border border-gray-200 px-1.5 py-0.5 rounded shrink-0">
-            <Lock className="w-2.5 h-2.5" />
-            Read-Only · Not Yet on main
+          <span
+            className="inline-flex items-center gap-1 text-[10px] text-gray-500 bg-gray-100 border border-gray-200 px-1.5 py-0.5 rounded shrink-0 whitespace-nowrap"
+            title="Read-Only · Not Yet on main"
+          >
+            <Lock className="w-2.5 h-2.5 shrink-0" />
+            Read-Only
           </span>
           {activeProposal?.mergeability === 'auto_rebased' && (
-            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-sky-800 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded shrink-0">
-              <GitMerge className="w-2.5 h-2.5" />
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-sky-800 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded shrink-0 whitespace-nowrap">
+              <GitMerge className="w-2.5 h-2.5 shrink-0" />
               Auto-rebased
             </span>
           )}
           {allNoOp && (
-            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded shrink-0">
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded shrink-0 whitespace-nowrap">
               Already on main
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => closeProposalFileTab(tab.id)}
+            className="p-1 rounded hover:bg-gray-200 text-gray-500 hover:text-gray-800 shrink-0 ml-auto"
+            title="Close preview tab"
+            aria-label="Close preview tab"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+        {/* Wrapping Controls Row (no shrink-0 so controls wrap smoothly on narrow panes) */}
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
           {tab.kind === 'text' && diffView.canToggleLens && (
-            <div className="inline-flex rounded-md border border-indigo-200 bg-indigo-50/60 p-0.5 text-[11px]">
+            <div className="inline-flex flex-wrap max-w-full rounded-md border border-indigo-200 bg-indigo-50/60 p-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => setPreferredLens('merge_preview')}
-                className={`px-2 py-0.5 rounded font-medium ${
+                className={`px-2 py-0.5 rounded font-medium whitespace-nowrap ${
                   diffView.lens === 'merge_preview'
                     ? 'bg-white text-indigo-800 shadow-xs'
                     : 'text-gray-600 hover:text-gray-900'
@@ -340,7 +360,7 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
               <button
                 type="button"
                 onClick={() => setPreferredLens('author_diff')}
-                className={`px-2 py-0.5 rounded font-medium ${
+                className={`px-2 py-0.5 rounded font-medium whitespace-nowrap ${
                   diffView.lens === 'author_diff'
                     ? 'bg-white text-gray-900 shadow-xs'
                     : 'text-gray-600 hover:text-gray-900'
@@ -353,11 +373,11 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
           )}
 
           {tab.kind === 'text' && (
-            <div className="inline-flex rounded-md border border-gray-200 bg-gray-100 p-0.5 text-[11px]">
+            <div className="inline-flex flex-wrap max-w-full rounded-md border border-gray-200 bg-gray-100 p-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => setTextView('full')}
-                className={`px-2 py-0.5 rounded font-medium ${
+                className={`px-2 py-0.5 rounded font-medium whitespace-nowrap ${
                   textView === 'full'
                     ? 'bg-white text-gray-900 shadow-xs'
                     : 'text-gray-600 hover:text-gray-900'
@@ -368,7 +388,7 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
               <button
                 type="button"
                 onClick={() => setTextView('diff')}
-                className={`px-2 py-0.5 rounded font-medium ${
+                className={`px-2 py-0.5 rounded font-medium whitespace-nowrap ${
                   textView === 'diff'
                     ? 'bg-white text-gray-900 shadow-xs'
                     : 'text-gray-600 hover:text-gray-900'
@@ -383,9 +403,9 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
             type="button"
             disabled={previewBusy}
             onClick={() => void handleBuildPdf('proposal_preview')}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 bg-white text-[11px] text-gray-700 hover:bg-gray-50 font-medium disabled:opacity-40"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 bg-white text-[11px] text-gray-700 hover:bg-gray-50 font-medium whitespace-nowrap disabled:opacity-40"
           >
-            <Layers className="w-3 h-3" />
+            <Layers className="w-3 h-3 shrink-0" />
             PDF Preview
           </button>
 
@@ -393,9 +413,9 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
             type="button"
             disabled={previewBusy}
             onClick={() => void handleBuildPdf('visual_diff')}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-[11px] text-emerald-800 hover:bg-emerald-100 font-medium disabled:opacity-40"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-[11px] text-emerald-800 hover:bg-emerald-100 font-medium whitespace-nowrap disabled:opacity-40"
           >
-            <ScanEye className="w-3 h-3" />
+            <ScanEye className="w-3 h-3 shrink-0" />
             Visual Diff
           </button>
 
@@ -404,9 +424,9 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
               type="button"
               disabled={rejectProposal.isPending}
               onClick={() => void handleCloseAsAlreadyApplied()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-800 text-[11px] font-medium hover:bg-emerald-100 disabled:opacity-50"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-800 text-[11px] font-medium whitespace-nowrap hover:bg-emerald-100 disabled:opacity-50"
             >
-              <Check className="w-3 h-3" />
+              <Check className="w-3 h-3 shrink-0" />
               Close as Already Applied
             </button>
           )}
@@ -416,22 +436,12 @@ export const ProposalFilePreview: React.FC<ProposalFilePreviewProps> = ({
               type="button"
               disabled={mergeProposal.isPending}
               onClick={() => void handleAcceptProposal()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 disabled:opacity-50"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium whitespace-nowrap hover:bg-emerald-700 disabled:opacity-50"
             >
-              <Check className="w-3 h-3" />
+              <Check className="w-3 h-3 shrink-0" />
               Accept Proposal
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={() => closeProposalFileTab(tab.id)}
-            className="p-1 rounded hover:bg-gray-200 text-gray-500 hover:text-gray-800"
-            title="Close preview tab"
-            aria-label="Close preview tab"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
         </div>
       </div>
 

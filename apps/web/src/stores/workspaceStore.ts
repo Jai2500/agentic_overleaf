@@ -241,6 +241,13 @@ export interface SyncTeXEditorTarget {
   nonce: number;
 }
 
+let nextEditorJumpNonce = 1;
+function allocateEditorJumpNonce(): number {
+  const nonce = nextEditorJumpNonce;
+  nextEditorJumpNonce += 1;
+  return nonce;
+}
+
 export interface ProposalPreviewTab {
   id: string;
   proposalId: string;
@@ -429,7 +436,7 @@ export interface WorkspaceStoreState {
   setActiveFileTrackedChanges: (items: ResolvedTrackedChange[]) => void;
   setEditorLineMetrics: (offsets: Record<number, number>, viewportHeight: number) => void;
   jumpToEditorLine: (filePath: string, line: number, column?: number) => void;
-  clearEditorJump: () => void;
+  clearEditorJump: (nonce?: number) => void;
   setSyncTeXPdfHighlight: (result: SyncTeXForwardResult | null) => void;
 
   updateDaemon: (patch: Partial<LocalDaemonState>) => void;
@@ -832,7 +839,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
                   filePath,
                   line: line ?? 1,
                   column: 1,
-                  nonce: state.pendingEditorJump ? state.pendingEditorJump.nonce + 1 : 1,
+                  nonce: allocateEditorJumpNonce(),
                 },
                 ...(state.viewMode === 'pdf_only'
                   ? { viewMode: 'split' as const, pdfPaneOpen: true }
@@ -879,12 +886,18 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         set({ editorLineOffsets, editorViewportHeight }),
       jumpToEditorLine: (filePath, line, column = 1) =>
         set((state) => ({
-          pendingEditorJump: { filePath, line, column, nonce: Date.now() + Math.random() },
+          pendingEditorJump: { filePath, line, column, nonce: allocateEditorJumpNonce() },
           ...(state.viewMode === 'pdf_only'
             ? { viewMode: 'split' as const, pdfPaneOpen: true }
             : {}),
         })),
-      clearEditorJump: () => set({ pendingEditorJump: null }),
+      clearEditorJump: (nonce) =>
+        set((state) => {
+          if (nonce !== undefined && state.pendingEditorJump?.nonce !== nonce) {
+            return state;
+          }
+          return { pendingEditorJump: null };
+        }),
       setSyncTeXPdfHighlight: (result) => set({ synctexPdfHighlight: result }),
 
       updateDaemon: (patch) =>
