@@ -866,8 +866,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
             }
             const threadId = target?.closest('[data-comment-thread]')?.getAttribute('data-comment-thread');
             if (threadId) {
-              setActiveCommentThreadId(threadId);
-              openDrawerTab('comments');
+              useWorkspaceStore.getState().openCommentThreadInDrawer(threadId);
             }
             return false;
           },
@@ -1123,7 +1122,7 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
       selectionDraft.from,
       selectionDraft.to,
     );
-    await createComment.mutateAsync({
+    const created = await createComment.mutateAsync({
       file_id: activeFile.id,
       anchor_start_relpos: anchor.anchor_start_relpos,
       anchor_end_relpos: anchor.anchor_end_relpos,
@@ -1136,7 +1135,11 @@ export const LatexEditor: React.FC<LatexEditorProps> = React.memo(({
     });
     setCommentBody('');
     setCommentComposerOpen(false);
-    openDrawerTab('comments');
+    if (created?.thread_id) {
+      useWorkspaceStore.getState().openCommentThreadInDrawer(created.thread_id);
+    } else {
+      openDrawerTab('comments');
+    }
   };
 
   const handleSubmitSuggestProposal = async (e: React.FormEvent) => {

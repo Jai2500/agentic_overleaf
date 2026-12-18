@@ -74,7 +74,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
   const rightDrawerWidth = useWorkspaceStore((s) => s.rightDrawerWidth);
   const setRightDrawerWidth = useWorkspaceStore((s) => s.setRightDrawerWidth);
   const activeDrawerTab = useWorkspaceStore((s) => s.activeDrawerTab);
-  const openDrawerTab = useWorkspaceStore((s) => s.openDrawerTab);
+  const toggleDrawerTab = useWorkspaceStore((s) => s.toggleDrawerTab);
   const closeDrawer = useWorkspaceStore((s) => s.closeDrawer);
   const trackedChangesCount = useWorkspaceStore((s) => s.activeFileTrackedChanges.length);
 
@@ -271,7 +271,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = React.memo(({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => openDrawerTab(item.id)}
+                onClick={() => toggleDrawerTab(item.id)}
                 title={item.tooltip ?? item.label}
                 className={`relative w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
                   active

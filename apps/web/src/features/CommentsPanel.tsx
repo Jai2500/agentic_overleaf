@@ -82,6 +82,11 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
   const activeFileId = useWorkspaceStore((s) => s.activeFileId);
   const activeCommentThreadId = useWorkspaceStore((s) => s.activeCommentThreadId);
   const commentJumpNonce = useWorkspaceStore((s) => s.commentJumpNonce);
+  const lastHandledCommentJumpNonce = useWorkspaceStore((s) => s.lastHandledCommentJumpNonce);
+  const markCommentJumpHandled = useWorkspaceStore((s) => s.markCommentJumpHandled);
+  const collapsedCommentThreadIds = useWorkspaceStore((s) => s.collapsedCommentThreadIds);
+  const toggleCommentThreadCollapsed = useWorkspaceStore((s) => s.toggleCommentThreadCollapsed);
+  const setCommentThreadCollapsed = useWorkspaceStore((s) => s.setCommentThreadCollapsed);
   const setActiveCommentThreadId = useWorkspaceStore((s) => s.setActiveCommentThreadId);
   const reviewAlignmentMode = useWorkspaceStore((s) => s.reviewAlignmentMode);
   const setReviewAlignmentMode = useWorkspaceStore((s) => s.setReviewAlignmentMode);
@@ -124,14 +129,8 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
   const [promoteStage, setPromoteStage] = useState<'open_qa' | 'framing' | 'blind_propose'>('open_qa');
   const [linkingThreadId, setLinkingThreadId] = useState<string | null>(null);
   const [linkErrorByThreadId, setLinkErrorByThreadId] = useState<Record<string, string>>({});
-  const [collapsedThreadIds, setCollapsedThreadIds] = useState<Record<string, boolean>>({});
   const [pendingScrollThreadId, setPendingScrollThreadId] = useState<string | null>(null);
   const panelContainerRef = useRef<HTMLDivElement | null>(null);
-  const lastHandledJumpNonceRef = useRef<number>(0);
-
-  useEffect(() => {
-    setCollapsedThreadIds({});
-  }, [projectId]);
 
   const filesById = useMemo(() => new Map(files.map((f) => [f.id, f])), [files]);
   const activeFile = activeFileId ? filesById.get(activeFileId) ?? null : null;
@@ -158,13 +157,13 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     if (
       !isVisible ||
       !activeCommentThreadId ||
-      commentJumpNonce <= lastHandledJumpNonceRef.current
+      commentJumpNonce <= lastHandledCommentJumpNonce
     ) {
       return;
     }
     const target = comments.find((c) => c.thread_id === activeCommentThreadId);
     if (!target) return;
-    lastHandledJumpNonceRef.current = commentJumpNonce;
+    markCommentJumpHandled(commentJumpNonce);
 
     const targetStatus = target.status === 'resolved' ? 'resolved' : 'open';
     if (statusFilter !== targetStatus) {
@@ -175,17 +174,15 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     if (reviewAlignmentMode === 'aligned' && !inActiveFile) {
       setReviewAlignmentMode('list_all');
     }
-    setCollapsedThreadIds((prev) => {
-      if (!prev[target.thread_id]) return prev;
-      const next = { ...prev };
-      delete next[target.thread_id];
-      return next;
-    });
+    setCommentThreadCollapsed(target.thread_id, false);
     setPendingScrollThreadId(target.thread_id);
   }, [
     isVisible,
     activeCommentThreadId,
     commentJumpNonce,
+    lastHandledCommentJumpNonce,
+    markCommentJumpHandled,
+    setCommentThreadCollapsed,
     comments,
     statusFilter,
     activeFile,
@@ -300,7 +297,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     }
     for (const thread of activeFileComments) {
       const msgLines = thread.comments.length;
-      const isCollapsed = Boolean(collapsedThreadIds[thread.thread_id]);
+      const isCollapsed = Boolean(collapsedCommentThreadIds[thread.thread_id]);
       layoutItems.push({
         id: `cmt:${thread.thread_id}`,
         line: thread.fallback_start_line ?? 1,
@@ -319,7 +316,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     reviewAlignmentMode,
     visibleTrackedChanges,
     activeFileComments,
-    collapsedThreadIds,
+    collapsedCommentThreadIds,
     editorLineOffsets,
     editorViewportHeight,
   ]);
@@ -432,7 +429,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
     const file = filesById.get(thread.file_id);
     const filePath = thread.file_path ?? file?.path ?? 'main.tex';
     const isSelected = activeCommentThreadId === thread.thread_id;
-    const isCollapsed = Boolean(collapsedThreadIds[thread.thread_id]);
+    const isCollapsed = Boolean(collapsedCommentThreadIds[thread.thread_id]);
     const linkedDiscussions = resolveLinkedDiscussionsForComment(thread, discussions);
     const linkedProposals = resolveLinkedProposalsForComment(thread, proposals);
     const linkError = linkErrorByThreadId[thread.thread_id] ?? null;
@@ -440,20 +437,12 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = React.memo(({
 
     const toggleCollapsed = (e: React.MouseEvent) => {
       e.stopPropagation();
-      setCollapsedThreadIds((prev) => ({
-        ...prev,
-        [thread.thread_id]: !prev[thread.thread_id],
-      }));
+      toggleCommentThreadCollapsed(thread.thread_id);
     };
 
     const expandThread = (e: React.MouseEvent) => {
       e.stopPropagation();
-      setCollapsedThreadIds((prev) => {
-        if (!prev[thread.thread_id]) return prev;
-        const next = { ...prev };
-        delete next[thread.thread_id];
-        return next;
-      });
+      setCommentThreadCollapsed(thread.thread_id, false);
       setActiveCommentThreadId(thread.thread_id);
     };
 

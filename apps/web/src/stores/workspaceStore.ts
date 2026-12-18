@@ -100,6 +100,40 @@ export function sanitizeSyncPollIntervalMs(value: unknown): number {
   return DEFAULT_SYNC_POLL_INTERVAL_MS;
 }
 
+export const MAX_COLLAPSED_COMMENT_THREADS = 500;
+
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function sanitizeCollapsedCommentThreadIds(value: unknown): Record<string, boolean> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {};
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return {};
+  }
+  const entries: string[] = [];
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (
+      typeof k === 'string' &&
+      k.length > 0 &&
+      !FORBIDDEN_RECORD_KEYS.has(k) &&
+      v === true
+    ) {
+      entries.push(k);
+    }
+  }
+  const capped =
+    entries.length > MAX_COLLAPSED_COMMENT_THREADS
+      ? entries.slice(entries.length - MAX_COLLAPSED_COMMENT_THREADS)
+      : entries;
+  const out: Record<string, boolean> = {};
+  for (const key of capped) {
+    out[key] = true;
+  }
+  return out;
+}
+
 export function clampLeftPaneWidth(px: number): number {
   if (!Number.isFinite(px)) return LEFT_PANE_DEFAULT;
   return Math.round(Math.max(LEFT_PANE_MIN, Math.min(LEFT_PANE_MAX, px)));
@@ -286,6 +320,8 @@ export interface WorkspaceStoreState {
   clashResolverProposalId: string | null;
   activeCommentThreadId: string | null;
   commentJumpNonce: number;
+  lastHandledCommentJumpNonce: number;
+  collapsedCommentThreadIds: Record<string, boolean>;
   selectedDiscussionId: string | null;
   connectAgentModalOpen: boolean;
   provenanceModalOpen: boolean;
@@ -341,6 +377,7 @@ export interface WorkspaceStoreState {
   setRightDrawerWidth: (width: number) => void;
   resetPaneSizes: () => void;
   openDrawerTab: (tab: ActivityTab) => void;
+  toggleDrawerTab: (tab: ActivityTab) => void;
   closeDrawer: () => void;
   setDiagnosticsDrawerOpen: (open: boolean) => void;
   setTerminalDrawerOpen: (open: boolean) => void;
@@ -362,6 +399,9 @@ export interface WorkspaceStoreState {
   setInspectedProposalId: (proposalId: string | null) => void;
   setClashResolverProposalId: (proposalId: string | null) => void;
   setActiveCommentThreadId: (threadId: string | null) => void;
+  toggleCommentThreadCollapsed: (threadId: string) => void;
+  setCommentThreadCollapsed: (threadId: string, collapsed: boolean) => void;
+  markCommentJumpHandled: (nonce: number) => void;
   setSelectedDiscussionId: (threadId: string | null) => void;
   openDiscussionThread: (threadId: string) => void;
   openProposalInDrawer: (proposalId: string) => void;
@@ -493,6 +533,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       clashResolverProposalId: null,
       activeCommentThreadId: null,
       commentJumpNonce: 0,
+      lastHandledCommentJumpNonce: 0,
+      collapsedCommentThreadIds: {},
       selectedDiscussionId: null,
       connectAgentModalOpen: false,
       provenanceModalOpen: false,
@@ -538,6 +580,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           clashResolverProposalId: null,
           activeCommentThreadId: null,
           commentJumpNonce: 0,
+          lastHandledCommentJumpNonce: 0,
           selectedDiscussionId: null,
           digestItems: [],
           selectedOrchestrationItemId: null,
@@ -639,6 +682,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         }),
 
       openDrawerTab: (tab) =>
+        set({
+          drawerOpen: true,
+          activeDrawerTab: tab,
+        }),
+
+      toggleDrawerTab: (tab) =>
         set((state) => ({
           drawerOpen: state.drawerOpen && state.activeDrawerTab === tab ? false : true,
           activeDrawerTab: tab,
@@ -704,6 +753,59 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       setInspectedProposalId: (proposalId) => set({ inspectedProposalId: proposalId }),
       setClashResolverProposalId: (proposalId) => set({ clashResolverProposalId: proposalId }),
       setActiveCommentThreadId: (threadId) => set({ activeCommentThreadId: threadId }),
+      toggleCommentThreadCollapsed: (threadId) =>
+        set((state) => {
+          if (typeof threadId !== 'string' || threadId.length === 0 || FORBIDDEN_RECORD_KEYS.has(threadId)) {
+            return state;
+          }
+          const isCurrentlyCollapsed = state.collapsedCommentThreadIds[threadId] === true;
+          if (isCurrentlyCollapsed) {
+            const next = { ...state.collapsedCommentThreadIds };
+            delete next[threadId];
+            return { collapsedCommentThreadIds: next };
+          }
+          const keys = Object.keys(state.collapsedCommentThreadIds).filter((k) => k !== threadId);
+          keys.push(threadId);
+          const capped =
+            keys.length > MAX_COLLAPSED_COMMENT_THREADS
+              ? keys.slice(keys.length - MAX_COLLAPSED_COMMENT_THREADS)
+              : keys;
+          const next: Record<string, boolean> = {};
+          for (const k of capped) {
+            next[k] = true;
+          }
+          return { collapsedCommentThreadIds: next };
+        }),
+      setCommentThreadCollapsed: (threadId, collapsed) =>
+        set((state) => {
+          if (typeof threadId !== 'string' || threadId.length === 0 || FORBIDDEN_RECORD_KEYS.has(threadId)) {
+            return state;
+          }
+          const isCurrentlyCollapsed = state.collapsedCommentThreadIds[threadId] === true;
+          if (!collapsed) {
+            if (!isCurrentlyCollapsed) return state;
+            const next = { ...state.collapsedCommentThreadIds };
+            delete next[threadId];
+            return { collapsedCommentThreadIds: next };
+          }
+          const keys = Object.keys(state.collapsedCommentThreadIds).filter((k) => k !== threadId);
+          keys.push(threadId);
+          const capped =
+            keys.length > MAX_COLLAPSED_COMMENT_THREADS
+              ? keys.slice(keys.length - MAX_COLLAPSED_COMMENT_THREADS)
+              : keys;
+          const next: Record<string, boolean> = {};
+          for (const k of capped) {
+            next[k] = true;
+          }
+          return { collapsedCommentThreadIds: next };
+        }),
+      markCommentJumpHandled: (nonce) =>
+        set((state) =>
+          Number.isFinite(nonce) && nonce > state.lastHandledCommentJumpNonce
+            ? { lastHandledCommentJumpNonce: nonce }
+            : state,
+        ),
       setSelectedDiscussionId: (selectedDiscussionId) => set({ selectedDiscussionId }),
       openDiscussionThread: (threadId) =>
         set({
@@ -891,6 +993,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         autocompleteAcceptKey: state.autocompleteAcceptKey,
         syncPollIntervalMs: state.syncPollIntervalMs,
         pdfAutoFit: state.pdfAutoFit,
+        collapsedCommentThreadIds: state.collapsedCommentThreadIds,
         orchestrationDiffLayout: state.orchestrationDiffLayout,
         orchestrationCompanionWidth: state.orchestrationCompanionWidth,
         daemon: {
@@ -960,6 +1063,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           ),
           pdfAutoFit:
             typeof p.pdfAutoFit === 'boolean' ? p.pdfAutoFit : current.pdfAutoFit,
+          collapsedCommentThreadIds: sanitizeCollapsedCommentThreadIds(
+            p.collapsedCommentThreadIds,
+          ),
+          lastHandledCommentJumpNonce: current.lastHandledCommentJumpNonce,
           daemon: {
             ...current.daemon,
             ...(p.daemon ?? {}),
