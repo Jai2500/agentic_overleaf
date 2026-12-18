@@ -324,6 +324,7 @@ export interface WorkspaceStoreState {
   // Editor preferences
   autocompleteAcceptKey: AutocompleteAcceptKey;
   syncPollIntervalMs: number;
+  pdfAutoFit: boolean;
 
   // Actions
   setActiveProjectId: (projectId: string | null) => void;
@@ -408,6 +409,7 @@ export interface WorkspaceStoreState {
   resetTheme: () => void;
   setAutocompleteAcceptKey: (key: AutocompleteAcceptKey) => void;
   setSyncPollIntervalMs: (ms: number) => void;
+  setPdfAutoFit: (enabled: boolean) => void;
 }
 
 const initialDaemonState: LocalDaemonState = {
@@ -522,6 +524,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       theme: DEFAULT_THEME_CONFIG,
       autocompleteAcceptKey: 'tab_and_enter',
       syncPollIntervalMs: DEFAULT_SYNC_POLL_INTERVAL_MS,
+      pdfAutoFit: false,
 
       setActiveProjectId: (projectId) =>
         set({
@@ -851,6 +854,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
       setAutocompleteAcceptKey: (autocompleteAcceptKey) => set({ autocompleteAcceptKey }),
       setSyncPollIntervalMs: (ms) =>
         set({ syncPollIntervalMs: sanitizeSyncPollIntervalMs(ms) }),
+      setPdfAutoFit: (pdfAutoFit) => set({ pdfAutoFit }),
     }),
     {
       name: 'colatex-workspace-v1',
@@ -886,6 +890,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
         theme: state.theme,
         autocompleteAcceptKey: state.autocompleteAcceptKey,
         syncPollIntervalMs: state.syncPollIntervalMs,
+        pdfAutoFit: state.pdfAutoFit,
         orchestrationDiffLayout: state.orchestrationDiffLayout,
         orchestrationCompanionWidth: state.orchestrationCompanionWidth,
         daemon: {
@@ -953,6 +958,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>()(
           syncPollIntervalMs: sanitizeSyncPollIntervalMs(
             p.syncPollIntervalMs ?? current.syncPollIntervalMs,
           ),
+          pdfAutoFit:
+            typeof p.pdfAutoFit === 'boolean' ? p.pdfAutoFit : current.pdfAutoFit,
           daemon: {
             ...current.daemon,
             ...(p.daemon ?? {}),

@@ -1,13 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   PDF_DEFAULT_SCALE,
   PDF_MAX_SCALE,
   PDF_MIN_SCALE,
   clampPdfScale,
+  computeFitWidthScale,
   computeVisiblePageWindow,
   computeZoomScrollLeft,
   computeZoomScrollTop,
 } from '../src/pdf/PdfViewer';
+import { useWorkspaceStore } from '../src/stores/workspaceStore';
 
 describe('PDF smooth zoom & viewport-virtualized page helpers', () => {
   it('clamps PDF zoom scale to [0.5, 2.5] and rounds cleanly to 2 decimals', () => {
@@ -102,5 +104,52 @@ describe('PDF smooth zoom & viewport-virtualized page helpers', () => {
 
     // Empty / 0-page document yields empty set
     expect(Array.from(computeVisiblePageWindow(1, 0, 2))).toEqual([]);
+  });
+
+  it('computes fit-width scale accurately across standard, clamped, 2-column, and invalid inputs', () => {
+    // Standard single-column Letter page (612pt): (756 - 36) / 612 = 1.176... -> 1.18
+    expect(computeFitWidthScale({ viewportWidth: 756, pageWidth: 612 })).toBe(1.18);
+
+    // Narrow viewport clamps to PDF_MIN_SCALE (0.5)
+    expect(computeFitWidthScale({ viewportWidth: 260, pageWidth: 612 })).toBe(PDF_MIN_SCALE);
+
+    // Very wide viewport clamps to PDF_MAX_SCALE (2.5)
+    expect(computeFitWidthScale({ viewportWidth: 2400, pageWidth: 612 })).toBe(PDF_MAX_SCALE);
+
+    // 2-column side-by-side visual diff mode: (1000 - 36 - 12) / 2 = 476 -> 476 / 612 = 0.777... -> 0.78
+    expect(computeFitWidthScale({ viewportWidth: 1000, pageWidth: 612, columns: 2 })).toBe(0.78);
+
+    // Custom horizontalPadding = 0 is valid
+    expect(computeFitWidthScale({ viewportWidth: 612, pageWidth: 612, horizontalPadding: 0 })).toBe(
+      1,
+    );
+
+    // Non-finite or <= 0 inputs fall back to PDF_DEFAULT_SCALE
+    expect(computeFitWidthScale({ viewportWidth: 0, pageWidth: 612 })).toBe(PDF_DEFAULT_SCALE);
+    expect(computeFitWidthScale({ viewportWidth: -400, pageWidth: 612 })).toBe(PDF_DEFAULT_SCALE);
+    expect(computeFitWidthScale({ viewportWidth: 800, pageWidth: 0 })).toBe(PDF_DEFAULT_SCALE);
+    expect(computeFitWidthScale({ viewportWidth: Number.NaN, pageWidth: 612 })).toBe(
+      PDF_DEFAULT_SCALE,
+    );
+    expect(computeFitWidthScale({ viewportWidth: 800, pageWidth: Number.POSITIVE_INFINITY })).toBe(
+      PDF_DEFAULT_SCALE,
+    );
+    expect(computeFitWidthScale({ viewportWidth: 800, pageWidth: 612, columns: 0 })).toBe(
+      PDF_DEFAULT_SCALE,
+    );
+  });
+});
+
+describe('workspaceStore pdfAutoFit state', () => {
+  afterEach(() => {
+    useWorkspaceStore.getState().setPdfAutoFit(false);
+  });
+
+  it('defaults pdfAutoFit to false and toggles via setPdfAutoFit', () => {
+    expect(useWorkspaceStore.getState().pdfAutoFit).toBe(false);
+    useWorkspaceStore.getState().setPdfAutoFit(true);
+    expect(useWorkspaceStore.getState().pdfAutoFit).toBe(true);
+    useWorkspaceStore.getState().setPdfAutoFit(false);
+    expect(useWorkspaceStore.getState().pdfAutoFit).toBe(false);
   });
 });

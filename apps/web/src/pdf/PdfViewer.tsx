@@ -80,6 +80,38 @@ export function clampPdfScale(scale: number): number {
 }
 
 /**
+ * Computes the PDF zoom scale that fits `columns` pages of width `pageWidth`
+ * inside `viewportWidth` (minus horizontal padding and inter-column gap),
+ * clamped cleanly to `[PDF_MIN_SCALE, PDF_MAX_SCALE]`.
+ */
+export function computeFitWidthScale(params: {
+  viewportWidth: number;
+  pageWidth: number;
+  horizontalPadding?: number;
+  columns?: number;
+}): number {
+  const { viewportWidth, pageWidth, horizontalPadding = 36, columns = 1 } = params;
+  if (
+    !Number.isFinite(viewportWidth) ||
+    !Number.isFinite(pageWidth) ||
+    !Number.isFinite(horizontalPadding) ||
+    !Number.isFinite(columns) ||
+    viewportWidth <= 0 ||
+    pageWidth <= 0 ||
+    horizontalPadding < 0 ||
+    columns <= 0
+  ) {
+    return PDF_DEFAULT_SCALE;
+  }
+  const safeColumns = Math.max(1, Math.floor(columns));
+  const available = Math.max(
+    120,
+    (viewportWidth - horizontalPadding - (safeColumns - 1) * 12) / safeColumns,
+  );
+  return clampPdfScale(available / pageWidth);
+}
+
+/**
  * Preserves the reading midpoint in the PDF scroll container when zooming from
  * `prevScale` to `nextScale`.
  */
@@ -999,6 +1031,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
   const jumpToEditorLine = useWorkspaceStore((s) => s.jumpToEditorLine);
   const synctexPdfHighlight = useWorkspaceStore((s) => s.synctexPdfHighlight);
   const setSyncTeXPdfHighlight = useWorkspaceStore((s) => s.setSyncTeXPdfHighlight);
+  const pdfAutoFit = useWorkspaceStore((s) => s.pdfAutoFit);
+  const setPdfAutoFit = useWorkspaceStore((s) => s.setPdfAutoFit);
   const { activeTheme, config: themeConfig } = useResolvedTheme();
   const shouldInvertPdf = activeTheme.appearance === 'dark' && themeConfig.invertPdfInDark;
 
@@ -1129,13 +1163,58 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
+      setPdfAutoFit(false);
       const rawFactor = Math.exp(-e.deltaY * 0.0022);
       const clampedFactor = Math.max(0.85, Math.min(1.18, rawFactor));
       applyZoom(scaleRef.current * clampedFactor);
     };
     vp.addEventListener('wheel', onWheel, { passive: false });
     return () => vp.removeEventListener('wheel', onWheel);
-  }, [applyZoom]);
+  }, [applyZoom, setPdfAutoFit]);
+
+  // Auto-Fit Width: smoothly fit PDF pages to viewport clientWidth via rAF-coalesced ResizeObserver
+  const fitColumns = isVisualDiff && diffLayout === 'side_by_side' ? 2 : 1;
+  useEffect(() => {
+    if (!pdfAutoFit) return;
+    const el = viewportRef.current;
+    if (!el) return;
+
+    let rafId: number | null = null;
+    const recompute = () => {
+      const currentEl = viewportRef.current;
+      if (!currentEl || currentEl.clientWidth <= 0) return;
+      const targetScale = computeFitWidthScale({
+        viewportWidth: currentEl.clientWidth,
+        pageWidth: defaultPageSize.width,
+        columns: fitColumns,
+      });
+      if (Math.abs(targetScale - scaleRef.current) >= 0.01) {
+        applyZoom(targetScale);
+      }
+    };
+
+    recompute();
+
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        recompute();
+      });
+    });
+    observer.observe(el);
+
+    return () => {
+      observer.disconnect();
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+  }, [pdfAutoFit, defaultPageSize.width, fitColumns, applyZoom]);
 
   const registerPageEl = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
     const prevEl = pageElsRef.current.get(pageNumber);
@@ -1932,7 +2011,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
           {/* Zoom Controls */}
           <button
             type="button"
-            onClick={() => applyZoom(scaleRef.current - 0.15)}
+            onClick={() => {
+              setPdfAutoFit(false);
+              applyZoom(scaleRef.current - 0.15);
+            }}
             className="p-1 rounded hover:bg-gray-100 text-gray-600 shrink-0"
             aria-label="Zoom out"
           >
@@ -1943,11 +2025,27 @@ export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
           </span>
           <button
             type="button"
-            onClick={() => applyZoom(scaleRef.current + 0.15)}
+            onClick={() => {
+              setPdfAutoFit(false);
+              applyZoom(scaleRef.current + 0.15);
+            }}
             className="p-1 rounded hover:bg-gray-100 text-gray-600 shrink-0"
             aria-label="Zoom in"
           >
             <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setPdfAutoFit(!pdfAutoFit)}
+            aria-pressed={pdfAutoFit}
+            className={`ml-0.5 px-1.5 py-0.5 rounded border text-[11px] whitespace-nowrap shrink-0 transition-colors ${
+              pdfAutoFit
+                ? 'bg-indigo-50 border-indigo-200 text-indigo-800 font-medium'
+                : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
+            }`}
+            title="Auto-fit PDF to viewer width"
+          >
+            Fit
           </button>
 
           {/* Page Navigation (smoothly scrolls multi-page stack) */}
